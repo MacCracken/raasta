@@ -53,7 +53,6 @@ pub struct IncrementalGridPath {
     status: IncrementalStatus,
     goal_idx: usize,
     grid_width: usize,
-    allow_diagonal: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -107,7 +106,6 @@ impl IncrementalGridPath {
 
         let len = grid.width() * grid.height();
         let grid_width = grid.width();
-        let allow_diagonal = grid.allow_diagonal;
 
         // Compute start/goal indices manually (same as grid.index())
         let start_idx = (start.y as usize)
@@ -122,16 +120,10 @@ impl IncrementalGridPath {
         let mut g_score = vec![f32::INFINITY; len];
         g_score[start_idx] = 0.0;
 
-        let h = if allow_diagonal {
-            start.octile_distance(goal)
-        } else {
-            start.manhattan_distance(goal) as f32
-        };
-
         let mut open = BinaryHeap::new();
         open.push(IncrementalNode {
             idx: start_idx,
-            f_score: h,
+            f_score: grid.heuristic(start, goal),
         });
 
         Some(Self {
@@ -144,16 +136,25 @@ impl IncrementalGridPath {
             status: IncrementalStatus::InProgress,
             goal_idx,
             grid_width,
-            allow_diagonal,
         })
     }
 
     /// Advance the pathfinding computation by up to `max_iterations` node expansions.
     ///
     /// Returns the current status. Call repeatedly until not `InProgress`.
+    /// A budget of 0 expands nothing. `grid` must have the dimensions of the
+    /// grid passed to [`new`](Self::new); otherwise the query cannot continue
+    /// and finishes as [`IncrementalStatus::NotFound`].
     #[cfg_attr(feature = "logging", instrument(skip(self, grid)))]
     pub fn step(&mut self, grid: &NavGrid, max_iterations: u32) -> IncrementalStatus {
-        if self.status != IncrementalStatus::InProgress {
+        if self.status != IncrementalStatus::InProgress || max_iterations == 0 {
+            return self.status;
+        }
+        if grid.width() != self.grid_width
+            || grid.width().checked_mul(grid.height()) != Some(self.closed.len())
+        {
+            // Scratch buffers are sized for a different grid.
+            self.status = IncrementalStatus::NotFound;
             return self.status;
         }
 
@@ -187,12 +188,7 @@ impl IncrementalGridPath {
                 if tentative_g < self.g_score[n_idx] {
                     self.came_from[n_idx] = Some(current.idx);
                     self.g_score[n_idx] = tentative_g;
-                    let np = GridPos::new(nx, ny);
-                    let h = if self.allow_diagonal {
-                        np.octile_distance(self.goal)
-                    } else {
-                        np.manhattan_distance(self.goal) as f32
-                    };
+                    let h = grid.heuristic(GridPos::new(nx, ny), self.goal);
                     self.open.push(IncrementalNode {
                         idx: n_idx,
                         f_score: tentative_g + h,
@@ -459,5 +455,56 @@ mod tests {
         let json = serde_json::to_string(&status).unwrap();
         let deserialized: IncrementalStatus = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized, status);
+    }
+
+    // ---- 1.1.0 audit regressions ----
+
+    /// Cost of a contiguous path, charging each step the cost of the cell entered.
+    fn path_cost(grid: &NavGrid, path: &[GridPos]) -> f32 {
+        path.windows(2)
+            .map(|w| {
+                let diagonal = w[0].x != w[1].x && w[0].y != w[1].y;
+                let step = if diagonal {
+                    std::f32::consts::SQRT_2
+                } else {
+                    1.0
+                };
+                step * grid.cost(w[1].x, w[1].y)
+            })
+            .sum()
+    }
+
+    #[test]
+    fn incremental_step_with_mismatched_grid_does_not_panic() {
+        let small = NavGrid::new(2, 1, 1.0);
+        let big = NavGrid::new(2, 2, 1.0);
+        let mut query =
+            IncrementalGridPath::new(&small, GridPos::new(0, 0), GridPos::new(1, 0)).unwrap();
+        assert_eq!(query.step(&big, 10), IncrementalStatus::NotFound);
+        assert!(query.path().is_none());
+    }
+
+    #[test]
+    fn incremental_step_zero_budget_expands_nothing() {
+        let grid = NavGrid::new(10, 10, 1.0);
+        let mut query =
+            IncrementalGridPath::new(&grid, GridPos::new(0, 0), GridPos::new(9, 9)).unwrap();
+        assert_eq!(query.step(&grid, 0), IncrementalStatus::InProgress);
+        assert_eq!(query.nodes_expanded(), 0);
+    }
+
+    #[test]
+    fn incremental_cheap_cells_stay_optimal() {
+        let mut grid = NavGrid::new(5, 3, 1.0);
+        grid.allow_diagonal = false;
+        grid.set_cost_rect(0, 0, 4, 0, 0.1);
+        let mut query =
+            IncrementalGridPath::new(&grid, GridPos::new(0, 1), GridPos::new(4, 1)).unwrap();
+        assert_eq!(query.step(&grid, 1000), IncrementalStatus::Found);
+        let cost = path_cost(&grid, &query.path().unwrap());
+        assert!(
+            (cost - 1.5).abs() < 1e-4,
+            "incremental {cost} vs optimal 1.5"
+        );
     }
 }

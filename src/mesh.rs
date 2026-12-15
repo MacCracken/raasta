@@ -42,27 +42,34 @@ impl NavPoly {
     }
 
     /// Check if a point is inside this convex polygon (2D, XY plane).
+    ///
+    /// Points on the boundary count as inside, for either winding. Non-finite
+    /// points and degenerate (zero-area) polygons never contain anything.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
+    #[inline]
     #[must_use]
     pub fn contains_point(&self, point: Vec2) -> bool {
         let n = self.vertices.len();
-        if n < 3 {
+        if n < 3 || !point.is_finite() {
             return false;
         }
-        let mut sign = None;
-        for i in 0..n {
-            let j = (i + 1) % n;
-            let edge = self.vertices[j] - self.vertices[i];
-            let to_point = point - self.vertices[i];
-            let cross = edge.perp_dot(to_point);
-            let s = cross >= 0.0;
-            match sign {
-                None => sign = Some(s),
-                Some(prev) if prev != s => return false,
-                _ => {}
+        let mut has_pos = false;
+        let mut has_neg = false;
+        let mut prev = self.vertices[n - 1];
+        for &curr in &self.vertices {
+            let cross = (curr - prev).perp_dot(point - prev);
+            if cross > 0.0 {
+                has_pos = true;
+            } else if cross < 0.0 {
+                has_neg = true;
             }
+            if has_pos && has_neg {
+                return false;
+            }
+            prev = curr;
         }
-        true
+        // All-zero cross products only happen for a degenerate polygon.
+        has_pos || has_neg
     }
 }
 
@@ -94,6 +101,12 @@ impl AreaCostMultiplier {
         } else {
             self.multipliers.push((id, multiplier));
         }
+    }
+
+    /// Smallest multiplier applied to any polygon (unlisted polygons use 1.0).
+    #[inline]
+    fn min_multiplier(&self) -> f32 {
+        self.multipliers.iter().map(|&(_, m)| m).fold(1.0, f32::min)
     }
 
     /// Get the cost multiplier for a polygon (defaults to 1.0).
@@ -167,16 +180,82 @@ impl NavQueryFilter {
 }
 
 /// A navigation mesh composed of convex polygons.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// Polygon ids are expected to equal their index (`polys()[i].id == NavPolyId(i)`),
+/// as produced by [`NavMesh::bake`], [`NavMesh::from_bytes`] and
+/// [`erode_navmesh`]. Polygons whose id does not match their index cannot be
+/// resolved by [`NavMesh::get_poly`] and are treated as unreachable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "NavMeshData")]
 pub struct NavMesh {
     polys: Vec<NavPoly>,
+    /// Lower bound on every polygon's `cost` (`+inf` when empty). Scales the
+    /// A* heuristic so it stays admissible when costs drop below 1.
+    #[serde(skip)]
+    min_cost: f32,
+}
+
+/// Serialized form of [`NavMesh`]; rebuilds derived caches on load.
+#[derive(Deserialize)]
+struct NavMeshData {
+    polys: Vec<NavPoly>,
+}
+
+impl From<NavMeshData> for NavMesh {
+    fn from(data: NavMeshData) -> Self {
+        let mut mesh = Self::new();
+        for poly in data.polys {
+            mesh.add_poly(poly);
+        }
+        mesh
+    }
+}
+
+impl Default for NavMesh {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NavMesh {
     #[cfg_attr(feature = "logging", instrument)]
     #[must_use]
     pub fn new() -> Self {
-        Self { polys: Vec::new() }
+        Self {
+            polys: Vec::new(),
+            min_cost: f32::INFINITY,
+        }
+    }
+
+    /// Factor applied to the straight-line A* heuristic.
+    ///
+    /// Edge costs are `distance * cost`, so the plain distance heuristic is
+    /// only admissible when every cost is at least 1. Scaling by the minimum
+    /// cost keeps searches optimal on meshes with cheap areas (roads, etc.).
+    #[inline]
+    pub(crate) fn heuristic_scale(&self) -> f32 {
+        if self.min_cost < 1.0 {
+            self.min_cost.max(0.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// [`Self::heuristic_scale`] further bounded by every enabled off-mesh
+    /// link's cost per unit of centroid distance it spans.
+    fn links_heuristic_scale(&self, links: &OffMeshLinkRegistry) -> f32 {
+        let mut scale = self.heuristic_scale();
+        for link in links.links().iter().filter(|l| l.enabled) {
+            let (Some(a), Some(b)) = (self.get_poly(link.start_poly), self.get_poly(link.end_poly))
+            else {
+                continue;
+            };
+            let dist = a.centroid().distance(b.centroid());
+            if dist > f32::EPSILON {
+                scale = scale.min(link.cost / dist);
+            }
+        }
+        scale.max(0.0)
     }
 
     /// Bake a NavMesh from a simple polygon boundary.
@@ -249,6 +328,7 @@ impl NavMesh {
     /// Add a polygon to the mesh.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     pub fn add_poly(&mut self, poly: NavPoly) {
+        self.min_cost = self.min_cost.min(poly.cost);
         self.polys.push(poly);
     }
 
@@ -354,10 +434,21 @@ impl NavMesh {
     /// traverse. Zero or negative costs are clamped to a minimum of `f32::EPSILON`.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     pub fn set_poly_cost(&mut self, id: NavPolyId, cost: f32) {
-        if let Some(poly) = self.polys.get_mut(id.0 as usize)
-            && poly.id == id
-        {
-            poly.cost = cost.max(f32::EPSILON);
+        let Some(poly) = self.polys.get_mut(id.0 as usize).filter(|p| p.id == id) else {
+            return;
+        };
+        let old = poly.cost;
+        let new = cost.max(f32::EPSILON);
+        poly.cost = new;
+        if new < self.min_cost {
+            self.min_cost = new;
+        } else if old <= self.min_cost {
+            // The previous minimum may have been raised; recompute.
+            self.min_cost = self
+                .polys
+                .iter()
+                .map(|p| p.cost)
+                .fold(f32::INFINITY, f32::min);
         }
     }
 
@@ -381,11 +472,14 @@ impl NavMesh {
         let mut closed = vec![false; n];
         let mut open = BinaryHeap::new();
 
-        let start_idx = start_id.0 as usize;
-        g_score[start_idx] = 0.0;
+        // Resolve both endpoints before indexing: `get_poly` only succeeds when
+        // the id is a valid index, so this also guards the arrays below.
         let goal_centroid = self.get_poly(goal_id)?.centroid();
         let start_centroid = self.get_poly(start_id)?.centroid();
-        let h = start_centroid.distance(goal_centroid);
+        let start_idx = start_id.0 as usize;
+        g_score[start_idx] = 0.0;
+        let h_scale = self.heuristic_scale();
+        let h = start_centroid.distance(goal_centroid) * h_scale;
 
         open.push(MeshNode {
             id: start_id,
@@ -412,7 +506,9 @@ impl NavMesh {
                 if ni >= n || closed[ni] {
                     continue;
                 }
-                let neighbor = self.get_poly(neighbor_id)?;
+                let Some(neighbor) = self.get_poly(neighbor_id) else {
+                    continue;
+                };
                 let neighbor_centroid = neighbor.centroid();
                 let edge_cost = current_centroid.distance(neighbor_centroid) * neighbor.cost;
                 let tentative_g = current_g + edge_cost;
@@ -420,7 +516,7 @@ impl NavMesh {
                 if tentative_g < g_score[ni] {
                     came_from[ni] = Some(current.id.0);
                     g_score[ni] = tentative_g;
-                    let h = neighbor_centroid.distance(goal_centroid);
+                    let h = neighbor_centroid.distance(goal_centroid) * h_scale;
                     open.push(MeshNode {
                         id: neighbor_id,
                         f_score: tentative_g + h,
@@ -457,11 +553,14 @@ impl NavMesh {
         let mut closed = vec![false; n];
         let mut open = BinaryHeap::new();
 
-        let start_idx = start_id.0 as usize;
-        g_score[start_idx] = 0.0;
+        // Resolve both endpoints before indexing: `get_poly` only succeeds when
+        // the id is a valid index, so this also guards the arrays below.
         let goal_centroid = self.get_poly(goal_id)?.centroid();
         let start_centroid = self.get_poly(start_id)?.centroid();
-        let h = start_centroid.distance(goal_centroid);
+        let start_idx = start_id.0 as usize;
+        g_score[start_idx] = 0.0;
+        let h_scale = self.heuristic_scale() * costs.min_multiplier().clamp(0.0, 1.0);
+        let h = start_centroid.distance(goal_centroid) * h_scale;
 
         open.push(MeshNode {
             id: start_id,
@@ -488,17 +587,20 @@ impl NavMesh {
                 if ni >= n || closed[ni] {
                     continue;
                 }
-                let neighbor = self.get_poly(neighbor_id)?;
+                let Some(neighbor) = self.get_poly(neighbor_id) else {
+                    continue;
+                };
                 let neighbor_centroid = neighbor.centroid();
                 let base_dist = current_centroid.distance(neighbor_centroid);
-                let poly_cost = neighbor.cost * costs.get(neighbor_id);
+                // Negative effective costs would break A*; treat them as free.
+                let poly_cost = (neighbor.cost * costs.get(neighbor_id)).max(0.0);
                 let edge_cost = base_dist * poly_cost;
                 let tentative_g = current_g + edge_cost;
 
                 if tentative_g < g_score[ni] {
                     came_from[ni] = Some(current.id.0);
                     g_score[ni] = tentative_g;
-                    let h = neighbor_centroid.distance(goal_centroid);
+                    let h = neighbor_centroid.distance(goal_centroid) * h_scale;
                     open.push(MeshNode {
                         id: neighbor_id,
                         f_score: tentative_g + h,
@@ -535,11 +637,14 @@ impl NavMesh {
         let mut closed = vec![false; n];
         let mut open = BinaryHeap::new();
 
-        let start_idx = start_id.0 as usize;
-        g_score[start_idx] = 0.0;
+        // Resolve both endpoints before indexing: `get_poly` only succeeds when
+        // the id is a valid index, so this also guards the arrays below.
         let goal_centroid = self.get_poly(goal_id)?.centroid();
         let start_centroid = self.get_poly(start_id)?.centroid();
-        let h = start_centroid.distance(goal_centroid);
+        let start_idx = start_id.0 as usize;
+        g_score[start_idx] = 0.0;
+        let h_scale = self.links_heuristic_scale(links);
+        let h = start_centroid.distance(goal_centroid) * h_scale;
 
         open.push(MeshNode {
             id: start_id,
@@ -567,7 +672,9 @@ impl NavMesh {
                 if ni >= n || closed[ni] {
                     continue;
                 }
-                let neighbor = self.get_poly(neighbor_id)?;
+                let Some(neighbor) = self.get_poly(neighbor_id) else {
+                    continue;
+                };
                 let neighbor_centroid = neighbor.centroid();
                 let edge_cost = current_centroid.distance(neighbor_centroid) * neighbor.cost;
                 let tentative_g = current_g + edge_cost;
@@ -575,7 +682,7 @@ impl NavMesh {
                 if tentative_g < g_score[ni] {
                     came_from[ni] = Some(current.id.0);
                     g_score[ni] = tentative_g;
-                    let h = neighbor_centroid.distance(goal_centroid);
+                    let h = neighbor_centroid.distance(goal_centroid) * h_scale;
                     open.push(MeshNode {
                         id: neighbor_id,
                         f_score: tentative_g + h,
@@ -584,7 +691,7 @@ impl NavMesh {
             }
 
             // Expand off-mesh links from the current polygon
-            for link in links.links_from_poly(current.id) {
+            for link in links.iter_from_poly(current.id) {
                 let (target_id, link_cost) = if link.start_poly == current.id {
                     (link.end_poly, link.cost)
                 } else {
@@ -603,7 +710,7 @@ impl NavMesh {
                 if tentative_g < g_score[ni] {
                     came_from[ni] = Some(current.id.0);
                     g_score[ni] = tentative_g;
-                    let h = neighbor.centroid().distance(goal_centroid);
+                    let h = neighbor.centroid().distance(goal_centroid) * h_scale;
                     open.push(MeshNode {
                         id: target_id,
                         f_score: tentative_g + h,
@@ -648,11 +755,14 @@ impl NavMesh {
         let mut closed = vec![false; n];
         let mut open = BinaryHeap::new();
 
-        let start_idx = start_id.0 as usize;
-        g_score[start_idx] = 0.0;
+        // Resolve both endpoints before indexing: `get_poly` only succeeds when
+        // the id is a valid index, so this also guards the arrays below.
         let goal_centroid = self.get_poly(goal_id)?.centroid();
         let start_centroid = self.get_poly(start_id)?.centroid();
-        let h = start_centroid.distance(goal_centroid);
+        let start_idx = start_id.0 as usize;
+        g_score[start_idx] = 0.0;
+        let h_scale = self.heuristic_scale();
+        let h = start_centroid.distance(goal_centroid) * h_scale;
 
         open.push(MeshNode {
             id: start_id,
@@ -679,7 +789,9 @@ impl NavMesh {
                 if ni >= n || closed[ni] || !filter.allows(neighbor_id) {
                     continue;
                 }
-                let neighbor = self.get_poly(neighbor_id)?;
+                let Some(neighbor) = self.get_poly(neighbor_id) else {
+                    continue;
+                };
                 let neighbor_centroid = neighbor.centroid();
                 let edge_cost = current_centroid.distance(neighbor_centroid) * neighbor.cost;
                 let tentative_g = current_g + edge_cost;
@@ -687,7 +799,7 @@ impl NavMesh {
                 if tentative_g < g_score[ni] {
                     came_from[ni] = Some(current.id.0);
                     g_score[ni] = tentative_g;
-                    let h = neighbor_centroid.distance(goal_centroid);
+                    let h = neighbor_centroid.distance(goal_centroid) * h_scale;
                     open.push(MeshNode {
                         id: neighbor_id,
                         f_score: tentative_g + h,
@@ -725,12 +837,12 @@ impl NavMesh {
         let mut closed = vec![false; n];
         let mut open = BinaryHeap::new();
 
-        let start_idx = start_id.0 as usize;
-        g_score[start_idx] = 0.0;
         let start_centroid = match self.get_poly(start_id) {
             Some(p) => p.centroid(),
             None => return Some(vec![start_id]),
         };
+        let start_idx = start_id.0 as usize;
+        g_score[start_idx] = 0.0;
         let h = start_centroid.distance(goal);
 
         open.push(MeshNode {
@@ -812,31 +924,35 @@ impl NavMesh {
             return None;
         }
 
-        // Compute area of each polygon
-        let areas: Vec<f32> = self
-            .polys
-            .iter()
-            .map(|p| polygon_area(&p.vertices))
-            .collect();
-        let total_area: f32 = areas.iter().sum();
+        // Two passes over the polygon areas instead of collecting them into a
+        // per-call Vec (no allocation).
+        let total_area: f32 = self.polys.iter().map(|p| polygon_area(&p.vertices)).sum();
         if total_area < f32::EPSILON {
             return None;
         }
 
-        // Area-weighted selection
+        // Area-weighted selection. Zero-area polygons are never selected; if
+        // rounding leaves `target` past the running sum, use the last polygon
+        // with positive area.
         let target = rng_value * total_area;
         let mut cumulative = 0.0f32;
-        let mut selected = 0;
-        for (i, &area) in areas.iter().enumerate() {
+        let mut selected = None;
+        let mut last_positive = 0;
+        for (i, poly) in self.polys.iter().enumerate() {
+            let area = polygon_area(&poly.vertices);
+            if area <= 0.0 {
+                continue;
+            }
+            last_positive = i;
             cumulative += area;
             if cumulative >= target {
-                selected = i;
+                selected = Some(i);
                 break;
             }
         }
 
         // Sample uniformly within the selected polygon
-        let poly = &self.polys[selected];
+        let poly = &self.polys[selected.unwrap_or(last_positive)];
         Some(sample_point_in_convex_polygon(&poly.vertices, u, v))
     }
 
@@ -852,17 +968,25 @@ impl NavMesh {
     /// The binary format stores a magic header (`RNAV`), a version number,
     /// polygon count, then for each polygon: ID, vertex count, vertices
     /// (x,y pairs as little-endian `f32`), neighbor count, neighbor IDs,
-    /// and cost.
+    /// cost, and layer. This writes format version 2; version 1 (no layer)
+    /// is still accepted by [`NavMesh::from_bytes`].
     ///
     /// Use [`NavMesh::from_bytes`] to deserialize.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
+        // Exact size: header (12) + per poly 20 bytes fixed + 8/vertex + 4/neighbor.
+        let size = 12
+            + self
+                .polys
+                .iter()
+                .map(|p| 20 + 8 * p.vertices.len() + 4 * p.neighbors.len())
+                .sum::<usize>();
+        let mut buf = Vec::with_capacity(size);
 
         // Magic bytes + version
         buf.extend_from_slice(b"RNAV");
-        buf.extend_from_slice(&1u32.to_le_bytes()); // version 1
+        buf.extend_from_slice(&2u32.to_le_bytes()); // version 2 (adds layer)
 
         // Polygon count
         buf.extend_from_slice(&(self.polys.len() as u32).to_le_bytes());
@@ -885,6 +1009,8 @@ impl NavMesh {
             }
             // Cost
             buf.extend_from_slice(&poly.cost.to_le_bytes());
+            // Layer (v2)
+            buf.extend_from_slice(&poly.layer.to_le_bytes());
         }
 
         buf
@@ -893,7 +1019,9 @@ impl NavMesh {
     /// Deserialize a navmesh from binary data produced by [`NavMesh::to_bytes`].
     ///
     /// Returns `None` if the data is malformed or has an unsupported version.
-    #[cfg_attr(feature = "logging", instrument)]
+    /// Element counts are validated against the remaining input before any
+    /// allocation, so hostile input cannot trigger huge allocations.
+    #[cfg_attr(feature = "logging", instrument(skip(data), fields(len = data.len())))]
     #[must_use]
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
         // Magic
@@ -907,18 +1035,27 @@ impl NavMesh {
 
         // Version
         let version = read_u32(&mut cursor, data)?;
-        if version != 1 {
+        if version != 1 && version != 2 {
             return None;
         }
+        // Fixed bytes per polygon: id, vertex count, neighbor count, cost (+ layer in v2).
+        let min_poly_bytes = if version >= 2 { 20 } else { 16 };
 
         // Polygon count
         let poly_count = read_u32(&mut cursor, data)? as usize;
+        if poly_count > data.len().saturating_sub(cursor) / min_poly_bytes {
+            return None;
+        }
 
         let mut mesh = Self::new();
+        mesh.polys.reserve_exact(poly_count);
         for _ in 0..poly_count {
             let id = NavPolyId(read_u32(&mut cursor, data)?);
 
             let vert_count = read_u32(&mut cursor, data)? as usize;
+            if vert_count > data.len().saturating_sub(cursor) / 8 {
+                return None;
+            }
             let mut vertices = Vec::with_capacity(vert_count);
             for _ in 0..vert_count {
                 let x = read_f32(&mut cursor, data)?;
@@ -927,19 +1064,27 @@ impl NavMesh {
             }
 
             let neighbor_count = read_u32(&mut cursor, data)? as usize;
+            if neighbor_count > data.len().saturating_sub(cursor) / 4 {
+                return None;
+            }
             let mut neighbors = Vec::with_capacity(neighbor_count);
             for _ in 0..neighbor_count {
                 neighbors.push(NavPolyId(read_u32(&mut cursor, data)?));
             }
 
             let cost = read_f32(&mut cursor, data)?;
+            let layer = if version >= 2 {
+                read_u32(&mut cursor, data)?
+            } else {
+                0
+            };
 
             mesh.add_poly(NavPoly {
                 id,
                 vertices,
                 neighbors,
                 cost,
-                layer: 0,
+                layer,
             });
         }
 
@@ -980,11 +1125,14 @@ impl NavMesh {
         let mut closed = vec![false; n];
         let mut open = BinaryHeap::new();
 
-        let start_idx = start_id.0 as usize;
-        g_score[start_idx] = 0.0;
+        // Resolve both endpoints before indexing: `get_poly` only succeeds when
+        // the id is a valid index, so this also guards the arrays below.
         let goal_centroid = self.get_poly(goal_id)?.centroid();
         let start_centroid = self.get_poly(start_id)?.centroid();
-        let h = start_centroid.distance(goal_centroid);
+        let start_idx = start_id.0 as usize;
+        g_score[start_idx] = 0.0;
+        let h_scale = self.heuristic_scale();
+        let h = start_centroid.distance(goal_centroid) * h_scale;
 
         open.push(MeshNode {
             id: start_id,
@@ -1011,7 +1159,9 @@ impl NavMesh {
                 if ni >= n || closed[ni] || carver.is_blocked(neighbor_id) {
                     continue;
                 }
-                let neighbor = self.get_poly(neighbor_id)?;
+                let Some(neighbor) = self.get_poly(neighbor_id) else {
+                    continue;
+                };
                 let neighbor_centroid = neighbor.centroid();
                 let edge_cost = current_centroid.distance(neighbor_centroid) * neighbor.cost;
                 let tentative_g = current_g + edge_cost;
@@ -1019,7 +1169,7 @@ impl NavMesh {
                 if tentative_g < g_score[ni] {
                     came_from[ni] = Some(current.id.0);
                     g_score[ni] = tentative_g;
-                    let h = neighbor_centroid.distance(goal_centroid);
+                    let h = neighbor_centroid.distance(goal_centroid) * h_scale;
                     open.push(MeshNode {
                         id: neighbor_id,
                         f_score: tentative_g + h,
@@ -1070,11 +1220,14 @@ impl NavMesh {
         let mut closed = vec![false; n];
         let mut open = BinaryHeap::new();
 
-        let start_idx = start_id.0 as usize;
-        g_score[start_idx] = 0.0;
+        // Resolve both endpoints before indexing: `get_poly` only succeeds when
+        // the id is a valid index, so this also guards the arrays below.
         let goal_centroid = self.get_poly(goal_id)?.centroid();
         let start_centroid = self.get_poly(start_id)?.centroid();
-        let h = start_centroid.distance(goal_centroid);
+        let start_idx = start_id.0 as usize;
+        g_score[start_idx] = 0.0;
+        let h_scale = self.heuristic_scale();
+        let h = start_centroid.distance(goal_centroid) * h_scale;
 
         open.push(MeshNode {
             id: start_id,
@@ -1101,7 +1254,9 @@ impl NavMesh {
                 if ni >= n || closed[ni] || !layer_ok(neighbor_id) {
                     continue;
                 }
-                let neighbor = self.get_poly(neighbor_id)?;
+                let Some(neighbor) = self.get_poly(neighbor_id) else {
+                    continue;
+                };
                 let neighbor_centroid = neighbor.centroid();
                 let edge_cost = current_centroid.distance(neighbor_centroid) * neighbor.cost;
                 let tentative_g = current_g + edge_cost;
@@ -1109,7 +1264,7 @@ impl NavMesh {
                 if tentative_g < g_score[ni] {
                     came_from[ni] = Some(current.id.0);
                     g_score[ni] = tentative_g;
-                    let h = neighbor_centroid.distance(goal_centroid);
+                    let h = neighbor_centroid.distance(goal_centroid) * h_scale;
                     open.push(MeshNode {
                         id: neighbor_id,
                         f_score: tentative_g + h,
@@ -1147,120 +1302,167 @@ impl NavMesh {
 // Agent Radius Erosion
 // ---------------------------------------------------------------------------
 
-/// Erode navmesh polygon vertices inward by `radius`.
+/// Erode navmesh polygons inward by `radius`.
 ///
-/// Each polygon is shrunk so that an agent of the given radius
-/// stays fully within the original polygon boundary. Polygons that
-/// become degenerate (area too small) after erosion are removed.
+/// Each polygon's boundary edges (edges not shared with a neighbor) are moved
+/// inward by `radius`, so an agent of that radius stays inside the original
+/// walkable area. Edges shared with a neighbor (portals) are kept in place so
+/// that adjacent polygons stay connected. Each polygon is clipped against the
+/// offset half-planes of its boundary edges, which handles corners that are
+/// eroded away; polygons that vanish are removed.
 ///
-/// Returns a new NavMesh with eroded polygons.
+/// The result has contiguous ids `0..poly_count()`: when polygons are removed,
+/// the survivors are renumbered and their neighbor lists remapped. Ids from the
+/// input mesh (e.g. in off-mesh links or carvers) are not valid for the result
+/// unless no polygon was removed.
 #[cfg_attr(feature = "logging", instrument(skip(mesh)))]
 #[must_use]
 pub fn erode_navmesh(mesh: &NavMesh, radius: f32) -> NavMesh {
-    if radius <= 0.0 {
+    if radius.is_nan() || radius <= 0.0 {
         return mesh.clone();
     }
 
-    let mut eroded_polys: Vec<NavPoly> = Vec::new();
-    let mut kept_ids: Vec<NavPolyId> = Vec::new();
+    let polys = mesh.polys();
+    let mut eroded: Vec<Option<Vec<Vec2>>> = Vec::with_capacity(polys.len());
 
-    for poly in mesh.polys() {
-        let n = poly.vertices.len();
-        if n < 3 {
+    for poly in polys {
+        eroded.push(erode_poly(mesh, poly, radius));
+    }
+
+    // Renumber survivors contiguously (old index → new id).
+    let mut remap: Vec<Option<u32>> = vec![None; polys.len()];
+    let mut next = 0u32;
+    for (i, verts) in eroded.iter().enumerate() {
+        if verts.is_some() {
+            remap[i] = Some(next);
+            next += 1;
+        }
+    }
+
+    let mut result = NavMesh::new();
+    for (i, (poly, verts)) in polys.iter().zip(eroded).enumerate() {
+        let (Some(new_id), Some(vertices)) = (remap[i], verts) else {
             continue;
-        }
-
-        // Determine winding via signed area (shoelace).
-        // Positive = CCW, negative = CW.
-        let mut signed_area = 0.0f32;
-        for i in 0..n {
-            let j = (i + 1) % n;
-            signed_area += poly.vertices[i].perp_dot(poly.vertices[j]);
-        }
-        // For CCW (positive signed area), inward normal of edge e is (-e.y, e.x).
-        // For CW (negative signed area), inward normal is (e.y, -e.x).
-        let inward_sign = if signed_area >= 0.0 { 1.0f32 } else { -1.0f32 };
-
-        let mut new_verts = Vec::with_capacity(n);
-        let mut valid = true;
-
-        for i in 0..n {
-            let prev = poly.vertices[(i + n - 1) % n];
-            let curr = poly.vertices[i];
-            let next = poly.vertices[(i + 1) % n];
-
-            // Compute inward normals of the two adjacent edges
-            let e1 = curr - prev;
-            let e2 = next - curr;
-
-            let n1 = Vec2::new(-e1.y * inward_sign, e1.x * inward_sign);
-            let n2 = Vec2::new(-e2.y * inward_sign, e2.x * inward_sign);
-
-            let n1_len = n1.length();
-            let n2_len = n2.length();
-
-            if n1_len < f32::EPSILON || n2_len < f32::EPSILON {
-                valid = false;
-                break;
-            }
-
-            let n1_norm = n1 / n1_len;
-            let n2_norm = n2 / n2_len;
-
-            // Average the two normals for the offset direction
-            let avg = n1_norm + n2_norm;
-            let avg_len = avg.length();
-
-            if avg_len < f32::EPSILON {
-                // Normals cancel out (180-degree turn) — skip this polygon
-                valid = false;
-                break;
-            }
-
-            let offset_dir = avg / avg_len;
-
-            // Scale so the perpendicular offset from each edge is `radius`.
-            // The required scale is radius / cos(half_angle) where half_angle
-            // is the angle between the offset direction and either normal.
-            let cos_half = offset_dir.dot(n1_norm).max(f32::EPSILON);
-            let offset_dist = radius / cos_half;
-
-            new_verts.push(curr + offset_dir * offset_dist);
-        }
-
-        if !valid {
-            continue;
-        }
-
-        // Check that the eroded polygon is still valid:
-        // 1. Must have positive area
-        // 2. Must be smaller than the original (over-erosion makes it bigger)
-        let original_area = polygon_area(&poly.vertices);
-        let eroded_area = polygon_area(&new_verts);
-        if eroded_area < f32::EPSILON || eroded_area >= original_area {
-            continue;
-        }
-
-        kept_ids.push(poly.id);
-        eroded_polys.push(NavPoly {
-            id: poly.id,
-            vertices: new_verts,
-            neighbors: poly.neighbors.clone(),
+        };
+        let neighbors = poly
+            .neighbors
+            .iter()
+            .filter(|&&nid| mesh.get_poly(nid).is_some())
+            .filter_map(|nid| remap[nid.0 as usize])
+            .map(NavPolyId)
+            .collect();
+        result.add_poly(NavPoly {
+            id: NavPolyId(new_id),
+            vertices,
+            neighbors,
             cost: poly.cost,
             layer: poly.layer,
         });
     }
-
-    // Rebuild neighbors: only keep references to polygons that survived erosion
-    for poly in &mut eroded_polys {
-        poly.neighbors.retain(|nid| kept_ids.contains(nid));
-    }
-
-    let mut result = NavMesh::new();
-    for poly in eroded_polys {
-        result.add_poly(poly);
-    }
     result
+}
+
+/// Erode a single convex polygon; `None` if it vanishes or is degenerate.
+fn erode_poly(mesh: &NavMesh, poly: &NavPoly, radius: f32) -> Option<Vec<Vec2>> {
+    let verts = &poly.vertices;
+    let n = verts.len();
+    if n < 3 {
+        return None;
+    }
+    let signed = signed_area(verts);
+    if signed.abs() < f32::EPSILON {
+        return None;
+    }
+    // Inward normal of edge e is perp(e) for CCW, -perp(e) for CW.
+    let inward_sign = signed.signum();
+
+    let mut clipped = verts.clone();
+    for i in 0..n {
+        let a = verts[i];
+        let b = verts[(i + 1) % n];
+        let is_portal = poly
+            .neighbors
+            .iter()
+            .filter_map(|&nid| mesh.get_poly(nid))
+            .any(|nb| shares_edge(a, b, &nb.vertices));
+        if is_portal {
+            continue;
+        }
+        let Some(normal) = ((b - a).perp() * inward_sign).try_normalize() else {
+            continue; // zero-length edge
+        };
+        clipped = clip_half_plane(&clipped, a, normal, radius);
+        if clipped.len() < 3 {
+            return None;
+        }
+    }
+
+    clipped.dedup_by(|p, q| p.distance_squared(*q) < 1e-12);
+    if clipped.len() > 1 && clipped[0].distance_squared(clipped[clipped.len() - 1]) < 1e-12 {
+        clipped.pop();
+    }
+    if clipped.len() < 3 || polygon_area(&clipped) < f32::EPSILON {
+        return None;
+    }
+    Some(clipped)
+}
+
+/// Sutherland–Hodgman clip of `poly` to the half-plane `(x - point)·normal ≥ dist`.
+fn clip_half_plane(poly: &[Vec2], point: Vec2, normal: Vec2, dist: f32) -> Vec<Vec2> {
+    let n = poly.len();
+    let mut out = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let p = poly[i];
+        let q = poly[(i + 1) % n];
+        let dp = (p - point).dot(normal) - dist;
+        let dq = (q - point).dot(normal) - dist;
+        if dp >= 0.0 {
+            out.push(p);
+        }
+        if (dp >= 0.0) != (dq >= 0.0) {
+            let t = dp / (dp - dq);
+            out.push(p + (q - p) * t);
+        }
+    }
+    out
+}
+
+/// Whether segment `a→b` overlaps (with positive length) any edge of `verts`.
+fn shares_edge(a: Vec2, b: Vec2, verts: &[Vec2]) -> bool {
+    let n = verts.len();
+    (0..n).any(|j| edge_overlap(a, b, verts[j], verts[(j + 1) % n]).is_some())
+}
+
+/// Overlap of two collinear segments, as a sub-segment of `a0→a1` ordered
+/// from `a0` towards `a1`. `None` if the segments are not collinear (within a
+/// small tolerance) or only touch at a point.
+pub(crate) fn edge_overlap(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> Option<(Vec2, Vec2)> {
+    const EPS: f32 = 1e-4;
+    let edge = a1 - a0;
+    let len = edge.length();
+    if len < EPS {
+        return None;
+    }
+    let dir = edge / len;
+    if dir.perp_dot(b0 - a0).abs() > EPS || dir.perp_dot(b1 - a0).abs() > EPS {
+        return None;
+    }
+    let t0 = dir.dot(b0 - a0);
+    let t1 = dir.dot(b1 - a0);
+    let lo = t0.min(t1).max(0.0);
+    let hi = t0.max(t1).min(len);
+    if hi - lo <= EPS {
+        return None;
+    }
+    Some((a0 + dir * lo, a0 + dir * hi))
+}
+
+/// Twice the signed area (shoelace); positive for CCW winding.
+fn signed_area(vertices: &[Vec2]) -> f32 {
+    let n = vertices.len();
+    (0..n)
+        .map(|i| vertices[i].perp_dot(vertices[(i + 1) % n]))
+        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -1501,35 +1703,39 @@ fn sample_point_in_convex_polygon(vertices: &[Vec2], u: f32, v: f32) -> Vec2 {
         return sample_triangle_2d(vertices[0], vertices[1], vertices[2], u, v);
     }
 
-    // Weight triangle selection by area
-    let mut cum_areas = Vec::with_capacity(n_tris);
-    let mut total = 0.0f32;
-    for i in 0..n_tris {
-        let area =
-            ((vertices[i + 1] - vertices[0]).perp_dot(vertices[i + 2] - vertices[0])).abs() * 0.5;
-        total += area;
-        cum_areas.push(total);
-    }
-
+    // Weight triangle selection by fan-triangle area. Areas are recomputed
+    // in the selection pass rather than stored, to avoid a per-call Vec.
+    let fan_area = |i: usize| {
+        ((vertices[i + 1] - vertices[0]).perp_dot(vertices[i + 2] - vertices[0])).abs() * 0.5
+    };
+    let total: f32 = (0..n_tris).map(fan_area).sum();
     if total < f32::EPSILON {
         return vertices[0];
     }
 
-    // Select triangle by area using `u`
+    // Pick a fan triangle by area, then rescale `u` to [0, 1] within it.
+    // Reusing the raw `u` as a barycentric coordinate would correlate it with
+    // the triangle choice and bias the samples.
     let target = u * total;
-    let mut tri_idx = 0;
-    for (i, &cum) in cum_areas.iter().enumerate() {
-        if cum >= target {
+    let mut tri_idx = n_tris - 1;
+    let mut local_u = 1.0;
+    let mut prev = 0.0f32;
+    for i in 0..n_tris {
+        let area = fan_area(i);
+        let cum = prev + area;
+        if area > 0.0 && cum >= target {
             tri_idx = i;
+            local_u = ((target - prev) / area).clamp(0.0, 1.0);
             break;
         }
+        prev = cum;
     }
 
     sample_triangle_2d(
         vertices[0],
         vertices[tri_idx + 1],
         vertices[tri_idx + 2],
-        u,
+        local_u,
         v,
     )
 }
@@ -3200,5 +3406,387 @@ mod tests {
         // Should not panic
         let path = mesh.find_path(Vec2::new(5.0, 3.0), Vec2::new(5.0, 3.0));
         assert!(path.is_some()); // same poly, path to self
+    }
+
+    // ---- 1.1.0 audit regressions -------------------------------------------
+
+    fn rect_poly(id: u32, min: (f32, f32), max: (f32, f32), neighbors: &[u32]) -> NavPoly {
+        NavPoly {
+            id: NavPolyId(id),
+            vertices: vec![
+                Vec2::new(min.0, min.1),
+                Vec2::new(max.0, min.1),
+                Vec2::new(max.0, max.1),
+                Vec2::new(min.0, max.1),
+            ],
+            neighbors: neighbors.iter().map(|&n| NavPolyId(n)).collect(),
+            cost: 1.0,
+            layer: 0,
+        }
+    }
+
+    fn tiny_tri(id: u32, c: Vec2, neighbors: &[u32], cost: f32) -> NavPoly {
+        NavPoly {
+            id: NavPolyId(id),
+            vertices: vec![
+                c + Vec2::new(-0.1, -0.1),
+                c + Vec2::new(0.1, -0.1),
+                c + Vec2::new(0.0, 0.1),
+            ],
+            neighbors: neighbors.iter().map(|&n| NavPolyId(n)).collect(),
+            cost,
+            layer: 0,
+        }
+    }
+
+    #[test]
+    fn erode_renumbers_ids_so_pathfinding_works() {
+        // Regression: erosion dropped poly 0 but kept ids 1,2 in a 2-long Vec,
+        // so find_path panicked (index 2 out of bounds) or returned None.
+        let mut mesh = NavMesh::new();
+        mesh.add_poly(NavPoly {
+            id: NavPolyId(0),
+            vertices: vec![Vec2::ZERO, Vec2::new(0.5, 0.0), Vec2::new(0.25, 0.5)],
+            neighbors: vec![],
+            cost: 1.0,
+            layer: 0,
+        });
+        mesh.add_poly(rect_poly(1, (10.0, 0.0), (20.0, 10.0), &[2]));
+        mesh.add_poly(rect_poly(2, (20.0, 0.0), (30.0, 10.0), &[1]));
+        let e = erode_navmesh(&mesh, 1.0);
+        assert_eq!(e.poly_count(), 2);
+        for (i, p) in e.polys().iter().enumerate() {
+            assert_eq!(p.id, NavPolyId(i as u32));
+        }
+        assert_eq!(e.polys()[0].neighbors, vec![NavPolyId(1)]);
+        assert!(
+            e.find_path(Vec2::new(25.0, 5.0), Vec2::new(15.0, 5.0))
+                .is_some()
+        );
+        assert!(
+            e.find_path(Vec2::new(15.0, 5.0), Vec2::new(25.0, 5.0))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn astar_with_mismatched_ids_does_not_panic() {
+        let mut mesh = NavMesh::new();
+        let mut a = rect_poly(10, (0.0, 0.0), (1.0, 1.0), &[11]);
+        a.id = NavPolyId(10);
+        mesh.add_poly(a);
+        mesh.add_poly(rect_poly(11, (1.0, 0.0), (2.0, 1.0), &[10]));
+        let (s, g) = (Vec2::new(0.5, 0.5), Vec2::new(1.5, 0.5));
+        assert!(mesh.find_path(s, g).is_none());
+        assert!(
+            mesh.find_path_with_costs(s, g, &AreaCostMultiplier::new())
+                .is_none()
+        );
+        assert!(
+            mesh.find_path_filtered(s, g, &NavQueryFilter::new())
+                .is_none()
+        );
+        assert!(
+            mesh.find_path_carved(s, g, &ObstacleCarver::new())
+                .is_none()
+        );
+        assert!(mesh.find_path_on_layers(s, g, &[0]).is_none());
+        assert!(
+            mesh.find_path_with_links(s, g, &OffMeshLinkRegistry::new())
+                .is_none()
+        );
+        let _ = mesh.find_path_partial(s, g);
+    }
+
+    #[test]
+    fn erode_removes_over_eroded_polygon() {
+        // Regression: r between the inradius and 2x it flipped the polygon,
+        // which survived (smaller |area|) and claimed to contain points.
+        let mut mesh = NavMesh::new();
+        mesh.add_poly(rect_poly(0, (0.0, 0.0), (10.0, 2.0), &[]));
+        let e = erode_navmesh(&mesh, 1.5);
+        assert_eq!(e.poly_count(), 0);
+        assert!(e.find_poly_at(Vec2::new(5.0, 1.0)).is_none());
+
+        let mut sq = NavMesh::new();
+        sq.add_poly(rect_poly(0, (0.0, 0.0), (10.0, 10.0), &[]));
+        assert_eq!(erode_navmesh(&sq, 6.0).poly_count(), 0);
+        // Just under the inradius survives as a small square.
+        let ok = erode_navmesh(&sq, 4.5);
+        assert_eq!(ok.poly_count(), 1);
+        assert!((polygon_area(&ok.polys()[0].vertices) - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn erode_keeps_portal_edges_connected() {
+        // Regression: shared edges were offset too, leaving 2-unit gaps so
+        // extract_portals failed and corridors cut straight through walls.
+        let mut mesh = NavMesh::new();
+        mesh.add_poly(rect_poly(0, (0.0, 0.0), (10.0, 10.0), &[1]));
+        mesh.add_poly(rect_poly(1, (10.0, 0.0), (20.0, 10.0), &[0, 2]));
+        mesh.add_poly(rect_poly(2, (10.0, 10.0), (20.0, 20.0), &[1]));
+        let e = erode_navmesh(&mesh, 1.0);
+        assert_eq!(e.poly_count(), 3);
+        let (s, g) = (Vec2::new(5.0, 5.0), Vec2::new(12.0, 18.0));
+        let polys = e.find_path(s, g).unwrap();
+        let portals = crate::smooth::extract_portals(&e, &polys, s, g).unwrap();
+        let path = crate::smooth::funnel_portals(&portals, 0.0);
+        for w in path.windows(2) {
+            // Every segment midpoint must lie on the eroded mesh.
+            let mid = (w[0] + w[1]) * 0.5;
+            assert!(
+                e.find_poly_at(mid).is_some(),
+                "segment leaves mesh at {mid:?}"
+            );
+        }
+        // Boundary edges are still eroded.
+        assert!(e.find_poly_at(Vec2::new(0.5, 5.0)).is_none());
+    }
+
+    #[test]
+    fn from_bytes_rejects_hostile_counts_without_allocating() {
+        // Regression: Vec::with_capacity(0xFFFF_FFFF) on 20 bytes of input.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"RNAV");
+        data.extend_from_slice(&1u32.to_le_bytes()); // version
+        data.extend_from_slice(&1u32.to_le_bytes()); // poly count
+        data.extend_from_slice(&0u32.to_le_bytes()); // id
+        data.extend_from_slice(&u32::MAX.to_le_bytes()); // vert count
+        assert!(NavMesh::from_bytes(&data).is_none());
+
+        let mut data = Vec::new();
+        data.extend_from_slice(b"RNAV");
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&u32::MAX.to_le_bytes()); // poly count
+        assert!(NavMesh::from_bytes(&data).is_none());
+
+        let mut data = Vec::new();
+        data.extend_from_slice(b"RNAV");
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes()); // id
+        data.extend_from_slice(&0u32.to_le_bytes()); // vert count
+        data.extend_from_slice(&u32::MAX.to_le_bytes()); // neighbor count
+        assert!(NavMesh::from_bytes(&data).is_none());
+    }
+
+    #[test]
+    fn binary_roundtrip_preserves_layer() {
+        let mut mesh = NavMesh::new();
+        let mut a = rect_poly(0, (0.0, 0.0), (1.0, 1.0), &[1]);
+        let mut b = rect_poly(1, (1.0, 0.0), (2.0, 1.0), &[0]);
+        a.layer = 2;
+        b.layer = 2;
+        mesh.add_poly(a);
+        mesh.add_poly(b);
+        let loaded = NavMesh::from_bytes(&mesh.to_bytes()).unwrap();
+        assert_eq!(loaded.polys()[0].layer, 2);
+        assert!(
+            loaded
+                .find_path_on_layers(Vec2::new(0.5, 0.5), Vec2::new(1.5, 0.5), &[2])
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn from_bytes_reads_version_1() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"RNAV");
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes()); // id
+        data.extend_from_slice(&3u32.to_le_bytes()); // vert count
+        for v in [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(&0u32.to_le_bytes()); // neighbor count
+        data.extend_from_slice(&2.5f32.to_le_bytes()); // cost
+        let mesh = NavMesh::from_bytes(&data).unwrap();
+        assert_eq!(mesh.poly_count(), 1);
+        assert_eq!(mesh.polys()[0].layer, 0);
+        assert!((mesh.polys()[0].cost - 2.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn random_point_is_uniform_within_polygon() {
+        // Regression: `u` both picked the fan triangle and became a barycentric
+        // coordinate, so part of the polygon was never sampled.
+        let mut mesh = NavMesh::new();
+        mesh.add_poly(NavPoly {
+            id: NavPolyId(0),
+            vertices: vec![
+                Vec2::ZERO,
+                Vec2::new(4.0, 0.0),
+                Vec2::new(4.0, 4.0),
+                Vec2::new(0.0, 1.0),
+            ],
+            neighbors: vec![],
+            cost: 1.0,
+            layer: 0,
+        });
+        let n = 100;
+        let mut hits = 0;
+        for i in 0..n {
+            for j in 0..n {
+                let u = (i as f32 + 0.5) / n as f32;
+                let v = (j as f32 + 0.5) / n as f32;
+                let p = mesh.random_point(0.5, u, v).unwrap();
+                if p.y > p.x && (1.0..=3.0).contains(&p.x) {
+                    hits += 1;
+                }
+            }
+        }
+        // That region holds 10% of the polygon's area.
+        let frac = hits as f32 / (n * n) as f32;
+        assert!((frac - 0.1).abs() < 0.02, "fraction {frac}");
+    }
+
+    #[test]
+    fn random_point_skips_zero_area_polygon() {
+        let mut mesh = NavMesh::new();
+        mesh.add_poly(NavPoly {
+            id: NavPolyId(0),
+            vertices: vec![Vec2::ZERO, Vec2::new(5.0, 0.0), Vec2::new(10.0, 0.0)],
+            neighbors: vec![],
+            cost: 1.0,
+            layer: 0,
+        });
+        mesh.add_poly(rect_poly(1, (100.0, 100.0), (110.0, 110.0), &[]));
+        for rng in [0.0, 0.5, 1.0] {
+            let p = mesh.random_point(rng, 0.5, 0.5).unwrap();
+            assert!(mesh.polys()[1].contains_point(p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn contains_point_edge_cases() {
+        let ccw = rect_poly(0, (0.0, 0.0), (2.0, 2.0), &[]);
+        let mut cw = ccw.clone();
+        cw.vertices.reverse();
+        // NaN is never inside.
+        assert!(!ccw.contains_point(Vec2::new(f32::NAN, 1.0)));
+        // Boundary points are inside for both windings.
+        for p in [
+            Vec2::new(0.0, 1.0),
+            Vec2::new(2.0, 2.0),
+            Vec2::new(1.0, 0.0),
+        ] {
+            assert!(ccw.contains_point(p), "ccw {p:?}");
+            assert!(cw.contains_point(p), "cw {p:?}");
+        }
+        // Collinear (degenerate) polygon contains nothing, even on its line.
+        let line = NavPoly {
+            vertices: vec![Vec2::ZERO, Vec2::new(5.0, 0.0), Vec2::new(10.0, 0.0)],
+            ..ccw.clone()
+        };
+        assert!(!line.contains_point(Vec2::new(1000.0, 0.0)));
+        assert!(!line.contains_point(Vec2::new(3.0, 0.0)));
+        // CW baked triangle: find_poly_at on its own edge.
+        let tri = NavMesh::bake(&[Vec2::ZERO, Vec2::new(0.0, 3.0), Vec2::new(3.0, 0.0)]);
+        assert!(tri.find_poly_at(Vec2::new(0.0, 1.0)).is_some());
+    }
+
+    fn cheap_detour_mesh() -> NavMesh {
+        // Centroids S(0,0) X(10,0) Y(0,10) Z(9,2) G(20,0); Y and Z are cheap.
+        let mut mesh = NavMesh::new();
+        mesh.add_poly(tiny_tri(0, Vec2::new(0.0, 0.0), &[1, 2], 1.0)); // S
+        mesh.add_poly(tiny_tri(1, Vec2::new(10.0, 0.0), &[0, 3, 4], 1.0)); // X
+        mesh.add_poly(tiny_tri(2, Vec2::new(0.0, 10.0), &[0, 3], 0.01)); // Y
+        mesh.add_poly(tiny_tri(3, Vec2::new(9.0, 2.0), &[2, 1], 0.01)); // Z
+        mesh.add_poly(tiny_tri(4, Vec2::new(20.0, 0.0), &[1], 1.0)); // G
+        mesh
+    }
+
+    #[test]
+    fn astar_optimal_with_costs_below_one() {
+        // Regression: the distance heuristic overestimated with cost < 1,
+        // returning [S,X,G] (cost 20) instead of [S,Y,Z,X,G] (≈12.5).
+        let mesh = cheap_detour_mesh();
+        let (s, g) = (Vec2::ZERO, Vec2::new(20.0, 0.0));
+        let expected: Vec<NavPolyId> = [0, 2, 3, 1, 4].map(NavPolyId).to_vec();
+        assert_eq!(mesh.find_path(s, g).unwrap(), expected);
+        assert_eq!(
+            mesh.find_path_filtered(s, g, &NavQueryFilter::new())
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            mesh.find_path_carved(s, g, &ObstacleCarver::new()).unwrap(),
+            expected
+        );
+        // Serde round-trip rebuilds the min-cost cache.
+        let json = serde_json::to_string(&mesh).unwrap();
+        assert!(!json.contains("min_cost"));
+        let back: NavMesh = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.find_path(s, g).unwrap(), expected);
+    }
+
+    #[test]
+    fn astar_optimal_with_cheap_multiplier() {
+        let mut mesh = cheap_detour_mesh();
+        mesh.set_poly_cost(NavPolyId(2), 1.0);
+        mesh.set_poly_cost(NavPolyId(3), 1.0);
+        let mut costs = AreaCostMultiplier::new();
+        costs.set(NavPolyId(2), 0.01);
+        costs.set(NavPolyId(3), 0.01);
+        let path = mesh
+            .find_path_with_costs(Vec2::ZERO, Vec2::new(20.0, 0.0), &costs)
+            .unwrap();
+        assert_eq!(path, [0, 2, 3, 1, 4].map(NavPolyId).to_vec());
+    }
+
+    #[test]
+    fn set_poly_cost_raises_min_cost_back() {
+        let mut mesh = cheap_detour_mesh();
+        mesh.set_poly_cost(NavPolyId(2), 1.0);
+        mesh.set_poly_cost(NavPolyId(3), 1.0);
+        assert!((mesh.heuristic_scale() - 1.0).abs() < f32::EPSILON);
+        assert_eq!(
+            mesh.find_path(Vec2::ZERO, Vec2::new(20.0, 0.0)).unwrap(),
+            [0, 1, 4].map(NavPolyId).to_vec()
+        );
+    }
+
+    #[test]
+    fn astar_optimal_with_cheap_offmesh_link() {
+        use crate::offmesh::{LinkType, OffMeshLinkDesc};
+        // S–X–G chain plus a free teleport S→G spanning 20 units.
+        let mut mesh = NavMesh::new();
+        mesh.add_poly(tiny_tri(0, Vec2::new(0.0, 0.0), &[1], 1.0));
+        mesh.add_poly(tiny_tri(1, Vec2::new(10.0, 0.0), &[0, 2], 1.0));
+        mesh.add_poly(tiny_tri(2, Vec2::new(20.0, 0.0), &[1], 1.0));
+        mesh.add_poly(tiny_tri(3, Vec2::new(0.0, 50.0), &[], 1.0));
+        let mut links = OffMeshLinkRegistry::new();
+        // A one-unit-cost link from S to a far poly, then a cheap link to G.
+        let _ = links.add_link(OffMeshLinkDesc {
+            start: Vec2::new(0.0, 0.0),
+            end: Vec2::new(0.0, 50.0),
+            start_poly: NavPolyId(0),
+            end_poly: NavPolyId(3),
+            cost: 1.0,
+            bidirectional: false,
+            link_type: LinkType::Teleport,
+        });
+        let _ = links.add_link(OffMeshLinkDesc {
+            start: Vec2::new(0.0, 50.0),
+            end: Vec2::new(20.0, 0.0),
+            start_poly: NavPolyId(3),
+            end_poly: NavPolyId(2),
+            cost: 1.0,
+            bidirectional: false,
+            link_type: LinkType::Teleport,
+        });
+        let path = mesh
+            .find_path_with_links(Vec2::ZERO, Vec2::new(20.0, 0.0), &links)
+            .unwrap();
+        // Via the teleports costs 2; walking costs 20.
+        assert_eq!(path, [0, 3, 2].map(NavPolyId).to_vec());
+    }
+
+    #[test]
+    fn to_bytes_capacity_is_exact() {
+        let mesh = make_square_mesh();
+        let bytes = mesh.to_bytes();
+        assert_eq!(bytes.len(), bytes.capacity());
     }
 }

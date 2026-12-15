@@ -105,13 +105,16 @@ pub fn compute_steer(behavior: &SteerBehavior, position: Vec2, max_speed: f32) -
 /// Compute pursuit steering — intercept a moving target by predicting its future position.
 ///
 /// `target_pos` and `target_vel` are the target's current position and velocity.
-/// `prediction_factor` scales how far ahead to predict (typically 1.0).
+/// The prediction horizon is the time this agent needs to cover the current
+/// distance at `max_speed`. Returns zero output if `max_speed` is not positive.
 #[inline]
 #[must_use]
 pub fn pursuit(position: Vec2, target_pos: Vec2, target_vel: Vec2, max_speed: f32) -> SteerOutput {
     let to_target = target_pos - position;
     let dist = to_target.length();
-    if dist < f32::EPSILON {
+    // A zero (or NaN) speed would make the prediction time infinite and the
+    // output NaN.
+    if dist < f32::EPSILON || max_speed.is_nan() || max_speed <= f32::EPSILON {
         return SteerOutput::default();
     }
     // Predict future position based on distance (further = more prediction)
@@ -130,7 +133,9 @@ pub fn pursuit(position: Vec2, target_pos: Vec2, target_vel: Vec2, max_speed: f3
 pub fn evade(position: Vec2, target_pos: Vec2, target_vel: Vec2, max_speed: f32) -> SteerOutput {
     let to_target = target_pos - position;
     let dist = to_target.length();
-    if dist < f32::EPSILON {
+    // A zero (or NaN) speed would make the prediction time infinite and the
+    // output NaN.
+    if dist < f32::EPSILON || max_speed.is_nan() || max_speed <= f32::EPSILON {
         return SteerOutput::default();
     }
     let prediction_time = dist / max_speed;
@@ -676,5 +681,19 @@ mod tests {
         let json = serde_json::to_string(&out).unwrap();
         let deserialized: SteerOutput = serde_json::from_str(&json).unwrap();
         assert!((deserialized.speed() - 5.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn pursuit_evade_zero_speed_is_finite() {
+        // Regression: dist / 0 → inf prediction → NaN output.
+        for out in [
+            pursuit(Vec2::ZERO, Vec2::new(5.0, 0.0), Vec2::new(1.0, 0.0), 0.0),
+            pursuit(Vec2::ZERO, Vec2::new(5.0, 0.0), Vec2::ZERO, 0.0),
+            evade(Vec2::ZERO, Vec2::new(5.0, 0.0), Vec2::new(1.0, 0.0), 0.0),
+            evade(Vec2::ZERO, Vec2::new(5.0, 0.0), Vec2::ZERO, f32::NAN),
+        ] {
+            assert!(out.velocity.is_finite());
+            assert_eq!(out.velocity, Vec2::ZERO);
+        }
     }
 }

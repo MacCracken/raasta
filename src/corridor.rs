@@ -16,6 +16,7 @@ use tracing::instrument;
 /// position within it. When the world changes, `replan_local()` can
 /// update just the affected section without recomputing the entire path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "PathCorridorData")]
 pub struct PathCorridor {
     /// The polygon sequence from current position to goal.
     polys: Vec<NavPolyId>,
@@ -25,6 +26,28 @@ pub struct PathCorridor {
     goal: Vec2,
     /// Index of the polygon the agent is currently in.
     current_idx: usize,
+}
+
+/// Serialized form of [`PathCorridor`]; clamps `current_idx` on load so a
+/// malformed or stale value cannot index past the polygon list.
+#[derive(Deserialize)]
+struct PathCorridorData {
+    polys: Vec<NavPolyId>,
+    position: Vec2,
+    goal: Vec2,
+    current_idx: usize,
+}
+
+impl From<PathCorridorData> for PathCorridor {
+    fn from(data: PathCorridorData) -> Self {
+        let current_idx = data.current_idx.min(data.polys.len().saturating_sub(1));
+        Self {
+            polys: data.polys,
+            position: data.position,
+            goal: data.goal,
+            current_idx,
+        }
+    }
 }
 
 impl PathCorridor {
@@ -205,7 +228,21 @@ impl PathCorridor {
 
         match extract_portals(mesh, remaining, self.position, self.goal) {
             Some(portals) if !portals.is_empty() => funnel_portals(&portals, agent_radius),
-            _ => vec![self.position, self.goal],
+            // Portals could not be extracted (polygons without a shared edge,
+            // e.g. stale ids). Follow the polygon centroids rather than a
+            // straight line that may cut through walls.
+            _ => {
+                let mut path = Vec::with_capacity(remaining.len() + 2);
+                path.push(self.position);
+                path.extend(
+                    remaining
+                        .iter()
+                        .filter_map(|&id| mesh.get_poly(id))
+                        .map(|p| p.centroid()),
+                );
+                path.push(self.goal);
+                path
+            }
         }
     }
 
@@ -482,5 +519,56 @@ mod tests {
         c.trim_passed();
         assert_eq!(c.polys().len(), 2);
         assert_eq!(c.current_index(), 0);
+    }
+
+    // ---- 1.1.0 audit regressions -------------------------------------------
+
+    #[test]
+    fn deserialized_out_of_range_index_does_not_panic() {
+        // Regression: serde bypassed `new()`, so current_idx could exceed polys.
+        let json = r#"{"polys":[0],"position":[0.5,0.5],"goal":[0.5,0.5],"current_idx":5}"#;
+        let mut c: PathCorridor = serde_json::from_str(json).unwrap();
+        assert_eq!(c.current_index(), 0);
+        let mesh = make_three_poly_mesh();
+        let _ = c.smooth_path(&mesh, 0.0);
+        c.move_position(&mesh, Vec2::new(0.5, 0.5));
+        c.trim_passed();
+
+        let json = r#"{"polys":[],"position":[0.0,0.0],"goal":[1.0,1.0],"current_idx":3}"#;
+        let mut c: PathCorridor = serde_json::from_str(json).unwrap();
+        assert_eq!(c.smooth_path(&mesh, 0.0), vec![Vec2::ZERO]);
+        c.trim_passed();
+        let _ = c.replan_local(&mesh, 2);
+    }
+
+    #[test]
+    fn smooth_path_fallback_follows_centroids() {
+        // Two polygons with no shared edge: fall back to centroids, not a
+        // straight start→goal segment.
+        let mut mesh = NavMesh::new();
+        for (i, x) in [0.0f32, 20.0].into_iter().enumerate() {
+            mesh.add_poly(NavPoly {
+                id: NavPolyId(i as u32),
+                vertices: vec![
+                    Vec2::new(x, 0.0),
+                    Vec2::new(x + 10.0, 0.0),
+                    Vec2::new(x + 10.0, 10.0),
+                    Vec2::new(x, 10.0),
+                ],
+                neighbors: vec![],
+                cost: 1.0,
+                layer: 0,
+            });
+        }
+        let c = PathCorridor::new(
+            vec![NavPolyId(0), NavPolyId(1)],
+            Vec2::new(1.0, 1.0),
+            Vec2::new(29.0, 9.0),
+        )
+        .unwrap();
+        let path = c.smooth_path(&mesh, 0.0);
+        assert_eq!(path.len(), 4);
+        assert_eq!(path[1], Vec2::new(5.0, 5.0));
+        assert_eq!(path[2], Vec2::new(25.0, 5.0));
     }
 }

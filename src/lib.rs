@@ -53,6 +53,7 @@ mod multilayer;
 mod offmesh;
 mod path;
 mod query;
+mod region_mesh;
 mod rvo;
 mod smooth;
 mod steer;

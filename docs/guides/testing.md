@@ -31,7 +31,7 @@ cargo tarpaulin --all-features
 ## Benchmarks
 
 ```bash
-# Run all 51 benchmarks with history tracking
+# Run all 55 benchmarks with history tracking
 ./scripts/bench-history.sh
 
 # Run specific benchmark
@@ -42,8 +42,17 @@ cargo bench -- grid_astar
 
 ## Test Counts
 
-- 536 unit tests (without parallel feature)
-- 6 integration tests
+- 709 unit tests (default features)
+- 23 additional unit tests behind `parallel` / `soorat-compat`
+- 10 integration tests
 - 2 doc tests
-- 9 parallel tests (with `--features parallel`)
-- **544 total** (all features)
+- **744 total** (all features), 721 with default features
+
+## Regression Tests
+
+Bugs fixed in an audit get a regression test that reproduces the failure
+(verified to fail before the fix), grouped at the end of each module's test
+block under a `// ---- <version> audit regressions ----` comment. Algorithms
+that claim optimality are also cross-checked against a reference search on
+seeded random grids (e.g. `jps_matches_astar_on_random_grids`,
+`optimal_algorithms_match_reference_on_random_grids`).

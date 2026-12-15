@@ -4,6 +4,141 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.1.0] — 2026-12-14
+
+Toolchain/dependency update plus a full P(-1) audit of all 34 modules: 74
+verified defects fixed, each with a regression test that fails on 1.0.0.
+
+### Breaking
+- **heightfield** — `HeightfieldConfig` has a new public field, `max_climb`, so a struct literal that lists every field no longer compiles. Migration: add `max_climb: 0.9` (the default) or finish the literal with `..HeightfieldConfig::default()`. Configs serialized by 1.0.0 in self-describing formats such as JSON still load, with the default
+- **heightfield** — only upward-facing triangles are walkable: the normal `(v1 − v0) × (v2 − v0)` must have a positive Y component, i.e. floors wind counter-clockwise when viewed from above in a right-handed, Y-up frame (glTF/OpenGL front faces, the Recast convention). Geometry wound the other way now bakes no walkable floor. Migration: swap the second and third vertex of each triangle (or reverse index order) if your floors wind clockwise; with the `logging` feature, `mark_walkable_from_triangles` warns when every walkable-slope triangle faces down
+
+### Added
+- **heightfield** — `HeightfieldConfig::max_climb` (default 0.9, Recast's default for a 2 m tall, 0.6 m radius agent): the highest step between neighboring cells an agent can climb. `Heightfield::erode_walkable_climb(agent_radius, max_climb)` erodes away from unclimbable steps and drops as well as unwalkable cells; `erode_walkable` is the same with no climb limit
+
+### Changed
+- **toolchain** — MSRV 1.89 → 1.100; `rust-toolchain.toml` tracks `stable` (1.100.1); CI MSRV job updated. Edition 2024 is still the latest stable edition
+- **deps** — hisab 0.24 → 1.4, serde 1.0.230, rayon 1.12, tracing 0.1.45, tracing-subscriber 0.3.24; dev: criterion 0.5 → 0.8 (benches use `std::hint::black_box`), serde_json 1.0.157; lockfile refreshed. hisab's `num` feature is now enabled alongside `transforms`: hisab 1.4.0's `transforms` module imports `crate::num` without declaring the feature dependency, so `transforms` alone does not compile
+- **cargo** — removed `homepage` (redundant with `repository`; cargo 1.100 warns); added `[package.metadata.docs.rs] all-features = true`; `tarpaulin-report.json` (~950 KB) excluded from the published crate; `make check` now also runs `deny` and `doc`
+- **mesh** — `NavMesh::to_bytes` writes binary format **v2**, which adds each polygon's `layer`; `from_bytes` reads v1 and v2. raasta 1.0.0 cannot read v2 data
+- **mesh** — `erode_navmesh` renumbers polygon ids contiguously when polygons are removed (input ids held elsewhere, e.g. by off-mesh links or carvers, are then invalid for the result); unchanged when nothing is removed
+- **smooth** — `Portal::left`/`right` now consistently mean the traveller's left/right, as documented; results for baked (CCW) navmeshes are unchanged. `extract_portals` on a one-polygon path returns `[start, goal]` portals instead of none
+- **formation** — `FormationShape::Circle` slot placement changed (see *Fixed*); slots 1, 2 and 4 are unchanged
+- **blend** — `blend_priority` uses a strict `> threshold`, matching its documentation
+- **grid** — cost setters ignore NaN and clamp values below `f32::EPSILON`; `+inf` makes a cell impassable. Theta\*/Lazy Theta\* take a line-of-sight shortcut on non-uniform-cost grids only when it is no more expensive than the regular step
+- **voxel** — `NavVolume::set_cost` clamps negative costs to 0 and ignores NaN; `NavVolume::new` returns an empty volume if the dimensions overflow
+- **heightfield / collider_nav** — baked navmeshes contain more, smaller polygons along curved or diagonal boundaries (e.g. 11 / 22 / 38 polygons for the `collider_nav_20x20` scene at 1.0 / 0.5 / 0.25 cell size, instead of one hull covering the obstacles), and polygon edges lie on cell boundaries rather than cell centres
+- **heightfield** — rasterization is conservative: every cell a triangle overlaps gets a span, not only cells whose centre it covers, so a walkable area can reach up to one cell past an outer edge that is not cell-aligned (eroded by `agent_radius`, as in Recast). The 2D bake keeps one surface per cell — the top of the lowest walkable span — and connects neighbors only within `max_climb`, so regions and polygons split at unclimbable steps
+- **heightfield** — `Heightfield::new` returns a 1×1 heightfield for a non-positive/non-finite cell size or overflowing dimensions (previously clamped to `f32::EPSILON`, requesting enormous grids); the bakers return an empty mesh for such configs
+- **hpa** — `node_position`/`node_cluster` return documented sentinels for unknown ids instead of panicking
+- **hpa** — when start and goal share a cluster and are connected inside it, `AbstractGraph::find_path` returns the shortest path within the cluster (previously a full-grid A\*, which could occasionally find a slightly shorter route through a neighbouring cluster); when they are only connected outside it, the abstract search handles it. Every grid search HPA\* runs is confined to one cluster, so each costs the same however large the map is (the abstract search still scales with the number of entrances)
+
+### Fixed
+
+#### Local avoidance (rvo, crowd)
+- **rvo** — ORCA leg half-planes had inverted normals (both left and right legs), so the "permitted" side was the inside of the velocity obstacle and head-on agents passed straight through each other (minimum separation 0.0000017 with a combined radius of 1.0). Normals now match RVO2 (`direction.perp()`)
+- **rvo** — `solve_velocity` could panic via `f32::clamp(min > max)` (reachable from `RvoSimulation::step` with fast or overlapping agents, and on NaN `max_speed`); it also mis-handled parallel constraints, clamped radially after projecting (violating the constraint just projected onto), optimized toward the current result instead of the preferred velocity, and returned unclamped speeds when infeasible. Replaced with a faithful port of RVO2's `linearProgram1/2/3`, including the minimize-max-violation fallback, with a reusable scratch buffer so `step()` stays allocation-free
+- **rvo** — overlapping agents now resolve over the simulation time step (as in RVO2) instead of `time_horizon / 2`; agents spawned on the same spot now separate (pair-order tie-break) instead of staying stacked forever
+- **rvo** — spatial hash dropped no cells, so the map grew by one entry per cell ever visited; cells empty for a frame are now pruned
+- **crowd** — density damping was written back into `preferred_velocity`, compounding every step (5 m/s → 0.32 m/s after 3 steps) and never recovering; damping now applies to a single step and the caller's preferred velocities are restored
+
+#### NavMesh (mesh, smooth, corridor, offmesh)
+- **mesh** — every A* variant indexed `g_score[start_id.0]` before validating the id, panicking when polygon ids are not their indices; endpoints are now resolved first and unresolvable neighbors are skipped instead of aborting the search
+- **mesh** — `erode_navmesh` kept original ids while compacting the polygon list (triggering the panic above), offset shared portal edges (opening gaps so portals could not be extracted), and kept over-eroded polygons that had flipped inside out. Rewritten as Sutherland–Hodgman clipping against the offset half-planes of *boundary* edges only; vanished polygons are dropped and survivors renumbered contiguously with remapped neighbors
+- **mesh** — `#[instrument]` on `from_bytes` (with `logging`) Debug-formatted the entire input byte slice; it now records only the length. (Unbounded allocation from hostile input: see *Security*)
+- **mesh** — binary format dropped `NavPoly::layer` (round-trip lost layer filtering); see *Changed*
+- **mesh** — A* heuristics overestimated when polygon costs, agent multipliers or off-mesh link costs were below 1, returning suboptimal paths; the heuristic is now scaled by a cached minimum cost (and link cost per unit distance), keeping searches optimal
+- **mesh** — `NavPoly::contains_point` returned `true` for NaN points, excluded boundary points of clockwise polygons, and let degenerate (collinear) polygons contain points far along their line
+- **mesh** — `random_point` reused `u` both to pick a fan triangle and as a barycentric coordinate (parts of polygons were never sampled), and could select a zero-area polygon
+- **smooth** — `funnel_portals` used the mirror image of the documented `Portal` left/right convention, compensated only for CCW meshes: clockwise meshes and hand-built portals turned the wrong corner. The funnel now follows the documented convention and `extract_portals` orients portals by polygon winding; shared edges are matched by collinear overlap, so T-junctions and eroded meshes produce portals
+- **smooth** — `extract_portals` returned no portals for a single-polygon path, so `funnel_portals` produced an empty path; it now returns degenerate start/goal portals (a straight segment)
+- **corridor** — a deserialized `PathCorridor` with an out-of-range `current_idx` panicked in `smooth_path`/`trim_passed`/`move_position`; the index is clamped on load. When portals cannot be extracted, `smooth_path` now follows polygon centroids instead of a straight line that could cut through walls
+- **offmesh** — link-aware A* no longer allocates a `Vec` per expanded node
+
+#### 3D navigation (mesh3d, multilayer, voxel)
+- **mesh3d** — `find_path` panicked on polygon ids that are not indices
+- **mesh3d** — `NavPoly3D::normal` used only the first three vertices (zero normal when they are collinear, making the polygon contain points anywhere on its plane and invisible to `sample_height`); now uses Newell's method
+- **mesh3d** — points on polygon edges were rejected for upward-facing winding (paths could not start on a seam); `find_poly_at` and `snap_to_surface` now pick the overlapping surface nearest the query height instead of the first polygon (bridges over floors)
+- **mesh3d** — `random_point` sampling bias and zero-area selection (same as `NavMesh`); A* heuristic scaled for costs below 1
+- **multilayer** — same-layer queries ignored layer connections (two areas on one layer joined only via another layer were unreachable); now falls back to the cross-layer search. Cross-layer heuristic is bounded by connection cost per unit distance (it overestimated with cheap connections); in-layer edges charge the entered polygon's cost, consistent with `NavMesh::find_path`; layer iteration order is deterministic
+- **voxel** — diagonal moves cut corners between solid voxels; every partial axis step must now be navigable. Dimension overflow in `NavVolume::new` no longer panics; deserialization validates buffer lengths and cell size; the heuristic stays admissible for costs below 1; `set_cost` clamps negatives and ignores NaN
+
+#### Baking (triangulate, heightfield, collider_nav)
+- **heightfield / collider_nav** — both bakers emitted one convex hull of each region's boundary-cell centres, so holes (a pillar in a room, a circle collider) and concave outlines (L-shaped floors or boundaries) were covered by walkable polygons, while a half-cell strip along every outer edge was left uncovered. Regions are now decomposed into convex axis-aligned rectangles of whole cells (row runs merged across rows with identical spans) that tile the walkable cells exactly, with neighbors linked by shared edge segments (T-junctions included). Shared by both bakers in a new internal `region_mesh` module, replacing their duplicated hull/contour/neighbor code
+- **heightfield** — walls were invisible to the baker: a vertical triangle has no XZ area, so barycentric interpolation failed and it wrote nothing, and every other triangle wrote one voxel at the height of the cell centre, leaving steep faces as slivers. Triangles are now clipped to each cell they overlap (Sutherland–Hodgman in f64 grid space, with boundary snapping against float noise) and fill the column over their full height range there. A span is walkable only when a walkable-slope triangle forms its top, so floor cells that a wall passes through block movement
+- **heightfield** — no climb limit: walkable cells were flood-filled into one region regardless of height, so the top of a 1.5 m box, a cliff top and the floor below were all connected and paths ran over them. Neighbors now connect only within `max_climb`. Cells of one region can still meet at a cliff when a ramp joins them elsewhere; `region_mesh` never puts such a seam inside a polygon, splits polygon edges so each is wholly climbable or wholly not, and links polygons only across climbable edges
+- **heightfield** — erosion used a 2D walkable mask, so a box with a walkable top counted as open floor and the floor beside it was not eroded (agents brushed through obstacles). `bake_navmesh_from_geometry` now erodes away from unclimbable steps and drops; with no climb limit the result is unchanged
+- **heightfield** — walkability used `|normal.y|`, so ceilings and the undersides of overhangs counted as walkable as floors (an overhang above a pit baked as a walkable island); downward-facing triangles still block but are no longer walkable (see *Breaking* for the winding convention)
+- **heightfield** — removing undersized regions rescanned the whole grid for each one, and each removed region was flood-filled again from every one of its cells
+- **triangulate** — closed-ring input (last vertex == first) and consecutive duplicate vertices blocked every ear, silently returning a partial triangulation (half the area for a closed square); duplicates are now skipped. Three-vertex input is returned CCW like larger polygons
+- **heightfield** — `mark_walkable_from_triangles` flagged the span touched most recently instead of the span the triangle lies in, so walkability depended on triangle order. A zero/NaN cell size no longer requests an enormous grid (the old unit test allocated ~1.7 GB); bakers return an empty mesh. Deserialization validates the span grid. Triangles entirely before the grid no longer scan the full row range
+- **collider_nav** — `cell_size` of 0 overflowed `width * height` (panic in debug, out-of-bounds in release); invalid cell sizes now return an empty mesh
+
+#### Steering & agents
+- **formation** — `Circle` slot angles were `(i-1)/i · 2π`, bunching later slots just below 360° (slots 9 and 10 were 0.35 apart on a radius-5 circle); slots now follow a van der Corput sequence (0°, 180°, 90°, 270°, 45°, …), evenly spread for any follower count. Slots 1, 2 and 4 keep their previous positions
+- **agent** — `Agent::update` could livelock on an intermediate waypoint when a tick's step exceeded twice the arrival threshold (oscillating around it forever); steps are now capped at the remaining distance to the current waypoint
+- **steer** — `pursuit`/`evade` returned NaN when `max_speed` was zero or NaN
+- **blend** — `blend_priority` with `threshold = 0.0` never fell through a zero-output group (`>=` vs the documented "exceeds")
+
+#### Hierarchical & tiled (hpa, tiled)
+- **hpa** — cached intra-cluster paths were returned without checking the current grid, so a wall added after `AbstractGraph::build` was walked straight through; every cached segment and inter-cluster step is now validated and recomputed on the live grid when stale (falling back to plain A* if the abstract route is obsolete)
+- **hpa** — intra-cluster edges and the start/goal connections ran full-grid A\* (each allocating grid-sized buffers) despite the documented "within the cluster bounds": building cost one map-sized search per pair of entrances in a cluster, an unreachable goal searched the whole map once per entrance, and two entrances separated inside a cluster were joined by a cached path running through three other clusters. Searches are now confined to the cluster with reusable cluster-sized buffers — one Dijkstra per entrance node at build time, one forward and one reverse search per query — and each cluster's nodes are indexed instead of scanned
+- **hpa** — abstract edge costs were octile lengths, ignoring terrain cost (a route through cost-100 cells was preferred); edges now use the same weighted metric as grid A*
+- **hpa** — `GridClusters::build` with `cluster_size = 0` or a zero-sized grid panicked (division by zero / `u32` underflow); it now yields an empty clustering. `node_position`/`node_cluster` return documented sentinels instead of panicking on unknown ids; `cluster_bounds` no longer overflows on huge ids
+- **tiled** — cross-tile polygons were linked by shared vertices only: borders overlapping without matching vertices were never connected, and polygons touching at a single corner point were. Connections now require border edges that overlap with positive length
+- **tiled** — every cross-tile query rebuilt the global graph — a hash-map entry, centroid and adjacency list for every polygon of every loaded tile — before searching, so a one-border hop in a large world cost as much as crossing it. The search now visits `(tile, polygon)` nodes lazily, with each border polygon's cross-tile links and the heuristic scale kept in an index that is rebuilt when tiles or connections change (and on deserialization). Results are identical to the old search
+- **tiled** — same-tile queries never left the tile, so two locally disconnected polygons joined through a neighbour tile were unreachable; cross-tile A* ignored `NavPoly::cost` (now charged, with an admissible heuristic); replacing a tile with `load_tile` kept stale connections; neighbour coordinates overflowed at `i32::MAX`; node numbering and serialization followed `HashMap` order (non-deterministic tie-breaking) and are now sorted
+- **influence** — `sample` read cell (0,0) for negative or NaN positions (saturating `as usize` cast); deserialization did not validate `values.len()` (later panicking in `get`); `new` used an unchecked `width * height`. `decay` ignores NaN factors; `max_value`/`min_value` return 0.0 on an empty map
+- **debug_draw** — `draw_flow_field` panicked when the field was shorter than the grid
+- **integration/soorat** — `PathVisualization::from_path_result` produced one cost for an empty path; flow-field magnitude no longer overflows `i32`
+
+#### Grid pathfinding (grid, dstar, batch, incremental, query)
+- **grid** — Jump Point Search used the classic *corner-cutting* pruning rules on a grid that forbids corner cutting: it returned illegal diagonal moves between two blocked cells and missed paths A* finds. Rewritten as the no-corner-cutting JPS variant; it now also falls back to A* on non-uniform costs (as documented), tracked in O(1)
+- **grid** — Lazy Theta\* returned the goal before its deferred line-of-sight check (paths through walls), ignored movement costs on optimistic edges, and charged the wrong cell when repairing a parent
+- **grid** — bidirectional A\* stopped at roughly the first meeting point (`f_fwd + f_bwd >= μ`), returning suboptimal paths, and its backward search charged the cost of the wrong cell; it now uses the standard stopping rule
+- **grid** — fringe search never tracked thresholds for newly generated nodes, degenerating into a cost-unaware breadth-first search after the first pass (and hanging on negative costs); reimplemented properly
+- **grid** — every grid heuristic assumed costs ≥ 1, so cheap cells (roads) produced suboptimal paths in A\*, weighted A\*, Theta\*, bidirectional, fringe, incremental, query objects and D\* Lite. `NavGrid` now caches the minimum cost (O(1) per write) and scales all heuristics by it. Cost setters ignore NaN and clamp values below `f32::EPSILON`; `+inf` makes a cell impassable
+- **grid** — flow fields charged the cost of the cell being left and chose directions without the step cost, pointing agents into expensive cells; an unwalkable goal now yields an all-zero field
+- **grid** — `has_line_of_sight` was direction-dependent and let lines squeeze diagonally between two blocked cells (Theta\* inherited both); it is now a symmetric trace of every touched cell with the no-corner-cutting rule. On grids with non-uniform costs, Theta\*/Lazy Theta\* take a line-of-sight shortcut only when it is no more expensive than the regular step
+- **grid** — `block_circle`/`block_rect`/`set_cost_rect` and friends looped over unclamped ranges (`block_circle(_, 1e6)` on a 10×10 grid ran ~4·10¹² iterations); ranges are clamped to the grid and NaN/negative radii are ignored
+- **grid** — deserialization did not validate buffer lengths (later panicking in `is_walkable`); `try_new` accepted NaN/infinite cell sizes. JSON format unchanged
+- **dstar** — the iteration cap counted stale queue pops, cutting ordinary replans short and leaving `path()` as `None` after a wall was added; it now bounds only real expansions. `g == rhs` is checked before subtraction (∞ − ∞); `path()`/`next_step()` return `None` for an unwalkable goal
+- **batch** — a request whose start or goal became unwalkable before promotion silently vanished; it now produces a not-found `BatchedResult`. Request ids wrap instead of panicking on overflow
+- **incremental / query** — stepping or querying with a grid of different dimensions panicked (out-of-bounds index); `IncrementalGridPath` now finishes as `NotFound` and `GridPathQuery` reallocates. `IncrementalGridPath::step(grid, 0)` no longer expands a node
+
+### Security
+- **deps** — lockfile update resolves RUSTSEC-2026-0204 (crossbeam-epoch, via rayon), RUSTSEC-2026-0649 / -0650 / -0659 (serde_json, dev-dependency) and a yanked pin-project-lite; `cargo audit` is clean
+- **mesh / mesh3d** — `from_bytes` allocated whatever capacity the input claimed (a 20-byte input requested 32 GiB and aborted the process); element counts are now validated against the remaining input before allocating
+- **grid / voxel / heightfield / influence / corridor / mesh** — serde deserialization validates buffer lengths, cell sizes and indices (same formats), so malformed data is rejected instead of panicking on first use
+
+### Performance
+
+Baseline: 1.0.0 on Rust 1.89 / hisab 0.24; after: 1.1.0 on Rust 1.100.1
+(`bench-history.csv`, runs `2026-12-15T04:47:23Z` → `2026-12-15T05:48:05Z`).
+
+- fringe_50x50: 98.43 µs → 5.93 µs (−94%) — fringe search now actually uses its threshold instead of degenerating to breadth-first search
+- navmesh_random_point: 29.4 ns → 15.4 ns (−48%) — area-weighted selection and fan sampling no longer allocate per call
+- flow_field_20x20: 27.01 µs → 17.96 µs (−34%); flow_field_50x50: 202.85 µs → 142.09 µs (−30%) — single pass records each cell's best next step
+- theta_50x50_obstacles: 133.93 µs → 97.39 µs (−27%)
+- navmesh_path_100_polys: 2.49 µs → 2.22 µs (−11%); navmesh_path_1000_polys: 22.94 µs → 20.39 µs (−11%); navmesh_path_carved/filtered/costs_100: −5% to −8%
+- connected_components_50x50: 67.82 µs → 62.10 µs (−8%)
+- collider_nav_20x20: 34.66 µs → 26.18 µs (−24%, run `2026-12-15T06:10:05Z`) — exact cell-rectangle decomposition with bucketed edge adjacency replaces per-region hull sorting and O(P²) vertex-distance neighbor matching; still 25.56 µs after the climb-seam handling was added (run `2026-12-15T08:00:09Z`)
+- navmesh_to_bytes_100: 1.19 µs → 1.17 µs (−2%) despite writing the extra `layer` field (buffer is pre-sized exactly)
+- hpa_200x200_batch20: 24.96 ms → 1.54 ms (−94%, run `2026-12-15T08:18:05Z`) — start/goal connections are one forward and one reverse search inside their clusters instead of a full-grid A\* per entrance node
+- hpa_build_200x200 (new): 410.79 ms on the 1.0.0 algorithm (criterion run before the change) → 4.79 ms (−99%) — one cluster-bounded Dijkstra per entrance node replaces a full-grid A\* per pair of entrances
+- tiled_path_32x32_tiles_short (new): 5.26 ms on the 1.0.0 search (criterion run before the change) → 3.53 µs (run `2026-12-15T08:30:51Z`) — a one-border hop no longer builds a graph of all 16 384 polygons first
+- tiled_path_8x8_tiles_long (new): 302.19 µs → 323.77 µs (+7%, within the run-to-run noise of this release's runs) — a route across the world explores nearly every polygon either way
+
+Slower, as the price of correctness:
+
+- jps_50x50_obstacles: 951.9 ns → 8.47 µs — the 1.0.0 number timed a *failed* search: corner-cutting JPS returned no path on this serpentine maze. 1.1.0 returns a legal path with the same cost as A\*
+- jps_50x50 / jps_100x100 (open grids): +34% / +36% — no-corner-cutting JPS checks both corner cells on every diagonal step
+- lazy_theta_50x50: +30% — line of sight now traces every touched cell symmetrically instead of a thin one-way Bresenham line
+- erode_navmesh_20: +29% — exact half-plane clipping with portal-edge detection (offline operation)
+- rvo_step_100_agents: −3% to +6% across runs (within noise) — full RVO2 linear program (including the infeasible-case LP3) replaces the incorrect solver; rvo_step_20_agents is −3%
+- triangulate_20gon: +6% — duplicate-vertex pass
+- heightfield_bake_20x20: 101.79 µs → 115.00 µs (+13%, run `2026-12-15T08:00:09Z`) — triangles are clipped to every cell they overlap so walls rasterize; cells a triangle fully covers take their height range from its plane instead of being clipped (clipping every cell measured 268.72 µs in run `2026-12-15T07:48:41Z`). New benchmark heightfield_bake_obstacles (boxes, a wall and stairs, with climb-aware erosion): 258.66 µs (413.83 µs without the plane shortcut)
+
 ## [1.0.0] — 2026-03-29
 
 ### Added

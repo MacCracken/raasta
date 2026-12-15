@@ -34,26 +34,34 @@ impl NavPoly3D {
     }
 
     /// Normal of the polygon plane (assumes convex, CCW winding).
+    ///
+    /// Uses Newell's method over all vertices, so collinear leading vertices
+    /// (common after convex merging) still give the correct plane. Returns
+    /// zero for a degenerate (zero-area) polygon.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn normal(&self) -> Vec3 {
         if self.vertices.len() < 3 {
             return Vec3::Y; // default up
         }
-        let e1 = self.vertices[1] - self.vertices[0];
-        let e2 = self.vertices[2] - self.vertices[0];
-        e1.cross(e2).normalize_or_zero()
+        newell_normal(&self.vertices).normalize_or_zero()
     }
 
     /// Project a 3D point onto this polygon's plane and check if it's inside.
+    ///
+    /// Points on the boundary count as inside, for either winding. Non-finite
+    /// points and degenerate polygons never contain anything.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn contains_point_projected(&self, point: Vec3) -> bool {
         let n = self.vertices.len();
-        if n < 3 {
+        if n < 3 || !point.is_finite() {
             return false;
         }
         let normal = self.normal();
+        if normal == Vec3::ZERO {
+            return false;
+        }
 
         // Find the best 2D projection axis (drop the axis most aligned with normal)
         let abs_normal = normal.abs();
@@ -69,7 +77,8 @@ impl NavPoly3D {
         };
 
         let p = [point[ax1], point[ax2]];
-        let mut sign = None;
+        let mut has_pos = false;
+        let mut has_neg = false;
         for i in 0..n {
             let j = (i + 1) % n;
             let vi = [self.vertices[i][ax1], self.vertices[i][ax2]];
@@ -79,32 +88,95 @@ impl NavPoly3D {
             let px = p[0] - vi[0];
             let py = p[1] - vi[1];
             let cross = ex * py - ey * px;
-            let s = cross >= 0.0;
-            match sign {
-                None => sign = Some(s),
-                Some(prev) if prev != s => return false,
-                _ => {}
+            if cross > 0.0 {
+                has_pos = true;
+            } else if cross < 0.0 {
+                has_neg = true;
+            }
+            if has_pos && has_neg {
+                return false;
             }
         }
-        true
+        has_pos || has_neg
+    }
+
+    /// Height of this polygon's plane at `(x, z)`, or `None` for a vertical
+    /// or degenerate polygon.
+    #[inline]
+    fn plane_height_at(&self, x: f32, z: f32) -> Option<f32> {
+        let normal = self.normal();
+        if normal.y.abs() < f32::EPSILON {
+            return None;
+        }
+        // Plane: normal · (P - v0) = 0  →  solve for y.
+        let v0 = *self.vertices.first()?;
+        Some(v0.y - (normal.x * (x - v0.x) + normal.z * (z - v0.z)) / normal.y)
     }
 }
 
+/// Newell's (unnormalized) polygon normal: twice the vector area.
+#[inline]
+fn newell_normal(vertices: &[Vec3]) -> Vec3 {
+    let n = vertices.len();
+    let mut normal = Vec3::ZERO;
+    for i in 0..n {
+        let c = vertices[i];
+        let d = vertices[(i + 1) % n];
+        normal.x += (c.y - d.y) * (c.z + d.z);
+        normal.y += (c.z - d.z) * (c.x + d.x);
+        normal.z += (c.x - d.x) * (c.y + d.y);
+    }
+    normal
+}
+
 /// A 3D navigation mesh.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// Polygon ids are expected to equal their index, as for [`crate::NavMesh`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "NavMesh3DData")]
 pub struct NavMesh3D {
     polys: Vec<NavPoly3D>,
+    /// Lower bound on every polygon's `cost` (`+inf` when empty); scales the
+    /// A* heuristic so it stays admissible when costs drop below 1.
+    #[serde(skip)]
+    min_cost: f32,
+}
+
+/// Serialized form of [`NavMesh3D`]; rebuilds derived caches on load.
+#[derive(Deserialize)]
+struct NavMesh3DData {
+    polys: Vec<NavPoly3D>,
+}
+
+impl From<NavMesh3DData> for NavMesh3D {
+    fn from(data: NavMesh3DData) -> Self {
+        let mut mesh = Self::new();
+        for poly in data.polys {
+            mesh.add_poly(poly);
+        }
+        mesh
+    }
+}
+
+impl Default for NavMesh3D {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NavMesh3D {
     #[cfg_attr(feature = "logging", instrument)]
     #[must_use]
     pub fn new() -> Self {
-        Self { polys: Vec::new() }
+        Self {
+            polys: Vec::new(),
+            min_cost: f32::INFINITY,
+        }
     }
 
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     pub fn add_poly(&mut self, poly: NavPoly3D) {
+        self.min_cost = self.min_cost.min(poly.cost);
         self.polys.push(poly);
     }
 
@@ -131,7 +203,14 @@ impl NavMesh3D {
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
+        // Exact size: header (12) + per poly 16 bytes fixed + 12/vertex + 4/neighbor.
+        let size = 12
+            + self
+                .polys
+                .iter()
+                .map(|p| 16 + 12 * p.vertices.len() + 4 * p.neighbors.len())
+                .sum::<usize>();
+        let mut buf = Vec::with_capacity(size);
 
         // Magic bytes + version
         buf.extend_from_slice(b"RNV3");
@@ -167,7 +246,9 @@ impl NavMesh3D {
     /// Deserialize a 3D navmesh from binary data produced by [`NavMesh3D::to_bytes`].
     ///
     /// Returns `None` if the data is malformed or has an unsupported version.
-    #[cfg_attr(feature = "logging", instrument)]
+    /// Element counts are validated against the remaining input before any
+    /// allocation, so hostile input cannot trigger huge allocations.
+    #[cfg_attr(feature = "logging", instrument(skip(data), fields(len = data.len())))]
     #[must_use]
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
         // Magic
@@ -185,14 +266,21 @@ impl NavMesh3D {
             return None;
         }
 
-        // Polygon count
+        // Polygon count (each polygon needs at least 16 bytes).
         let poly_count = read_u32_3d(&mut cursor, data)? as usize;
+        if poly_count > data.len().saturating_sub(cursor) / 16 {
+            return None;
+        }
 
         let mut mesh = Self::new();
+        mesh.polys.reserve_exact(poly_count);
         for _ in 0..poly_count {
             let id = NavPolyId(read_u32_3d(&mut cursor, data)?);
 
             let vert_count = read_u32_3d(&mut cursor, data)? as usize;
+            if vert_count > data.len().saturating_sub(cursor) / 12 {
+                return None;
+            }
             let mut vertices = Vec::with_capacity(vert_count);
             for _ in 0..vert_count {
                 let x = read_f32_3d(&mut cursor, data)?;
@@ -202,6 +290,9 @@ impl NavMesh3D {
             }
 
             let neighbor_count = read_u32_3d(&mut cursor, data)? as usize;
+            if neighbor_count > data.len().saturating_sub(cursor) / 4 {
+                return None;
+            }
             let mut neighbors = Vec::with_capacity(neighbor_count);
             for _ in 0..neighbor_count {
                 neighbors.push(NavPolyId(read_u32_3d(&mut cursor, data)?));
@@ -231,13 +322,26 @@ impl NavMesh3D {
     }
 
     /// Find which polygon contains the given point (projected onto polygon planes).
+    ///
+    /// When several polygons contain the projected point (e.g. a bridge over
+    /// a floor), the one whose plane is nearest to `point` is returned.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn find_poly_at(&self, point: Vec3) -> Option<NavPolyId> {
-        self.polys
-            .iter()
-            .find(|p| p.contains_point_projected(point))
-            .map(|p| p.id)
+        let mut best: Option<(f32, NavPolyId)> = None;
+        for poly in &self.polys {
+            if !poly.contains_point_projected(point) {
+                continue;
+            }
+            let dist = match poly.vertices.first() {
+                Some(&v0) => poly.normal().dot(point - v0).abs(),
+                None => continue,
+            };
+            if best.is_none_or(|(d, _)| dist < d) {
+                best = Some((dist, poly.id));
+            }
+        }
+        best.map(|(_, id)| id)
     }
 
     /// Pick a uniformly random point on the 3D navmesh surface.
@@ -266,18 +370,24 @@ impl NavMesh3D {
             return None;
         }
 
+        // Area-weighted selection; zero-area polygons are never selected.
         let target = rng_value * total_area;
         let mut cumulative = 0.0f32;
-        let mut selected = 0;
+        let mut selected = None;
+        let mut last_positive = 0;
         for (i, &area) in areas.iter().enumerate() {
+            if area <= 0.0 {
+                continue;
+            }
+            last_positive = i;
             cumulative += area;
             if cumulative >= target {
-                selected = i;
+                selected = Some(i);
                 break;
             }
         }
 
-        let poly = &self.polys[selected];
+        let poly = &self.polys[selected.unwrap_or(last_positive)];
         Some(sample_point_in_convex_polygon_3d(&poly.vertices, u, v))
     }
 
@@ -288,37 +398,35 @@ impl NavMesh3D {
     /// is not over any polygon.
     ///
     /// This is useful for ground-snapping agents to the navmesh surface.
+    /// Where surfaces overlap, the first polygon (in mesh order) wins; use
+    /// [`NavMesh3D::snap_to_surface`] to pick the surface nearest a height.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn sample_height(&self, x: f32, z: f32) -> Option<f32> {
-        for poly in &self.polys {
-            if poly.vertices.len() < 3 {
-                continue;
-            }
-            if contains_point_xz(&poly.vertices, x, z) {
-                let normal = poly.normal();
-                if normal.y.abs() < f32::EPSILON {
-                    continue; // Vertical polygon, skip
-                }
-                // Plane equation: normal . (P - v0) = 0
-                // Solve for y: y = v0.y - (normal.x*(x - v0.x) + normal.z*(z - v0.z)) / normal.y
-                let v0 = poly.vertices[0];
-                let y = v0.y - (normal.x * (x - v0.x) + normal.z * (z - v0.z)) / normal.y;
-                return Some(y);
-            }
-        }
-        None
+        self.heights_at(x, z).next()
+    }
+
+    /// Surface heights of every (non-vertical) polygon over `(x, z)`.
+    fn heights_at(&self, x: f32, z: f32) -> impl Iterator<Item = f32> + '_ {
+        self.polys
+            .iter()
+            .filter(move |p| p.vertices.len() >= 3 && contains_point_xz(&p.vertices, x, z))
+            .filter_map(move |p| p.plane_height_at(x, z))
     }
 
     /// Snap a 3D position to the navmesh surface (project Y onto the mesh).
     ///
     /// Returns the position with Y adjusted to match the navmesh surface,
-    /// or `None` if the XZ position is not over any polygon.
+    /// or `None` if the XZ position is not over any polygon. Where surfaces
+    /// overlap (bridges, multi-story floors), the surface nearest to
+    /// `position.y` is used.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn snap_to_surface(&self, position: Vec3) -> Option<Vec3> {
-        self.sample_height(position.x, position.z)
-            .map(|y| Vec3::new(position.x, y, position.z))
+        let y = self
+            .heights_at(position.x, position.z)
+            .min_by(|a, b| (a - position.y).abs().total_cmp(&(b - position.y).abs()))?;
+        Some(Vec3::new(position.x, y, position.z))
     }
 
     /// Find a path between two points. Returns polygon IDs.
@@ -338,11 +446,19 @@ impl NavMesh3D {
         let mut closed = vec![false; n];
         let mut open = BinaryHeap::new();
 
-        let start_idx = start_id.0 as usize;
-        g_score[start_idx] = 0.0;
+        // Resolve both endpoints before indexing (guards ids != indices).
         let goal_centroid = self.get_poly(goal_id)?.centroid();
         let start_centroid = self.get_poly(start_id)?.centroid();
-        let h = start_centroid.distance(goal_centroid);
+        let start_idx = start_id.0 as usize;
+        g_score[start_idx] = 0.0;
+        // Edge costs are distance * cost: scale the heuristic by the minimum
+        // cost so it stays admissible when costs are below 1.
+        let h_scale = if self.min_cost < 1.0 {
+            self.min_cost.max(0.0)
+        } else {
+            1.0
+        };
+        let h = start_centroid.distance(goal_centroid) * h_scale;
 
         open.push(MeshNode3D {
             id: start_id,
@@ -369,7 +485,9 @@ impl NavMesh3D {
                 if ni >= n || closed[ni] {
                     continue;
                 }
-                let neighbor = self.get_poly(neighbor_id)?;
+                let Some(neighbor) = self.get_poly(neighbor_id) else {
+                    continue;
+                };
                 let neighbor_centroid = neighbor.centroid();
                 let edge_cost = current_centroid.distance(neighbor_centroid) * neighbor.cost;
                 let tentative_g = current_g + edge_cost;
@@ -377,7 +495,7 @@ impl NavMesh3D {
                 if tentative_g < g_score[ni] {
                     came_from[ni] = Some(current.id.0);
                     g_score[ni] = tentative_g;
-                    let h = neighbor_centroid.distance(goal_centroid);
+                    let h = neighbor_centroid.distance(goal_centroid) * h_scale;
                     open.push(MeshNode3D {
                         id: neighbor_id,
                         f_score: tentative_g + h,
@@ -448,35 +566,42 @@ fn sample_point_in_convex_polygon_3d(vertices: &[Vec3], u: f32, v: f32) -> Vec3 
         return sample_triangle_3d(vertices[0], vertices[1], vertices[2], u, v);
     }
 
-    // Weight triangle selection by area
-    let mut cum_areas = Vec::with_capacity(n_tris);
-    let mut total = 0.0f32;
-    for i in 0..n_tris {
-        let e1 = vertices[i + 1] - vertices[0];
-        let e2 = vertices[i + 2] - vertices[0];
-        let area = e1.cross(e2).length() * 0.5;
-        total += area;
-        cum_areas.push(total);
-    }
-
+    // Weight triangle selection by fan-triangle area. Areas are recomputed
+    // in the selection pass rather than stored, to avoid a per-call Vec.
+    let fan_area = |i: usize| {
+        (vertices[i + 1] - vertices[0])
+            .cross(vertices[i + 2] - vertices[0])
+            .length()
+            * 0.5
+    };
+    let total: f32 = (0..n_tris).map(fan_area).sum();
     if total < f32::EPSILON {
         return vertices[0];
     }
 
+    // Pick a fan triangle by area, then rescale `u` to [0, 1] within it.
+    // Reusing the raw `u` as a barycentric coordinate would correlate it with
+    // the triangle choice and bias the samples.
     let target = u * total;
-    let mut tri_idx = 0;
-    for (i, &cum) in cum_areas.iter().enumerate() {
-        if cum >= target {
+    let mut tri_idx = n_tris - 1;
+    let mut local_u = 1.0;
+    let mut prev = 0.0f32;
+    for i in 0..n_tris {
+        let area = fan_area(i);
+        let cum = prev + area;
+        if area > 0.0 && cum >= target {
             tri_idx = i;
+            local_u = ((target - prev) / area).clamp(0.0, 1.0);
             break;
         }
+        prev = cum;
     }
 
     sample_triangle_3d(
         vertices[0],
         vertices[tri_idx + 1],
         vertices[tri_idx + 2],
-        u,
+        local_u,
         v,
     )
 }
@@ -484,10 +609,11 @@ fn sample_point_in_convex_polygon_3d(vertices: &[Vec3], u: f32, v: f32) -> Vec3 
 /// Check if a point (x, z) is inside a polygon projected onto the XZ plane.
 fn contains_point_xz(vertices: &[Vec3], x: f32, z: f32) -> bool {
     let n = vertices.len();
-    if n < 3 {
+    if n < 3 || !x.is_finite() || !z.is_finite() {
         return false;
     }
-    let mut sign = None;
+    let mut has_pos = false;
+    let mut has_neg = false;
     for i in 0..n {
         let j = (i + 1) % n;
         let ex = vertices[j].x - vertices[i].x;
@@ -495,14 +621,16 @@ fn contains_point_xz(vertices: &[Vec3], x: f32, z: f32) -> bool {
         let px = x - vertices[i].x;
         let pz = z - vertices[i].z;
         let cross = ex * pz - ez * px;
-        let s = cross >= 0.0;
-        match sign {
-            None => sign = Some(s),
-            Some(prev) if prev != s => return false,
-            _ => {}
+        if cross > 0.0 {
+            has_pos = true;
+        } else if cross < 0.0 {
+            has_neg = true;
+        }
+        if has_pos && has_neg {
+            return false;
         }
     }
-    true
+    has_pos || has_neg
 }
 
 #[derive(Clone, Copy)]
@@ -889,5 +1017,170 @@ mod tests {
         data.extend_from_slice(&1u32.to_le_bytes());
         data.extend_from_slice(&0u32.to_le_bytes());
         assert!(NavMesh3D::from_bytes(&data).is_none());
+    }
+
+    // ---- 1.1.0 audit regressions -------------------------------------------
+
+    fn quad_y(id: u32, x0: f32, z0: f32, x1: f32, z1: f32, y: f32, nb: &[u32]) -> NavPoly3D {
+        // Upward-facing (CCW seen from +Y) quad at height y.
+        NavPoly3D {
+            id: NavPolyId(id),
+            vertices: vec![
+                Vec3::new(x0, y, z0),
+                Vec3::new(x0, y, z1),
+                Vec3::new(x1, y, z1),
+                Vec3::new(x1, y, z0),
+            ],
+            neighbors: nb.iter().map(|&n| NavPolyId(n)).collect(),
+            cost: 1.0,
+        }
+    }
+
+    #[test]
+    fn find_path_with_mismatched_ids_does_not_panic() {
+        let mut mesh = NavMesh3D::new();
+        mesh.add_poly(quad_y(10, 0.0, 0.0, 2.0, 2.0, 0.0, &[11]));
+        mesh.add_poly(quad_y(11, 2.0, 0.0, 4.0, 2.0, 0.0, &[10]));
+        assert!(
+            mesh.find_path(Vec3::new(1.0, 0.0, 1.0), Vec3::new(3.0, 0.0, 1.0))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn from_bytes_rejects_hostile_counts() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"RNV3");
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&u32::MAX.to_le_bytes()); // vert count
+        assert!(NavMesh3D::from_bytes(&data).is_none());
+        let mut data = Vec::new();
+        data.extend_from_slice(b"RNV3");
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&u32::MAX.to_le_bytes()); // poly count
+        assert!(NavMesh3D::from_bytes(&data).is_none());
+    }
+
+    #[test]
+    fn normal_ignores_collinear_leading_vertices() {
+        // Regression: first three vertices collinear → zero normal →
+        // sample_height None and find_poly_at matching far-away points.
+        let mut mesh = NavMesh3D::new();
+        mesh.add_poly(NavPoly3D {
+            id: NavPolyId(0),
+            vertices: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 2.0),
+                Vec3::new(0.0, 0.0, 2.0),
+            ],
+            neighbors: vec![],
+            cost: 1.0,
+        });
+        let n = mesh.polys()[0].normal();
+        assert!((n.y.abs() - 1.0).abs() < 1e-5, "normal {n:?}");
+        assert_eq!(mesh.sample_height(1.0, 1.0), Some(0.0));
+        assert!(mesh.find_poly_at(Vec3::new(100.0, 0.0, 100.0)).is_none());
+    }
+
+    #[test]
+    fn points_on_shared_edge_are_found() {
+        // Regression: upward-facing winding rejected boundary points.
+        let mut mesh = NavMesh3D::new();
+        mesh.add_poly(quad_y(0, 0.0, 0.0, 2.0, 2.0, 0.0, &[1]));
+        mesh.add_poly(quad_y(1, 2.0, 0.0, 4.0, 2.0, 0.0, &[0]));
+        assert_eq!(mesh.sample_height(2.0, 1.0), Some(0.0));
+        assert!(mesh.find_poly_at(Vec3::new(2.0, 0.0, 1.0)).is_some());
+        assert!(
+            mesh.find_path(Vec3::new(2.0, 0.0, 1.0), Vec3::new(3.0, 0.0, 1.0))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn overlapping_surfaces_pick_nearest_height() {
+        // Regression: a bridge (y=5) listed first always won over the floor.
+        let mut mesh = NavMesh3D::new();
+        mesh.add_poly(quad_y(0, 0.0, 0.0, 10.0, 10.0, 5.0, &[]));
+        mesh.add_poly(quad_y(1, 0.0, 0.0, 10.0, 10.0, 0.0, &[]));
+        let snapped = mesh.snap_to_surface(Vec3::new(5.0, 0.1, 5.0)).unwrap();
+        assert!(snapped.y.abs() < 1e-5, "{snapped:?}");
+        assert_eq!(
+            mesh.find_poly_at(Vec3::new(5.0, 0.0, 5.0)),
+            Some(NavPolyId(1))
+        );
+        assert_eq!(
+            mesh.find_poly_at(Vec3::new(5.0, 4.8, 5.0)),
+            Some(NavPolyId(0))
+        );
+    }
+
+    #[test]
+    fn random_point_uniform_in_quad() {
+        // Regression: shared `u` for triangle choice and barycentric coordinate.
+        let mut mesh = NavMesh3D::new();
+        mesh.add_poly(NavPoly3D {
+            id: NavPolyId(0),
+            vertices: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 1.0),
+                Vec3::new(0.0, 0.0, 10.0),
+            ],
+            neighbors: vec![],
+            cost: 1.0,
+        });
+        let n = 100;
+        let mut hits = 0;
+        for i in 0..n {
+            for j in 0..n {
+                let u = (i as f32 + 0.5) / n as f32;
+                let v = (j as f32 + 0.5) / n as f32;
+                let p = mesh.random_point(0.5, u, v).unwrap();
+                if (0.3..=0.7).contains(&p.x) && p.z <= 0.2 {
+                    hits += 1;
+                }
+            }
+        }
+        // That region is 0.08 / 5.5 ≈ 1.45% of the area.
+        let frac = hits as f32 / (n * n) as f32;
+        assert!((frac - 0.0145).abs() < 0.006, "fraction {frac}");
+    }
+
+    #[test]
+    fn find_path_optimal_with_cheap_polygons() {
+        // Chain S - X - G (cost 1) vs detour S - Y - Z - G through cheap polys.
+        let tri = |id: u32, c: Vec3, nb: &[u32], cost: f32| NavPoly3D {
+            id: NavPolyId(id),
+            vertices: vec![
+                c + Vec3::new(-0.1, 0.0, -0.1),
+                c + Vec3::new(0.0, 0.0, 0.1),
+                c + Vec3::new(0.1, 0.0, -0.1),
+            ],
+            neighbors: nb.iter().map(|&n| NavPolyId(n)).collect(),
+            cost,
+        };
+        let mut mesh = NavMesh3D::new();
+        mesh.add_poly(tri(0, Vec3::new(0.0, 0.0, 0.0), &[1, 2], 1.0)); // S
+        mesh.add_poly(tri(1, Vec3::new(10.0, 0.0, 0.0), &[0, 3, 4], 1.0)); // X
+        mesh.add_poly(tri(2, Vec3::new(0.0, 0.0, 10.0), &[0, 3], 0.01)); // Y
+        mesh.add_poly(tri(3, Vec3::new(9.0, 0.0, 2.0), &[2, 1], 0.01)); // Z
+        mesh.add_poly(tri(4, Vec3::new(20.0, 0.0, 0.0), &[1], 1.0)); // G
+        let path = mesh
+            .find_path(Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0))
+            .unwrap();
+        assert_eq!(path, [0, 2, 3, 1, 4].map(NavPolyId).to_vec());
+    }
+
+    #[test]
+    fn to_bytes_capacity_is_exact() {
+        let mut mesh = NavMesh3D::new();
+        mesh.add_poly(quad_y(0, 0.0, 0.0, 2.0, 2.0, 0.0, &[1]));
+        mesh.add_poly(quad_y(1, 2.0, 0.0, 4.0, 2.0, 0.0, &[0]));
+        let bytes = mesh.to_bytes();
+        assert_eq!(bytes.len(), bytes.capacity());
     }
 }

@@ -60,7 +60,8 @@ impl PathVisualization {
     /// Build a path visualization from a [`PathResult`].
     ///
     /// Waypoints are projected to Y=0. Cost at each waypoint is the
-    /// cumulative Euclidean distance from the start.
+    /// cumulative Euclidean distance from the start (one cost per waypoint;
+    /// both are empty for an empty path).
     #[must_use]
     #[cfg_attr(feature = "logging", tracing::instrument(skip_all))]
     pub fn from_path_result(result: &PathResult) -> Self {
@@ -68,7 +69,9 @@ impl PathVisualization {
 
         let mut costs = Vec::with_capacity(waypoints.len());
         let mut cumulative = 0.0f32;
-        costs.push(0.0);
+        if !waypoints.is_empty() {
+            costs.push(0.0);
+        }
         for i in 1..result.waypoints.len() {
             let dx = result.waypoints[i].x - result.waypoints[i - 1].x;
             let dy = result.waypoints[i].y - result.waypoints[i - 1].y;
@@ -108,9 +111,11 @@ impl FlowFieldVisualization {
         let directions: Vec<[f32; 2]> = flow
             .iter()
             .map(|&(dx, dy)| {
-                let len = ((dx * dx + dy * dy) as f32).sqrt();
+                // f32 math: squaring large i32 components would overflow.
+                let (fx, fy) = (dx as f32, dy as f32);
+                let len = fx.hypot(fy);
                 if len > 0.0 {
-                    [dx as f32 / len, dy as f32 / len]
+                    [fx / len, fy / len]
                 } else {
                     [0.0, 0.0]
                 }
@@ -179,7 +184,7 @@ impl HpaOverlay {
         let cw = clusters.clusters_wide();
         let ch = clusters.clusters_high();
 
-        let mut rects = Vec::with_capacity((cw * ch) as usize);
+        let mut rects = Vec::with_capacity((cw as usize).saturating_mul(ch as usize));
         for cy in 0..ch {
             for cx in 0..cw {
                 let (min_pos, max_pos) = clusters.cluster_bounds(ClusterId { cx, cy }, grid);
@@ -199,8 +204,11 @@ impl HpaOverlay {
         let mut connections = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for entrance in clusters.entrances() {
-            let a_idx = (entrance.cluster_a.cy * cw + entrance.cluster_a.cx) as usize;
-            let b_idx = (entrance.cluster_b.cy * cw + entrance.cluster_b.cx) as usize;
+            // usize math: `cy * cw` can overflow u32 on very fine clusterings.
+            let a_idx =
+                entrance.cluster_a.cy as usize * cw as usize + entrance.cluster_a.cx as usize;
+            let b_idx =
+                entrance.cluster_b.cy as usize * cw as usize + entrance.cluster_b.cx as usize;
             let key = if a_idx <= b_idx {
                 (a_idx, b_idx)
             } else {
@@ -346,5 +354,40 @@ mod tests {
         let json = serde_json::to_string(&hpa).unwrap();
         let back: HpaOverlay = serde_json::from_str(&json).unwrap();
         assert_eq!(hpa, back);
+    }
+
+    // ---- 1.1.0 audit regressions ----
+
+    #[test]
+    fn path_viz_empty_has_no_costs() {
+        let viz = PathVisualization::from_path_result(&PathResult::not_found());
+        assert!(viz.waypoints.is_empty());
+        assert!(viz.costs.is_empty());
+        assert_eq!(viz.costs.len(), viz.waypoints.len());
+
+        let one = PathVisualization::from_path_result(&PathResult::found(vec![hisab::Vec2::new(
+            1.0, 2.0,
+        )]));
+        assert_eq!(one.costs, vec![0.0]);
+    }
+
+    #[test]
+    fn flow_field_viz_extreme_directions_do_not_overflow() {
+        let grid = NavGrid::new(2, 1, 1.0);
+        let viz =
+            FlowFieldVisualization::from_flow_field(&[(i32::MAX, 0), (i32::MIN, i32::MIN)], &grid);
+        assert!((viz.directions[0][0] - 1.0).abs() < 1e-6);
+        assert!(viz.directions[0][1].abs() < 1e-6);
+        let d = viz.directions[1];
+        assert!((d[0] + std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!((d[1] + std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hpa_overlay_degenerate_clusters() {
+        let grid = NavGrid::new(16, 16, 1.0);
+        let overlay = HpaOverlay::from_clusters(&GridClusters::build(&grid, 0), &grid);
+        assert!(overlay.clusters.is_empty());
+        assert!(overlay.connections.is_empty());
     }
 }

@@ -87,7 +87,9 @@ impl MultiLayerNavMesh {
 
     /// Find a path across layers.
     ///
-    /// Returns a sequence of `LayeredPolyId`s from start to goal.
+    /// Returns a sequence of `LayeredPolyId`s from start to goal. When start
+    /// and goal are on the same layer, the layer's own mesh is searched first;
+    /// if that fails, routes through other layers are considered.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn find_path(
@@ -97,19 +99,21 @@ impl MultiLayerNavMesh {
         goal_layer: LayerId,
         goal_pos: Vec2,
     ) -> Option<Vec<LayeredPolyId>> {
-        // Same layer — use local pathfinding
+        // Same layer — try local pathfinding first, then fall back to the
+        // cross-layer search (the layer may only be connected via another).
         if start_layer == goal_layer {
             let mesh = self.layers.get(&start_layer)?;
-            let poly_path = mesh.find_path(start_pos, goal_pos)?;
-            return Some(
-                poly_path
-                    .into_iter()
-                    .map(|p| LayeredPolyId {
-                        layer: start_layer,
-                        poly: p,
-                    })
-                    .collect(),
-            );
+            if let Some(poly_path) = mesh.find_path(start_pos, goal_pos) {
+                return Some(
+                    poly_path
+                        .into_iter()
+                        .map(|p| LayeredPolyId {
+                            layer: start_layer,
+                            poly: p,
+                        })
+                        .collect(),
+                );
+            }
         }
 
         // Cross-layer A*
@@ -119,9 +123,18 @@ impl MultiLayerNavMesh {
 
         let mut nodes: Vec<LayeredPolyId> = Vec::new();
         let mut positions: Vec<Vec2> = Vec::new();
+        let mut node_costs: Vec<f32> = Vec::new();
         let mut node_map: HashMap<LayeredPolyId, usize> = HashMap::new();
 
-        for (&lid, mesh) in &self.layers {
+        // Visit layers in id order so node numbering (and A* tie-breaking)
+        // does not depend on HashMap iteration order.
+        let mut layer_ids: Vec<LayerId> = self.layers.keys().copied().collect();
+        layer_ids.sort_unstable_by_key(|l| l.0);
+
+        for &lid in &layer_ids {
+            let Some(mesh) = self.layers.get(&lid) else {
+                continue;
+            };
             for poly in mesh.polys() {
                 let lpid = LayeredPolyId {
                     layer: lid,
@@ -131,6 +144,7 @@ impl MultiLayerNavMesh {
                 node_map.insert(lpid, idx);
                 nodes.push(lpid);
                 positions.push(poly.centroid());
+                node_costs.push(poly.cost);
             }
         }
 
@@ -159,36 +173,53 @@ impl MultiLayerNavMesh {
         // Build adjacency
         let mut adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
 
-        // Local neighbors
-        for (&lid, mesh) in &self.layers {
+        // Local neighbors. Like `NavMesh::find_path`, the cost of an edge is
+        // the centroid distance times the cost of the polygon being entered.
+        for &lid in &layer_ids {
+            let Some(mesh) = self.layers.get(&lid) else {
+                continue;
+            };
             for poly in mesh.polys() {
                 let from = LayeredPolyId {
                     layer: lid,
                     poly: poly.id,
                 };
-                let fi = node_map[&from];
+                let Some(&fi) = node_map.get(&from) else {
+                    continue;
+                };
                 for &nid in &poly.neighbors {
                     let to = LayeredPolyId {
                         layer: lid,
                         poly: nid,
                     };
                     if let Some(&ti) = node_map.get(&to) {
-                        let cost = positions[fi].distance(positions[ti]) * poly.cost;
+                        let cost = positions[fi].distance(positions[ti]) * node_costs[ti].max(0.0);
                         adj[fi].push((ti, cost));
                     }
                 }
             }
         }
 
+        // Heuristic scale: the straight-line distance is only admissible if
+        // every edge costs at least its centroid distance. Bound it by the
+        // cheapest polygon and the cheapest connection per unit distance.
+        let mut h_scale = node_costs.iter().copied().fold(1.0f32, f32::min);
+
         // Layer connections
         for conn in &self.connections {
             if let (Some(&fi), Some(&ti)) = (node_map.get(&conn.from), node_map.get(&conn.to)) {
-                adj[fi].push((ti, conn.cost));
+                let cost = conn.cost.max(0.0);
+                adj[fi].push((ti, cost));
                 if conn.bidirectional {
-                    adj[ti].push((fi, conn.cost));
+                    adj[ti].push((fi, cost));
+                }
+                let span = positions[fi].distance(positions[ti]);
+                if span > f32::EPSILON {
+                    h_scale = h_scale.min(cost / span);
                 }
             }
         }
+        let h_scale = h_scale.max(0.0);
 
         // A*
         #[derive(Clone, Copy)]
@@ -221,7 +252,7 @@ impl MultiLayerNavMesh {
         g[start_idx] = 0.0;
         open.push(N {
             idx: start_idx,
-            f: positions[start_idx].distance(positions[goal_idx]),
+            f: positions[start_idx].distance(positions[goal_idx]) * h_scale,
         });
 
         while let Some(cur) = open.pop() {
@@ -253,7 +284,7 @@ impl MultiLayerNavMesh {
                     came[ni] = Some(cur.idx);
                     open.push(N {
                         idx: ni,
-                        f: tg + positions[ni].distance(positions[goal_idx]),
+                        f: tg + positions[ni].distance(positions[goal_idx]) * h_scale,
                     });
                 }
             }
@@ -652,5 +683,94 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    // ---- 1.1.0 audit regressions -------------------------------------------
+
+    fn square(id: u32, x0: f32, y0: f32, size: f32, nb: &[u32]) -> NavPoly {
+        NavPoly {
+            id: NavPolyId(id),
+            vertices: vec![
+                Vec2::new(x0, y0),
+                Vec2::new(x0 + size, y0),
+                Vec2::new(x0 + size, y0 + size),
+                Vec2::new(x0, y0 + size),
+            ],
+            neighbors: nb.iter().map(|&n| NavPolyId(n)).collect(),
+            cost: 1.0,
+            layer: 0,
+        }
+    }
+
+    fn lp(layer: u32, poly: u32) -> LayeredPolyId {
+        LayeredPolyId {
+            layer: LayerId(layer),
+            poly: NavPolyId(poly),
+        }
+    }
+
+    #[test]
+    fn same_layer_query_uses_connections_when_needed() {
+        // Regression: A and B on layer 0 are only connected through C on layer 1.
+        let mut l0 = NavMesh::new();
+        l0.add_poly(square(0, 0.0, 0.0, 5.0, &[]));
+        l0.add_poly(square(1, 10.0, 0.0, 5.0, &[]));
+        let mut l1 = NavMesh::new();
+        l1.add_poly(square(0, 0.0, 0.0, 15.0, &[]));
+        let mut ml = MultiLayerNavMesh::new();
+        ml.add_layer(LayerId(0), l0);
+        ml.add_layer(LayerId(1), l1);
+        for (from, to) in [(lp(0, 0), lp(1, 0)), (lp(1, 0), lp(0, 1))] {
+            ml.add_connection(LayerConnection {
+                from,
+                to,
+                cost: 1.0,
+                bidirectional: true,
+            });
+        }
+        let path = ml
+            .find_path(
+                LayerId(0),
+                Vec2::new(1.0, 1.0),
+                LayerId(0),
+                Vec2::new(11.0, 1.0),
+            )
+            .unwrap();
+        assert_eq!(path, vec![lp(0, 0), lp(1, 0), lp(0, 1)]);
+    }
+
+    #[test]
+    fn cross_layer_path_is_optimal_with_cheap_connection() {
+        // Regression: heuristic overestimated when a connection costs less
+        // than the centroid distance it spans → [S,G] (100) not [S,A,G] (11).
+        let mut l0 = NavMesh::new();
+        l0.add_poly(square(0, 0.0, 0.0, 10.0, &[1])); // S, centroid (5,5)
+        l0.add_poly(square(1, 10.0, 0.0, 10.0, &[0])); // A, centroid (15,5)
+        let mut l1 = NavMesh::new();
+        l1.add_poly(square(0, 210.0, 0.0, 10.0, &[])); // G, centroid (215,5)
+        let mut ml = MultiLayerNavMesh::new();
+        ml.add_layer(LayerId(0), l0);
+        ml.add_layer(LayerId(1), l1);
+        ml.add_connection(LayerConnection {
+            from: lp(0, 0),
+            to: lp(1, 0),
+            cost: 100.0,
+            bidirectional: false,
+        });
+        ml.add_connection(LayerConnection {
+            from: lp(0, 1),
+            to: lp(1, 0),
+            cost: 1.0,
+            bidirectional: false,
+        });
+        let path = ml
+            .find_path(
+                LayerId(0),
+                Vec2::new(5.0, 5.0),
+                LayerId(1),
+                Vec2::new(215.0, 5.0),
+            )
+            .unwrap();
+        assert_eq!(path, vec![lp(0, 0), lp(0, 1), lp(1, 0)]);
     }
 }

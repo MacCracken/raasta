@@ -103,7 +103,7 @@ pub fn blend_priority(inputs: &[PrioritizedSteer], max_speed: f32, threshold: f3
             let result = blend_weighted(&group, max_speed);
 
             // If this group produces significant output, use it
-            if result.speed() >= threshold || i == sorted.len() {
+            if result.speed() > threshold || i == sorted.len() {
                 return result;
             }
 
@@ -296,5 +296,24 @@ mod tests {
         ];
         let result = blend_weighted(&inputs, 10.0);
         assert!(result.speed() < f32::EPSILON);
+    }
+
+    #[test]
+    fn blend_priority_zero_threshold_falls_through_idle_group() {
+        // Regression: `>=` let a zero-output group win with threshold 0.
+        let inputs = [
+            PrioritizedSteer {
+                output: SteerOutput::default(),
+                priority: 0,
+                weight: 1.0,
+            },
+            PrioritizedSteer {
+                output: SteerOutput::from_vec2(Vec2::new(0.0, 5.0)),
+                priority: 1,
+                weight: 1.0,
+            },
+        ];
+        let out = blend_priority(&inputs, 10.0, 0.0);
+        assert!((out.velocity - Vec2::new(0.0, 5.0)).length() < 1e-5);
     }
 }

@@ -165,7 +165,7 @@ impl PathBatcher {
         }
 
         let id = PathRequestId(self.next_id);
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
 
         self.queued.push(QueuedRequest {
             id,
@@ -221,14 +221,15 @@ impl PathBatcher {
     #[cfg_attr(feature = "logging", instrument(skip(self, grid)))]
     #[must_use]
     pub fn process(&mut self, grid: &NavGrid, max_iterations: u32) -> Vec<BatchedResult> {
+        let mut completed = Vec::new();
+
         // Promote queued requests to active
-        self.promote_queued(grid);
+        self.promote_queued(grid, &mut completed);
 
         if self.active.is_empty() {
-            return Vec::new();
+            return completed;
         }
 
-        let mut completed = Vec::new();
         let mut remaining_budget = max_iterations;
 
         // Distribute budget: give each active query a fair share
@@ -259,13 +260,17 @@ impl PathBatcher {
         }
 
         // Try to promote more queued requests if slots opened
-        self.promote_queued(grid);
+        self.promote_queued(grid, &mut completed);
 
         completed
     }
 
     /// Promote highest-priority queued requests to active.
-    fn promote_queued(&mut self, grid: &NavGrid) {
+    ///
+    /// A request whose start or goal is no longer walkable (the grid changed
+    /// since it was queued) cannot become a query; it completes immediately
+    /// with a not-found result pushed onto `completed`.
+    fn promote_queued(&mut self, grid: &NavGrid, completed: &mut Vec<BatchedResult>) {
         while self.active.len() < self.max_active {
             // Find highest priority queued request
             let entry = match self.pending.pop() {
@@ -281,10 +286,13 @@ impl PathBatcher {
             let request = self.queued.swap_remove(pos);
 
             // Create incremental query
-            if let Some(query) = IncrementalGridPath::new(grid, request.start, request.goal) {
-                self.active.push((request.id, query));
+            match IncrementalGridPath::new(grid, request.start, request.goal) {
+                Some(query) => self.active.push((request.id, query)),
+                None => completed.push(BatchedResult {
+                    id: request.id,
+                    result: PathResult::not_found(),
+                }),
             }
-            // If query creation fails (shouldn't happen since we validated), skip silently
         }
     }
 
@@ -522,5 +530,80 @@ mod tests {
         let json = serde_json::to_string(&id).unwrap();
         let deserialized: PathRequestId = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.0, 42);
+    }
+
+    // ---- 1.1.0 audit regressions ----
+
+    #[test]
+    fn batcher_reports_request_whose_endpoint_became_blocked() {
+        let mut grid = NavGrid::new(10, 10, 1.0);
+        let mut batcher = PathBatcher::new();
+        let id = batcher
+            .enqueue(
+                GridPos::new(0, 0),
+                GridPos::new(9, 9),
+                RequestPriority(0),
+                &grid,
+            )
+            .unwrap();
+        // The goal is blocked after the request was accepted.
+        grid.set_walkable(9, 9, false);
+        let completed = batcher.process(&grid, 1000);
+        assert_eq!(completed.len(), 1, "request vanished without a result");
+        assert_eq!(completed[0].id, id);
+        assert_eq!(completed[0].result.status, PathStatus::NotFound);
+        assert_eq!(batcher.request_count(), 0);
+    }
+
+    #[test]
+    fn batcher_reports_blocked_request_promoted_later() {
+        let mut grid = NavGrid::new(10, 10, 1.0);
+        let mut batcher = PathBatcher::with_max_active(1);
+        let first = batcher
+            .enqueue(
+                GridPos::new(0, 0),
+                GridPos::new(9, 0),
+                RequestPriority(0),
+                &grid,
+            )
+            .unwrap();
+        let second = batcher
+            .enqueue(
+                GridPos::new(0, 9),
+                GridPos::new(9, 9),
+                RequestPriority(1),
+                &grid,
+            )
+            .unwrap();
+        grid.set_walkable(0, 9, false);
+        let mut results = Vec::new();
+        for _ in 0..10 {
+            results.extend(batcher.process(&grid, 1000));
+        }
+        assert_eq!(results.len(), 2);
+        let status = |id| results.iter().find(|r| r.id == id).map(|r| r.result.status);
+        assert_eq!(status(first), Some(PathStatus::Found));
+        assert_eq!(status(second), Some(PathStatus::NotFound));
+    }
+
+    #[test]
+    fn batcher_request_id_wraps_without_panic() {
+        let grid = NavGrid::new(4, 4, 1.0);
+        let mut batcher = PathBatcher::new();
+        batcher.next_id = u32::MAX;
+        let a = batcher.enqueue(
+            GridPos::new(0, 0),
+            GridPos::new(3, 3),
+            RequestPriority(0),
+            &grid,
+        );
+        let b = batcher.enqueue(
+            GridPos::new(0, 0),
+            GridPos::new(3, 0),
+            RequestPriority(0),
+            &grid,
+        );
+        assert_eq!(a, Some(PathRequestId(u32::MAX)));
+        assert_eq!(b, Some(PathRequestId(0)));
     }
 }

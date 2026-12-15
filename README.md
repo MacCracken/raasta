@@ -8,7 +8,7 @@ Built on [hisab](https://github.com/MacCracken/hisab) for math. Used by [kiran](
 
 ### Grid Pathfinding
 - **A\*** — standard optimal pathfinding with per-cell costs
-- **Jump Point Search** — 35x faster on uniform-cost grids
+- **Jump Point Search** — symmetry-pruned A\* for uniform-cost grids (no corner cutting; falls back to A\* on weighted grids)
 - **Theta\*** — any-angle paths via LOS shortcuts
 - **Lazy Theta\*** — deferred LOS checks, fewer line-of-sight tests
 - **Bidirectional A\*** — dual-frontier search, fewer node expansions
@@ -20,7 +20,7 @@ Built on [hisab](https://github.com/MacCracken/hisab) for math. Used by [kiran](
 
 ### NavMesh
 - **Baking** — ear-clipping triangulation + convex merge from polygon boundaries
-- **Heightfield baking** — Recast-style pipeline from 3D triangle geometry
+- **Heightfield baking** — Recast-style pipeline from 3D triangle geometry, with wall, slope, clearance and step-height (climb) filtering
 - **Collider generation** — NavMesh from physics collider shapes
 - **A\* pathfinding** — with area costs, query filters, off-mesh links, obstacle carving
 - **Tiled navmesh** — streaming, localized re-baking for open worlds
@@ -54,7 +54,7 @@ Built on [hisab](https://github.com/MacCracken/hisab) for math. Used by [kiran](
 - **Query objects** — pre-allocated scratch buffers, zero per-path allocation
 - **SOA RVO** — struct-of-arrays layout with pre-allocated work buffers
 - **Parallel pathfinding** — rayon-powered batch operations (feature-gated)
-- **51 criterion benchmarks** with CSV history tracking
+- **55 criterion benchmarks** with CSV history tracking
 
 ## Quick Start
 

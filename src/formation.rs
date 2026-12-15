@@ -15,8 +15,16 @@ pub enum FormationShape {
     /// Line formation perpendicular to movement direction.
     Line { spacing: f32 },
     /// V-shape (wedge) formation.
+    ///
+    /// Slot `k` (rank `r = ceil(k / 2)`, alternating right/left) sits at
+    /// local `(±r·spacing, −r·spacing·cos(angle))`: `angle = 0` gives 45° arms,
+    /// `angle = π/2` collapses the wedge into a line abreast of the leader.
     Wedge { spacing: f32, angle: f32 },
     /// Circle around leader.
+    ///
+    /// Slots are placed at angles from the base-2 van der Corput sequence
+    /// (0°, 180°, 90°, 270°, 45°, …), so any number of followers stays spread
+    /// around the circle without knowing the total count in advance.
     Circle { radius: f32 },
     /// Grid formation (rows x columns).
     Grid { spacing: f32, columns: usize },
@@ -119,7 +127,6 @@ impl Formation {
     }
 
     fn local_offset(&self, index: usize) -> Vec2 {
-        let i = index as f32;
         match &self.shape {
             FormationShape::Line { spacing } => {
                 // Alternate left/right
@@ -135,7 +142,7 @@ impl Formation {
                 Vec2::new(x, y)
             }
             FormationShape::Circle { radius } => {
-                let angle = (i - 1.0) / (index.max(1)) as f32 * std::f32::consts::TAU;
+                let angle = van_der_corput(index - 1) * std::f32::consts::TAU;
                 Vec2::new(angle.cos() * radius, angle.sin() * radius)
             }
             FormationShape::Grid { spacing, columns } => {
@@ -151,6 +158,13 @@ impl Formation {
             }
         }
     }
+}
+
+/// Base-2 van der Corput radical inverse of `n`, in `[0, 1)`.
+#[inline]
+fn van_der_corput(n: usize) -> f32 {
+    // Bit-reverse a 64-bit value and scale to [0, 1).
+    (n as u64).reverse_bits() as f64 as f32 / 18_446_744_073_709_551_616.0_f32
 }
 
 #[cfg(test)]
@@ -285,5 +299,30 @@ mod tests {
 
         assert!((f2.leader_position().x - 1.0).abs() < f32::EPSILON);
         assert!((f2.leader_position().y - 2.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn circle_slots_stay_spread_out() {
+        // Regression: angle was (i-1)/i * TAU, bunching later slots near 360°.
+        let mut f = Formation::new(FormationShape::Circle { radius: 5.0 });
+        f.update_leader(Vec2::ZERO, Vec2::new(1.0, 0.0));
+        let slots: Vec<Vec2> = (1..=8).map(|i| f.slot_position(i)).collect();
+        // 8 slots → every 45°: chord = 2 r sin(22.5°) ≈ 3.83.
+        for (a, pa) in slots.iter().enumerate() {
+            assert!((pa.length() - 5.0).abs() < 1e-4);
+            for pb in &slots[a + 1..] {
+                assert!(pa.distance(*pb) > 3.8, "slots too close: {pa:?} {pb:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn circle_first_slots_unchanged() {
+        let mut f = Formation::new(FormationShape::Circle { radius: 2.0 });
+        f.update_leader(Vec2::ZERO, Vec2::new(1.0, 0.0));
+        let local = |i| f.local_offset(i);
+        assert!((local(1) - Vec2::new(2.0, 0.0)).length() < 1e-5);
+        assert!((local(2) - Vec2::new(-2.0, 0.0)).length() < 1e-5);
+        assert!((local(4) - Vec2::new(0.0, -2.0)).length() < 1e-5);
     }
 }

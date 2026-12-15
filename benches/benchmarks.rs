@@ -1,11 +1,13 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{Criterion, criterion_group, criterion_main};
 use raasta::{
     AbstractGraph, Agent, AreaCostMultiplier, ColliderNavConfig, ColliderShape, CrowdSimulation,
     DStarLite, Formation, FormationShape, GridClusters, GridPathQuery, GridPos, HeightfieldConfig,
     InfluenceMap, NavGrid, NavMesh, NavPoly, NavPolyId, NavQueryFilter, Obstacle, ObstacleCarver,
-    PathFollower, RvoAgent, RvoSimulation, SteerBehavior, Vec2, Vec3, WeightedSteer,
-    avoid_obstacles, bake_navmesh_from_geometry, blend_weighted, compute_steer, erode_navmesh,
-    funnel_smooth, navmesh_from_colliders_rect, triangulate,
+    PathFollower, RvoAgent, RvoSimulation, SteerBehavior, TileCoord, TiledNavMesh, Vec2, Vec3,
+    WeightedSteer, avoid_obstacles, bake_navmesh_from_geometry, blend_weighted, compute_steer,
+    erode_navmesh, funnel_smooth, navmesh_from_colliders_rect, triangulate,
 };
 
 fn bench_grid_astar_10x10(c: &mut Criterion) {
@@ -309,6 +311,27 @@ fn bench_hpa_200x200_batch(c: &mut Criterion) {
             for (start, goal) in &requests {
                 black_box(graph.find_path(&grid, &clusters, *start, *goal));
             }
+        });
+    });
+}
+
+fn bench_hpa_build_200x200(c: &mut Criterion) {
+    // Same serpentine maze as the batch benchmarks.
+    let mut grid = NavGrid::new(200, 200, 1.0);
+    for y in (0..200).step_by(20) {
+        for x in 0..190 {
+            grid.set_walkable(x, y, false);
+        }
+    }
+    for y in (10..200).step_by(20) {
+        for x in 10..200 {
+            grid.set_walkable(x, y, false);
+        }
+    }
+    c.bench_function("hpa_build_200x200", |b| {
+        b.iter(|| {
+            let clusters = GridClusters::build(&grid, 16);
+            black_box(AbstractGraph::build(&grid, &clusters));
         });
     });
 }
@@ -715,13 +738,13 @@ fn bench_heightfield_bake(c: &mut Criterion) {
     let tris = vec![
         [
             Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(20.0, 0.0, 0.0),
             Vec3::new(20.0, 0.0, 20.0),
+            Vec3::new(20.0, 0.0, 0.0),
         ],
         [
             Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(20.0, 0.0, 20.0),
             Vec3::new(0.0, 0.0, 20.0),
+            Vec3::new(20.0, 0.0, 20.0),
         ],
     ];
     let config = HeightfieldConfig {
@@ -736,6 +759,121 @@ fn bench_heightfield_bake(c: &mut Criterion) {
         b.iter(|| {
             black_box(bake_navmesh_from_geometry(&tris, &config));
         });
+    });
+}
+
+fn bench_heightfield_bake_obstacles(c: &mut Criterion) {
+    // 20x20 floor with four 1.5 m boxes, a thin wall and a staircase up to a
+    // plateau: exercises wall rasterization, climb-aware regions and erosion.
+    fn quad(x0: f32, z0: f32, x1: f32, z1: f32, y: f32) -> [[Vec3; 3]; 2] {
+        let p = |x, z| Vec3::new(x, y, z);
+        [
+            [p(x0, z0), p(x0, z1), p(x1, z1)],
+            [p(x0, z0), p(x1, z1), p(x1, z0)],
+        ]
+    }
+    fn wall_x(x: f32, z0: f32, z1: f32, y0: f32, y1: f32) -> [[Vec3; 3]; 2] {
+        let p = |y, z| Vec3::new(x, y, z);
+        [
+            [p(y0, z0), p(y0, z1), p(y1, z1)],
+            [p(y0, z0), p(y1, z1), p(y1, z0)],
+        ]
+    }
+    fn wall_z(z: f32, x0: f32, x1: f32, y0: f32, y1: f32) -> [[Vec3; 3]; 2] {
+        let p = |x, y| Vec3::new(x, y, z);
+        [
+            [p(x0, y0), p(x1, y0), p(x1, y1)],
+            [p(x0, y0), p(x1, y1), p(x0, y1)],
+        ]
+    }
+    let mut tris = Vec::new();
+    tris.extend(quad(0.0, 0.0, 20.0, 14.0, 0.0));
+    for (x, z) in [(3.3, 3.3), (8.7, 3.1), (3.2, 9.4), (9.1, 8.8)] {
+        let (x1, z1) = (x + 2.1, z + 1.9);
+        tris.extend(quad(x, z, x1, z1, 1.5));
+        tris.extend(wall_x(x, z, z1, 0.0, 1.5));
+        tris.extend(wall_x(x1, z, z1, 0.0, 1.5));
+        tris.extend(wall_z(z, x, x1, 0.0, 1.5));
+        tris.extend(wall_z(z1, x, x1, 0.0, 1.5));
+    }
+    tris.extend(wall_x(14.2, 1.0, 12.0, 0.0, 3.0));
+    for i in 0..6 {
+        let z0 = 14.0 + i as f32;
+        let y = 0.2 * (i + 1) as f32;
+        tris.extend(quad(0.0, z0, 20.0, z0 + 1.0, y));
+        tris.extend(wall_z(z0, 0.0, 20.0, y - 0.2, y));
+    }
+    let config = HeightfieldConfig {
+        cell_size: 0.5,
+        cell_height: 0.2,
+        agent_height: 2.0,
+        agent_radius: 0.5,
+        min_region_area: 4,
+        ..HeightfieldConfig::default()
+    };
+    c.bench_function("heightfield_bake_obstacles", |b| {
+        b.iter(|| {
+            black_box(bake_navmesh_from_geometry(&tris, &config));
+        });
+    });
+}
+
+/// `tiles × tiles` world of 10-unit tiles, each a 4x4 grid of square polygons.
+fn tiled_world(tiles: i32) -> TiledNavMesh {
+    const CELLS: u32 = 4;
+    let cell = 10.0 / CELLS as f32;
+    let mut mesh = NavMesh::new();
+    for j in 0..CELLS {
+        for i in 0..CELLS {
+            let id = j * CELLS + i;
+            let (x0, y0) = (i as f32 * cell, j as f32 * cell);
+            let mut neighbors = Vec::new();
+            if i > 0 {
+                neighbors.push(NavPolyId(id - 1));
+            }
+            if i + 1 < CELLS {
+                neighbors.push(NavPolyId(id + 1));
+            }
+            if j > 0 {
+                neighbors.push(NavPolyId(id - CELLS));
+            }
+            if j + 1 < CELLS {
+                neighbors.push(NavPolyId(id + CELLS));
+            }
+            mesh.add_poly(NavPoly {
+                id: NavPolyId(id),
+                vertices: vec![
+                    Vec2::new(x0, y0),
+                    Vec2::new(x0 + cell, y0),
+                    Vec2::new(x0 + cell, y0 + cell),
+                    Vec2::new(x0, y0 + cell),
+                ],
+                neighbors,
+                cost: 1.0,
+                layer: 0,
+            });
+        }
+    }
+    let mut tiled = TiledNavMesh::new(10.0);
+    for y in 0..tiles {
+        for x in 0..tiles {
+            tiled.load_tile(TileCoord::new(x, y), mesh.clone());
+        }
+    }
+    tiled.rebuild_connections();
+    tiled
+}
+
+fn bench_tiled_path(c: &mut Criterion) {
+    // Long route across a small world.
+    let small = tiled_world(8);
+    c.bench_function("tiled_path_8x8_tiles_long", |b| {
+        b.iter(|| black_box(small.find_path(Vec2::new(1.0, 1.0), Vec2::new(79.0, 79.0))));
+    });
+    // Short hop between neighbouring tiles of a large world.
+    let large = tiled_world(32);
+    c.bench_function("tiled_path_32x32_tiles_short", |b| {
+        b.iter(|| black_box(large.find_path(Vec2::new(151.0, 155.0), Vec2::new(168.0, 155.0))));
     });
 }
 
@@ -780,6 +918,7 @@ criterion_group!(
     bench_crowd_step_20_agents,
     bench_grid_astar_batch_100,
     bench_hpa_200x200_batch,
+    bench_hpa_build_200x200,
     bench_astar_200x200_batch,
     bench_lazy_theta_50x50,
     bench_bidirectional_50x50,
@@ -801,6 +940,8 @@ criterion_group!(
     bench_influence_stamp_decay,
     bench_collider_nav,
     bench_heightfield_bake,
+    bench_heightfield_bake_obstacles,
+    bench_tiled_path,
     bench_partial_path,
 );
 criterion_main!(benches);

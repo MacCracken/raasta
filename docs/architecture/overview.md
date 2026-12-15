@@ -12,7 +12,7 @@ Raasta provides navigation and pathfinding for the AGNOS ecosystem. It is a flat
 | `mesh` | Convex polygon navmesh — bake, A* pathfinding, area costs, query filters, obstacle carving, off-mesh links, serialization, erosion |
 | `mesh3d` | 3D navmesh — projected point-in-polygon, A*, height queries, random point |
 | `multilayer` | Multi-layer navmesh — overlapping surfaces with cross-layer connections |
-| `tiled` | Tiled navmesh — streaming tiles, localized re-baking, cross-tile pathfinding |
+| `tiled` | Tiled navmesh — streaming tiles, localized re-baking, cross-tile pathfinding that visits polygons lazily through a cross-tile link index |
 | `voxel` | 3D navigation volumes — voxel grid with 26-connected A* for flying/swimming |
 | `smooth` | Path smoothing — simple string-pulling + portal-based SSFA funnel with agent radius |
 | `corridor` | Path corridor — sliding window over polygon paths with local replanning |
@@ -25,13 +25,17 @@ Raasta provides navigation and pathfinding for the AGNOS ecosystem. It is a flat
 | `crowd` | Crowd simulation — density-aware movement on top of RVO |
 | `agent` | Navigation agent — position, velocity, path following, obstacle avoidance |
 | `follow` | Path follower — waypoint progression with seek/arrive |
-| `hpa` | Hierarchical pathfinding — HPA* with cluster graph + cached intra-cluster paths |
+| `hpa` | Hierarchical pathfinding — HPA* with cluster graph + cached intra-cluster paths; every grid search confined to one cluster |
 | `incremental` | Time-sliced A* — spread pathfinding across frames |
 | `batch` | Request batching — priority queue with per-frame budget |
 | `dstar` | D* Lite — incremental replanning for dynamic environments |
 | `query` | Reusable query objects — pre-allocated scratch buffers |
 | `influence` | Influence maps — 2D overlay grids for danger zones, strategic value |
 | `triangulate` | Ear-clipping triangulation + convex merge |
+| `heightfield` | 3D geometry → navmesh — per-cell triangle clipping into a voxel heightfield, slope and clearance filtering, climb-aware erosion and regions; only upward-facing (CCW from above) triangles are walkable |
+| `collider_nav` | Colliders → navmesh — walkable boundary minus collider obstacles, rasterized on a cell grid |
+| `region_mesh` | Shared by the bakers — decomposes rasterized walkable regions into exact convex cell rectangles with shared-edge neighbors; never spans or links across an unclimbable step |
+| `parallel` | Multi-threaded batch pathfinding with rayon (`parallel` feature) |
 | `offmesh` | Off-mesh links — jumps, ladders, teleporters, doors |
 | `debug_draw` | Debug visualization geometry output |
 | `bridge` | Cross-crate bridges — impetus, jantu, pavan conversions |

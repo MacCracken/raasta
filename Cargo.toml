@@ -1,17 +1,19 @@
 [package]
 name = "raasta"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.100"
 license = "GPL-3.0-only"
 description = "Raasta — navigation and pathfinding engine for AGNOS"
-homepage = "https://github.com/MacCracken/raasta"
 repository = "https://github.com/MacCracken/raasta"
 readme = "README.md"
 documentation = "https://docs.rs/raasta"
 keywords = ["pathfinding", "navigation", "navmesh", "astar", "game-engine"]
 categories = ["algorithms", "game-engines"]
-exclude = [".claude/", ".github/", "docs/", "scripts/"]
+exclude = [".claude/", ".github/", "docs/", "scripts/", "tarpaulin-report.json"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []
@@ -20,18 +22,20 @@ logging = ["dep:tracing", "dep:tracing-subscriber"]
 parallel = ["dep:rayon"]
 
 [dependencies]
-# Math — hisab re-exports glam types (Vec2, Vec3, etc.)
-hisab = { version = "0.24", default-features = false, features = ["transforms"] }
-serde = { version = "1", features = ["derive"] }
-rayon = { version = "1", optional = true }
-tracing = { version = "0.1", optional = true }
+# Math — hisab re-exports glam types (Vec2, Vec3, etc.).
+# `num` is required alongside `transforms`: hisab 1.4.0's `transforms` module
+# imports `crate::num` without declaring the feature dependency.
+hisab = { version = "1.4", default-features = false, features = ["transforms", "num"] }
+serde = { version = "1.0.230", features = ["derive"] }
+rayon = { version = "1.12", optional = true }
+tracing = { version = "0.1.45", optional = true }
 
 # Logging (optional)
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"], optional = true }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"], optional = true }
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
-serde_json = "1"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+serde_json = "1.0.157"
 
 [[bench]]
 name = "benchmarks"

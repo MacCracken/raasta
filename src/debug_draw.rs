@@ -86,12 +86,18 @@ impl DebugDraw {
     }
 
     /// Draw the flow field as arrows from each cell center.
+    ///
+    /// `field` is indexed row-major (`y * width + x`), as produced by
+    /// [`NavGrid::flow_field`]; cells beyond the end of a short `field` are
+    /// skipped.
     pub fn draw_flow_field(&mut self, grid: &NavGrid, field: &[(i32, i32)], color: [f32; 4]) {
         let arrow_scale = grid.cell_size() * 0.4;
         for y in 0..grid.height() as i32 {
             for x in 0..grid.width() as i32 {
                 let idx = (y as usize) * grid.width() + (x as usize);
-                let (dx, dy) = field[idx];
+                let Some(&(dx, dy)) = field.get(idx) else {
+                    return;
+                };
                 if dx == 0 && dy == 0 {
                     continue;
                 }
@@ -107,7 +113,8 @@ impl DebugDraw {
         }
     }
 
-    /// Draw grid walkability — blocked cells as filled squares.
+    /// Draw grid walkability — every cell as a square outline (4 lines),
+    /// colored `walkable_color` or `blocked_color`.
     pub fn draw_grid_walkability(
         &mut self,
         grid: &NavGrid,
@@ -253,5 +260,19 @@ mod tests {
         let deserialized: DebugDraw = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.lines.len(), 1);
         assert_eq!(deserialized.points.len(), 1);
+    }
+
+    // ---- 1.1.0 audit regressions ----
+
+    #[test]
+    fn draw_flow_field_short_field_does_not_panic() {
+        let grid = NavGrid::new(3, 3, 1.0);
+        let mut dd = DebugDraw::new();
+        dd.draw_flow_field(&grid, &[], [1.0; 4]);
+        assert!(dd.lines.is_empty());
+
+        // Partial field: only the cells it covers are drawn.
+        dd.draw_flow_field(&grid, &[(1, 0), (0, 0), (0, 1)], [1.0; 4]);
+        assert_eq!(dd.lines.len(), 2);
     }
 }

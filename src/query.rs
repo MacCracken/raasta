@@ -92,7 +92,9 @@ impl GridPathQuery {
     /// Find a path using A* with pre-allocated buffers.
     ///
     /// Returns `None` if no path exists or start/goal is unwalkable.
-    /// The grid must have the same dimensions as the grid used in `new()`.
+    /// Buffers are reused when `grid` has the dimensions of the grid used in
+    /// `new()`; for a grid of different dimensions they are reallocated to
+    /// fit (and then reused for that size).
     #[cfg_attr(feature = "logging", instrument(skip(self, grid)))]
     #[must_use]
     pub fn find_path(
@@ -101,9 +103,6 @@ impl GridPathQuery {
         start: GridPos,
         goal: GridPos,
     ) -> Option<Vec<GridPos>> {
-        debug_assert_eq!(grid.width(), self.grid_width);
-        debug_assert_eq!(grid.height(), self.grid_height);
-
         if !grid.is_walkable(start.x, start.y) || !grid.is_walkable(goal.x, goal.y) {
             return None;
         }
@@ -111,20 +110,19 @@ impl GridPathQuery {
             return Some(vec![start]);
         }
 
-        self.reset();
+        if grid.width() != self.grid_width || grid.height() != self.grid_height {
+            *self = Self::new(grid);
+        } else {
+            self.reset();
+        }
 
         let start_idx = self.index(start.x, start.y)?;
         let goal_idx = self.index(goal.x, goal.y)?;
 
         self.g_score[start_idx] = 0.0;
-        let h = if grid.allow_diagonal {
-            start.octile_distance(goal)
-        } else {
-            start.manhattan_distance(goal) as f32
-        };
         self.open.push(QueryNode {
             idx: start_idx,
-            f_score: h,
+            f_score: grid.heuristic(start, goal),
         });
 
         let mut neighbors_buf = [(0i32, 0i32, 0.0f32); 8];
@@ -153,12 +151,7 @@ impl GridPathQuery {
                 if tentative_g < self.g_score[n_idx] {
                     self.came_from[n_idx] = Some(current.idx);
                     self.g_score[n_idx] = tentative_g;
-                    let np = GridPos::new(nx, ny);
-                    let h = if grid.allow_diagonal {
-                        np.octile_distance(goal)
-                    } else {
-                        np.manhattan_distance(goal) as f32
-                    };
+                    let h = grid.heuristic(GridPos::new(nx, ny), goal);
                     self.open.push(QueryNode {
                         idx: n_idx,
                         f_score: tentative_g + h,
@@ -316,5 +309,47 @@ mod tests {
             let path = query.find_path(&grid, GridPos::new(0, 0), GridPos::new(i, i));
             assert!(path.is_some());
         }
+    }
+
+    // ---- 1.1.0 audit regressions ----
+
+    /// Cost of a contiguous path, charging each step the cost of the cell entered.
+    fn path_cost(grid: &NavGrid, path: &[GridPos]) -> f32 {
+        path.windows(2)
+            .map(|w| {
+                let diagonal = w[0].x != w[1].x && w[0].y != w[1].y;
+                let step = if diagonal {
+                    std::f32::consts::SQRT_2
+                } else {
+                    1.0
+                };
+                step * grid.cost(w[1].x, w[1].y)
+            })
+            .sum()
+    }
+
+    #[test]
+    fn query_with_mismatched_grid_does_not_panic() {
+        let small = NavGrid::new(2, 1, 1.0);
+        let big = NavGrid::new(2, 2, 1.0);
+        let mut query = GridPathQuery::new(&small);
+        let (s, g) = (GridPos::new(0, 0), GridPos::new(1, 1));
+        assert_eq!(query.find_path(&big, s, g), big.find_path(s, g));
+        // And back to the original size.
+        let (s, g) = (GridPos::new(0, 0), GridPos::new(1, 0));
+        assert_eq!(query.find_path(&small, s, g), small.find_path(s, g));
+    }
+
+    #[test]
+    fn query_cheap_cells_stay_optimal() {
+        let mut grid = NavGrid::new(5, 3, 1.0);
+        grid.allow_diagonal = false;
+        grid.set_cost_rect(0, 0, 4, 0, 0.1);
+        let mut query = GridPathQuery::new(&grid);
+        let path = query
+            .find_path(&grid, GridPos::new(0, 1), GridPos::new(4, 1))
+            .unwrap();
+        let cost = path_cost(&grid, &path);
+        assert!((cost - 1.5).abs() < 1e-4, "query {cost} vs optimal 1.5");
     }
 }

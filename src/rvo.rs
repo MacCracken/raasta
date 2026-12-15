@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
 /// A half-plane constraint: all velocities v where `(v - point) · normal ≥ 0`.
+///
+/// `normal` is expected to be unit length; [`compute_orca_half_plane`] always
+/// produces unit normals, and [`solve_velocity`] normalizes any that are not.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct HalfPlane {
     /// A point on the constraint boundary.
@@ -49,204 +52,314 @@ impl RvoAgent {
 /// Returns the half-plane that agent A should respect to avoid
 /// collision with agent B within `time_horizon` seconds.
 /// Each agent takes half the responsibility (reciprocal).
-#[cfg_attr(feature = "logging", instrument)]
+///
+/// If the agents already overlap, the constraint resolves the overlap over
+/// `time_horizon * 0.5` seconds, since this standalone function has no
+/// simulation time step. [`RvoSimulation::step`] uses its actual `dt` instead,
+/// as the reference RVO2 implementation does.
+#[cfg_attr(feature = "logging", instrument(level = "trace"))]
 #[inline(always)]
 #[must_use]
 pub fn compute_orca_half_plane(a: &RvoAgent, b: &RvoAgent, time_horizon: f32) -> HalfPlane {
+    let inv_dt = 1.0 / 0.001_f32.max(time_horizon * 0.5);
+    orca_half_plane(a, b, 1.0 / time_horizon, inv_dt, 1.0)
+}
+
+/// ORCA half-plane for agent `a` against neighbor `b` (RVO2 `computeNewVelocity`).
+///
+/// `inv_dt` is the reciprocal of the time over which an existing overlap is
+/// resolved. `tiebreak` (±1) picks the push direction when both agents are
+/// exactly coincident with equal velocities; the two agents of a pair must
+/// pass opposite signs so that they separate.
+#[inline(always)]
+fn orca_half_plane(
+    a: &RvoAgent,
+    b: &RvoAgent,
+    inv_tau: f32,
+    inv_dt: f32,
+    tiebreak: f32,
+) -> HalfPlane {
     let relative_pos = b.position - a.position;
     let relative_vel = a.velocity - b.velocity;
     let combined_radius = a.radius + b.radius;
     let dist_sq = relative_pos.length_squared();
     let combined_radius_sq = combined_radius * combined_radius;
 
-    let inv_tau = 1.0 / time_horizon;
-
-    if dist_sq > combined_radius_sq {
-        // No collision yet — VO is a truncated cone
+    // `u` is the smallest change to the relative velocity that leaves the
+    // velocity obstacle; `normal` points into the permitted half-plane.
+    let (u, normal) = if dist_sq > combined_radius_sq {
+        // No collision yet — VO is a truncated cone.
         let w = relative_vel - relative_pos * inv_tau;
         let w_len_sq = w.length_squared();
         let dot_product = w.dot(relative_pos);
 
         if dot_product < 0.0 && dot_product * dot_product > combined_radius_sq * w_len_sq {
-            // Project on cutoff circle
+            // Project on cut-off circle.
             let w_len = w_len_sq.sqrt();
             let unit_w = w / w_len;
-            let normal = unit_w;
-            let u = unit_w * (combined_radius * inv_tau - w_len);
-            HalfPlane {
-                point: a.velocity + u * 0.5,
-                normal,
-            }
+            (unit_w * (combined_radius * inv_tau - w_len), unit_w)
         } else {
-            // Project on cone legs
-            let leg = (dist_sq - combined_radius_sq).max(0.0).sqrt();
-            if relative_pos.perp_dot(w) > 0.0 {
-                // Left leg
-                let direction = Vec2::new(
+            // Project on cone legs. `direction` is the RVO2 line direction; the
+            // permitted side lies to its left, so the normal is `direction.perp()`.
+            let leg = (dist_sq - combined_radius_sq).sqrt();
+            let direction = if relative_pos.perp_dot(w) > 0.0 {
+                // Left leg.
+                Vec2::new(
                     relative_pos.x * leg - relative_pos.y * combined_radius,
                     relative_pos.x * combined_radius + relative_pos.y * leg,
-                ) / dist_sq;
-                let normal = Vec2::new(direction.y, -direction.x);
-                let dot = relative_vel.dot(direction);
-                let u = direction * dot - relative_vel;
-                HalfPlane {
-                    point: a.velocity + u * 0.5,
-                    normal,
-                }
+                ) / dist_sq
             } else {
-                // Right leg
-                let direction = Vec2::new(
+                // Right leg.
+                -Vec2::new(
                     relative_pos.x * leg + relative_pos.y * combined_radius,
                     -relative_pos.x * combined_radius + relative_pos.y * leg,
-                ) / dist_sq;
-                let normal = Vec2::new(-direction.y, direction.x);
-                let dot = relative_vel.dot(direction);
-                let u = direction * dot - relative_vel;
-                HalfPlane {
-                    point: a.velocity + u * 0.5,
-                    normal,
-                }
-            }
+                ) / dist_sq
+            };
+            let u = direction * relative_vel.dot(direction) - relative_vel;
+            (u, direction.perp())
         }
     } else {
-        // Already overlapping — push apart immediately
-        let inv_dt = 1.0 / 0.001_f32.max(time_horizon * 0.5);
+        // Already overlapping — project on the cut-off circle of the time step.
         let w = relative_vel - relative_pos * inv_dt;
         let w_len = w.length();
-        if w_len < f32::EPSILON {
-            // Exactly overlapping with same velocity — push in arbitrary direction
-            return HalfPlane {
-                point: a.velocity,
-                normal: Vec2::new(1.0, 0.0),
-            };
+        if w_len > f32::EPSILON {
+            let unit_w = w / w_len;
+            (unit_w * (combined_radius * inv_dt - w_len), unit_w)
+        } else {
+            // Relative velocity sits exactly on the cut-off centre (e.g. two
+            // agents spawned on the same spot). Push directly apart, or along
+            // ±x by pair order when the positions coincide.
+            let normal = (-relative_pos)
+                .try_normalize()
+                .unwrap_or(Vec2::new(tiebreak, 0.0));
+            (normal * (combined_radius * inv_dt), normal)
         }
-        let unit_w = w / w_len;
-        let normal = unit_w;
-        let u = unit_w * (combined_radius * inv_dt - w_len);
-        HalfPlane {
-            point: a.velocity + u * 0.5,
-            normal,
-        }
+    };
+
+    HalfPlane {
+        point: a.velocity + u * 0.5,
+        normal,
     }
 }
 
 /// Solve for the optimal velocity given ORCA half-plane constraints.
 ///
 /// Finds the velocity closest to `preferred` that satisfies all half-plane
-/// constraints and has magnitude ≤ `max_speed`.
+/// constraints and has magnitude ≤ `max_speed`. When the constraints are
+/// infeasible, returns the velocity within `max_speed` that minimizes the
+/// maximum constraint violation.
 ///
-/// Uses 2D incremental linear programming: processes constraints one at a
-/// time, projecting onto the constraint boundary when violated.
-#[cfg_attr(feature = "logging", instrument)]
+/// This is a port of the 2D randomized-incremental linear programs from the
+/// reference RVO2 library (`linearProgram1/2/3`). A `max_speed` that is NaN or
+/// negative is treated as zero.
+#[cfg_attr(feature = "logging", instrument(level = "trace", skip(constraints), fields(n = constraints.len())))]
 #[must_use]
 pub fn solve_velocity(constraints: &[HalfPlane], preferred: Vec2, max_speed: f32) -> Vec2 {
-    // Start with preferred velocity, clamped to max speed
-    let mut result = if preferred.length() > max_speed {
-        preferred.normalize() * max_speed
+    let mut scratch = Vec::new();
+    let unit = constraints
+        .iter()
+        .all(|c| (c.normal.length_squared() - 1.0).abs() <= 1e-4);
+    if unit {
+        solve_velocity_with(constraints, preferred, max_speed, &mut scratch)
     } else {
-        preferred
-    };
-
-    for (i, constraint) in constraints.iter().enumerate() {
-        // Check if current result satisfies this constraint
-        if (result - constraint.point).dot(constraint.normal) >= 0.0 {
-            continue;
-        }
-
-        // Project onto the constraint line
-        // The constraint boundary is: point + t * direction, where direction ⊥ normal
-        let direction = Vec2::new(-constraint.normal.y, constraint.normal.x);
-        let t = (result - constraint.point).dot(direction);
-        let projected = constraint.point + direction * t;
-
-        // Clamp to max speed circle
-        result = if projected.length() > max_speed {
-            projected.normalize() * max_speed
-        } else {
-            projected
-        };
-
-        // Verify all previous constraints still hold; if not, find best point
-        // on intersection of violated constraints
-        let mut all_satisfied = true;
-        for prev in &constraints[..i] {
-            if (result - prev.point).dot(prev.normal) < -f32::EPSILON {
-                all_satisfied = false;
-                break;
-            }
-        }
-
-        if !all_satisfied {
-            // Fallback: find the best velocity on the current constraint line
-            // that satisfies all previous constraints
-            result = solve_on_line(constraint, &constraints[..i], max_speed);
-        }
+        let normalized: Vec<HalfPlane> = constraints
+            .iter()
+            .map(|c| HalfPlane {
+                point: c.point,
+                normal: c.normal.normalize_or_zero(),
+            })
+            .collect();
+        solve_velocity_with(&normalized, preferred, max_speed, &mut scratch)
     }
+}
 
+/// [`solve_velocity`] with a caller-owned scratch buffer (no allocation in
+/// the common feasible case; the buffer is reused for the infeasible case).
+/// All constraint normals must be unit length.
+#[inline]
+fn solve_velocity_with(
+    constraints: &[HalfPlane],
+    preferred: Vec2,
+    max_speed: f32,
+    scratch: &mut Vec<HalfPlane>,
+) -> Vec2 {
+    // `!(x > 0)` also catches NaN.
+    let radius = if max_speed > 0.0 { max_speed } else { 0.0 };
+    let mut result = Vec2::ZERO;
+    let fail = linear_program2(constraints, radius, preferred, false, &mut result);
+    if fail < constraints.len() {
+        linear_program3(constraints, fail, radius, &mut result, scratch);
+    }
     result
 }
 
-/// Find the best velocity on a constraint line that satisfies all other constraints.
+/// Tolerance for treating two constraint lines as parallel (RVO2 `RVO_EPSILON`).
+const RVO_EPSILON: f32 = 1e-5;
+
+/// RVO2 line direction for a half-plane: the permitted side is to its left.
+#[inline(always)]
+fn line_dir(c: &HalfPlane) -> Vec2 {
+    Vec2::new(c.normal.y, -c.normal.x)
+}
+
+/// Amount by which `v` violates `c` (positive = violated). Equals RVO2's
+/// `det(line.direction, line.point - v)` for a unit normal.
+#[inline(always)]
+fn violation(c: &HalfPlane, v: Vec2) -> f32 {
+    (c.point - v).dot(c.normal)
+}
+
+/// Optimize on constraint line `line_no` subject to lines `0..line_no` and
+/// the speed circle (RVO2 `linearProgram1`). Returns `false` if infeasible.
 #[inline]
-fn solve_on_line(line: &HalfPlane, constraints: &[HalfPlane], max_speed: f32) -> Vec2 {
-    let direction = Vec2::new(-line.normal.y, line.normal.x);
-
-    // t range on the line: point + t * direction
-    let mut t_min = -max_speed * 2.0;
-    let mut t_max = max_speed * 2.0;
-
-    // Intersect with max speed circle
-    let a = direction.dot(direction); // always 1 for unit direction, but be safe
-    let b = 2.0 * line.point.dot(direction);
-    let c = line.point.dot(line.point) - max_speed * max_speed;
-    let disc = b * b - 4.0 * a * c;
-
-    if disc < 0.0 {
-        // Line doesn't intersect the speed circle — return closest point on circle
-        let center_t = -b / (2.0 * a);
-        let p = line.point + direction * center_t;
-        return if p.length() > f32::EPSILON {
-            p.normalize() * max_speed
-        } else {
-            Vec2::ZERO
-        };
+fn linear_program1(
+    lines: &[HalfPlane],
+    line_no: usize,
+    radius: f32,
+    opt_velocity: Vec2,
+    direction_opt: bool,
+    result: &mut Vec2,
+) -> bool {
+    let line = &lines[line_no];
+    let dir = line_dir(line);
+    let dot_product = line.point.dot(dir);
+    let discriminant = dot_product * dot_product + radius * radius - line.point.length_squared();
+    if discriminant.is_nan() || discriminant < 0.0 {
+        // Max speed circle fully invalidates this line.
+        return false;
     }
 
-    let sqrt_disc = disc.sqrt();
-    let circle_t_min = (-b - sqrt_disc) / (2.0 * a);
-    let circle_t_max = (-b + sqrt_disc) / (2.0 * a);
-    t_min = t_min.max(circle_t_min);
-    t_max = t_max.min(circle_t_max);
+    let sqrt_disc = discriminant.sqrt();
+    let mut t_left = -dot_product - sqrt_disc;
+    let mut t_right = -dot_product + sqrt_disc;
 
-    // Intersect with each constraint
-    for constraint in constraints {
-        let denom = direction.dot(constraint.normal);
-        let numer = (constraint.point - line.point).dot(constraint.normal);
+    for other in &lines[..line_no] {
+        let other_dir = line_dir(other);
+        let denominator = dir.perp_dot(other_dir);
+        let numerator = other_dir.perp_dot(line.point - other.point);
 
-        if denom.abs() < f32::EPSILON {
-            // Parallel — check if on the valid side
-            if numer < 0.0 {
-                return line.point; // infeasible, return best guess
+        if denominator.abs() <= RVO_EPSILON {
+            // Lines are (almost) parallel.
+            if numerator < 0.0 {
+                return false;
             }
             continue;
         }
 
-        let t = numer / denom;
-        if denom > 0.0 {
-            t_min = t_min.max(t);
+        let t = numerator / denominator;
+        if denominator >= 0.0 {
+            // `other` bounds this line on the right.
+            t_right = t_right.min(t);
         } else {
-            t_max = t_max.min(t);
+            // `other` bounds this line on the left.
+            t_left = t_left.max(t);
         }
 
-        if t_min > t_max {
-            return line.point; // infeasible
+        if t_left > t_right {
+            return false;
         }
     }
 
-    // Project preferred direction onto the valid range
-    // (just pick the t closest to 0 in the valid range)
-    let t = 0.0f32.clamp(t_min, t_max);
-    line.point + direction * t
+    *result = if direction_opt {
+        // Optimize direction: take the extreme along the line.
+        if opt_velocity.dot(dir) > 0.0 {
+            line.point + dir * t_right
+        } else {
+            line.point + dir * t_left
+        }
+    } else {
+        // Optimize closest point.
+        let t = dir.dot(opt_velocity - line.point);
+        if t < t_left {
+            line.point + dir * t_left
+        } else if t > t_right {
+            line.point + dir * t_right
+        } else {
+            line.point + dir * t
+        }
+    };
+    true
+}
+
+/// Incremental 2D LP (RVO2 `linearProgram2`). Returns the index of the first
+/// line that could not be satisfied, or `lines.len()` on success.
+#[inline]
+fn linear_program2(
+    lines: &[HalfPlane],
+    radius: f32,
+    opt_velocity: Vec2,
+    direction_opt: bool,
+    result: &mut Vec2,
+) -> usize {
+    *result = if direction_opt {
+        // `opt_velocity` is a unit vector in this case.
+        opt_velocity * radius
+    } else if opt_velocity.length_squared() > radius * radius {
+        opt_velocity.normalize_or_zero() * radius
+    } else {
+        opt_velocity
+    };
+
+    for i in 0..lines.len() {
+        if violation(&lines[i], *result) > 0.0 {
+            let temp = *result;
+            if !linear_program1(lines, i, radius, opt_velocity, direction_opt, result) {
+                *result = temp;
+                return i;
+            }
+        }
+    }
+    lines.len()
+}
+
+/// Infeasible fallback (RVO2 `linearProgram3`): minimize the maximum
+/// violation over lines `begin_line..`, staying within the speed circle.
+#[inline]
+fn linear_program3(
+    lines: &[HalfPlane],
+    begin_line: usize,
+    radius: f32,
+    result: &mut Vec2,
+    proj_lines: &mut Vec<HalfPlane>,
+) {
+    let mut distance = 0.0f32;
+
+    for i in begin_line..lines.len() {
+        if violation(&lines[i], *result) > distance {
+            let dir_i = line_dir(&lines[i]);
+            proj_lines.clear();
+
+            for line_j in &lines[..i] {
+                let dir_j = line_dir(line_j);
+                let determinant = dir_i.perp_dot(dir_j);
+                let point = if determinant.abs() <= RVO_EPSILON {
+                    if dir_i.dot(dir_j) > 0.0 {
+                        // Same direction: line j adds nothing.
+                        continue;
+                    }
+                    // Opposite direction.
+                    (lines[i].point + line_j.point) * 0.5
+                } else {
+                    lines[i].point
+                        + dir_i * (dir_j.perp_dot(lines[i].point - line_j.point) / determinant)
+                };
+                let dir = (dir_j - dir_i).normalize_or_zero();
+                proj_lines.push(HalfPlane {
+                    point,
+                    normal: dir.perp(),
+                });
+            }
+
+            let temp = *result;
+            let opt = Vec2::new(-dir_i.y, dir_i.x);
+            if linear_program2(proj_lines, radius, opt, true, result) < proj_lines.len() {
+                // Only possible through floating-point error; keep the
+                // previous (already feasible) result.
+                *result = temp;
+            }
+            distance = violation(&lines[i], *result);
+        }
+    }
 }
 
 /// Spatial hash grid for efficient neighbor queries.
@@ -268,8 +381,11 @@ impl SpatialHash {
         }
     }
 
-    /// Clear all cell contents without deallocating.
+    /// Clear all cell contents, keeping the allocations of cells that were
+    /// occupied last frame and dropping cells that stayed empty (otherwise the
+    /// map grows without bound as agents roam).
     fn clear(&mut self) {
+        self.cells.retain(|_, v| !v.is_empty());
         for v in self.cells.values_mut() {
             v.clear();
         }
@@ -371,6 +487,7 @@ pub struct RvoSimulation {
     new_velocities: Vec<Vec2>,
     constraint_buf: Vec<HalfPlane>,
     neighbor_buf: Vec<usize>,
+    lp_scratch: Vec<HalfPlane>,
 }
 
 impl RvoSimulation {
@@ -392,6 +509,7 @@ impl RvoSimulation {
             new_velocities: Vec::new(),
             constraint_buf: Vec::new(),
             neighbor_buf: Vec::new(),
+            lp_scratch: Vec::new(),
         }
     }
 
@@ -412,6 +530,7 @@ impl RvoSimulation {
             new_velocities: Vec::new(),
             constraint_buf: Vec::new(),
             neighbor_buf: Vec::new(),
+            lp_scratch: Vec::new(),
         }
     }
 
@@ -431,6 +550,10 @@ impl RvoSimulation {
     }
 
     /// Get an agent by index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx >= self.agent_count()`.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn agent(&self, idx: usize) -> &RvoAgent {
@@ -438,12 +561,20 @@ impl RvoSimulation {
     }
 
     /// Mutable access to an agent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx >= self.agent_count()`.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     pub fn agent_mut(&mut self, idx: usize) -> &mut RvoAgent {
         &mut self.agents[idx]
     }
 
     /// Set the preferred velocity for an agent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx >= self.agent_count()`.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     pub fn set_preferred_velocity(&mut self, idx: usize, velocity: Vec2) {
         self.agents[idx].preferred_velocity = velocity;
@@ -474,6 +605,13 @@ impl RvoSimulation {
         }
 
         let neighbor_dist_sq = self.neighbor_dist * self.neighbor_dist;
+        let inv_tau = 1.0 / self.time_horizon;
+        // Overlaps are resolved within one time step, as in RVO2.
+        let inv_dt = if dt > f32::EPSILON {
+            1.0 / dt
+        } else {
+            1.0 / 0.001_f32.max(self.time_horizon * 0.5)
+        };
 
         #[allow(clippy::needless_range_loop)]
         for i in 0..n {
@@ -500,15 +638,17 @@ impl RvoSimulation {
                     continue;
                 }
 
+                let tiebreak = if i < j { 1.0 } else { -1.0 };
                 let hp =
-                    compute_orca_half_plane(&self.agents[i], &self.agents[j], self.time_horizon);
+                    orca_half_plane(&self.agents[i], &self.agents[j], inv_tau, inv_dt, tiebreak);
                 self.constraint_buf.push(hp);
             }
 
-            self.new_velocities[i] = solve_velocity(
+            self.new_velocities[i] = solve_velocity_with(
                 &self.constraint_buf,
                 self.agents[i].preferred_velocity,
                 self.agents[i].max_speed,
+                &mut self.lp_scratch,
             );
         }
 
@@ -1009,5 +1149,220 @@ mod tests {
         sim.step(0.1);
         // Should move at preferred velocity (no constraints)
         assert!((sim.agent(a).velocity.x - 1.0).abs() < 0.01);
+    }
+
+    // ---- 1.1.0 audit regressions -------------------------------------------
+
+    fn agent_at(pos: Vec2, vel: Vec2, radius: f32, max_speed: f32) -> RvoAgent {
+        RvoAgent {
+            position: pos,
+            velocity: vel,
+            preferred_velocity: vel,
+            radius,
+            max_speed,
+        }
+    }
+
+    #[test]
+    fn orca_right_leg_forbids_colliding_velocity() {
+        // Head-on: A's current velocity is inside the VO and must be rejected.
+        let a = agent_at(Vec2::ZERO, Vec2::new(1.0, 0.0), 1.0, 2.0);
+        let b = agent_at(Vec2::new(4.0, 0.0), Vec2::new(-1.0, 0.0), 1.0, 2.0);
+        let hp = compute_orca_half_plane(&a, &b, 5.0);
+        let d = (a.velocity - hp.point).dot(hp.normal);
+        assert!(d < 0.0, "colliding velocity accepted by right leg: {d}");
+    }
+
+    #[test]
+    fn orca_left_leg_forbids_colliding_velocity() {
+        let a = agent_at(Vec2::ZERO, Vec2::new(1.0, 0.2), 1.0, 2.0);
+        let b = agent_at(Vec2::new(4.0, 0.0), Vec2::new(-1.0, 0.0), 1.0, 2.0);
+        let hp = compute_orca_half_plane(&a, &b, 5.0);
+        let d = (a.velocity - hp.point).dot(hp.normal);
+        assert!(d < 0.0, "colliding velocity accepted by left leg: {d}");
+    }
+
+    #[test]
+    fn simulation_head_on_never_interpenetrates() {
+        let mut sim = RvoSimulation::new(2.0);
+        let a = sim.add_agent(agent_at(Vec2::ZERO, Vec2::new(2.0, 0.0), 0.5, 2.0));
+        let b = sim.add_agent(agent_at(
+            Vec2::new(4.0, 0.0),
+            Vec2::new(-2.0, 0.0),
+            0.5,
+            2.0,
+        ));
+        let mut min_dist = f32::INFINITY;
+        for _ in 0..80 {
+            sim.step(0.05);
+            min_dist = min_dist.min(sim.agent(a).position.distance(sim.agent(b).position));
+        }
+        // Combined radius is 1.0; allow a small numerical tolerance.
+        assert!(
+            min_dist > 0.95,
+            "agents interpenetrated: min dist {min_dist}"
+        );
+    }
+
+    #[test]
+    fn solve_velocity_no_panic_when_chord_outside_window() {
+        // Previously panicked in f32::clamp(min > max).
+        let constraints = [
+            HalfPlane {
+                point: Vec2::new(100.0, 0.75),
+                normal: Vec2::new(0.0, 1.0),
+            },
+            HalfPlane {
+                point: Vec2::new(100.0, -0.75),
+                normal: Vec2::new(0.0, -1.0),
+            },
+        ];
+        let v = solve_velocity(&constraints, Vec2::ZERO, 1.0);
+        assert!(v.is_finite());
+        assert!(v.length() <= 1.0 + 1e-4);
+    }
+
+    #[test]
+    fn solve_velocity_no_panic_on_nan_inputs() {
+        let constraints = [
+            HalfPlane {
+                point: Vec2::new(0.0, 1.0),
+                normal: Vec2::new(0.0, 1.0),
+            },
+            HalfPlane {
+                point: Vec2::new(0.0, -1.0),
+                normal: Vec2::new(0.0, -1.0),
+            },
+        ];
+        let _ = solve_velocity(&constraints, Vec2::new(1.0, 0.0), f32::NAN);
+        let _ = solve_velocity(&constraints, Vec2::NAN, 1.0);
+    }
+
+    #[test]
+    fn simulation_dense_overlap_no_panic() {
+        let mut sim = RvoSimulation::new(2.0);
+        for y in [0.0, 0.5, -0.5] {
+            let i = sim.add_agent(RvoAgent::new(Vec2::new(0.0, y), 1.0, 1.0));
+            sim.agent_mut(i).velocity = Vec2::new(100.0, 0.0);
+        }
+        sim.step(0.1);
+        for i in 0..3 {
+            let v = sim.agent(i).velocity;
+            assert!(v.is_finite());
+            assert!(v.length() <= 1.0 + 1e-4, "speed {} > max", v.length());
+        }
+    }
+
+    #[test]
+    fn solve_velocity_respects_parallel_constraint() {
+        let c2 = Vec2::new(-1.0, 1.0).normalize();
+        let constraints = [
+            HalfPlane {
+                point: Vec2::ZERO,
+                normal: Vec2::new(0.0, 1.0),
+            },
+            HalfPlane {
+                point: Vec2::new(-2.0, 0.0),
+                normal: c2,
+            },
+            HalfPlane {
+                point: Vec2::new(0.0, 1.0),
+                normal: Vec2::new(0.0, -1.0),
+            },
+        ];
+        let v = solve_velocity(&constraints, Vec2::new(0.0, 5.0), 10.0);
+        for c in &constraints {
+            assert!(
+                (v - c.point).dot(c.normal) >= -1e-4,
+                "constraint violated: {v:?}"
+            );
+        }
+        assert!((v - Vec2::new(-1.0, 1.0)).length() < 1e-3, "got {v:?}");
+    }
+
+    #[test]
+    fn solve_velocity_radial_clamp_keeps_constraint() {
+        // x <= -1, preferred (1,5), max speed 2 → optimum (-1, sqrt(3)).
+        let constraints = [HalfPlane {
+            point: Vec2::new(-1.0, 0.0),
+            normal: Vec2::new(-1.0, 0.0),
+        }];
+        let v = solve_velocity(&constraints, Vec2::new(1.0, 5.0), 2.0);
+        assert!(v.x <= -1.0 + 1e-4, "constraint violated: {v:?}");
+        assert!(
+            (v - Vec2::new(-1.0, 3.0f32.sqrt())).length() < 1e-3,
+            "got {v:?}"
+        );
+    }
+
+    #[test]
+    fn solve_velocity_closest_to_preferred() {
+        let constraints = [
+            HalfPlane {
+                point: Vec2::new(5.0, 0.0),
+                normal: Vec2::new(1.0, 0.0),
+            },
+            HalfPlane {
+                point: Vec2::ZERO,
+                normal: Vec2::new(1.0, -1.0).normalize(),
+            },
+        ];
+        let v = solve_velocity(&constraints, Vec2::new(0.0, 10.0), 20.0);
+        assert!((v - Vec2::new(5.0, 5.0)).length() < 1e-3, "got {v:?}");
+    }
+
+    #[test]
+    fn solve_velocity_infeasible_stays_within_max_speed() {
+        let constraints = [
+            HalfPlane {
+                point: Vec2::new(0.0, 0.5),
+                normal: Vec2::new(-1.0, 1.0).normalize(),
+            },
+            HalfPlane {
+                point: Vec2::new(-100.0, 1.0),
+                normal: Vec2::new(0.0, -1.0),
+            },
+        ];
+        let v = solve_velocity(&constraints, Vec2::new(2.0, 5.0), 10.0);
+        assert!(v.length() <= 10.0 + 1e-3, "speed {} > max", v.length());
+        assert!((v - Vec2::new(0.5, 1.0)).length() < 1e-3, "got {v:?}");
+    }
+
+    #[test]
+    fn coincident_agents_separate() {
+        let mut sim = RvoSimulation::new(2.0);
+        let a = sim.add_agent(RvoAgent::new(Vec2::ZERO, 0.5, 2.0));
+        let b = sim.add_agent(RvoAgent::new(Vec2::ZERO, 0.5, 2.0));
+        for _ in 0..20 {
+            sim.step(0.05);
+        }
+        let d = sim.agent(a).position.distance(sim.agent(b).position);
+        assert!(d > 0.5, "coincident agents did not separate: {d}");
+    }
+
+    #[test]
+    fn overlapping_agents_resolve_within_one_step() {
+        // RVO2 resolves an overlap using the simulation time step.
+        let mut sim = RvoSimulation::new(10.0);
+        let a = sim.add_agent(RvoAgent::new(Vec2::ZERO, 0.5, 10.0));
+        let b = sim.add_agent(RvoAgent::new(Vec2::new(0.5, 0.0), 0.5, 10.0));
+        sim.step(0.1);
+        let d = sim.agent(a).position.distance(sim.agent(b).position);
+        assert!(d >= 0.99, "overlap not resolved: {d}");
+    }
+
+    #[test]
+    fn spatial_hash_prunes_stale_cells() {
+        let mut sim = RvoSimulation::with_neighbor_dist(1.0, 1.0);
+        let a = sim.add_agent(RvoAgent::new(Vec2::ZERO, 0.5, 10.0));
+        sim.set_preferred_velocity(a, Vec2::new(10.0, 0.0));
+        for _ in 0..100 {
+            sim.step(1.0);
+        }
+        assert!(
+            sim.spatial_hash.cells.len() <= 2,
+            "spatial hash grew to {} cells",
+            sim.spatial_hash.cells.len()
+        );
     }
 }

@@ -6,10 +6,10 @@
 
 - **Type**: Flat library crate
 - **License**: GPL-3.0-only
-- **MSRV**: 1.89
-- **Version**: SemVer 1.0.0
-- **Tests**: 544 (536 unit + 6 integration + 2 doc, with `parallel` feature)
-- **Benchmarks**: 51 criterion benchmarks
+- **MSRV**: 1.100
+- **Version**: SemVer 1.1.0
+- **Tests**: 744 with all features (732 unit + 10 integration + 2 doc); 721 with default features
+- **Benchmarks**: 55 criterion benchmarks
 
 ## Consumers
 

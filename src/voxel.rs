@@ -50,7 +50,11 @@ impl VoxelPos {
 }
 
 /// A 3D navigation volume (voxel grid).
+///
+/// Diagonal moves never cut corners: a move along two or three axes is only
+/// allowed if every intermediate axis-aligned step cell is navigable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "NavVolumeData")]
 pub struct NavVolume {
     width: usize,
     height: usize,
@@ -60,14 +64,67 @@ pub struct NavVolume {
     navigable: Vec<u64>,
     /// Per-cell cost multiplier.
     costs: Vec<f32>,
+    /// Lower bound on every cell cost (never raised); scales the A*
+    /// heuristic so it stays admissible when costs drop below 1.
+    #[serde(skip)]
+    min_cost: f32,
+}
+
+/// Serialized form of [`NavVolume`], validated on load.
+#[derive(Deserialize)]
+struct NavVolumeData {
+    width: usize,
+    height: usize,
+    depth: usize,
+    cell_size: f32,
+    navigable: Vec<u64>,
+    costs: Vec<f32>,
+}
+
+impl TryFrom<NavVolumeData> for NavVolume {
+    type Error = String;
+
+    fn try_from(d: NavVolumeData) -> Result<Self, Self::Error> {
+        let len = d
+            .width
+            .checked_mul(d.height)
+            .and_then(|v| v.checked_mul(d.depth))
+            .ok_or("NavVolume dimensions overflow")?;
+        if d.navigable.len() != len.div_ceil(64) || d.costs.len() != len {
+            return Err(format!(
+                "NavVolume buffers do not match {}x{}x{}",
+                d.width, d.height, d.depth
+            ));
+        }
+        if !(d.cell_size > 0.0 && d.cell_size.is_finite()) {
+            return Err(format!("invalid NavVolume cell size: {}", d.cell_size));
+        }
+        let min_cost = d.costs.iter().copied().fold(f32::INFINITY, f32::min);
+        Ok(Self {
+            width: d.width,
+            height: d.height,
+            depth: d.depth,
+            cell_size: d.cell_size,
+            navigable: d.navigable,
+            costs: d.costs,
+            min_cost,
+        })
+    }
 }
 
 impl NavVolume {
     /// Create a new volume where all cells are navigable.
+    ///
+    /// If `width * height * depth` overflows `usize`, an empty (0x0x0) volume
+    /// is returned, on which every query fails.
     #[must_use]
     pub fn new(width: usize, height: usize, depth: usize, cell_size: f32) -> Self {
         let cell_size = cell_size.max(f32::EPSILON);
-        let len = width * height * depth;
+        let (width, height, depth, len) =
+            match width.checked_mul(height).and_then(|v| v.checked_mul(depth)) {
+                Some(len) => (width, height, depth, len),
+                None => (0, 0, 0, 0),
+            };
         let bitset_len = len.div_ceil(64);
         Self {
             width,
@@ -76,6 +133,7 @@ impl NavVolume {
             cell_size,
             navigable: vec![u64::MAX; bitset_len],
             costs: vec![1.0; len],
+            min_cost: 1.0,
         }
     }
 
@@ -119,9 +177,16 @@ impl NavVolume {
     }
 
     /// Set the traversal cost for a cell.
+    ///
+    /// Negative costs are clamped to 0; NaN is ignored.
     pub fn set_cost(&mut self, x: i32, y: i32, z: i32, cost: f32) {
+        if cost.is_nan() {
+            return;
+        }
+        let cost = cost.max(0.0);
         if let Some(idx) = self.index(x, y, z) {
             self.costs[idx] = cost;
+            self.min_cost = self.min_cost.min(cost);
         }
     }
 
@@ -178,9 +243,12 @@ impl NavVolume {
         let goal_idx = self.index(goal.x, goal.y, goal.z)?;
 
         g_score[start_idx] = 0.0;
+        // Moves cost distance * cell cost: scale the heuristic by the minimum
+        // cost so it stays admissible when costs drop below 1.
+        let h_scale = self.min_cost.clamp(0.0, 1.0);
         open.push(VoxelNode {
             idx: start_idx,
-            f_score: start.distance_3d(goal),
+            f_score: start.distance_3d(goal) * h_scale,
         });
 
         while let Some(current) = open.pop() {
@@ -206,7 +274,9 @@ impl NavVolume {
                         let nx = cx + dx;
                         let ny = cy + dy;
                         let nz = cz + dz;
-                        if !self.is_navigable(nx, ny, nz) {
+                        if !self.is_navigable(nx, ny, nz)
+                            || !self.diagonal_clear(cx, cy, cz, dx, dy, dz)
+                        {
                             continue;
                         }
 
@@ -229,7 +299,7 @@ impl NavVolume {
                             came_from[n_idx] = Some(current.idx);
                             g_score[n_idx] = tentative_g;
                             let np = VoxelPos::new(nx, ny, nz);
-                            let h = np.distance_3d(goal);
+                            let h = np.distance_3d(goal) * h_scale;
                             open.push(VoxelNode {
                                 idx: n_idx,
                                 f_score: tentative_g + h,
@@ -241,6 +311,25 @@ impl NavVolume {
         }
 
         None
+    }
+
+    /// Whether a move by `(dx, dy, dz)` from `(x, y, z)` avoids cutting
+    /// corners: every partial step (each proper, non-empty subset of the
+    /// moving axes) must land on a navigable cell.
+    #[inline]
+    fn diagonal_clear(&self, x: i32, y: i32, z: i32, dx: i32, dy: i32, dz: i32) -> bool {
+        let axes = [dx != 0, dy != 0, dz != 0];
+        let full = (axes[0] as u8) | ((axes[1] as u8) << 1) | ((axes[2] as u8) << 2);
+        if full.count_ones() < 2 {
+            return true;
+        }
+        (1u8..full).filter(|m| m & !full == 0).all(|m| {
+            self.is_navigable(
+                x + if m & 1 != 0 { dx } else { 0 },
+                y + if m & 2 != 0 { dy } else { 0 },
+                z + if m & 4 != 0 { dz } else { 0 },
+            )
+        })
     }
 
     #[inline]
@@ -464,5 +553,74 @@ mod tests {
         let vol = NavVolume::new(5, 5, 5, 0.0);
         // Should not panic on coordinate conversion
         let _pos = vol.world_to_voxel(Vec3::new(1.0, 1.0, 1.0));
+    }
+
+    // ---- 1.1.0 audit regressions -------------------------------------------
+
+    #[test]
+    fn diagonal_moves_do_not_cut_corners() {
+        // Regression: slipped between two solid voxels.
+        let mut vol = NavVolume::new(2, 2, 1, 1.0);
+        vol.set_navigable(1, 0, 0, false);
+        vol.set_navigable(0, 1, 0, false);
+        assert!(
+            vol.find_path(VoxelPos::new(0, 0, 0), VoxelPos::new(1, 1, 0))
+                .is_none()
+        );
+
+        // 3-axis diagonal blocked by any partial step.
+        let mut vol = NavVolume::new(2, 2, 2, 1.0);
+        vol.set_navigable(1, 1, 0, false);
+        let path = vol
+            .find_path(VoxelPos::new(0, 0, 0), VoxelPos::new(1, 1, 1))
+            .unwrap();
+        assert!(path.len() > 2, "cut a corner: {path:?}");
+        for w in path.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            assert!(vol.diagonal_clear(a.x, a.y, a.z, b.x - a.x, b.y - a.y, b.z - a.z));
+        }
+    }
+
+    #[test]
+    fn huge_dimensions_do_not_panic() {
+        let vol = NavVolume::new(usize::MAX, 2, 2, 1.0);
+        assert_eq!(vol.width(), 0);
+        assert!(!vol.is_navigable(0, 0, 0));
+    }
+
+    #[test]
+    fn deserialize_validates_buffers() {
+        // Regression: empty buffers deserialized, then is_navigable panicked.
+        let json = r#"{"width":4,"height":4,"depth":4,"cell_size":1.0,"navigable":[],"costs":[]}"#;
+        assert!(serde_json::from_str::<NavVolume>(json).is_err());
+        let ok = NavVolume::new(4, 4, 4, 1.0);
+        let back: NavVolume = serde_json::from_str(&serde_json::to_string(&ok).unwrap()).unwrap();
+        assert!(back.is_navigable(3, 3, 3));
+    }
+
+    #[test]
+    fn find_path_optimal_with_cheap_cells() {
+        // A cheap corridor along y=2 should be preferred over the direct row.
+        let mut vol = NavVolume::new(10, 3, 1, 1.0);
+        for x in 0..10 {
+            vol.set_cost(x, 2, 0, 0.1);
+        }
+        let path = vol
+            .find_path(VoxelPos::new(0, 0, 0), VoxelPos::new(9, 0, 0))
+            .unwrap();
+        let cost: f32 = path
+            .windows(2)
+            .map(|w| {
+                let d = (w[1].x - w[0].x).abs() + (w[1].y - w[0].y).abs();
+                let step = if d == 1 {
+                    1.0
+                } else {
+                    std::f32::consts::SQRT_2
+                };
+                step * vol.cost(w[1].x, w[1].y, w[1].z)
+            })
+            .sum();
+        // Direct row costs 9; via the cheap corridor ≈ 2*sqrt2-ish + 0.1*7 ≈ 4.
+        assert!(cost < 5.0, "cost {cost}, path {path:?}");
     }
 }

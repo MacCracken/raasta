@@ -183,13 +183,13 @@ fn heightfield_to_navmesh_pipeline() {
     let triangles = vec![
         [
             Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(20.0, 0.0, 0.0),
             Vec3::new(20.0, 0.0, 20.0),
+            Vec3::new(20.0, 0.0, 0.0),
         ],
         [
             Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(20.0, 0.0, 20.0),
             Vec3::new(0.0, 0.0, 20.0),
+            Vec3::new(20.0, 0.0, 20.0),
         ],
     ];
     let config = HeightfieldConfig {

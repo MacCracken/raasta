@@ -7,7 +7,7 @@ raasta provides multiple grid pathfinding algorithms, each suited to different s
 | Algorithm | Method | Best For |
 |-----------|--------|----------|
 | A* | `find_path()` | General-purpose, weighted costs |
-| JPS | `find_path_jps()` | Uniform-cost grids (35x faster) |
+| JPS | `find_path_jps()` | Uniform-cost grids with many obstacles (falls back to A* on weighted grids) |
 | Theta* | `find_path_theta()` | Smooth any-angle paths |
 | Lazy Theta* | `find_path_lazy_theta()` | Any-angle with fewer LOS checks |
 | Bidirectional | `find_path_bidirectional()` | Long paths, fewer expansions |
@@ -69,13 +69,27 @@ let mesh = NavMesh::bake(&boundary);
 ```rust
 use raasta::{bake_navmesh_from_geometry, HeightfieldConfig, Vec3};
 
+// Floors face up: counter-clockwise seen from above, so that
+// (v1 - v0) x (v2 - v0) points along +Y (glTF/OpenGL front faces).
 let triangles = vec![
-    [Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 0.0, 0.0), Vec3::new(100.0, 0.0, 100.0)],
-    [Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 0.0, 100.0), Vec3::new(0.0, 0.0, 100.0)],
+    [Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 0.0, 100.0), Vec3::new(100.0, 0.0, 0.0)],
+    [Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 100.0), Vec3::new(100.0, 0.0, 100.0)],
 ];
-let config = HeightfieldConfig::default();
+let config = HeightfieldConfig {
+    max_climb: 0.4, // highest step between neighboring cells, world units
+    ..HeightfieldConfig::default()
+};
 let mesh = bake_navmesh_from_geometry(&triangles, &config);
 ```
+
+Walls and steep faces block the cells they pass through. Neighboring cells
+connect only when the step between their surfaces is at most `max_climb`, so a
+box top or a cliff is not reachable from the floor unless a ramp or stairs
+lead there. The navmesh is 2D: each cell keeps one surface, the lowest
+walkable one. Only upward-facing triangles are walkable, so ceilings and
+overhangs never are — a floor whose winding is reversed is not walkable either
+(with the `logging` feature, the baker warns when every walkable-slope triangle
+faces down).
 
 ### From Colliders
 

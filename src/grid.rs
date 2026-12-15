@@ -46,7 +46,13 @@ impl GridPos {
 ///
 /// Walkability is stored as a bitset (1 bit per cell) for 8x memory
 /// reduction compared to `Vec<bool>`.
+///
+/// Movement is 8-connected when [`allow_diagonal`](Self::allow_diagonal) is
+/// set (a diagonal step is only allowed when both orthogonally adjacent cells
+/// are walkable — no corner-cutting), 4-connected otherwise. A step costs its
+/// length (1 or √2) times the cost of the cell being entered.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "NavGridData")]
 pub struct NavGrid {
     width: usize,
     height: usize,
@@ -57,25 +63,129 @@ pub struct NavGrid {
     costs: Vec<f32>,
     /// Whether diagonal movement is allowed.
     pub allow_diagonal: bool,
+    /// `min(1, smallest cell cost)`: scales every search heuristic so it
+    /// stays admissible when some cells are cheaper than 1. Derived; rebuilt
+    /// on deserialization.
+    #[serde(skip)]
+    min_cost: f32,
+    /// Number of cells whose cost, capped at 1, equals `min_cost`. Lets
+    /// `min_cost` be maintained in O(1) per cost write.
+    #[serde(skip)]
+    min_cost_cells: usize,
+    /// Number of cells whose cost is not exactly 1.0 (JPS requires none).
+    #[serde(skip)]
+    non_unit_costs: usize,
 }
+
+/// Serialized form of [`NavGrid`]; validated and used to rebuild derived
+/// caches on load. Field names and order match the serialized `NavGrid`.
+#[derive(Deserialize)]
+struct NavGridData {
+    width: usize,
+    height: usize,
+    cell_size: f32,
+    walkable: Vec<u64>,
+    costs: Vec<f32>,
+    allow_diagonal: bool,
+}
+
+/// Reasons a serialized [`NavGrid`] is rejected.
+#[derive(Debug)]
+enum NavGridDataError {
+    Grid(NavError),
+    WalkableLen { expected: usize, actual: usize },
+    CostsLen { expected: usize, actual: usize },
+    NanCost { index: usize },
+}
+
+impl std::fmt::Display for NavGridDataError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Grid(e) => write!(f, "{e}"),
+            Self::WalkableLen { expected, actual } => {
+                write!(f, "walkable bitset has {actual} words, expected {expected}")
+            }
+            Self::CostsLen { expected, actual } => {
+                write!(f, "costs has {actual} entries, expected {expected}")
+            }
+            Self::NanCost { index } => write!(f, "cost at cell {index} is NaN"),
+        }
+    }
+}
+
+impl TryFrom<NavGridData> for NavGrid {
+    type Error = NavGridDataError;
+
+    fn try_from(data: NavGridData) -> Result<Self, Self::Error> {
+        let len = NavGrid::checked_len(data.width, data.height, data.cell_size)
+            .map_err(NavGridDataError::Grid)?;
+        let words = len.div_ceil(64);
+        if data.walkable.len() != words {
+            return Err(NavGridDataError::WalkableLen {
+                expected: words,
+                actual: data.walkable.len(),
+            });
+        }
+        if data.costs.len() != len {
+            return Err(NavGridDataError::CostsLen {
+                expected: len,
+                actual: data.costs.len(),
+            });
+        }
+        if let Some(index) = data.costs.iter().position(|c| c.is_nan()) {
+            return Err(NavGridDataError::NanCost { index });
+        }
+        let mut grid = Self {
+            width: data.width,
+            height: data.height,
+            cell_size: data.cell_size,
+            walkable: data.walkable,
+            costs: data.costs,
+            allow_diagonal: data.allow_diagonal,
+            min_cost: 1.0,
+            min_cost_cells: 0,
+            non_unit_costs: 0,
+        };
+        // Same clamping as the cost setters.
+        for c in &mut grid.costs {
+            *c = c.max(MIN_CELL_COST);
+        }
+        grid.recompute_cost_stats();
+        Ok(grid)
+    }
+}
+
+/// Smallest cell cost accepted by the cost setters; lower values are clamped.
+const MIN_CELL_COST: f32 = f32::EPSILON;
 
 impl NavGrid {
     /// Create a new grid where all cells are walkable.
     ///
-    /// # Panics
-    ///
-    /// Panics if `width * height` overflows `usize`.
+    /// Never panics: if `width * height` overflows `usize`, or `cell_size`
+    /// is not finite and positive, a 1x1 fallback grid is returned instead.
+    /// Use [`try_new`](Self::try_new) to detect these cases.
     #[must_use]
     pub fn new(width: usize, height: usize, cell_size: f32) -> Self {
         Self::try_new(width, height, cell_size).unwrap_or_else(|_| {
-            // Saturating fallback: return a minimal 1x1 grid rather than panicking
+            // Saturating fallback: return a minimal 1x1 grid rather than panicking.
+            // Keep the cell size finite and positive (NaN -> EPSILON).
+            let cell_size = if cell_size.is_finite() {
+                cell_size.max(f32::EPSILON)
+            } else if cell_size > 0.0 {
+                f32::MAX
+            } else {
+                f32::EPSILON
+            };
             Self {
                 width: 1,
                 height: 1,
-                cell_size: cell_size.max(f32::EPSILON),
+                cell_size,
                 walkable: vec![u64::MAX; 1],
                 costs: vec![1.0; 1],
                 allow_diagonal: true,
+                min_cost: 1.0,
+                min_cost_cells: 1,
+                non_unit_costs: 0,
             }
         })
     }
@@ -84,14 +194,10 @@ impl NavGrid {
     ///
     /// # Errors
     ///
-    /// Returns [`NavError::GridOverflow`] if `width * height` overflows `usize`.
+    /// Returns [`NavError::GridOverflow`] if `width * height` overflows `usize`,
+    /// or [`NavError::InvalidCellSize`] if `cell_size` is not finite and positive.
     pub fn try_new(width: usize, height: usize, cell_size: f32) -> Result<Self, NavError> {
-        if cell_size <= 0.0 {
-            return Err(NavError::InvalidCellSize { value: cell_size });
-        }
-        let len = width
-            .checked_mul(height)
-            .ok_or(NavError::GridOverflow { width, height })?;
+        let len = Self::checked_len(width, height, cell_size)?;
         let bitset_len = len.div_ceil(64);
         Ok(Self {
             width,
@@ -100,7 +206,20 @@ impl NavGrid {
             walkable: vec![u64::MAX; bitset_len], // all bits set = all walkable
             costs: vec![1.0; len],
             allow_diagonal: true,
+            min_cost: 1.0,
+            min_cost_cells: len,
+            non_unit_costs: 0,
         })
+    }
+
+    /// Validate grid parameters; returns the cell count.
+    fn checked_len(width: usize, height: usize, cell_size: f32) -> Result<usize, NavError> {
+        if !(cell_size.is_finite() && cell_size > 0.0) {
+            return Err(NavError::InvalidCellSize { value: cell_size });
+        }
+        width
+            .checked_mul(height)
+            .ok_or(NavError::GridOverflow { width, height })
     }
 
     #[must_use]
@@ -121,13 +240,18 @@ impl NavGrid {
     /// Set whether a cell is walkable.
     pub fn set_walkable(&mut self, x: i32, y: i32, walkable: bool) {
         if let Some(idx) = self.index(x, y) {
-            let word = idx / 64;
-            let bit = idx % 64;
-            if walkable {
-                self.walkable[word] |= 1u64 << bit;
-            } else {
-                self.walkable[word] &= !(1u64 << bit);
-            }
+            self.write_walkable(idx, walkable);
+        }
+    }
+
+    #[inline]
+    fn write_walkable(&mut self, idx: usize, walkable: bool) {
+        let word = idx / 64;
+        let bit = idx % 64;
+        if walkable {
+            self.walkable[word] |= 1u64 << bit;
+        } else {
+            self.walkable[word] &= !(1u64 << bit);
         }
     }
 
@@ -141,10 +265,99 @@ impl NavGrid {
     }
 
     /// Set the movement cost for a cell.
+    ///
+    /// Entering the cell costs the step length (1 or √2) times `cost`.
+    /// `NaN` is ignored (the cell keeps its cost); values below
+    /// `f32::EPSILON` (zero, negative) are clamped to `f32::EPSILON`;
+    /// `f32::INFINITY` makes the cell effectively impassable. Costs below 1
+    /// are supported: every search heuristic is scaled by the smallest cost
+    /// so results stay optimal (at the price of expanding more nodes).
     pub fn set_cost(&mut self, x: i32, y: i32, cost: f32) {
-        if let Some(idx) = self.index(x, y) {
-            self.costs[idx] = cost;
+        if cost.is_nan() {
+            return;
         }
+        if let Some(idx) = self.index(x, y) {
+            self.write_cost(idx, cost.max(MIN_CELL_COST));
+        }
+    }
+
+    /// Store an already-sanitized cost and keep the derived cost caches in sync.
+    #[inline]
+    fn write_cost(&mut self, idx: usize, new: f32) {
+        let old = self.costs[idx];
+        if old == new {
+            return;
+        }
+        self.costs[idx] = new;
+
+        if old != 1.0 {
+            self.non_unit_costs = self.non_unit_costs.saturating_sub(1);
+        }
+        if new != 1.0 {
+            self.non_unit_costs += 1;
+        }
+
+        let (old_capped, new_capped) = (old.min(1.0), new.min(1.0));
+        if new_capped < self.min_cost {
+            self.min_cost = new_capped;
+            self.min_cost_cells = 1;
+            return;
+        }
+        if new_capped == self.min_cost {
+            self.min_cost_cells += 1;
+        }
+        if old_capped == self.min_cost {
+            self.min_cost_cells = self.min_cost_cells.saturating_sub(1);
+            if self.min_cost_cells == 0 {
+                // The last cell at the minimum was raised; rescan.
+                self.recompute_cost_stats();
+            }
+        }
+    }
+
+    /// Rebuild the derived cost caches from scratch (O(cells)).
+    fn recompute_cost_stats(&mut self) {
+        let mut min_cost = 1.0f32;
+        let mut min_cost_cells = 0usize;
+        let mut non_unit_costs = 0usize;
+        for &c in &self.costs {
+            if c != 1.0 {
+                non_unit_costs += 1;
+            }
+            let capped = c.min(1.0);
+            if capped < min_cost {
+                min_cost = capped;
+                min_cost_cells = 1;
+            } else if capped == min_cost {
+                min_cost_cells += 1;
+            }
+        }
+        self.min_cost = min_cost;
+        self.min_cost_cells = min_cost_cells;
+        self.non_unit_costs = non_unit_costs;
+    }
+
+    /// Factor applied to every distance heuristic: `min(1, smallest cost)`.
+    ///
+    /// Step costs are `length * cell cost`, so the plain octile/Manhattan
+    /// distance is only admissible when every cost is at least 1.
+    #[inline]
+    #[must_use]
+    pub(crate) fn heuristic_scale(&self) -> f32 {
+        self.min_cost
+    }
+
+    /// Admissible, consistent distance heuristic between two cells for this
+    /// grid's movement rules (octile or Manhattan, scaled by the minimum cost).
+    #[inline]
+    #[must_use]
+    pub(crate) fn heuristic(&self, from: GridPos, to: GridPos) -> f32 {
+        let d = if self.allow_diagonal {
+            from.octile_distance(to)
+        } else {
+            from.manhattan_distance(to) as f32
+        };
+        d * self.min_cost
     }
 
     /// Get the movement cost for a cell.
@@ -156,59 +369,102 @@ impl NavGrid {
             .unwrap_or(f32::INFINITY)
     }
 
-    /// Block a rectangular region of cells.
+    /// Clamp an inclusive cell rectangle to the grid. Returns `None` if the
+    /// rectangle does not overlap the grid.
+    #[inline]
+    fn clamp_rect(
+        &self,
+        min_x: i64,
+        min_y: i64,
+        max_x: i64,
+        max_y: i64,
+    ) -> Option<(usize, usize, usize, usize)> {
+        let w = i64::try_from(self.width).unwrap_or(i64::MAX);
+        let h = i64::try_from(self.height).unwrap_or(i64::MAX);
+        let (x0, y0) = (min_x.max(0), min_y.max(0));
+        let (x1, y1) = (max_x.min(w - 1), max_y.min(h - 1));
+        if x0 > x1 || y0 > y1 {
+            return None;
+        }
+        Some((x0 as usize, y0 as usize, x1 as usize, y1 as usize))
+    }
+
+    /// Set walkability for every in-grid cell of an inclusive rectangle.
+    fn fill_rect_walkable(&mut self, min_x: i32, min_y: i32, max_x: i32, max_y: i32, on: bool) {
+        let Some((x0, y0, x1, y1)) =
+            self.clamp_rect(min_x.into(), min_y.into(), max_x.into(), max_y.into())
+        else {
+            return;
+        };
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                self.write_walkable(y * self.width + x, on);
+            }
+        }
+    }
+
+    /// Block a rectangular region of cells (inclusive; clamped to the grid).
     pub fn block_rect(&mut self, min_x: i32, min_y: i32, max_x: i32, max_y: i32) {
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                self.set_walkable(x, y, false);
-            }
-        }
+        self.fill_rect_walkable(min_x, min_y, max_x, max_y, false);
     }
 
-    /// Unblock a rectangular region of cells.
+    /// Unblock a rectangular region of cells (inclusive; clamped to the grid).
     pub fn unblock_rect(&mut self, min_x: i32, min_y: i32, max_x: i32, max_y: i32) {
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                self.set_walkable(x, y, true);
+        self.fill_rect_walkable(min_x, min_y, max_x, max_y, true);
+    }
+
+    /// Set walkability for every cell whose center lies within the circle.
+    fn fill_circle_walkable(&mut self, center: Vec2, radius: f32, on: bool) {
+        if radius.is_nan() || radius < 0.0 {
+            return;
+        }
+        let min = self.world_to_grid(center - Vec2::splat(radius));
+        let max = self.world_to_grid(center + Vec2::splat(radius));
+        let Some((x0, y0, x1, y1)) =
+            self.clamp_rect(min.x.into(), min.y.into(), max.x.into(), max.y.into())
+        else {
+            return;
+        };
+        let r_sq = radius * radius;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let cell_center = self.grid_to_world(GridPos::new(x as i32, y as i32));
+                if cell_center.distance_squared(center) <= r_sq {
+                    self.write_walkable(y * self.width + x, on);
+                }
             }
         }
     }
 
-    /// Block all cells within a circle (world-space center and radius).
+    /// Block all cells whose center lies within a circle (world-space center
+    /// and radius). Only cells inside the grid are visited; a NaN or negative
+    /// radius is a no-op.
     pub fn block_circle(&mut self, center: Vec2, radius: f32) {
-        let min = self.world_to_grid(center - Vec2::splat(radius));
-        let max = self.world_to_grid(center + Vec2::splat(radius));
-        let r_sq = radius * radius;
-        for y in min.y..=max.y {
-            for x in min.x..=max.x {
-                let cell_center = self.grid_to_world(GridPos::new(x, y));
-                if cell_center.distance_squared(center) <= r_sq {
-                    self.set_walkable(x, y, false);
-                }
-            }
-        }
+        self.fill_circle_walkable(center, radius, false);
     }
 
-    /// Unblock all cells within a circle (world-space center and radius).
+    /// Unblock all cells whose center lies within a circle (world-space center
+    /// and radius). Only cells inside the grid are visited; a NaN or negative
+    /// radius is a no-op.
     pub fn unblock_circle(&mut self, center: Vec2, radius: f32) {
-        let min = self.world_to_grid(center - Vec2::splat(radius));
-        let max = self.world_to_grid(center + Vec2::splat(radius));
-        let r_sq = radius * radius;
-        for y in min.y..=max.y {
-            for x in min.x..=max.x {
-                let cell_center = self.grid_to_world(GridPos::new(x, y));
-                if cell_center.distance_squared(center) <= r_sq {
-                    self.set_walkable(x, y, true);
-                }
-            }
-        }
+        self.fill_circle_walkable(center, radius, true);
     }
 
-    /// Set uniform cost for a rectangular region.
+    /// Set uniform cost for a rectangular region (inclusive; clamped to the
+    /// grid). `cost` is sanitized as in [`set_cost`](Self::set_cost).
     pub fn set_cost_rect(&mut self, min_x: i32, min_y: i32, max_x: i32, max_y: i32, cost: f32) {
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                self.set_cost(x, y, cost);
+        if cost.is_nan() {
+            return;
+        }
+        let cost = cost.max(MIN_CELL_COST);
+        let Some((x0, y0, x1, y1)) =
+            self.clamp_rect(min_x.into(), min_y.into(), max_x.into(), max_y.into())
+        else {
+            return;
+        };
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                self.write_cost(y * self.width + x, cost);
             }
         }
     }
@@ -248,6 +504,9 @@ impl NavGrid {
     pub fn clear(&mut self) {
         self.walkable.fill(u64::MAX);
         self.costs.fill(1.0);
+        self.min_cost = 1.0;
+        self.min_cost_cells = self.costs.len();
+        self.non_unit_costs = 0;
     }
 
     /// Convert grid position to world position (center of cell).
@@ -291,14 +550,9 @@ impl NavGrid {
         let goal_idx = self.index(goal.x, goal.y)?;
 
         g_score[start_idx] = 0.0;
-        let h = if self.allow_diagonal {
-            start.octile_distance(goal)
-        } else {
-            start.manhattan_distance(goal) as f32
-        };
         open.push(AStarNode {
             idx: start_idx,
-            f_score: h,
+            f_score: self.heuristic(start, goal),
         });
 
         let mut neighbors_buf = [(0i32, 0i32, 0.0f32); 8];
@@ -327,15 +581,9 @@ impl NavGrid {
                 if tentative_g < g_score[n_idx] {
                     came_from[n_idx] = Some(current.idx);
                     g_score[n_idx] = tentative_g;
-                    let np = GridPos::new(nx, ny);
-                    let h = if self.allow_diagonal {
-                        np.octile_distance(goal)
-                    } else {
-                        np.manhattan_distance(goal) as f32
-                    };
                     open.push(AStarNode {
                         idx: n_idx,
-                        f_score: tentative_g + h,
+                        f_score: tentative_g + self.heuristic(GridPos::new(nx, ny), goal),
                     });
                 }
             }
@@ -374,18 +622,19 @@ impl NavGrid {
         let start_idx = self.index(start.x, start.y)?;
 
         g_score[start_idx] = 0.0;
-        let h = if self.allow_diagonal {
+        open.push(AStarNode {
+            idx: start_idx,
+            f_score: self.heuristic(start, goal),
+        });
+
+        // Closeness is the unscaled distance (the scaled heuristic only orders
+        // the search).
+        let mut best_idx = start_idx;
+        let mut best_h = if self.allow_diagonal {
             start.octile_distance(goal)
         } else {
             start.manhattan_distance(goal) as f32
         };
-        open.push(AStarNode {
-            idx: start_idx,
-            f_score: h,
-        });
-
-        let mut best_idx = start_idx;
-        let mut best_h = h;
 
         let mut neighbors_buf = [(0i32, 0i32, 0.0f32); 8];
 
@@ -421,15 +670,9 @@ impl NavGrid {
                 if tentative_g < g_score[n_idx] {
                     came_from[n_idx] = Some(current.idx);
                     g_score[n_idx] = tentative_g;
-                    let np = GridPos::new(nx, ny);
-                    let h = if self.allow_diagonal {
-                        np.octile_distance(goal)
-                    } else {
-                        np.manhattan_distance(goal) as f32
-                    };
                     open.push(AStarNode {
                         idx: n_idx,
-                        f_score: tentative_g + h,
+                        f_score: tentative_g + self.heuristic(GridPos::new(nx, ny), goal),
                     });
                 }
             }
@@ -443,16 +686,18 @@ impl NavGrid {
     ///
     /// JPS is significantly faster than A* on uniform-cost grids with diagonal
     /// movement. It prunes symmetric paths by "jumping" along straight lines
-    /// and only expanding nodes where forced neighbors exist.
+    /// and only expanding nodes where forced neighbors exist. This is the
+    /// no-corner-cutting variant, matching the grid's movement rules: a
+    /// diagonal step requires both orthogonally adjacent cells to be walkable.
     ///
-    /// **Requirements:** `allow_diagonal` must be `true` and all walkable cells
-    /// should have uniform cost (1.0). Falls back to standard A* if these
-    /// conditions are not met.
+    /// **Requirements:** `allow_diagonal` must be `true` and every cell must
+    /// have cost 1.0. Falls back to [`find_path`](Self::find_path) (standard
+    /// A\*) if these conditions are not met; the check is O(1).
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn find_path_jps(&self, start: GridPos, goal: GridPos) -> Option<Vec<GridPos>> {
-        // JPS requires diagonal movement
-        if !self.allow_diagonal {
+        // JPS requires diagonal movement and uniform unit costs.
+        if !self.allow_diagonal || self.non_unit_costs > 0 {
             return self.find_path(start, goal);
         }
         if !self.is_walkable(start.x, start.y) || !self.is_walkable(goal.x, goal.y) {
@@ -543,65 +788,49 @@ impl NavGrid {
 
     /// Jump in direction (dx, dy) from (x, y). Returns the jump point if found.
     ///
+    /// No-corner-cutting rules: a diagonal step (including the first) needs
+    /// both orthogonally adjacent cells walkable, and diagonal moves have no
+    /// forced neighbors — a diagonal cell is a jump point only when one of
+    /// its straight sub-jumps finds one.
+    ///
     /// Iterative implementation to avoid stack overflow on large grids.
     #[inline]
     fn jump(&self, x: i32, y: i32, dx: i32, dy: i32, goal: GridPos) -> Option<GridPos> {
-        let mut cx = x + dx;
-        let mut cy = y + dy;
+        if dx == 0 || dy == 0 {
+            return self.jump_straight(x, y, dx, dy, goal);
+        }
+        let mut px = x;
+        let mut py = y;
 
         loop {
+            // Diagonal step requires both cardinal cells walkable (no corner-cutting)
+            if !self.is_walkable(px + dx, py) || !self.is_walkable(px, py + dy) {
+                return None;
+            }
+            let cx = px + dx;
+            let cy = py + dy;
             if !self.is_walkable(cx, cy) {
                 return None;
             }
-
             if cx == goal.x && cy == goal.y {
                 return Some(GridPos::new(cx, cy));
             }
-
-            // Check for forced neighbors
-            if dx != 0 && dy != 0 {
-                // Diagonal move: forced neighbor if blocked cardinal but open diagonal-adjacent
-                if (!self.is_walkable(cx - dx, cy) && self.is_walkable(cx - dx, cy + dy))
-                    || (!self.is_walkable(cx, cy - dy) && self.is_walkable(cx + dx, cy - dy))
-                {
-                    return Some(GridPos::new(cx, cy));
-                }
-                // Diagonal: must also check cardinal sub-jumps (these are straight-line, safe to recurse)
-                if self.jump_straight(cx, cy, dx, 0, goal).is_some()
-                    || self.jump_straight(cx, cy, 0, dy, goal).is_some()
-                {
-                    return Some(GridPos::new(cx, cy));
-                }
-            } else if dx != 0 {
-                // Horizontal move
-                if (!self.is_walkable(cx, cy + 1) && self.is_walkable(cx + dx, cy + 1))
-                    || (!self.is_walkable(cx, cy - 1) && self.is_walkable(cx + dx, cy - 1))
-                {
-                    return Some(GridPos::new(cx, cy));
-                }
-            } else {
-                // Vertical move
-                if (!self.is_walkable(cx + 1, cy) && self.is_walkable(cx + 1, cy + dy))
-                    || (!self.is_walkable(cx - 1, cy) && self.is_walkable(cx - 1, cy + dy))
-                {
-                    return Some(GridPos::new(cx, cy));
-                }
-            }
-
-            // Continue jumping
-            // Diagonal requires both cardinal cells walkable (no corner-cutting)
-            if dx != 0
-                && dy != 0
-                && (!self.is_walkable(cx + dx, cy) || !self.is_walkable(cx, cy + dy))
+            // Straight sub-jumps (these are straight-line, safe to iterate)
+            if self.jump_straight(cx, cy, dx, 0, goal).is_some()
+                || self.jump_straight(cx, cy, 0, dy, goal).is_some()
             {
-                return None;
+                return Some(GridPos::new(cx, cy));
             }
-            cx += dx;
-            cy += dy;
+            px = cx;
+            py = cy;
         }
     }
 
     /// Straight-line (cardinal) jump — iterative helper for diagonal jump's sub-searches.
+    ///
+    /// A cell is a jump point when a side cell is walkable but the side cell
+    /// one step back is blocked: that side cell (and the diagonal past it)
+    /// can then only be reached optimally through this cell.
     #[inline]
     fn jump_straight(&self, x: i32, y: i32, dx: i32, dy: i32, goal: GridPos) -> Option<GridPos> {
         debug_assert!(
@@ -619,13 +848,13 @@ impl NavGrid {
                 return Some(GridPos::new(cx, cy));
             }
             if dx != 0 {
-                if (!self.is_walkable(cx, cy + 1) && self.is_walkable(cx + dx, cy + 1))
-                    || (!self.is_walkable(cx, cy - 1) && self.is_walkable(cx + dx, cy - 1))
+                if (self.is_walkable(cx, cy + 1) && !self.is_walkable(cx - dx, cy + 1))
+                    || (self.is_walkable(cx, cy - 1) && !self.is_walkable(cx - dx, cy - 1))
                 {
                     return Some(GridPos::new(cx, cy));
                 }
-            } else if (!self.is_walkable(cx + 1, cy) && self.is_walkable(cx + 1, cy + dy))
-                || (!self.is_walkable(cx - 1, cy) && self.is_walkable(cx - 1, cy + dy))
+            } else if (self.is_walkable(cx + 1, cy) && !self.is_walkable(cx + 1, cy - dy))
+                || (self.is_walkable(cx - 1, cy) && !self.is_walkable(cx - 1, cy - dy))
             {
                 return Some(GridPos::new(cx, cy));
             }
@@ -634,61 +863,44 @@ impl NavGrid {
         }
     }
 
-    /// Prune directions for JPS based on parent direction.
-    /// Returns up to 8 (dx, dy) pairs; unused slots are (0, 0).
+    /// Prune directions for JPS based on parent direction (no-corner-cutting
+    /// variant). Returns up to 8 (dx, dy) pairs; unused slots are (0, 0).
+    /// Diagonal first-step legality is checked by [`Self::jump`].
     fn jps_prune_directions(&self, x: i32, y: i32, dx: i32, dy: i32) -> [(i32, i32); 8] {
         let mut dirs = [(0i32, 0i32); 8];
-        let mut count = 0;
 
         if dx != 0 && dy != 0 {
-            // Diagonal: natural neighbors are (dx,0), (0,dy), (dx,dy)
-            dirs[count] = (dx, 0);
-            count += 1;
-            dirs[count] = (0, dy);
-            count += 1;
-            dirs[count] = (dx, dy);
-            count += 1;
-
-            // Forced neighbors from blocked cardinals
-            if !self.is_walkable(x - dx, y) {
-                dirs[count] = (-dx, dy);
-                count += 1;
-            }
-            if !self.is_walkable(x, y - dy) {
-                dirs[count] = (dx, -dy);
-                count += 1;
-            }
+            // Diagonal: natural neighbors only. Arriving diagonally implies
+            // both cells behind are walkable, so nothing is ever forced.
+            dirs[0] = (dx, 0);
+            dirs[1] = (0, dy);
+            dirs[2] = (dx, dy);
         } else if dx != 0 {
             // Horizontal: natural neighbor is (dx, 0)
-            dirs[count] = (dx, 0);
-            count += 1;
-
-            // Forced: if cell above/below is blocked, diagonal becomes forced
-            if !self.is_walkable(x, y + 1) {
-                dirs[count] = (dx, 1);
-                count += 1;
-            }
-            if !self.is_walkable(x, y - 1) {
-                dirs[count] = (dx, -1);
-                count += 1;
+            dirs[0] = (dx, 0);
+            let mut count = 1;
+            // Forced: side cell open but the side cell behind is blocked, so
+            // the parent could not reach it (or the diagonal past it) directly.
+            for side in [1, -1] {
+                if self.is_walkable(x, y + side) && !self.is_walkable(x - dx, y + side) {
+                    dirs[count] = (0, side);
+                    dirs[count + 1] = (dx, side);
+                    count += 2;
+                }
             }
         } else if dy != 0 {
             // Vertical: natural neighbor is (0, dy)
-            dirs[count] = (0, dy);
-            count += 1;
-
-            // Forced
-            if !self.is_walkable(x + 1, y) {
-                dirs[count] = (1, dy);
-                count += 1;
-            }
-            if !self.is_walkable(x - 1, y) {
-                dirs[count] = (-1, dy);
-                count += 1;
+            dirs[0] = (0, dy);
+            let mut count = 1;
+            for side in [1, -1] {
+                if self.is_walkable(x + side, y) && !self.is_walkable(x + side, y - dy) {
+                    dirs[count] = (side, 0);
+                    dirs[count + 1] = (side, dy);
+                    count += 2;
+                }
             }
         }
 
-        let _ = count; // suppress unused warning
         dirs
     }
 
@@ -734,43 +946,61 @@ impl NavGrid {
         path
     }
 
-    /// Check line-of-sight between two grid cells using Bresenham's line.
+    /// Check line-of-sight between two grid cells.
     ///
-    /// Returns `true` if all cells along the line are walkable.
+    /// Traces the segment between the two cell centers and returns `true` if
+    /// every cell it passes through is walkable. The test is symmetric
+    /// (`a -> b` and `b -> a` agree) and conservative: where the segment
+    /// passes exactly through a cell corner, both cells beside the corner must
+    /// be walkable too, so a line never squeezes diagonally between two
+    /// blocked cells (matching the no-corner-cutting movement rule).
     #[must_use]
     pub fn has_line_of_sight(&self, from: GridPos, to: GridPos) -> bool {
-        let mut x = from.x;
-        let mut y = from.y;
-        let dx = (to.x - from.x).abs();
-        let dy = (to.y - from.y).abs();
-        let sx = if from.x < to.x { 1 } else { -1 };
-        let sy = if from.y < to.y { 1 } else { -1 };
-        let mut err = dx - dy;
+        // Both endpoints in-grid also bounds the arithmetic below.
+        if !self.is_walkable(from.x, from.y) || !self.is_walkable(to.x, to.y) {
+            return false;
+        }
+        let dx = i64::from(to.x) - i64::from(from.x);
+        let dy = i64::from(to.y) - i64::from(from.y);
+        let (nx, ny) = (dx.abs(), dy.abs());
+        let (sx, sy) = (dx.signum() as i32, dy.signum() as i32);
+        let (mut x, mut y) = (from.x, from.y);
+        let (mut ix, mut iy) = (0i64, 0i64);
 
-        loop {
+        while ix < nx || iy < ny {
+            // Compare where the segment crosses the next vertical boundary,
+            // (ix + 0.5) / nx, with the next horizontal one, (iy + 0.5) / ny.
+            let decision = (1 + 2 * ix) * ny - (1 + 2 * iy) * nx;
+            if decision == 0 {
+                // Exactly through a corner: require both side cells.
+                if !self.is_walkable(x + sx, y) || !self.is_walkable(x, y + sy) {
+                    return false;
+                }
+                x += sx;
+                y += sy;
+                ix += 1;
+                iy += 1;
+            } else if decision < 0 {
+                x += sx;
+                ix += 1;
+            } else {
+                y += sy;
+                iy += 1;
+            }
             if !self.is_walkable(x, y) {
                 return false;
             }
-            if x == to.x && y == to.y {
-                return true;
-            }
-            let e2 = 2 * err;
-            if e2 > -dy {
-                err -= dy;
-                x += sx;
-            }
-            if e2 < dx {
-                err += dx;
-                y += sy;
-            }
         }
+        true
     }
 
     /// Find a path using Theta\* (any-angle pathfinding).
     ///
     /// Like A\*, but checks line-of-sight to the parent's parent. If LOS
     /// exists, skips the intermediate node, producing smoother paths
-    /// without post-processing.
+    /// without post-processing. On grids with non-uniform costs the
+    /// shortcut is only taken when its summed line cost is no higher than
+    /// the regular step.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn find_path_theta(&self, start: GridPos, goal: GridPos) -> Option<Vec<GridPos>> {
@@ -789,12 +1019,13 @@ impl NavGrid {
 
         let start_idx = self.index(start.x, start.y)?;
         let goal_idx = self.index(goal.x, goal.y)?;
+        let h_scale = self.heuristic_scale();
+        let uniform = self.non_unit_costs == 0;
 
         g_score[start_idx] = 0.0;
-        let h = start.octile_distance(goal);
         open.push(AStarNode {
             idx: start_idx,
-            f_score: h,
+            f_score: start.octile_distance(goal) * h_scale,
         });
 
         let mut neighbors_buf = [(0i32, 0i32, 0.0f32); 8];
@@ -813,45 +1044,43 @@ impl NavGrid {
             let cy = (current.idx / self.width) as i32;
             let count = self.neighbors_into(cx, cy, &mut neighbors_buf);
 
-            for &(nx, ny, _) in &neighbors_buf[..count] {
+            for &(nx, ny, move_cost) in &neighbors_buf[..count] {
                 let n_idx = self.index_unchecked(nx, ny);
                 if closed[n_idx] {
                     continue;
                 }
 
                 let neighbor_pos = GridPos::new(nx, ny);
+                // Regular A* step — adjacent cell
+                let step_g = g_score[current.idx] + move_cost * self.costs[n_idx];
 
                 // Theta* key insight: check LOS from parent of current to neighbor
-                let (source_idx, source_g) = if let Some(parent_idx) = came_from[current.idx] {
-                    let px = (parent_idx % self.width) as i32;
-                    let py = (parent_idx / self.width) as i32;
-                    let parent_pos = GridPos::new(px, py);
-                    if self.has_line_of_sight(parent_pos, neighbor_pos) {
-                        (parent_idx, g_score[parent_idx])
-                    } else {
-                        (current.idx, g_score[current.idx])
+                let (source_idx, tentative_g) = match came_from[current.idx] {
+                    Some(parent_idx) => {
+                        let parent_pos = GridPos::new(
+                            (parent_idx % self.width) as i32,
+                            (parent_idx / self.width) as i32,
+                        );
+                        if self.has_line_of_sight(parent_pos, neighbor_pos) {
+                            // LOS shortcut — sum costs along the line
+                            let shortcut_g =
+                                g_score[parent_idx] + self.line_cost(parent_pos, neighbor_pos);
+                            if uniform || shortcut_g <= step_g {
+                                (parent_idx, shortcut_g)
+                            } else {
+                                (current.idx, step_g)
+                            }
+                        } else {
+                            (current.idx, step_g)
+                        }
                     }
-                } else {
-                    (current.idx, g_score[current.idx])
+                    None => (current.idx, step_g),
                 };
-
-                let source_pos = GridPos::new(
-                    (source_idx % self.width) as i32,
-                    (source_idx / self.width) as i32,
-                );
-                let edge_cost = if source_idx == current.idx {
-                    // Regular A* step — adjacent cell
-                    source_pos.octile_distance(neighbor_pos) * self.costs[n_idx]
-                } else {
-                    // LOS shortcut — sum costs along the line
-                    self.line_cost(source_pos, neighbor_pos)
-                };
-                let tentative_g = source_g + edge_cost;
 
                 if tentative_g < g_score[n_idx] {
                     came_from[n_idx] = Some(source_idx);
                     g_score[n_idx] = tentative_g;
-                    let h = neighbor_pos.octile_distance(goal);
+                    let h = neighbor_pos.octile_distance(goal) * h_scale;
                     open.push(AStarNode {
                         idx: n_idx,
                         f_score: tentative_g + h,
@@ -888,21 +1117,18 @@ impl NavGrid {
 
         let start_idx = self.index(start.x, start.y)?;
         let goal_idx = self.index(goal.x, goal.y)?;
+        let h_scale = self.heuristic_scale();
+        let uniform = self.non_unit_costs == 0;
 
         g_score[start_idx] = 0.0;
-        let h = start.octile_distance(goal);
         open.push(AStarNode {
             idx: start_idx,
-            f_score: h,
+            f_score: start.octile_distance(goal) * h_scale,
         });
 
         let mut neighbors_buf = [(0i32, 0i32, 0.0f32); 8];
 
         while let Some(current) = open.pop() {
-            if current.idx == goal_idx {
-                return Some(self.reconstruct_path(&parent, goal_idx));
-            }
-
             if closed[current.idx] {
                 continue;
             }
@@ -911,21 +1137,22 @@ impl NavGrid {
             let cy = (current.idx / self.width) as i32;
             let current_pos = GridPos::new(cx, cy);
 
-            // LAZY THETA* KEY: check LOS now (at expansion time)
+            // LAZY THETA* KEY (SetVertex): check LOS now, at expansion time.
             // If current's parent has LOS to current, keep the parent link.
-            // Otherwise, revert to best adjacent neighbor as parent (like A*).
+            // Otherwise, revert to the best closed adjacent neighbor (like A*).
             if let Some(pp_idx) = parent[current.idx] {
                 let pp_pos =
                     GridPos::new((pp_idx % self.width) as i32, (pp_idx / self.width) as i32);
                 if !self.has_line_of_sight(pp_pos, current_pos) {
-                    // No LOS — find the best actual neighbor as parent
                     let mut best_g = f32::INFINITY;
                     let mut best_parent = None;
+                    // Each candidate edge enters `current`.
+                    let enter_cost = self.costs[current.idx];
                     let count = self.neighbors_into(cx, cy, &mut neighbors_buf);
                     for &(nx, ny, move_cost) in &neighbors_buf[..count] {
                         let n_idx = self.index_unchecked(nx, ny);
                         if closed[n_idx] {
-                            let g = g_score[n_idx] + move_cost * self.costs[n_idx];
+                            let g = g_score[n_idx] + move_cost * enter_cost;
                             if g < best_g {
                                 best_g = g;
                                 best_parent = Some(n_idx);
@@ -939,12 +1166,18 @@ impl NavGrid {
                 }
             }
 
+            // Only now is current's parent link verified.
+            if current.idx == goal_idx {
+                return Some(self.reconstruct_path(&parent, goal_idx));
+            }
+
             closed[current.idx] = true;
             let current_g = g_score[current.idx];
+            let grandparent = parent[current.idx];
 
             // Expand neighbors
             let count = self.neighbors_into(cx, cy, &mut neighbors_buf);
-            for &(nx, ny, _) in &neighbors_buf[..count] {
+            for &(nx, ny, move_cost) in &neighbors_buf[..count] {
                 let n_idx = self.index_unchecked(nx, ny);
                 if closed[n_idx] {
                     continue;
@@ -952,40 +1185,33 @@ impl NavGrid {
 
                 let neighbor_pos = GridPos::new(nx, ny);
 
-                // Optimistically assume LOS from current's parent to neighbor
-                let (source_idx, source_g) = if let Some(pp_idx) = parent[current.idx] {
-                    (pp_idx, g_score[pp_idx])
-                } else {
-                    (current.idx, current_g)
+                // Normal A* step through current.
+                let step_g = current_g + move_cost * self.costs[n_idx];
+
+                // Optimistically assume LOS from current's parent to neighbor.
+                let (source_idx, tentative_g) = match grandparent {
+                    Some(pp_idx) => {
+                        let pp_pos = GridPos::new(
+                            (pp_idx % self.width) as i32,
+                            (pp_idx / self.width) as i32,
+                        );
+                        let shortcut_g = g_score[pp_idx] + self.line_cost(pp_pos, neighbor_pos);
+                        if uniform || shortcut_g <= step_g {
+                            (pp_idx, shortcut_g)
+                        } else {
+                            (current.idx, step_g)
+                        }
+                    }
+                    None => (current.idx, step_g),
                 };
-
-                let source_pos = GridPos::new(
-                    (source_idx % self.width) as i32,
-                    (source_idx / self.width) as i32,
-                );
-
-                // Cost: Euclidean distance from source to neighbor
-                let tentative_g = source_g + source_pos.octile_distance(neighbor_pos);
-
-                // Also compute normal A* cost through current
-                let normal_g =
-                    current_g + current_pos.octile_distance(neighbor_pos) * self.costs[n_idx];
 
                 if tentative_g < g_score[n_idx] {
                     parent[n_idx] = Some(source_idx);
                     g_score[n_idx] = tentative_g;
-                    let h = neighbor_pos.octile_distance(goal);
+                    let h = neighbor_pos.octile_distance(goal) * h_scale;
                     open.push(AStarNode {
                         idx: n_idx,
                         f_score: tentative_g + h,
-                    });
-                } else if normal_g < g_score[n_idx] {
-                    parent[n_idx] = Some(current.idx);
-                    g_score[n_idx] = normal_g;
-                    let h = neighbor_pos.octile_distance(goal);
-                    open.push(AStarNode {
-                        idx: n_idx,
-                        f_score: normal_g + h,
                     });
                 }
             }
@@ -997,20 +1223,27 @@ impl NavGrid {
     /// Generate a flow field toward the given goal.
     ///
     /// Returns a grid-sized Vec of direction vectors `(dx, dy)` where
-    /// `(0, 0)` means the goal cell or unreachable.
+    /// `(0, 0)` means the goal cell or unreachable. Each reachable cell points
+    /// to the neighbor that starts a cheapest path to the goal (steps cost
+    /// their length times the cost of the cell entered, as in A\*). An
+    /// out-of-bounds or unwalkable goal yields an all-`(0, 0)` field.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn flow_field(&self, goal: GridPos) -> Vec<(i32, i32)> {
         let len = self.width * self.height;
-        let mut dist = vec![f32::INFINITY; len];
         let mut directions = vec![(0i32, 0i32); len];
 
         let goal_idx = match self.index(goal.x, goal.y) {
-            Some(idx) => idx,
-            None => return directions,
+            Some(idx) if self.is_walkable(goal.x, goal.y) => idx,
+            _ => return directions,
         };
 
-        // Dijkstra from goal
+        // Dijkstra from goal over reversed edges: dist[n] is the cost of the
+        // cheapest path n -> goal. Stepping from neighbor n onto `current`
+        // enters `current`, so that is the cell whose cost is charged. The
+        // cell that last improved dist[n] is the argmin of
+        // `step_cost + dist[next]`, so the direction is recorded right away.
+        let mut dist = vec![f32::INFINITY; len];
         dist[goal_idx] = 0.0;
         let mut closed = vec![false; len];
         let mut queue = BinaryHeap::new();
@@ -1029,6 +1262,7 @@ impl NavGrid {
 
             let cx = (current.idx % self.width) as i32;
             let cy = (current.idx / self.width) as i32;
+            let enter_cost = self.costs[current.idx];
             let count = self.neighbors_into(cx, cy, &mut neighbors_buf);
 
             for &(nx, ny, move_cost) in &neighbors_buf[..count] {
@@ -1036,35 +1270,15 @@ impl NavGrid {
                 if closed[n_idx] {
                     continue;
                 }
-                let new_dist = dist[current.idx] + move_cost * self.costs[n_idx];
+                let new_dist = dist[current.idx] + move_cost * enter_cost;
                 if new_dist < dist[n_idx] {
                     dist[n_idx] = new_dist;
+                    directions[n_idx] = (cx - nx, cy - ny);
                     queue.push(AStarNode {
                         idx: n_idx,
                         f_score: new_dist,
                     });
                 }
-            }
-        }
-
-        // Compute directions: each cell points toward its lowest-cost neighbor
-        for y in 0..self.height as i32 {
-            for x in 0..self.width as i32 {
-                let idx = self.index_unchecked(x, y);
-                if idx == goal_idx || dist[idx] == f32::INFINITY {
-                    continue;
-                }
-                let mut best_dir = (0i32, 0i32);
-                let mut best_dist = dist[idx];
-                let count = self.neighbors_into(x, y, &mut neighbors_buf);
-                for &(nx, ny, _) in &neighbors_buf[..count] {
-                    let n_idx = self.index_unchecked(nx, ny);
-                    if dist[n_idx] < best_dist {
-                        best_dist = dist[n_idx];
-                        best_dir = (nx - x, ny - y);
-                    }
-                }
-                directions[idx] = best_dir;
             }
         }
 
@@ -1074,6 +1288,11 @@ impl NavGrid {
     /// Sum movement costs along a Bresenham line from `from` to `to`.
     /// Used by Theta\* for cost-aware LOS shortcuts.
     fn line_cost(&self, from: GridPos, to: GridPos) -> f32 {
+        if self.non_unit_costs == 0 {
+            // Unit costs: the Bresenham walk takes max(dx, dy) steps, of which
+            // min(dx, dy) are diagonal — exactly the octile distance.
+            return from.octile_distance(to);
+        }
         let mut cost = 0.0f32;
         let mut x = from.x;
         let mut y = from.y;
@@ -1168,9 +1387,11 @@ impl NavGrid {
 
     /// Find a path using fringe search.
     ///
-    /// An IDA\*-like algorithm that iteratively deepens with a threshold.
-    /// Uses a flat list instead of a priority queue, which can be more
-    /// cache-friendly than A\* on large grids.
+    /// An IDA\*-like algorithm that iteratively deepens with an f-threshold,
+    /// keeping a g-cache so nodes are not regenerated. Uses flat lists
+    /// instead of a priority queue, which can be more cache-friendly than
+    /// A\* on large grids. Returns optimal paths (same cost as
+    /// [`find_path`](Self::find_path)).
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn find_path_fringe(&self, start: GridPos, goal: GridPos) -> Option<Vec<GridPos>> {
@@ -1190,38 +1411,31 @@ impl NavGrid {
 
         g_score[start_idx] = 0.0;
 
-        let h_start = if self.allow_diagonal {
-            start.octile_distance(goal)
-        } else {
-            start.manhattan_distance(goal) as f32
-        };
-
-        let mut threshold = h_start;
-        let mut fringe = vec![start_idx];
+        // The fringe is split into the part still to be visited in this pass
+        // (`now`, a stack so freshly generated children are visited right
+        // after their parent) and the part deferred to the next pass
+        // (`later`). Entries carry the g they were queued with; a node whose
+        // g has since improved has a newer entry, so the old one is skipped.
+        let mut threshold = self.heuristic(start, goal);
+        let mut now: Vec<(usize, f32)> = vec![(start_idx, 0.0)];
+        let mut later: Vec<(usize, f32)> = Vec::new();
         let mut neighbors_buf = [(0i32, 0i32, 0.0f32); 8];
 
         loop {
             let mut next_threshold = f32::INFINITY;
-            let mut next_fringe: Vec<usize> = Vec::new();
-            let current_fringe = std::mem::take(&mut fringe);
 
-            if current_fringe.is_empty() {
-                return None;
-            }
-
-            for &node_idx in &current_fringe {
+            while let Some((node_idx, queued_g)) = now.pop() {
+                let g = g_score[node_idx];
+                if queued_g != g {
+                    continue; // superseded by a cheaper entry
+                }
                 let nx = (node_idx % self.width) as i32;
                 let ny = (node_idx / self.width) as i32;
-                let node_pos = GridPos::new(nx, ny);
-                let h = if self.allow_diagonal {
-                    node_pos.octile_distance(goal)
-                } else {
-                    node_pos.manhattan_distance(goal) as f32
-                };
-                let f = g_score[node_idx] + h;
+                let f = g + self.heuristic(GridPos::new(nx, ny), goal);
 
                 if f > threshold {
-                    next_fringe.push(node_idx);
+                    // Defer to the next pass.
+                    later.push((node_idx, g));
                     if f < next_threshold {
                         next_threshold = f;
                     }
@@ -1235,23 +1449,22 @@ impl NavGrid {
                 let count = self.neighbors_into(nx, ny, &mut neighbors_buf);
                 for &(cnx, cny, move_cost) in &neighbors_buf[..count] {
                     let n_idx = self.index_unchecked(cnx, cny);
-                    let tentative_g = g_score[node_idx] + move_cost * self.costs[n_idx];
+                    let tentative_g = g + move_cost * self.costs[n_idx];
 
                     if tentative_g < g_score[n_idx] {
                         g_score[n_idx] = tentative_g;
                         came_from[n_idx] = Some(node_idx);
-                        next_fringe.push(n_idx);
+                        // Visit in this pass, right after the current node.
+                        now.push((n_idx, tentative_g));
                     }
                 }
             }
 
-            fringe = next_fringe;
-
-            if fringe.is_empty() {
+            if later.is_empty() {
                 return None;
             }
-
             threshold = next_threshold;
+            std::mem::swap(&mut now, &mut later);
         }
     }
 
@@ -1289,14 +1502,9 @@ impl NavGrid {
         let goal_idx = self.index(goal.x, goal.y)?;
 
         g_score[start_idx] = 0.0;
-        let h = if self.allow_diagonal {
-            start.octile_distance(goal)
-        } else {
-            start.manhattan_distance(goal) as f32
-        };
         open.push(AStarNode {
             idx: start_idx,
-            f_score: weight * h,
+            f_score: weight * self.heuristic(start, goal),
         });
 
         let mut neighbors_buf = [(0i32, 0i32, 0.0f32); 8];
@@ -1325,12 +1533,7 @@ impl NavGrid {
                 if tentative_g < g_score[n_idx] {
                     came_from[n_idx] = Some(current.idx);
                     g_score[n_idx] = tentative_g;
-                    let np = GridPos::new(nx, ny);
-                    let h = if self.allow_diagonal {
-                        np.octile_distance(goal)
-                    } else {
-                        np.manhattan_distance(goal) as f32
-                    };
+                    let h = self.heuristic(GridPos::new(nx, ny), goal);
                     open.push(AStarNode {
                         idx: n_idx,
                         f_score: tentative_g + weight * h,
@@ -1408,9 +1611,10 @@ impl NavGrid {
 
     /// Find a path using bidirectional A*.
     ///
-    /// Searches from both start and goal simultaneously. Terminates when
-    /// the two search frontiers meet, typically expanding fewer nodes
-    /// than unidirectional A*.
+    /// Searches from both start and goal simultaneously, tracking the best
+    /// start→goal connection `mu` found where the frontiers touch. Stops as
+    /// soon as either search's smallest f-value reaches `mu`, which (with
+    /// the consistent heuristics used here) proves `mu` optimal.
     #[cfg_attr(feature = "logging", instrument(skip(self)))]
     #[must_use]
     pub fn find_path_bidirectional(&self, start: GridPos, goal: GridPos) -> Option<Vec<GridPos>> {
@@ -1437,11 +1641,7 @@ impl NavGrid {
         g_fwd[start_idx] = 0.0;
         g_bwd[goal_idx] = 0.0;
 
-        let h_start = if self.allow_diagonal {
-            start.octile_distance(goal)
-        } else {
-            start.manhattan_distance(goal) as f32
-        };
+        let h_start = self.heuristic(start, goal);
         open_fwd.push(AStarNode {
             idx: start_idx,
             f_score: h_start,
@@ -1454,35 +1654,28 @@ impl NavGrid {
         let mut mu = f32::INFINITY;
         let mut best_meeting: Option<usize> = None;
         let mut neighbors_buf = [(0i32, 0i32, 0.0f32); 8];
+        let mut forward = true;
 
         loop {
-            // Check termination: both open sets exhausted or min f-scores sum >= mu
-            let min_f_fwd = open_fwd.peek().map(|n| n.f_score);
-            let min_f_bwd = open_bwd.peek().map(|n| n.f_score);
-
-            match (min_f_fwd, min_f_bwd) {
-                (None, None) => break,
-                (Some(f_f), Some(f_b)) => {
-                    if f_f + f_b >= mu {
-                        break;
-                    }
-                }
-                (Some(f_f), None) => {
-                    if f_f >= mu {
-                        break;
-                    }
-                }
-                (None, Some(f_b)) => {
-                    if f_b >= mu {
-                        break;
-                    }
-                }
+            // Discard entries for already-expanded nodes so the heap tops are
+            // the true minimum f of each open set.
+            while open_fwd.peek().is_some_and(|n| closed_fwd[n.idx]) {
+                open_fwd.pop();
+            }
+            while open_bwd.peek().is_some_and(|n| closed_bwd[n.idx]) {
+                open_bwd.pop();
+            }
+            // An exhausted side has settled everything reachable from its
+            // root, so `mu` is already final.
+            let (Some(top_f), Some(top_b)) = (open_fwd.peek(), open_bwd.peek()) else {
+                break;
+            };
+            if top_f.f_score >= mu || top_b.f_score >= mu {
+                break;
             }
 
-            // Expand forward
-            if let Some(current) = open_fwd.pop()
-                && !closed_fwd[current.idx]
-            {
+            if forward {
+                let Some(current) = open_fwd.pop() else { break };
                 closed_fwd[current.idx] = true;
 
                 let cx = (current.idx % self.width) as i32;
@@ -1494,40 +1687,33 @@ impl NavGrid {
                     if closed_fwd[n_idx] {
                         continue;
                     }
+                    // Forward step current -> n enters n.
                     let tentative_g = g_fwd[current.idx] + move_cost * self.costs[n_idx];
                     if tentative_g < g_fwd[n_idx] {
                         came_from_fwd[n_idx] = Some(current.idx);
                         g_fwd[n_idx] = tentative_g;
-                        let np = GridPos::new(nx, ny);
-                        let h = if self.allow_diagonal {
-                            np.octile_distance(goal)
-                        } else {
-                            np.manhattan_distance(goal) as f32
-                        };
                         open_fwd.push(AStarNode {
                             idx: n_idx,
-                            f_score: tentative_g + h,
+                            f_score: tentative_g + self.heuristic(GridPos::new(nx, ny), goal),
                         });
                     }
-                    // Check if backward search has reached this node
-                    if closed_bwd[n_idx] {
-                        let total = g_fwd[n_idx] + g_bwd[n_idx];
-                        if total < mu {
-                            mu = total;
-                            best_meeting = Some(n_idx);
-                        }
+                    // Any node the backward search has reached joins the two
+                    // trees into a real start -> goal path.
+                    let total = g_fwd[n_idx] + g_bwd[n_idx];
+                    if total < mu {
+                        mu = total;
+                        best_meeting = Some(n_idx);
                     }
                 }
-            }
-
-            // Expand backward
-            if let Some(current) = open_bwd.pop()
-                && !closed_bwd[current.idx]
-            {
+            } else {
+                let Some(current) = open_bwd.pop() else { break };
                 closed_bwd[current.idx] = true;
 
                 let cx = (current.idx % self.width) as i32;
                 let cy = (current.idx / self.width) as i32;
+                // The backward edge n -> current is the forward step that
+                // enters `current`, so `current`'s cost is charged.
+                let enter_cost = self.costs[current.idx];
                 let count = self.neighbors_into(cx, cy, &mut neighbors_buf);
 
                 for &(nx, ny, move_cost) in &neighbors_buf[..count] {
@@ -1535,31 +1721,23 @@ impl NavGrid {
                     if closed_bwd[n_idx] {
                         continue;
                     }
-                    let tentative_g = g_bwd[current.idx] + move_cost * self.costs[n_idx];
+                    let tentative_g = g_bwd[current.idx] + move_cost * enter_cost;
                     if tentative_g < g_bwd[n_idx] {
                         came_from_bwd[n_idx] = Some(current.idx);
                         g_bwd[n_idx] = tentative_g;
-                        let np = GridPos::new(nx, ny);
-                        let h = if self.allow_diagonal {
-                            np.octile_distance(start)
-                        } else {
-                            np.manhattan_distance(start) as f32
-                        };
                         open_bwd.push(AStarNode {
                             idx: n_idx,
-                            f_score: tentative_g + h,
+                            f_score: tentative_g + self.heuristic(GridPos::new(nx, ny), start),
                         });
                     }
-                    // Check if forward search has reached this node
-                    if closed_fwd[n_idx] {
-                        let total = g_fwd[n_idx] + g_bwd[n_idx];
-                        if total < mu {
-                            mu = total;
-                            best_meeting = Some(n_idx);
-                        }
+                    let total = g_fwd[n_idx] + g_bwd[n_idx];
+                    if total < mu {
+                        mu = total;
+                        best_meeting = Some(n_idx);
                     }
                 }
             }
+            forward = !forward;
         }
 
         let meeting = best_meeting?;
@@ -1621,6 +1799,189 @@ impl Ord for AStarNode {
             .f_score
             .partial_cmp(&self.f_score)
             .unwrap_or(Ordering::Equal)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rectangle-bounded search (HPA* cluster searches)
+// ---------------------------------------------------------------------------
+
+const NO_PARENT: usize = usize::MAX;
+
+/// A\*/Dijkstra confined to an inclusive rectangle of a grid, with buffers
+/// sized to the rectangle, so a search costs the same however large the grid
+/// is. Reusable: each [`run`](Self::run) resets it.
+pub(crate) struct RectSearch {
+    min: GridPos,
+    w: usize,
+    h: usize,
+    source: usize,
+    reverse: bool,
+    g: Vec<f32>,
+    came_from: Vec<usize>,
+    closed: Vec<bool>,
+    open: BinaryHeap<AStarNode>,
+}
+
+impl Default for RectSearch {
+    fn default() -> Self {
+        Self {
+            min: GridPos::new(0, 0),
+            w: 0,
+            h: 0,
+            source: 0,
+            reverse: false,
+            g: Vec::new(),
+            came_from: Vec::new(),
+            closed: Vec::new(),
+            open: BinaryHeap::new(),
+        }
+    }
+}
+
+impl RectSearch {
+    /// Search from `source` over the cells of `grid` inside `[min, max]`
+    /// (inclusive, clamped to the grid), with the moves and step costs of
+    /// [`NavGrid::find_path`].
+    ///
+    /// With a `target`, runs A\* and stops once the target is settled,
+    /// returning whether it was reached. Without one, settles every reachable
+    /// cell (Dijkstra) and returns `true`. With `reverse`, each step is charged
+    /// at the cell being left, so a cell's cost is that of walking from it *to*
+    /// `source`. Returns `false` if `source` is outside the rectangle or not
+    /// walkable.
+    pub(crate) fn run(
+        &mut self,
+        grid: &NavGrid,
+        source: GridPos,
+        target: Option<GridPos>,
+        min: GridPos,
+        max: GridPos,
+        reverse: bool,
+    ) -> bool {
+        let extent = |n: usize| i32::try_from(n).unwrap_or(i32::MAX) - 1;
+        let min = GridPos::new(min.x.max(0), min.y.max(0));
+        let max = GridPos::new(
+            max.x.min(extent(grid.width)),
+            max.y.min(extent(grid.height)),
+        );
+        (self.w, self.h) = if max.x < min.x || max.y < min.y {
+            (0, 0)
+        } else {
+            ((max.x - min.x) as usize + 1, (max.y - min.y) as usize + 1)
+        };
+        self.min = min;
+        self.reverse = reverse;
+        let len = self.w * self.h;
+        self.g.clear();
+        self.g.resize(len, f32::INFINITY);
+        self.came_from.clear();
+        self.came_from.resize(len, NO_PARENT);
+        self.closed.clear();
+        self.closed.resize(len, false);
+        self.open.clear();
+
+        let Some(src) = self.local(source) else {
+            return false;
+        };
+        if !grid.is_walkable(source.x, source.y) {
+            return false;
+        }
+        let goal = match target {
+            Some(t) => match self.local(t) {
+                Some(i) if grid.is_walkable(t.x, t.y) => Some((i, t)),
+                _ => return false,
+            },
+            None => None,
+        };
+        let h = |p: GridPos| goal.map_or(0.0, |(_, t)| grid.heuristic(p, t));
+
+        self.source = src;
+        self.g[src] = 0.0;
+        self.open.push(AStarNode {
+            idx: src,
+            f_score: h(source),
+        });
+        let mut buf = [(0i32, 0i32, 0.0f32); 8];
+        while let Some(current) = self.open.pop() {
+            if goal.is_some_and(|(gi, _)| gi == current.idx) {
+                return true;
+            }
+            if self.closed[current.idx] {
+                continue;
+            }
+            self.closed[current.idx] = true;
+            let p = self.pos(current.idx);
+            let here = grid.costs[grid.index_unchecked(p.x, p.y)];
+            let count = grid.neighbors_into(p.x, p.y, &mut buf);
+            for &(nx, ny, len) in &buf[..count] {
+                let n = GridPos::new(nx, ny);
+                let Some(ni) = self.local(n) else {
+                    continue;
+                };
+                if self.closed[ni] {
+                    continue;
+                }
+                let charged = if reverse {
+                    here
+                } else {
+                    grid.costs[grid.index_unchecked(nx, ny)]
+                };
+                let tentative = self.g[current.idx] + len * charged;
+                if tentative < self.g[ni] {
+                    self.g[ni] = tentative;
+                    self.came_from[ni] = current.idx;
+                    self.open.push(AStarNode {
+                        idx: ni,
+                        f_score: tentative + h(n),
+                    });
+                }
+            }
+        }
+        goal.is_none()
+    }
+
+    /// Cost found for `p` by the last run: exact after a run without a
+    /// target, or for the target of a successful one. `None` if unreached.
+    pub(crate) fn cost_to(&self, p: GridPos) -> Option<f32> {
+        self.local(p).map(|i| self.g[i]).filter(|g| g.is_finite())
+    }
+
+    /// Path between the last run's source and `p`, in walking order:
+    /// `source → p` for a forward search, `p → source` for a reverse one.
+    pub(crate) fn path_to(&self, p: GridPos) -> Option<Vec<GridPos>> {
+        let mut i = self.local(p)?;
+        if !self.g[i].is_finite() {
+            return None;
+        }
+        let mut path = vec![self.pos(i)];
+        while i != self.source {
+            i = *self.came_from.get(i)?;
+            if i == NO_PARENT {
+                return None;
+            }
+            path.push(self.pos(i));
+        }
+        if !self.reverse {
+            path.reverse();
+        }
+        Some(path)
+    }
+
+    #[inline]
+    fn local(&self, p: GridPos) -> Option<usize> {
+        let dx = i64::from(p.x) - i64::from(self.min.x);
+        let dy = i64::from(p.y) - i64::from(self.min.y);
+        (dx >= 0 && dy >= 0 && (dx as usize) < self.w && (dy as usize) < self.h)
+            .then(|| dy as usize * self.w + dx as usize)
+    }
+
+    #[inline]
+    fn pos(&self, i: usize) -> GridPos {
+        GridPos::new(
+            self.min.x + (i % self.w) as i32,
+            self.min.y + (i / self.w) as i32,
+        )
     }
 }
 
@@ -2846,5 +3207,695 @@ mod tests {
     fn try_new_cell_size_negative() {
         let result = NavGrid::try_new(10, 10, -1.0);
         assert!(result.is_err());
+    }
+
+    // ---- 1.1.0 audit regressions ----
+
+    use std::f32::consts::SQRT_2;
+
+    /// Whether `a -> b` is a single legal move under the grid's movement
+    /// rules (8-connected without corner-cutting, or 4-connected).
+    fn is_legal_step(grid: &NavGrid, a: GridPos, b: GridPos) -> bool {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        if !grid.is_walkable(a.x, a.y)
+            || !grid.is_walkable(b.x, b.y)
+            || dx.abs() > 1
+            || dy.abs() > 1
+            || (dx == 0 && dy == 0)
+        {
+            return false;
+        }
+        if dx != 0 && dy != 0 {
+            grid.allow_diagonal
+                && grid.is_walkable(a.x + dx, a.y)
+                && grid.is_walkable(a.x, a.y + dy)
+        } else {
+            true
+        }
+    }
+
+    /// Cost of a contiguous path, charging each step the cost of the cell entered.
+    fn path_cost(grid: &NavGrid, path: &[GridPos]) -> f32 {
+        path.windows(2)
+            .map(|w| {
+                let diagonal = w[0].x != w[1].x && w[0].y != w[1].y;
+                let step = if diagonal { SQRT_2 } else { 1.0 };
+                step * grid.cost(w[1].x, w[1].y)
+            })
+            .sum()
+    }
+
+    /// Assert `path` runs from `start` to `goal` using only legal moves; returns its cost.
+    fn assert_legal_path(
+        grid: &NavGrid,
+        path: &[GridPos],
+        start: GridPos,
+        goal: GridPos,
+        what: &str,
+    ) -> f32 {
+        assert_eq!(path.first(), Some(&start), "{what}: wrong first cell");
+        assert_eq!(path.last(), Some(&goal), "{what}: wrong last cell");
+        for w in path.windows(2) {
+            assert!(
+                is_legal_step(grid, w[0], w[1]),
+                "{what}: illegal step {:?} -> {:?}",
+                w[0],
+                w[1]
+            );
+        }
+        path_cost(grid, path)
+    }
+
+    /// Plain Dijkstra over the public API — independent of the code under test.
+    fn reference_cost(grid: &NavGrid, start: GridPos, goal: GridPos) -> Option<f32> {
+        if !grid.is_walkable(start.x, start.y) || !grid.is_walkable(goal.x, goal.y) {
+            return None;
+        }
+        let w = grid.width();
+        let at = |p: GridPos| p.y as usize * w + p.x as usize;
+        let mut dist = vec![f32::INFINITY; w * grid.height()];
+        let mut heap = BinaryHeap::new();
+        dist[at(start)] = 0.0;
+        heap.push(AStarNode {
+            idx: at(start),
+            f_score: 0.0,
+        });
+        while let Some(AStarNode { idx, f_score }) = heap.pop() {
+            if f_score > dist[idx] {
+                continue;
+            }
+            let p = GridPos::new((idx % w) as i32, (idx / w) as i32);
+            if p == goal {
+                return Some(f_score);
+            }
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let n = GridPos::new(p.x + dx, p.y + dy);
+                    if !is_legal_step(grid, p, n) {
+                        continue;
+                    }
+                    let step = if dx != 0 && dy != 0 { SQRT_2 } else { 1.0 };
+                    let nd = f_score + step * grid.cost(n.x, n.y);
+                    if nd < dist[at(n)] {
+                        dist[at(n)] = nd;
+                        heap.push(AStarNode {
+                            idx: at(n),
+                            f_score: nd,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn costs_match(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1e-3 * b.abs().max(1.0)
+    }
+
+    /// Tiny deterministic LCG for randomized grids (no extra dependencies).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as u32
+        }
+
+        fn below(&mut self, n: u32) -> u32 {
+            self.next() % n
+        }
+
+        fn pos(&mut self, grid: &NavGrid) -> GridPos {
+            GridPos::new(
+                self.below(grid.width() as u32) as i32,
+                self.below(grid.height() as u32) as i32,
+            )
+        }
+    }
+
+    fn random_grid(rng: &mut Lcg, with_costs: bool) -> NavGrid {
+        const COSTS: [f32; 7] = [0.25, 0.5, 1.0, 1.0, 1.0, 2.0, 5.0];
+        let w = 3 + rng.below(12) as usize;
+        let h = 3 + rng.below(12) as usize;
+        let mut grid = NavGrid::new(w, h, 1.0);
+        let density = 10 + rng.below(30);
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                if rng.below(100) < density {
+                    grid.set_walkable(x, y, false);
+                }
+                if with_costs {
+                    grid.set_cost(x, y, COSTS[rng.below(COSTS.len() as u32) as usize]);
+                }
+            }
+        }
+        grid
+    }
+
+    #[test]
+    fn jps_does_not_cut_corners() {
+        // Repro A: the only connection is a corner-cutting diagonal.
+        let mut grid = NavGrid::new(3, 3, 1.0);
+        grid.set_walkable(1, 0, false);
+        grid.set_walkable(0, 1, false);
+        let (s, g) = (GridPos::new(0, 0), GridPos::new(1, 1));
+        assert!(grid.find_path(s, g).is_none());
+        assert_eq!(grid.find_path_jps(s, g), None);
+    }
+
+    #[test]
+    fn jps_finds_path_through_corner_rule() {
+        // Repro B: A* finds a path, corner-cutting JPS rules pruned it away.
+        let mut grid = NavGrid::new(3, 3, 1.0);
+        grid.set_walkable(1, 2, false);
+        grid.set_walkable(2, 2, false);
+        let (s, g) = (GridPos::new(2, 0), GridPos::new(0, 2));
+        let astar = grid.find_path(s, g).expect("A* path");
+        let jps = grid.find_path_jps(s, g).expect("JPS must find the A* path");
+        let jps_cost = assert_legal_path(&grid, &jps, s, g, "jps");
+        assert!(costs_match(jps_cost, path_cost(&grid, &astar)));
+    }
+
+    #[test]
+    fn jps_falls_back_to_astar_on_non_uniform_costs() {
+        let mut grid = NavGrid::new(10, 3, 1.0);
+        grid.set_cost(5, 1, 100.0);
+        let (s, g) = (GridPos::new(0, 1), GridPos::new(9, 1));
+        let jps = grid.find_path_jps(s, g).unwrap();
+        let cost = assert_legal_path(&grid, &jps, s, g, "jps");
+        let expected = reference_cost(&grid, s, g).unwrap();
+        assert!(
+            costs_match(cost, expected),
+            "jps {cost} vs optimal {expected}"
+        );
+    }
+
+    #[test]
+    fn jps_matches_astar_on_random_grids() {
+        let mut rng = Lcg(0x00a5_7a25);
+        for case in 0..400 {
+            let grid = random_grid(&mut rng, false);
+            let (s, g) = (rng.pos(&grid), rng.pos(&grid));
+            let expected = reference_cost(&grid, s, g);
+            let jps = grid.find_path_jps(s, g);
+            assert_eq!(
+                jps.is_some(),
+                expected.is_some(),
+                "case {case}: reachability mismatch {s:?}->{g:?}"
+            );
+            if let (Some(path), Some(expected)) = (jps, expected) {
+                let cost = assert_legal_path(&grid, &path, s, g, "jps");
+                assert!(
+                    costs_match(cost, expected),
+                    "case {case}: jps cost {cost} vs optimal {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_theta_goal_requires_line_of_sight() {
+        let mut grid = NavGrid::new(3, 3, 1.0);
+        grid.set_walkable(1, 1, false);
+        let path = grid
+            .find_path_lazy_theta(GridPos::new(0, 0), GridPos::new(2, 2))
+            .unwrap();
+        assert_eq!(path.first(), Some(&GridPos::new(0, 0)));
+        assert_eq!(path.last(), Some(&GridPos::new(2, 2)));
+        for w in path.windows(2) {
+            assert!(
+                grid.has_line_of_sight(w[0], w[1]),
+                "waypoints {:?} -> {:?} are not mutually visible: {path:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_theta_respects_movement_costs() {
+        let mut grid = NavGrid::new(10, 3, 1.0);
+        grid.set_cost(5, 1, 100.0);
+        let path = grid
+            .find_path_lazy_theta(GridPos::new(0, 1), GridPos::new(9, 1))
+            .unwrap();
+        let cost: f32 = path.windows(2).map(|w| grid.line_cost(w[0], w[1])).sum();
+        assert!(
+            cost < 20.0,
+            "lazy theta crossed the expensive cell: {path:?} cost {cost}"
+        );
+    }
+
+    #[test]
+    fn lazy_theta_repair_charges_entered_cell() {
+        // Found by randomized search. When SetVertex re-parents a node whose
+        // optimistic parent is not visible, the new edge must be charged the
+        // cost of the node being entered, not of the neighbor it comes from.
+        let mut grid = NavGrid::new(3, 3, 1.0);
+        for (x, y, c) in [
+            (0, 0, 5.0),
+            (1, 0, 0.25),
+            (1, 1, 5.0),
+            (0, 2, 0.5),
+            (2, 2, 2.0),
+        ] {
+            grid.set_cost(x, y, c);
+        }
+        grid.set_walkable(2, 0, false);
+        grid.set_walkable(1, 2, false);
+        let path = grid
+            .find_path_lazy_theta(GridPos::new(2, 1), GridPos::new(0, 0))
+            .unwrap();
+        let cost: f32 = path.windows(2).map(|w| grid.line_cost(w[0], w[1])).sum();
+        assert!(
+            costs_match(cost, 10.25),
+            "lazy theta {path:?} cost {cost}, optimal 10.25"
+        );
+    }
+
+    #[test]
+    fn bidirectional_is_optimal_past_first_meeting() {
+        let mut grid = NavGrid::new(6, 4, 1.0);
+        for (x, y) in [(4, 0), (2, 1), (0, 3), (2, 3), (3, 3)] {
+            grid.set_walkable(x, y, false);
+        }
+        let (s, g) = (GridPos::new(5, 0), GridPos::new(0, 1));
+        let path = grid.find_path_bidirectional(s, g).unwrap();
+        let cost = assert_legal_path(&grid, &path, s, g, "bidirectional");
+        let expected = reference_cost(&grid, s, g).unwrap();
+        assert!(
+            costs_match(cost, expected),
+            "bidir {cost} vs optimal {expected}"
+        );
+    }
+
+    #[test]
+    fn bidirectional_backward_charges_entered_cell() {
+        let mut grid = NavGrid::new(3, 2, 1.0);
+        grid.set_walkable(2, 1, false);
+        grid.set_cost(0, 1, 3.0);
+        let (s, g) = (GridPos::new(0, 1), GridPos::new(2, 0));
+        let path = grid.find_path_bidirectional(s, g).unwrap();
+        let cost = assert_legal_path(&grid, &path, s, g, "bidirectional");
+        let expected = reference_cost(&grid, s, g).unwrap();
+        assert!(
+            costs_match(cost, expected),
+            "bidir {cost} vs optimal {expected}"
+        );
+    }
+
+    #[test]
+    fn fringe_respects_movement_costs() {
+        let mut grid = NavGrid::new(3, 2, 1.0);
+        grid.allow_diagonal = false;
+        grid.set_cost(1, 0, 10.0);
+        let (s, g) = (GridPos::new(0, 0), GridPos::new(2, 0));
+        let path = grid.find_path_fringe(s, g).unwrap();
+        let cost = assert_legal_path(&grid, &path, s, g, "fringe");
+        assert!(costs_match(cost, 4.0), "fringe cost {cost}, optimal 4");
+    }
+
+    #[test]
+    fn cheap_cells_keep_searches_optimal() {
+        let mut grid = NavGrid::new(5, 3, 1.0);
+        grid.allow_diagonal = false;
+        grid.set_cost_rect(0, 0, 4, 0, 0.1);
+        let (s, g) = (GridPos::new(0, 1), GridPos::new(4, 1));
+        let expected = reference_cost(&grid, s, g).unwrap();
+        assert!(costs_match(expected, 1.5));
+        let results = [
+            ("astar", grid.find_path(s, g)),
+            ("weighted", grid.find_path_weighted(s, g, 1.0)),
+            ("partial", grid.find_path_partial(s, g)),
+            ("jps", grid.find_path_jps(s, g)),
+            ("bidirectional", grid.find_path_bidirectional(s, g)),
+            ("fringe", grid.find_path_fringe(s, g)),
+        ];
+        for (what, path) in results {
+            let path = path.unwrap_or_else(|| panic!("{what}: no path"));
+            let cost = assert_legal_path(&grid, &path, s, g, what);
+            assert!(
+                costs_match(cost, expected),
+                "{what}: {cost} vs optimal {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn cheap_cells_scale_theta_heuristic() {
+        // Diagonal grid with a cheap corridor along the top row: the direct
+        // route costs ~4, the corridor detour ~1.9.
+        let mut grid = NavGrid::new(5, 3, 1.0);
+        grid.set_cost_rect(0, 0, 4, 0, 0.1);
+        let (s, g) = (GridPos::new(0, 1), GridPos::new(4, 1));
+        for (what, path) in [
+            ("theta", grid.find_path_theta(s, g)),
+            ("lazy_theta", grid.find_path_lazy_theta(s, g)),
+        ] {
+            let path = path.unwrap_or_else(|| panic!("{what}: no path"));
+            let cost: f32 = path.windows(2).map(|w| grid.line_cost(w[0], w[1])).sum();
+            assert!(
+                cost < 3.0,
+                "{what} ignored the cheap corridor: {path:?} cost {cost}"
+            );
+        }
+    }
+
+    #[test]
+    fn flow_field_follows_cheapest_route() {
+        let mut grid = NavGrid::new(3, 2, 1.0);
+        grid.set_cost(1, 0, 5.0);
+        grid.set_cost(1, 1, 5.0);
+        let goal = GridPos::new(2, 0);
+        let field = grid.flow_field(goal);
+        // (0,1) should step right onto (1,1) (total 6.41), not diagonally (8.07).
+        assert_eq!(field[3], (1, 0));
+    }
+
+    /// Walk the flow field from `start`; returns the cost to reach `goal`.
+    fn follow_flow(grid: &NavGrid, field: &[(i32, i32)], start: GridPos, goal: GridPos) -> f32 {
+        let mut p = start;
+        let mut cost = 0.0;
+        for _ in 0..field.len() {
+            if p == goal {
+                return cost;
+            }
+            let (dx, dy) = field[p.y as usize * grid.width() + p.x as usize];
+            let n = GridPos::new(p.x + dx, p.y + dy);
+            assert!(is_legal_step(grid, p, n), "flow field step {p:?} -> {n:?}");
+            cost += path_cost(grid, &[p, n]);
+            p = n;
+        }
+        panic!("flow field from {start:?} never reached {goal:?}");
+    }
+
+    #[test]
+    fn flow_field_matches_shortest_paths_on_random_grids() {
+        let mut rng = Lcg(0xf10f_1e1d);
+        for case in 0..150 {
+            let mut grid = random_grid(&mut rng, case % 2 == 1);
+            grid.allow_diagonal = case % 3 != 0;
+            let goal = rng.pos(&grid);
+            let field = grid.flow_field(goal);
+            for y in 0..grid.height() as i32 {
+                for x in 0..grid.width() as i32 {
+                    let p = GridPos::new(x, y);
+                    match reference_cost(&grid, p, goal) {
+                        Some(expected) => {
+                            let cost = follow_flow(&grid, &field, p, goal);
+                            assert!(
+                                costs_match(cost, expected),
+                                "case {case}: flow from {p:?} costs {cost}, optimal {expected}"
+                            );
+                        }
+                        None => {
+                            let idx = y as usize * grid.width() + x as usize;
+                            assert_eq!(field[idx], (0, 0), "case {case}: unreachable {p:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flow_field_unwalkable_goal_is_all_zero() {
+        let mut grid = NavGrid::new(4, 4, 1.0);
+        grid.set_walkable(2, 2, false);
+        let field = grid.flow_field(GridPos::new(2, 2));
+        assert!(field.iter().all(|&d| d == (0, 0)));
+    }
+
+    #[test]
+    fn los_is_symmetric() {
+        let mut grid = NavGrid::new(3, 2, 1.0);
+        grid.set_walkable(1, 1, false);
+        let (a, b) = (GridPos::new(0, 0), GridPos::new(2, 1));
+        assert_eq!(grid.has_line_of_sight(a, b), grid.has_line_of_sight(b, a));
+        // The segment between the cell centres passes through (1,1).
+        assert!(!grid.has_line_of_sight(a, b));
+    }
+
+    #[test]
+    fn los_does_not_squeeze_between_diagonal_blockers() {
+        let mut grid = NavGrid::new(2, 2, 1.0);
+        grid.set_walkable(1, 0, false);
+        grid.set_walkable(0, 1, false);
+        assert!(!grid.has_line_of_sight(GridPos::new(0, 0), GridPos::new(1, 1)));
+        assert!(!grid.has_line_of_sight(GridPos::new(1, 1), GridPos::new(0, 0)));
+    }
+
+    #[test]
+    fn los_symmetric_on_random_grids() {
+        let mut rng = Lcg(0x0105_5eed);
+        for _ in 0..300 {
+            let grid = random_grid(&mut rng, false);
+            let (a, b) = (rng.pos(&grid), rng.pos(&grid));
+            assert_eq!(
+                grid.has_line_of_sight(a, b),
+                grid.has_line_of_sight(b, a),
+                "asymmetric LOS {a:?} <-> {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn region_edits_are_clamped_to_grid() {
+        let mut grid = NavGrid::new(10, 10, 1.0);
+        // Would loop ~4e12 times without clamping.
+        grid.block_circle(Vec2::ZERO, 1e6);
+        assert!(!grid.is_walkable(0, 0));
+        assert!(!grid.is_walkable(9, 9));
+        grid.unblock_circle(Vec2::ZERO, f32::INFINITY);
+        assert!(grid.is_walkable(9, 9));
+        grid.block_circle(Vec2::ZERO, f32::NAN);
+        assert!(grid.is_walkable(0, 0));
+        grid.block_rect(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        assert!(!grid.is_walkable(5, 5));
+        grid.unblock_rect(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        assert!(grid.is_walkable(5, 5));
+        grid.set_cost_rect(i32::MIN, i32::MIN, i32::MAX, i32::MAX, 2.0);
+        assert!((grid.cost(7, 3) - 2.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn set_cost_sanitizes_invalid_values() {
+        let mut grid = NavGrid::new(4, 1, 1.0);
+        grid.set_cost(1, 0, f32::NAN);
+        assert!(
+            (grid.cost(1, 0) - 1.0).abs() < f32::EPSILON,
+            "NaN is ignored"
+        );
+        grid.set_cost(2, 0, -5.0);
+        assert!(grid.cost(2, 0) > 0.0, "negative costs are clamped positive");
+        let path = grid
+            .find_path(GridPos::new(0, 0), GridPos::new(3, 0))
+            .unwrap();
+        assert_eq!(path.len(), 4);
+        assert!(
+            grid.find_path_fringe(GridPos::new(0, 0), GridPos::new(3, 0))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn navgrid_deserialize_rejects_inconsistent_data() {
+        let bad = [
+            r#"{"width":2,"height":2,"cell_size":1.0,"walkable":[],"costs":[],"allow_diagonal":true}"#,
+            r#"{"width":2,"height":2,"cell_size":1.0,"walkable":[15],"costs":[1.0],"allow_diagonal":true}"#,
+            r#"{"width":2,"height":2,"cell_size":0.0,"walkable":[15],"costs":[1.0,1.0,1.0,1.0],"allow_diagonal":true}"#,
+            r#"{"width":2,"height":2,"cell_size":-1.0,"walkable":[15],"costs":[1.0,1.0,1.0,1.0],"allow_diagonal":true}"#,
+        ];
+        for json in bad {
+            assert!(
+                serde_json::from_str::<NavGrid>(json).is_err(),
+                "accepted invalid grid: {json}"
+            );
+        }
+        let ok = r#"{"width":2,"height":2,"cell_size":1.0,"walkable":[15],"costs":[1.0,0.5,1.0,1.0],"allow_diagonal":true}"#;
+        let grid: NavGrid = serde_json::from_str(ok).unwrap();
+        assert!(grid.is_walkable(1, 1));
+        // Derived caches are rebuilt on load (heuristic scaled by the 0.5 cell).
+        assert!((grid.heuristic_scale() - 0.5).abs() < f32::EPSILON);
+        // Format unchanged: caches are not serialized.
+        let json = serde_json::to_string(&grid).unwrap();
+        assert_eq!(json, ok);
+    }
+
+    #[test]
+    fn cost_caches_track_edits() {
+        let mut grid = NavGrid::new(4, 4, 1.0);
+        assert_eq!((grid.heuristic_scale(), grid.non_unit_costs), (1.0, 0));
+        grid.set_cost(1, 1, 0.5);
+        grid.set_cost(2, 2, 0.5);
+        grid.set_cost(3, 3, 4.0);
+        assert_eq!((grid.heuristic_scale(), grid.non_unit_costs), (0.5, 3));
+        grid.set_cost(1, 1, 1.0);
+        assert_eq!(grid.heuristic_scale(), 0.5, "(2,2) is still at 0.5");
+        grid.set_cost(2, 2, 3.0);
+        assert_eq!((grid.heuristic_scale(), grid.non_unit_costs), (1.0, 2));
+        grid.set_cost_rect(0, 0, 3, 3, 0.25);
+        assert_eq!((grid.heuristic_scale(), grid.non_unit_costs), (0.25, 16));
+        grid.set_cost_rect(0, 0, 3, 3, 1.0);
+        assert_eq!((grid.heuristic_scale(), grid.non_unit_costs), (1.0, 0));
+        grid.set_cost(0, 0, 0.1);
+        grid.clear();
+        assert_eq!((grid.heuristic_scale(), grid.non_unit_costs), (1.0, 0));
+    }
+
+    #[test]
+    fn try_new_rejects_non_finite_cell_size() {
+        assert!(NavGrid::try_new(4, 4, f32::NAN).is_err());
+        assert!(NavGrid::try_new(4, 4, f32::INFINITY).is_err());
+        let grid = NavGrid::new(4, 4, f32::NAN);
+        assert!(grid.cell_size().is_finite() && grid.cell_size() > 0.0);
+    }
+
+    #[test]
+    fn optimal_algorithms_match_reference_on_random_grids() {
+        let mut rng = Lcg(0x0b71_3a1e);
+        for case in 0..400 {
+            let mut grid = random_grid(&mut rng, case % 2 == 1);
+            grid.allow_diagonal = case % 4 != 0;
+            let (s, g) = (rng.pos(&grid), rng.pos(&grid));
+            let expected = reference_cost(&grid, s, g);
+            let results = [
+                ("astar", grid.find_path(s, g)),
+                ("weighted", grid.find_path_weighted(s, g, 1.0)),
+                ("jps", grid.find_path_jps(s, g)),
+                ("bidirectional", grid.find_path_bidirectional(s, g)),
+                ("fringe", grid.find_path_fringe(s, g)),
+            ];
+            for (what, path) in results {
+                assert_eq!(
+                    path.is_some(),
+                    expected.is_some(),
+                    "case {case} {what}: reachability mismatch {s:?}->{g:?}"
+                );
+                if let (Some(path), Some(expected)) = (path, expected) {
+                    let cost = assert_legal_path(&grid, &path, s, g, what);
+                    assert!(
+                        costs_match(cost, expected),
+                        "case {case} {what}: cost {cost} vs optimal {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rect_search_matches_find_path() {
+        // Over the whole grid, every mode of the bounded search agrees with
+        // `find_path` on weighted grids, with and without diagonals.
+        let cost = |grid: &NavGrid, path: &[GridPos]| -> f32 {
+            path.windows(2)
+                .map(|w| w[0].octile_distance(w[1]) * grid.cost(w[1].x, w[1].y))
+                .sum()
+        };
+        let mut seed = 0x1234_5678_u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let (min, max) = (GridPos::new(0, 0), GridPos::new(19, 14));
+        let mut search = RectSearch::default();
+        for trial in 0..8 {
+            let mut grid = NavGrid::new(20, 15, 1.0);
+            grid.allow_diagonal = trial % 2 == 0;
+            for y in 0..15 {
+                for x in 0..20 {
+                    match next(10) {
+                        0 | 1 => grid.set_walkable(x, y, false),
+                        2 => grid.set_cost(x, y, 0.5 + next(8) as f32),
+                        _ => {}
+                    }
+                }
+            }
+            for _ in 0..20 {
+                let s = GridPos::new(next(20) as i32, next(15) as i32);
+                let t = GridPos::new(next(20) as i32, next(15) as i32);
+                let Some(reference) = grid.find_path(s, t) else {
+                    assert!(!search.run(&grid, s, Some(t), min, max, false));
+                    continue;
+                };
+                let want = cost(&grid, &reference);
+                assert!(search.run(&grid, s, Some(t), min, max, false));
+                let path = search.path_to(t).unwrap();
+                assert_eq!((path[0], *path.last().unwrap()), (s, t));
+                assert!((cost(&grid, &path) - want).abs() < 1e-3);
+
+                search.run(&grid, s, None, min, max, false);
+                assert!((search.cost_to(t).unwrap() - want).abs() < 1e-3);
+
+                search.run(&grid, t, None, min, max, true);
+                assert!((search.cost_to(s).unwrap() - want).abs() < 1e-3);
+                let path = search.path_to(s).unwrap();
+                assert_eq!((path[0], *path.last().unwrap()), (s, t));
+                assert!((cost(&grid, &path) - want).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn rect_search_stays_inside_its_rectangle() {
+        // A wall splits the rectangle; the only way around leaves it.
+        let mut grid = NavGrid::new(10, 10, 1.0);
+        for y in 0..8 {
+            grid.set_walkable(4, y, false);
+        }
+        let (s, t) = (GridPos::new(1, 1), GridPos::new(7, 1));
+        assert!(grid.find_path(s, t).is_some());
+        let mut search = RectSearch::default();
+        assert!(!search.run(
+            &grid,
+            s,
+            Some(t),
+            GridPos::new(0, 0),
+            GridPos::new(9, 5),
+            false
+        ));
+        assert!(search.path_to(t).is_none());
+        search.run(
+            &grid,
+            s,
+            None,
+            GridPos::new(0, 0),
+            GridPos::new(9, 5),
+            false,
+        );
+        assert!(search.cost_to(t).is_none());
+        assert!(search.cost_to(GridPos::new(3, 5)).is_some());
+        // Taller rectangle: around the end of the wall.
+        assert!(search.run(
+            &grid,
+            s,
+            Some(t),
+            GridPos::new(0, 0),
+            GridPos::new(9, 9),
+            false
+        ));
+        // Source outside the rectangle, or rectangle off the grid.
+        assert!(!search.run(
+            &grid,
+            s,
+            None,
+            GridPos::new(5, 5),
+            GridPos::new(9, 9),
+            false
+        ));
+        assert!(!search.run(
+            &grid,
+            s,
+            None,
+            GridPos::new(20, 20),
+            GridPos::new(30, 30),
+            false
+        ));
+        assert!(search.cost_to(s).is_none());
     }
 }

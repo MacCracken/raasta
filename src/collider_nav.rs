@@ -7,7 +7,7 @@
 use hisab::Vec2;
 use serde::{Deserialize, Serialize};
 
-use crate::mesh::{NavMesh, NavPoly, NavPolyId};
+use crate::mesh::NavMesh;
 
 #[cfg(feature = "logging")]
 use tracing::instrument;
@@ -78,6 +78,10 @@ pub fn navmesh_from_colliders(
         max.y = max.y.max(v.y);
     }
 
+    // A zero, negative or non-finite cell size would overflow the grid size.
+    if !(config.cell_size > 0.0 && config.cell_size.is_finite()) {
+        return NavMesh::new();
+    }
     let width = ((max.x - min.x) / config.cell_size).ceil() as usize;
     let height = ((max.y - min.y) / config.cell_size).ceil() as usize;
     if width == 0 || height == 0 {
@@ -85,7 +89,9 @@ pub fn navmesh_from_colliders(
     }
 
     // Step 1: Rasterize — mark cells as walkable if inside boundary
-    let len = width * height;
+    let Some(len) = width.checked_mul(height) else {
+        return NavMesh::new();
+    };
     let mut walkable = vec![false; len];
 
     for y in 0..height {
@@ -122,8 +128,9 @@ pub fn navmesh_from_colliders(
     // Step 3: Build regions via flood-fill
     let regions = flood_fill_regions(&walkable, width, height, config.min_region_area);
 
-    // Step 4: Extract region contours and build navmesh polygons
-    build_navmesh_from_regions(&regions, width, height, min, config.cell_size)
+    // Step 4: Decompose regions into convex polygons (holes and concave
+    // outlines are preserved; neighbors linked by shared edges).
+    crate::region_mesh::mesh_from_cell_regions(&regions, width, height, min, config.cell_size)
 }
 
 /// Simplified variant: generate navmesh from just collider obstacles
@@ -261,179 +268,10 @@ fn flood_fill_regions(walkable: &[bool], width: usize, height: usize, min_area: 
     regions
 }
 
-/// Build navmesh from rasterized regions.
-fn build_navmesh_from_regions(
-    regions: &[u32],
-    width: usize,
-    height: usize,
-    origin: Vec2,
-    cell_size: f32,
-) -> NavMesh {
-    let max_region = regions.iter().copied().max().unwrap_or(0);
-    let mut mesh = NavMesh::new();
-    let mut poly_id = 0u32;
-
-    for rid in 1..=max_region {
-        // Collect boundary cells for this region
-        let mut boundary_points = Vec::new();
-        for y in 0..height {
-            for x in 0..width {
-                if regions[y * width + x] != rid {
-                    continue;
-                }
-                // Check if boundary cell (adjacent to non-region cell or grid edge)
-                let is_edge = [(0i32, 1), (0, -1), (1, 0), (-1, 0)]
-                    .iter()
-                    .any(|&(dx, dy)| {
-                        let nx = x as i32 + dx;
-                        let ny = y as i32 + dy;
-                        if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
-                            return true;
-                        }
-                        regions[ny as usize * width + nx as usize] != rid
-                    });
-                if is_edge {
-                    let wx = origin.x + (x as f32 + 0.5) * cell_size;
-                    let wy = origin.y + (y as f32 + 0.5) * cell_size;
-                    boundary_points.push(Vec2::new(wx, wy));
-                }
-            }
-        }
-
-        if boundary_points.len() < 3 {
-            continue;
-        }
-
-        // Compute convex hull
-        let hull = convex_hull(&boundary_points);
-        if hull.len() < 3 {
-            continue;
-        }
-
-        mesh.add_poly(NavPoly {
-            id: NavPolyId(poly_id),
-            vertices: hull,
-            neighbors: Vec::new(),
-            cost: 1.0,
-            layer: 0,
-        });
-        poly_id += 1;
-    }
-
-    // Auto-detect neighbors
-    auto_detect_neighbors(&mut mesh);
-
-    mesh
-}
-
-/// Andrew's monotone chain convex hull.
-#[must_use]
-fn convex_hull(points: &[Vec2]) -> Vec<Vec2> {
-    if points.len() < 3 {
-        return points.to_vec();
-    }
-
-    let mut sorted = points.to_vec();
-    sorted.sort_by(|a, b| {
-        a.x.partial_cmp(&b.x)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal))
-    });
-    sorted.dedup_by(|a, b| (a.x - b.x).abs() < f32::EPSILON && (a.y - b.y).abs() < f32::EPSILON);
-
-    if sorted.len() < 3 {
-        return sorted;
-    }
-
-    let mut hull = Vec::with_capacity(sorted.len() * 2);
-
-    // Lower hull
-    for &p in &sorted {
-        while hull.len() >= 2 {
-            let n = hull.len();
-            let cross = cross2d(hull[n - 2], hull[n - 1], p);
-            if cross <= 0.0 {
-                hull.pop();
-            } else {
-                break;
-            }
-        }
-        hull.push(p);
-    }
-
-    // Upper hull
-    let lower_len = hull.len() + 1;
-    for &p in sorted.iter().rev() {
-        while hull.len() >= lower_len {
-            let n = hull.len();
-            let cross = cross2d(hull[n - 2], hull[n - 1], p);
-            if cross <= 0.0 {
-                hull.pop();
-            } else {
-                break;
-            }
-        }
-        hull.push(p);
-    }
-
-    hull.pop();
-    hull
-}
-
-#[inline]
-fn cross2d(o: Vec2, a: Vec2, b: Vec2) -> f32 {
-    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
-}
-
-/// Auto-detect neighbor polygons by shared vertices (within epsilon distance).
-fn auto_detect_neighbors(mesh: &mut NavMesh) {
-    let eps = 1e-3;
-    let polys: Vec<(NavPolyId, Vec<Vec2>)> = mesh
-        .polys()
-        .iter()
-        .map(|p| (p.id, p.vertices.clone()))
-        .collect();
-
-    let mut neighbor_map: Vec<Vec<NavPolyId>> = vec![Vec::new(); polys.len()];
-    for i in 0..polys.len() {
-        for j in (i + 1)..polys.len() {
-            let mut shared = 0;
-            for va in &polys[i].1 {
-                for vb in &polys[j].1 {
-                    if va.distance(*vb) < eps {
-                        shared += 1;
-                        if shared >= 2 {
-                            break;
-                        }
-                    }
-                }
-                if shared >= 2 {
-                    break;
-                }
-            }
-            if shared >= 2 {
-                neighbor_map[i].push(polys[j].0);
-                neighbor_map[j].push(polys[i].0);
-            }
-        }
-    }
-
-    let old_polys: Vec<NavPoly> = mesh.polys().to_vec();
-    *mesh = NavMesh::new();
-    for (idx, poly) in old_polys.into_iter().enumerate() {
-        mesh.add_poly(NavPoly {
-            id: poly.id,
-            vertices: poly.vertices,
-            neighbors: neighbor_map.get(idx).cloned().unwrap_or_default(),
-            cost: poly.cost,
-            layer: poly.layer,
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::NavPolyId;
 
     #[test]
     fn empty_boundary() {
@@ -631,5 +469,139 @@ mod tests {
         ];
         assert!(point_in_polygon(Vec2::new(5.0, 5.0), &poly));
         assert!(!point_in_polygon(Vec2::new(15.0, 5.0), &poly));
+    }
+
+    // ---- 1.1.0 audit regressions -------------------------------------------
+
+    #[test]
+    fn zero_cell_size_returns_empty_mesh() {
+        // Regression: cell_size 0 → usize::MAX² overflow panic (debug) or OOB.
+        let boundary = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 10.0),
+            Vec2::new(0.0, 10.0),
+        ];
+        for cell_size in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let config = ColliderNavConfig {
+                cell_size,
+                ..ColliderNavConfig::default()
+            };
+            assert_eq!(
+                navmesh_from_colliders(&boundary, &[], &config).poly_count(),
+                0
+            );
+        }
+    }
+
+    fn square_boundary(size: f32) -> Vec<Vec2> {
+        vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(size, 0.0),
+            Vec2::new(size, size),
+            Vec2::new(0.0, size),
+        ]
+    }
+
+    fn exact_config() -> ColliderNavConfig {
+        ColliderNavConfig {
+            cell_size: 1.0,
+            agent_radius: 0.0,
+            min_region_area: 1,
+        }
+    }
+
+    /// Every polygon is convex and CCW, ids equal indices, and neighbor links
+    /// are symmetric.
+    fn assert_well_formed(mesh: &NavMesh) {
+        for (i, p) in mesh.polys().iter().enumerate() {
+            assert_eq!(p.id, NavPolyId(i as u32));
+            let n = p.vertices.len();
+            assert!(n >= 3);
+            for k in 0..n {
+                let a = p.vertices[k];
+                let b = p.vertices[(k + 1) % n];
+                let c = p.vertices[(k + 2) % n];
+                assert!((b - a).perp_dot(c - b) >= 0.0, "poly {i} not convex/CCW");
+            }
+            for nb in &p.neighbors {
+                assert!(mesh.polys()[nb.0 as usize].neighbors.contains(&p.id));
+            }
+        }
+    }
+
+    #[test]
+    fn circle_collider_leaves_a_hole() {
+        // Regression: one convex hull per region covered the obstacle.
+        let colliders = [ColliderShape::Circle {
+            center: Vec2::new(10.0, 10.0),
+            radius: 3.0,
+        }];
+        let mesh = navmesh_from_colliders(&square_boundary(20.0), &colliders, &exact_config());
+        assert_well_formed(&mesh);
+        assert!(mesh.find_poly_at(Vec2::new(10.0, 10.0)).is_none());
+        assert!(mesh.find_poly_at(Vec2::new(11.5, 9.0)).is_none());
+        // Walkable space around the hole is still covered and connected.
+        for p in [
+            Vec2::new(2.0, 10.0),
+            Vec2::new(18.0, 10.0),
+            Vec2::new(10.0, 2.0),
+        ] {
+            assert!(mesh.find_poly_at(p).is_some(), "{p:?} not covered");
+        }
+        let polys = mesh
+            .find_path(Vec2::new(2.0, 10.0), Vec2::new(18.0, 10.0))
+            .unwrap();
+        let portals = crate::smooth::extract_portals(
+            &mesh,
+            &polys,
+            Vec2::new(2.0, 10.0),
+            Vec2::new(18.0, 10.0),
+        )
+        .unwrap();
+        for w in crate::smooth::funnel_portals(&portals, 0.0).windows(2) {
+            let mid = (w[0] + w[1]) * 0.5;
+            assert!(
+                mid.distance(Vec2::new(10.0, 10.0)) > 2.5,
+                "path crosses hole at {mid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn concave_boundary_is_not_filled_in() {
+        // Regression: an L-shaped boundary was baked as its convex hull.
+        let boundary = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(20.0, 0.0),
+            Vec2::new(20.0, 10.0),
+            Vec2::new(10.0, 10.0),
+            Vec2::new(10.0, 20.0),
+            Vec2::new(0.0, 20.0),
+        ];
+        let mesh = navmesh_from_colliders(&boundary, &[], &exact_config());
+        assert_well_formed(&mesh);
+        assert!(mesh.find_poly_at(Vec2::new(15.0, 15.0)).is_none());
+        assert!(mesh.find_poly_at(Vec2::new(5.0, 15.0)).is_some());
+        assert!(mesh.find_poly_at(Vec2::new(15.0, 5.0)).is_some());
+        assert!(
+            mesh.find_path(Vec2::new(5.0, 18.0), Vec2::new(18.0, 5.0))
+                .is_some()
+        );
+        // Cells tile the walkable area exactly: 300 m² for this L.
+        let area: f32 = mesh.polys().iter().map(|p| shoelace(&p.vertices)).sum();
+        assert!((area - 300.0).abs() < 1e-3, "area {area}");
+    }
+
+    #[test]
+    fn open_rectangle_is_a_single_polygon() {
+        let mesh = navmesh_from_colliders(&square_boundary(20.0), &[], &exact_config());
+        assert_eq!(mesh.poly_count(), 1);
+        assert!(mesh.find_poly_at(Vec2::new(0.2, 19.8)).is_some());
+    }
+
+    fn shoelace(v: &[Vec2]) -> f32 {
+        let n = v.len();
+        (0..n).map(|i| v[i].perp_dot(v[(i + 1) % n])).sum::<f32>() * 0.5
     }
 }

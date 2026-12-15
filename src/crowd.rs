@@ -21,6 +21,8 @@ pub struct CrowdSimulation {
     max_density: f32,
     /// Persistent density map — reused each step to avoid per-frame allocation.
     density_cache: std::collections::HashMap<(i32, i32), f32>,
+    /// Caller-set preferred velocities, saved while damped values are in use.
+    saved_preferred: Vec<Vec2>,
 }
 
 impl CrowdSimulation {
@@ -37,6 +39,7 @@ impl CrowdSimulation {
             density_cell_size,
             max_density,
             density_cache: std::collections::HashMap::new(),
+            saved_preferred: Vec::new(),
         }
     }
 
@@ -52,17 +55,29 @@ impl CrowdSimulation {
     }
 
     /// Get an agent by index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx >= self.agent_count()`.
     #[must_use]
     pub fn agent(&self, idx: usize) -> &RvoAgent {
         self.rvo.agent(idx)
     }
 
     /// Mutable access to an agent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx >= self.agent_count()`.
     pub fn agent_mut(&mut self, idx: usize) -> &mut RvoAgent {
         self.rvo.agent_mut(idx)
     }
 
     /// Set the preferred velocity for an agent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx >= self.agent_count()`.
     pub fn set_preferred_velocity(&mut self, idx: usize, velocity: Vec2) {
         self.rvo.set_preferred_velocity(idx, velocity);
     }
@@ -81,7 +96,10 @@ impl CrowdSimulation {
         // Rebuild density map in-place (reuse allocation)
         self.rebuild_density();
 
-        // Damp preferred velocities based on local density
+        // Damp preferred velocities based on local density. The damping is
+        // applied for this step only: the caller's preferred velocities are
+        // restored afterwards so it does not compound across steps.
+        self.saved_preferred.clear();
         for i in 0..n {
             let cell = self.density_cell(self.rvo.agent(i).position);
             let local_density = self.density_cache.get(&cell).copied().unwrap_or(0.0);
@@ -91,10 +109,15 @@ impl CrowdSimulation {
                 1.0
             };
             let pref = self.rvo.agent(i).preferred_velocity;
+            self.saved_preferred.push(pref);
             self.rvo.set_preferred_velocity(i, pref * damping);
         }
 
         self.rvo.step(dt);
+
+        for (i, &pref) in self.saved_preferred.iter().enumerate() {
+            self.rvo.set_preferred_velocity(i, pref);
+        }
     }
 
     /// Compute the density at a specific world position.
@@ -249,5 +272,22 @@ mod tests {
         let idx = sim.add_agent(RvoAgent::new(Vec2::ZERO, 0.5, 2.0));
         sim.set_preferred_velocity(idx, Vec2::new(1.0, 0.0));
         sim.step(0.1); // Should handle gracefully
+    }
+
+    #[test]
+    fn density_damping_does_not_compound() {
+        // Regression: damping used to be written back into preferred_velocity,
+        // multiplying again every step (5 * 0.4^N).
+        let mut crowd = CrowdSimulation::new(3.0, 2.0, 2.0);
+        for i in 0..5 {
+            let idx = crowd.add_agent(RvoAgent::new(Vec2::new(i as f32 * 0.1, 0.0), 0.05, 10.0));
+            crowd.set_preferred_velocity(idx, Vec2::new(5.0, 0.0));
+        }
+        for _ in 0..3 {
+            crowd.step(0.01);
+        }
+        for i in 0..5 {
+            assert_eq!(crowd.agent(i).preferred_velocity, Vec2::new(5.0, 0.0));
+        }
     }
 }

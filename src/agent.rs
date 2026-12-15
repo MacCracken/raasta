@@ -106,6 +106,22 @@ impl Agent {
             self.velocity = self.velocity / speed * self.max_speed;
         }
 
+        // Don't overshoot the current waypoint in a single tick. Overshooting by
+        // more than twice the arrival threshold made the agent oscillate around
+        // an intermediate waypoint forever without ever "arriving".
+        if dt > 0.0
+            && let Some(target) = self
+                .follower
+                .as_ref()
+                .and_then(PathFollower::current_target)
+        {
+            let step = self.velocity.length() * dt;
+            let remaining = self.position.distance(target);
+            if step > remaining {
+                self.velocity *= remaining / step;
+            }
+        }
+
         // Move
         self.position += self.velocity * dt;
 
@@ -241,5 +257,24 @@ mod tests {
 
         // Should be near the final waypoint
         assert!(a.position.distance(Vec2::new(10.0, 5.0)) < 3.0);
+    }
+
+    #[test]
+    fn agent_large_step_does_not_livelock_on_waypoint() {
+        // Regression: step (1.0) > 2 * arrival_threshold (0.6) oscillated 5↔6 forever.
+        let mut a = Agent::new(Vec2::ZERO, 10.0, 20.0);
+        a.set_path(PathFollower::new(
+            vec![Vec2::new(5.5, 0.0), Vec2::new(10.0, 0.0)],
+            0.3,
+            2.0,
+        ));
+        for _ in 0..200 {
+            a.update(0.1, &[]);
+            if !a.has_path() {
+                break;
+            }
+        }
+        assert!(!a.has_path(), "agent stuck at {:?}", a.position);
+        assert!(a.position.distance(Vec2::new(10.0, 0.0)) < 0.3);
     }
 }

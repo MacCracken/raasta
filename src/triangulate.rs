@@ -7,24 +7,48 @@ use hisab::Vec2;
 /// Input: vertices of a simple (non-self-intersecting) polygon in CCW order.
 /// Returns a list of triangle index triples `(i, j, k)` into the input slice.
 ///
-/// Returns an empty vec if the polygon has fewer than 3 vertices.
+/// Consecutive duplicate vertices (including a closing vertex equal to the
+/// first, as in closed-ring input) are ignored. Triangles are always CCW.
+///
+/// Returns an empty vec if the polygon has fewer than 3 distinct vertices.
 #[must_use]
 pub fn triangulate(vertices: &[Vec2]) -> Vec<(usize, usize, usize)> {
+    const DUP_EPS_SQ: f32 = 1e-12;
     let n = vertices.len();
     if n < 3 {
         return Vec::new();
     }
-    if n == 3 {
-        return vec![(0, 1, 2)];
+
+    // Drop consecutive duplicates; a duplicate vertex sits on the corner of
+    // every candidate ear and blocks clipping, leaving a partial result.
+    let mut indices: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        if indices
+            .last()
+            .is_some_and(|&j| vertices[j].distance_squared(vertices[i]) <= DUP_EPS_SQ)
+        {
+            continue;
+        }
+        indices.push(i);
+    }
+    while indices.len() > 1
+        && vertices[indices[0]].distance_squared(vertices[indices[indices.len() - 1]]) <= DUP_EPS_SQ
+    {
+        indices.pop();
+    }
+    if indices.len() < 3 {
+        return Vec::new();
     }
 
     // Ensure CCW winding — if CW, reverse the index list
-    let mut indices: Vec<usize> = (0..n).collect();
-    if signed_area(vertices) < 0.0 {
+    if signed_area_of(vertices, &indices) < 0.0 {
         indices.reverse();
     }
+    if indices.len() == 3 {
+        return vec![(indices[0], indices[1], indices[2])];
+    }
 
-    let mut triangles = Vec::with_capacity(n - 2);
+    let mut triangles = Vec::with_capacity(indices.len() - 2);
     ear_clip(vertices, &mut indices, &mut triangles);
     triangles
 }
@@ -38,14 +62,14 @@ pub fn triangulate_points(vertices: &[Vec2]) -> Vec<[Vec2; 3]> {
         .collect()
 }
 
-/// Signed area of a polygon (positive = CCW, negative = CW).
+/// Signed area of the polygon formed by `indices` (positive = CCW).
 #[must_use]
-fn signed_area(vertices: &[Vec2]) -> f32 {
-    let n = vertices.len();
+fn signed_area_of(vertices: &[Vec2], indices: &[usize]) -> f32 {
+    let n = indices.len();
     let mut area = 0.0f32;
     for i in 0..n {
         let j = (i + 1) % n;
-        area += vertices[i].perp_dot(vertices[j]);
+        area += vertices[indices[i]].perp_dot(vertices[indices[j]]);
     }
     area * 0.5
 }
@@ -537,5 +561,52 @@ mod tests {
         let merged = merge_convex(&verts, &tris);
         // Hexagon is convex, so should merge significantly
         assert!(merged.len() <= 2);
+    }
+
+    // ---- 1.1.0 audit regressions -------------------------------------------
+
+    fn tri_area(v: &[Vec2], t: (usize, usize, usize)) -> f32 {
+        (v[t.1] - v[t.0]).perp_dot(v[t.2] - v[t.0]) * 0.5
+    }
+
+    #[test]
+    fn closed_ring_input_is_fully_triangulated() {
+        // Regression: last == first blocked every ear except one → area 2 of 4.
+        let ring = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(2.0, 2.0),
+            Vec2::new(0.0, 2.0),
+            Vec2::new(0.0, 0.0),
+        ];
+        let tris = triangulate(&ring);
+        assert_eq!(tris.len(), 2);
+        let area: f32 = tris.iter().map(|&t| tri_area(&ring, t)).sum();
+        assert!((area - 4.0).abs() < 1e-5, "area {area}");
+        for &(a, b, c) in &tris {
+            assert!(a < 4 && b < 4 && c < 4, "uses duplicate index");
+        }
+    }
+
+    #[test]
+    fn consecutive_duplicates_are_skipped() {
+        let v = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(4.0, 0.0),
+            Vec2::new(4.0, 0.0),
+            Vec2::new(4.0, 4.0),
+            Vec2::new(0.0, 4.0),
+        ];
+        let tris = triangulate(&v);
+        let area: f32 = tris.iter().map(|&t| tri_area(&v, t)).sum();
+        assert!((area - 16.0).abs() < 1e-4, "area {area}");
+    }
+
+    #[test]
+    fn cw_triangle_is_returned_ccw() {
+        let v = [Vec2::ZERO, Vec2::new(0.0, 3.0), Vec2::new(3.0, 0.0)];
+        let tris = triangulate(&v);
+        assert_eq!(tris.len(), 1);
+        assert!(tri_area(&v, tris[0]) > 0.0);
     }
 }

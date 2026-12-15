@@ -78,13 +78,16 @@ pub fn flee_point_to_repulsion(
 pub fn wind_to_movement_cost(wind: [f32; 2], movement_direction: [f32; 2]) -> f32 {
     // Project wind onto movement direction: positive = tailwind, negative = headwind
     let dot = wind[0] * movement_direction[0] + wind[1] * movement_direction[1];
-    // Scale: 10 m/s headwind → 2× cost, 10 m/s tailwind → 0.5× (clamped)
+    // Scale: 10 m/s headwind → 2× cost; tailwinds of 5 m/s or more hit the
+    // 0.5× floor.
     (1.0 - dot / 10.0).clamp(0.5, 2.0)
 }
 
 /// Convert terrain slope (radians) to traversal speed scaling factor.
 ///
-/// Flat = 1.0, uphill slows down, steep = impassable.
+/// Flat = 1.0; steeper slopes slow movement linearly in either direction
+/// (uphill or downhill, the sign of `slope_rad` is ignored); slopes steeper
+/// than 45° are impassable (0.0).
 #[must_use]
 #[inline]
 #[cfg_attr(feature = "logging", tracing::instrument)]

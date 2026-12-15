@@ -10,12 +10,13 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "logging")]
 use tracing::instrument;
 
-use crate::mesh::{NavMesh, NavPolyId};
+use crate::mesh::{NavMesh, NavPolyId, edge_overlap};
 
 /// A portal edge between two adjacent navmesh polygons.
 ///
-/// The left/right convention is relative to the direction of travel
-/// from the polygon sequence's start to end.
+/// `left` and `right` are as seen by an agent walking through the portal in
+/// the direction of travel (from the start of the polygon sequence towards
+/// its end): e.g. when moving along +x, `left` has the larger y.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Portal {
     /// Left vertex of the portal edge.
@@ -86,6 +87,11 @@ pub fn funnel_smooth(waypoints: &[Vec2]) -> Vec<Vec2> {
 /// Given a sequence of polygon IDs (as returned by `NavMesh::find_path`),
 /// finds the shared edges between consecutive polygons.
 ///
+/// The result always begins with a degenerate portal at `start` and ends
+/// with one at `goal`, so a single-polygon path yields `[start, goal]` and
+/// [`funnel_portals`] turns it into a straight segment. An empty polygon
+/// path yields no portals.
+///
 /// Returns `None` if any consecutive pair doesn't share an edge.
 #[cfg_attr(feature = "logging", instrument(skip(mesh)))]
 #[must_use]
@@ -95,7 +101,7 @@ pub fn extract_portals(
     start: Vec2,
     goal: Vec2,
 ) -> Option<Vec<Portal>> {
-    if poly_path.len() <= 1 {
+    if poly_path.is_empty() {
         return Some(vec![]);
     }
 
@@ -134,7 +140,7 @@ pub fn extract_portals(
 ///
 /// `agent_radius` shrinks portal edges inward by the agent's radius to
 /// ensure the path has clearance. Pass `0.0` for a point agent.
-#[cfg_attr(feature = "logging", instrument)]
+#[cfg_attr(feature = "logging", instrument(skip(portals), fields(n = portals.len())))]
 #[must_use]
 pub fn funnel_portals(portals: &[Portal], agent_radius: f32) -> Vec<Vec2> {
     if portals.is_empty() {
@@ -228,23 +234,29 @@ pub fn funnel_portals(portals: &[Portal], agent_radius: f32) -> Vec<Vec2> {
 
 /// Find the shared edge between two convex polygons.
 ///
-/// Returns the edge as a [`Portal`] oriented so that left is on the left side
-/// when walking from polygon A through to polygon B.
+/// Returns the overlap of the first pair of collinear, overlapping edges
+/// (exactly shared edges and T-junctions alike) as a [`Portal`] oriented so
+/// that `left` is on the traveller's left when walking from A into B.
 fn find_shared_edge(verts_a: &[Vec2], verts_b: &[Vec2]) -> Option<Portal> {
-    let eps = 1e-4;
-    for i in 0..verts_a.len() {
+    let n_a = verts_a.len();
+    let n_b = verts_b.len();
+    if n_a < 3 || n_b < 2 {
+        return None;
+    }
+    // Walking out of A through edge a0→a1: for a CCW polygon the interior is
+    // to the left of a0→a1, so the traveller's left is the a1 end.
+    let ccw = poly_area2(verts_a) >= 0.0;
+    for i in 0..n_a {
         let a0 = verts_a[i];
-        let a1 = verts_a[(i + 1) % verts_a.len()];
-        for j in 0..verts_b.len() {
+        let a1 = verts_a[(i + 1) % n_a];
+        for j in 0..n_b {
             let b0 = verts_b[j];
-            let b1 = verts_b[(j + 1) % verts_b.len()];
-            // Shared edge: vertices match (opposite winding between adjacent polys)
-            if (a0.distance(b1) < eps && a1.distance(b0) < eps)
-                || (a0.distance(b0) < eps && a1.distance(b1) < eps)
-            {
-                return Some(Portal {
-                    left: a0,
-                    right: a1,
+            let b1 = verts_b[(j + 1) % n_b];
+            if let Some((p, q)) = edge_overlap(a0, a1, b0, b1) {
+                return Some(if ccw {
+                    Portal { left: q, right: p }
+                } else {
+                    Portal { left: p, right: q }
                 });
             }
         }
@@ -252,10 +264,17 @@ fn find_shared_edge(verts_a: &[Vec2], verts_b: &[Vec2]) -> Option<Portal> {
     None
 }
 
-/// Signed triangle area × 2 (positive = CCW).
+/// Twice the signed area of a polygon (positive = CCW).
+fn poly_area2(verts: &[Vec2]) -> f32 {
+    let n = verts.len();
+    (0..n).map(|i| verts[i].perp_dot(verts[(i + 1) % n])).sum()
+}
+
+/// Funnel side test (Mononen's `triarea2`): positive when `c` is to the
+/// right of `a→b`, i.e. the negated CCW signed area.
 #[inline]
 fn tri_area2(a: Vec2, b: Vec2, c: Vec2) -> f32 {
-    (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+    (c.x - a.x) * (b.y - a.y) - (b.x - a.x) * (c.y - a.y)
 }
 
 /// Approximate [`Vec2`] equality.
@@ -500,7 +519,121 @@ mod tests {
             Vec2::new(2.0, 2.0),
             Vec2::new(5.0, 5.0),
         );
-        assert!(portals.is_some());
-        assert!(portals.unwrap().is_empty());
+        // A single-polygon path yields degenerate start/goal portals so that
+        // the funnel produces a straight segment instead of an empty path.
+        let portals = portals.unwrap();
+        assert_eq!(portals.len(), 2);
+        let path = funnel_portals(&portals, 0.0);
+        assert_eq!(path, vec![Vec2::new(2.0, 2.0), Vec2::new(5.0, 5.0)]);
+    }
+
+    // ---- 1.1.0 audit regressions -------------------------------------------
+
+    #[test]
+    fn funnel_respects_documented_left_right() {
+        // Moving +x, `left` is +y. The goal is up-right, so the path must bend
+        // around the left (upper) vertex.
+        let portals = [
+            Portal {
+                left: Vec2::ZERO,
+                right: Vec2::ZERO,
+            },
+            Portal {
+                left: Vec2::new(5.0, 1.0),
+                right: Vec2::new(5.0, -1.0),
+            },
+            Portal {
+                left: Vec2::new(10.0, 10.0),
+                right: Vec2::new(10.0, 10.0),
+            },
+        ];
+        let path = funnel_portals(&portals, 0.0);
+        assert_eq!(
+            path,
+            vec![Vec2::ZERO, Vec2::new(5.0, 1.0), Vec2::new(10.0, 10.0)]
+        );
+    }
+
+    fn l_mesh(reverse: bool) -> NavMesh {
+        // Three 10x10 squares: A=[0,10]², B=[10,20]x[0,10], C=[10,20]x[10,20].
+        let squares = [
+            [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+            [(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (10.0, 10.0)],
+            [(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)],
+        ];
+        let neighbors = [vec![1], vec![0, 2], vec![1]];
+        let mut mesh = NavMesh::new();
+        for (i, sq) in squares.iter().enumerate() {
+            let mut vertices: Vec<Vec2> = sq.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+            if reverse {
+                vertices.reverse();
+            }
+            mesh.add_poly(crate::mesh::NavPoly {
+                id: NavPolyId(i as u32),
+                vertices,
+                neighbors: neighbors[i].iter().map(|&n| NavPolyId(n)).collect(),
+                cost: 1.0,
+                layer: 0,
+            });
+        }
+        mesh
+    }
+
+    #[test]
+    fn funnel_turns_correct_corner_for_either_winding() {
+        // Regression: CW polygons produced [(5,5),(10,0),(12,18)] (wrong corner).
+        let start = Vec2::new(5.0, 5.0);
+        let goal = Vec2::new(12.0, 18.0);
+        for reverse in [false, true] {
+            let mesh = l_mesh(reverse);
+            let polys = mesh.find_path(start, goal).unwrap();
+            let portals = extract_portals(&mesh, &polys, start, goal).unwrap();
+            let path = funnel_portals(&portals, 0.0);
+            assert_eq!(
+                path,
+                vec![start, Vec2::new(10.0, 10.0), goal],
+                "reverse={reverse}"
+            );
+        }
+    }
+
+    #[test]
+    fn portals_found_for_partially_overlapping_edges() {
+        // T-junction: A's right edge spans y∈[0,10], B's left edge y∈[2,8].
+        let mut mesh = NavMesh::new();
+        mesh.add_poly(crate::mesh::NavPoly {
+            id: NavPolyId(0),
+            vertices: vec![
+                Vec2::ZERO,
+                Vec2::new(10.0, 0.0),
+                Vec2::new(10.0, 10.0),
+                Vec2::new(0.0, 10.0),
+            ],
+            neighbors: vec![NavPolyId(1)],
+            cost: 1.0,
+            layer: 0,
+        });
+        mesh.add_poly(crate::mesh::NavPoly {
+            id: NavPolyId(1),
+            vertices: vec![
+                Vec2::new(10.0, 2.0),
+                Vec2::new(20.0, 2.0),
+                Vec2::new(20.0, 8.0),
+                Vec2::new(10.0, 8.0),
+            ],
+            neighbors: vec![NavPolyId(0)],
+            cost: 1.0,
+            layer: 0,
+        });
+        let portals = extract_portals(
+            &mesh,
+            &[NavPolyId(0), NavPolyId(1)],
+            Vec2::new(5.0, 5.0),
+            Vec2::new(15.0, 5.0),
+        )
+        .unwrap();
+        let p = portals[1];
+        assert!((p.left - Vec2::new(10.0, 8.0)).length() < 1e-4, "{p:?}");
+        assert!((p.right - Vec2::new(10.0, 2.0)).length() < 1e-4, "{p:?}");
     }
 }

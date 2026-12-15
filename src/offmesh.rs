@@ -155,12 +155,15 @@ impl OffMeshLinkRegistry {
     /// where `end_poly == poly_id`.
     #[must_use]
     pub fn links_from_poly(&self, poly_id: NavPolyId) -> Vec<&OffMeshLink> {
-        self.links
-            .iter()
-            .filter(|l| {
-                l.enabled && (l.start_poly == poly_id || (l.bidirectional && l.end_poly == poly_id))
-            })
-            .collect()
+        self.iter_from_poly(poly_id).collect()
+    }
+
+    /// Non-allocating form of [`Self::links_from_poly`] (used in A* inner loops).
+    #[inline]
+    pub(crate) fn iter_from_poly(&self, poly_id: NavPolyId) -> impl Iterator<Item = &OffMeshLink> {
+        self.links.iter().filter(move |l| {
+            l.enabled && (l.start_poly == poly_id || (l.bidirectional && l.end_poly == poly_id))
+        })
     }
 
     /// Number of links.
