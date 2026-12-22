@@ -1,7 +1,8 @@
 # raasta Rust → Cyrius port plan
 
-> **DRAFT, 2026-12-20.** D1–D21 (§0.2) and E1–E8 (§3.4) wait for the maintainer. No code has moved: the Rust tree is as
-> tagged. M0 begins when the maintainer says so.
+> **ACCEPTED, 2026-12-21**: the maintainer took D1–D21 (§0.2) and E1–E8 (§3.4) as proposed. Drafted 2026-12-20, and reviewed
+> 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). No code has moved: the Rust tree is as tagged. M0 begins when the
+> maintainer says so (D21), and nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it.
 >
 > **The goal**, in the maintainer's words (2026-12-20): "Rust is taken as functionality and features - accuracy is the
 > oracle. Moving away from Rust do not make oracles in that language. Bridges can be held until after primary port
@@ -15,14 +16,14 @@
 
 | Thing | Value | Source |
 |---|---|---|
-| Rust source (spec) | raasta **1.1.0** (tag `1.1.0`, which is `main`'s head, 8c66325)<br>• **9,719** library code lines (no tests, comments or blanks) in 35 files. The largest: `grid` 1,519, `mesh` 1,323, `heightfield` 699, `hpa` 550, `mesh3d` 523, `tiled` 480, `rvo` 464<br>• **316** public functions and methods; 66 public structs; 9 public enums<br>• **68** public serde types<br>• 3 features: `soorat-compat` (empty), `logging`, `parallel` | `Cargo.toml`, `src/`; counted 2026-12-20 over the non-test part of each file |
+| Rust source (spec) | raasta **1.1.0** (tag `1.1.0`, commit 8c66325; `main` has added only documents since)<br>• **9,719** library code lines (no tests, comments or blanks) in 35 files. The largest: `grid` 1,519, `mesh` 1,323, `heightfield` 699, `hpa` 550, `mesh3d` 523, `tiled` 480, `rvo` 464<br>• **316** public functions and methods; 68 public structs; 9 public enums<br>• **68** public serde types<br>• 3 features: `soorat-compat` (empty), `logging`, `parallel` | `Cargo.toml`, `src/`; counted 2026-12-20 over the non-test part of each file |
 | Rust tests | **744**: 732 unit, 10 integration, 2 doc. 4 examples | `#[test]` counts; the total is `CLAUDE.md`'s. Not re-run for this plan |
 | Rust's math | **f32 on glam `Vec2` / `Vec3`**, with f64 in `heightfield` and one line of `formation`. Few transcendentals: `cos` 4, `sin` 2, `hypot` 1, `sqrt` 7 | pattern counts over the same text |
 | Rust's text and formats | JSON through serde; two binary formats, `RNAV` (v2, reads v1) and `RNV3`; one error type with three messages | `mesh.rs`, `mesh3d.rs`, `error.rs` |
 | Rust's state | No globals. 11 hand-written `Ord` impls for heap entries; hash maps in `mesh`, `multilayer`, `tiled`, `triangulate`, `rvo`, `hpa` and `crowd` | `src/` |
 | Rust benchmark record | **55 criterion benches**, 2026-12-15T08:30:51Z. The record says commit `af87051`, the parent of the code it measured (8c66325).<br>**5 are not usable baselines**: `steer_seek` and `steer_arrive` (under 1 ns, folded away), `dstar_replan_50x50` (it never replans), and the two `influence_*` rows (one map, never reset) | `bench-history.csv`, `benches/benchmarks.rs` |
 | Cyrius toolchain | **6.7.24**, the current release | `cyrius --version` |
-| AGNOS dependencies | hisab 1.4 (Rust), used for glam's vector types alone | `Cargo.toml` |
+| AGNOS dependencies | hisab 1.4 (Rust), used for glam's vector types alone. The port takes hisab **3.6.0** (D9) | `Cargo.toml` |
 | Dependents | kiran, joshua and impetus are named as consumers. kiran and joshua have no local repo. impetus 2.0.0 (Cyrius) does not name raasta; jantu 2.1 has two conversions for it and no dependency. The zugot recipe still names 1.0.0 as a `rust-crate` | `~/Repos`, 2026-12-20 |
 | Tooling on this host | Python 3.14 with MPFR (`libmpfr`), gcc, wine, `qemu-aarch64` | checked 2026-12-20 |
 | Target | raasta **2.0.0** in Cyrius | this document |
@@ -45,11 +46,11 @@
 - **The maintainer does all git.** Each verified part ends with a summary and a request to commit. `VERSION` changes
   only with the maintainer's word.
 
-### 0.2 Proposed, for the maintainer
+### 0.2 Accepted by the maintainer, 2026-12-21
 
 **D1, D3, D4, D9 and D12 are the ones particular to raasta.** The rest follow falak and tara.
 
-| # | Question | Proposed | Not chosen |
+| # | Question | Accepted | Not chosen |
 |---|---|---|---|
 | D1 | **Version and precision** | **2.0.0, one tier: f32 data, f64 evaluation.** Records, JSON and binary files keep 1.1.0's f32. Every formula widens its inputs, runs in f64 and rounds once where a value is stored or returned. This is soorat's accepted rule.<br>**One exception: state that adds up from tick to tick is kept in f64**, which means the positions of `Agent` and `RvoAgent`. An f32 position swallows small steps however exactly they are computed (§3.2). Their JSON then carries f64 digits, which 1.x still reads. Measured (§3.2): the sign of a near-collinear orientation test is wrong in up to 58 % of a scene in f32, and in none of 300,000 rows in f64. | **f32 evaluation, then an f64 tier** (jantu, sharira, bhava): it keeps the errors of §3.3 in 2.0.0.<br>**f64 everywhere**: it doubles every mesh and grid, and changes the JSON and binary documents. If a consumer needs f64 coordinates, cyrius's generics now take `f32` and `f64`, so it can be added later. |
 | D2 | The golden corpus in git | **Generated, not committed**; its sha256 digests are committed and gated. | Commit it: path and crowd rows are large and churn. |
@@ -57,10 +58,10 @@
 | D4 | **What "accuracy wins" covers** | **Repaired in 2.0.0:** a result that misses what its documentation promises (the shortest path, the exact area); a predicate with the wrong sign; a sum that drifts; a threshold that depends on where the map lies.<br>**Ported as it is, and measured:** a method documented as approximate (HPA\*, Lazy Theta\*, polygon-graph paths, first-order pursuit, sampled wander). | Replace the approximate methods: that is new functionality, and parity with 1.1.0 could no longer prove the port. |
 | D5 | Names | `raasta_*` functions, `Raasta*` structs, `_raasta_*` private helpers, `RAASTA_*` constants. No Cyrius file under `~/Repos` uses any of them (checked 2026-12-20). | `rst_`: `RST_` has 182 uses. |
 | D6 | Features → bundles | **`dist/raasta.cyr`** holds everything that needs no thread, soorat structs included: dead-code elimination drops what a consumer never calls. **`dist/raasta-parallel.cyr`** holds `parallel` alone, so that only its users carry `lib/thread.cyr`. `logging` becomes `-D RAASTA_LOGGING`. | One bundle: every consumer would vendor threads. |
-| D7 | JSON and binary | **Hand-written JSON codecs on bayan, byte-compatible with 1.x both ways**, with 1.1.0's validation on read (its `try_from` and `from` forms) and its defaulted field. `RNAV` v1 and v2 and `RNV3` read and write the same bytes. | `#derive` JSON: no validated reads. |
+| D7 | JSON and binary | **Hand-written JSON codecs on bayan, byte-compatible with 1.x both ways**, with 1.1.0's validation on read (its `try_from` and `from` forms) and its defaulted field. `RNAV` v1 and v2 and `RNV3` read and write the same bytes. | `#derive` JSON. Since cyrius 6.7.23 it has validated reads and serde_json's float text, but (tried on 6.7.24, 2026-12-21) its reader takes a missing field, or a value of the wrong type, as 0, where serde refuses both; it has no `Vec<f32>`, which `NavGrid`'s costs are; and hisab's vector records carry no codec. |
 | D8 | Errors | `RAASTA_ERR_*` codes, append-only: 1.1.0's three variants in order, then the port's own (`OUT_OF_MEMORY`, `DESERIALIZE`, `INVALID_PARAMETER`). A `RaastaError` record holds the code and the payload. Display text matches 1.1.0 byte for byte. | Codes with no text. |
-| D9 | **Vectors, and hisab** | **hisab is the source**, and the port waits for it: the maintainer, 2026-12-20, wants what raasta needs from hisab repaired before port work begins. Two things are filed, both in scope for hisab 3.6.0 (§10):<br>• **L1, f32 vectors** as records, with no allocation. M1 needs them;<br>• **L2, the exact orientation sign** as a public function. M4 needs it.<br>Vectors are passed by pointer, results through out-pointers. `triangulate_polygon` is a candidate for M4: it was exact on every valid outline tried. ADR 002 ("hisab types") stands. | raasta's own records, as four siblings carry. They remain the fallback, in `src/vec.cyr` under `UPSTREAM(L1)`, only if the maintainer says not to wait. |
-| D10 | Closures | A callback is `cb(ctx, …)` called through `callptr`, with at most three parameters, so that it also works on Windows. | Capturing closures with more: they do not compile for Windows. |
+| D9 | **Vectors, and hisab** | **hisab 3.6.0 is the source.** It has both things raasta filed for (§10): f32 vectors as records, with no allocation (L1), and the exact orientation sign (L2). What is called, and where:<br>• **`HVec2f` and `HVec3f`** hold every vector that is stored or passed;<br>• **`orient2d_sign`** decides wherever a sign decides structure;<br>• **any other hisab function** only where that one call is the whole of what is stored or returned: a distance returned, a direction normalized;<br>• **every other formula** runs on f64 locals and rounds once (D1). A running cost stays in f64, so no f32 distance is added to it.<br>The reason is that hisab rounds each operation to f32. Of 1,000,000 random cases in ±100, a `hvec2f_sub` and then a `hvec2f_length` differ from one rounding in 20 %, and two `hvec2f_sub` and then a `hvec2f_perp_dot` in 42 %; `hvec2f_distance` alone, in none.<br>Vectors are passed by pointer, results through out-pointers. `triangulate_polygon` is a candidate for M4: it was exact on every valid outline tried. ADR 002 ("hisab types") stands. | **hisab's function for every operation**: the extra roundings, and the cost (§9).<br>**raasta's own records**, as four siblings carry: hisab has them now. |
+| D10 | Closures | A callback is `cb(ctx, …)` called through `callptr`, with as many parameters as it needs: six arrive right on all three targets (2026-12-21). | Capturing closures: at most three parameters on Windows, and five elsewhere. |
 | D11 | Memory | Owned record arrays with fallible growth, `_init`, `_drop` and `_clone`. Whatever allocates returns a code. A search takes its scratch from a query record the caller can reuse, as `GridPathQuery` does today. | `vec.cyr`: it aborts when memory runs out. |
 | D12 | **Order** | **Every order is total and written down.** Heap entries compare by cost and then by index, so equal-cost paths are the same on every target. A hash map whose order can be seen becomes a sorted array or an insertion-ordered one. A NaN key has a stated place. Where 1.1.0's choice was random or unspecified, the register says what the port chose. | Rust's heap order between ties: it is an accident of `BinaryHeap`'s layout. |
 | D13 | Correctly rounded math | ganita's `_cr` tier: `sin`, `cos`, `sincos` and `hypot` cover every call raasta makes. `sqrt` is the hardware's. | — |
@@ -71,7 +72,7 @@
 | D18 | Order of work | Dependency order, grids first (§7). No consumer waits for a part. | — |
 | D19 | **Bridges** | **Held until after the port, its audit and its repairs**, by the maintainer's word. `bridge.rs` (6 functions, 14 tests) keeps its ledger rows, marked *held*, and lands in 2.1.0. The soorat structs are data, with no other library in them, and port at M8. | Port `bridge.rs` with the rest, as falak did. |
 | D20 | Rust users meanwhile | crates.io keeps `raasta = "1"`. The zugot recipe moves from 1.0.0 to 1.1.0 now, and to the bundle at 2.0.0. | — |
-| D21 | Pin, ADRs, start | **cyrius 6.7.24**, the current release and falak's pin. `f32` became a return type, a constant's type and a literal's in 6.7.23 (§1.2), so nothing older will do. The pin follows cyrius's releases through the port. New ADRs continue at **004**. M0 begins when the maintainer says so, and **M1 waits for L1** (D9). | 6.7.18, with the older siblings: it refuses `fn f(): f32`. |
+| D21 | Pin, ADRs, start | **cyrius 6.7.24**, the current release and falak's pin. `f32` became a return type, a constant's type and a literal's in 6.7.23 (§1.2), and hisab 3.6.0 returns `f32`, so nothing older will do. The pin follows cyrius's releases through the port. New ADRs continue at **004**. M0 begins when the maintainer says so. | 6.7.18, with the older siblings: it refuses `fn f(): f32`. |
 
 ---
 
@@ -79,9 +80,14 @@
 
 ### 1.1 Porting models
 
-- **falak 2.0.1** is the template: the newest port, on the same pin, with the two gates. Its `scripts/oracle/` core,
+- **falak 2.1.1** is the template: the newest port, on the same pin, with the two gates. Its `scripts/oracle/` core,
   `gates.sh`, `literals.py`, `surface_parity.py`, `rust_test_ledger.py`, `upstream_ledger.py`, `owned.cyr`, `json.cyr`
   and `logging.cyr` are copied and re-pointed.
+  - **`owned.cyr` from 2.1.1 and nothing older.** Up to 2.1.0 a buffer's capacity counted elements and not bytes, so one
+    buffer used for two kinds of element was written past its end. `tests/buffers.tcyr`, which fills one buffer from every such
+    function after every other, comes too.
+  - **The readers of Rust text from 2.0.1**: `rustsrc.py`, `spec_facts.py`, and the `spec-facts` line of `gates.sh`. falak
+    removed its `rust-old/` in 2.1.0, and the parser with it. The readers have the same names at both tags.
 - **soorat** for f32 data evaluated in f64 and rounded once (its ADR 0003).
 - **impetus** for stateful stepping, flat memory after warm-up, and a step that allocates nothing (its ADR 0012).
 - **bhava** for specified orders in place of hash maps, and for small audits after the release.
@@ -150,7 +156,8 @@ model on all three. It was a scratch program; M0 writes it again as P1, a gated 
      approximate.
    - A row outside is a **conflict**, and accuracy wins: the model changes, then the port, and ADR 005 gets a row.
 2. **Bits** (`scripts/oracle/model/`). The port's own algorithm in Python: f64 evaluation, one rounding, the same orders
-   and caps. The port must match it at 0 ulp, with the same choices, on three targets.
+   and caps. The port must match it at 0 ulp, with the same choices, on three targets. A call to hisab is modelled by hisab's own
+   contract, the f32 nearest the exact value, which on a rounding midpoint is not the f64 value rounded once.
 
 **Who wins:** what the function's documentation and its published algorithm promise; then the exact mathematics; then
 Rust 1.1.0, for everything else (signatures, guards, defaults, messages, and the choice of method).
@@ -236,7 +243,7 @@ measured again. The rates are the audit's.
 | S3 | the infeasible case | several answers are equally good; list order picks | an agent squeezed from both sides darts 2 m/s one way | the one nearest the preferred velocity. **Not prototyped** |
 | S5 | positions of `Agent` and `RvoAgent` | add small steps in f32 | §3.2 | f64 state (D1) |
 | S6 | `avoid_obstacles` | a box test, documented as a ray | full force for an obstacle the ray misses | the ray |
-| S7 | `separation` | divides its own weighting out | the same force at 0.1 m and 4.9 m, documented as stronger when closer | the weighting kept |
+| S7 | `separation` | divides its own weighting out | the same force at 0.1 m and 4.9 m, documented as stronger when closer | **choice E9**, open |
 | S9–S13, S17 | blending, formations, crowds | fixed thresholds; no checks | a weight of 1e-8 gives no force; a zero cell size puts the whole crowd in one cell | relative tests; refused |
 | S16 | speed limit | f32 | 53 m/s over a limit of 2 on an adversarial set | f64: at most 1.1e-6 |
 
@@ -258,12 +265,12 @@ measured again. The rates are the audit's.
 **A trap for the port.** `f32::EPSILON` stays 1.19e-7 where it is kept at all. Written as f64's epsilon, `alignment` gives full
 force in a flock that is already aligned, in 3,204 of 5,000 cases.
 
-### 3.4 Choices for the maintainer
+### 3.4 Choices accuracy does not settle, accepted by the maintainer, 2026-12-21
 
-Accuracy does not settle these alone: two texts of 1.1.0 disagree, a test pins the present rule, or the repair changes what a
-consumer sees. "Accept all" takes the proposed column.
+Two texts of 1.1.0 disagree, a test pins the present rule, or the repair changes what a consumer sees. Each one that changes what a
+consumer sees gets a row in ADR 005 and a line in the migration guide.
 
-| # | Question | Proposed | Otherwise |
+| # | Question | Accepted | Not chosen |
 |---|---|---|---|
 | E1 | What is a polygon's centroid? It feeds every navmesh cost | **The area centroid**, as the name says. Some paths change | the mean of the vertices, under its own name |
 | E2 | When does a carved obstacle block a polygon? One comment says overlap, another says centroid | **When they overlap.** A small obstacle can then block a large polygon | when it covers the centroid |
@@ -273,6 +280,7 @@ consumer sees. "Accept all" takes the proposed column.
 | E6 | Does walking to an off-mesh link cost anything? Its two end points are never read | **Yes**: the walk to its start and from its end is charged | free, as now |
 | E7 | Behaviour that is simple but does what it says: `evade` at equal speed gives no force; `Agent` reaches one waypoint a tick; `max_force` acts as a second speed limit | **Ported as it is**, and documented. Better forms come in 2.x | change it in 2.0.0 |
 | E8 | How long is a Theta\* shortcut? The documentation says "any-angle", but the code charges the grid length | **Its straight-line length**, as the published algorithm does. Routes get shorter, and turn at other cells | the grid length, documented |
+| E9 | **Open; needed by M7.** Does `separation` push harder when a neighbour is closer? The documentation says so, but the total is always `max_force`: closeness only weighs the direction among several neighbours | *Proposed:* **as it is, with the sentence corrected**, like E7. No document gives a formula for the size, so a new one would be invented here | scale the force by nearness, by a formula the maintainer picks |
 
 ---
 
@@ -302,7 +310,7 @@ rows and range-edge rows land in that module's part.
 |---|---|---|
 | 1 | methods, `new`, `Default` | `raasta_<type>_<method>(p, …)`, `raasta_<type>_new(out, …)` |
 | 2 | `Result<T, NavError>`, `Option<T>` | a `RAASTA_ERR_*` code or a presence flag, the result through an out-pointer |
-| 3 | glam `Vec2`, `Vec3` from hisab | hisab's f32 records, by the names it gives them (D9) |
+| 3 | glam `Vec2`, `Vec3` from hisab | hisab's `HVec2f`, `HVec3f` (D9) |
 | 4 | f32 arithmetic | f64, rounded once (D1) |
 | 5 | closures and generics over them | `cb(ctx, …)` (D10) |
 | 6 | `Vec`, `String`, builders | owned arrays with `_init`, `_drop` and `_clone`; a refused allocation is a code |
@@ -331,9 +339,10 @@ tracing, tracing-subscriber and criterion.
    divergence register; **006** the two gates; **007** f32 data and f64 evaluation, on hisab's
    vectors (002 stands); **008** specified orders; **009** JSON and binary formats compatible with 1.x. `VERSION` stays 1.1.0
    until M9.
-3. **`cyrius.cyml`**: pin 6.7.24, `version = "${file:VERSION}"`, `dce = true`, `[lib]` and `[lib.parallel]`. A stdlib
-   leaf joins with its first caller.
-4. **The oracle**: falak's core re-pointed, plus the reference solvers of §3.1, `spec_facts.txt` and `gates.sh`.
+3. **`cyrius.cyml`**: pin 6.7.24, `version = "${file:VERSION}"`, `dce = true`, `[lib]` and `[lib.parallel]`, and
+   `[deps.hisab]` at tag 3.6.0 with `modules = ["dist/hisab.cyr"]`. It is a production dependency, so a consumer's own
+   `cyrius deps` brings it. A stdlib leaf joins with its first caller.
+4. **The oracle**: falak's core re-pointed (§1.1 says which tag), plus the reference solvers of §3.1, `spec_facts.txt` and `gates.sh`.
 5. **Probes**, each a script with a recorded result in `docs/development/port-parity.md`:
 
    | # | Question |
@@ -391,7 +400,7 @@ at 80 % or more, the fuzzers under `--poison`, planted faults, benches, the CHAN
 | Milestone | Key work |
 |---|---|
 | **M0** | §5 |
-| **M1 Foundation** | hisab's vectors (L1), owned memory, the heap, errors with Rust's text, JSON parts, logging |
+| **M1 Foundation** | hisab's vector records (D9), owned memory, the heap, errors with Rust's text, JSON parts, logging |
 | **M2 Grids** | storage, coordinates and codecs; A\* and its variants; JPS; Theta\* and Lazy Theta\*; flow fields; influence maps |
 | **M3 Dynamic grids** | D\* Lite, incremental search, HPA\*, the batcher |
 | **M4 Navmesh** | triangulation and merging; the mesh, its search, erosion and carving; string pulling; corridors |
@@ -412,9 +421,10 @@ if a consumer asks.
 
 | Rust | Cyrius |
 |---|---|
-| `Vec2::new(x, y)`, `a - b` | hisab's f32 record, or two typed f64 locals inside a formula |
-| `a.perp_dot(b)`, `a.dot(b)` | f64 on widened components |
-| `v.normalize_or_zero()` | `_raasta_normalize_or_zero`, with a length that cannot overflow |
+| `Vec2::new(x, y)`, `a - b` | an `HVec2f`, or two typed f64 locals inside a formula (D9) |
+| `a.perp_dot(b)`, `a.dot(b)` | f64 on widened components; `orient2d_sign` on the three points where the sign decides structure |
+| `a.distance(b)`, `v.length()` | hisab's, where that is the value returned; f64 locals where it joins a cost or a longer formula |
+| `v.normalize_or_zero()` | `hvec2f_normalize_or_zero` where that is the value stored; inside a formula `_raasta_normalize_or_zero`, in f64. Neither length can overflow |
 | `BinaryHeap<OpenEntry>` | `RaastaHeap` with the entry's own total order |
 | `HashMap<K, V>` | a sorted or insertion-ordered array (D12) |
 | `Vec<u64>` walkability | an owned `u64` array |
@@ -432,6 +442,9 @@ if a consumer asks.
   transcendentals, and raasta has almost none. Its cost is memory layout, the heap and calls. No figure is given before
   P6 measures one.
 - D1 adds a conversion for each operand read and each result stored. P6 measures it in the A\* and ORCA loops.
+- hisab's functions cost more than the plain formula. `hvec2f_distance` takes about 43 ns, and the same in f64 about 7 (2026-12-21,
+  x86_64, on a busy host; hisab's own record says 43.6 and 5.0). `orient2d_sign` takes 17.7 ns where its filter decides and 359 ns
+  in its expansion, by hisab's record. P5 measures it in raasta's loops.
 - **The watch list**: the 512×512 searches, flow fields, `rvo` steps at high agent counts, and baking.
 - Speed is never gated.
 
@@ -439,14 +452,25 @@ if a consumer asks.
 
 ## 10. Upstream ledger
 
-Each target's open and archived issues and its CHANGELOG are checked before anything is filed. **Nothing else in hisab blocks the
-port** (checked 2026-12-20 on cyrius 6.7.24): its triangulation is exact on the outlines 1.1.0 gets wrong, and it adds 29 KB to a small
-program.
+Each target's open and archived issues and its CHANGELOG are checked before anything is filed. **Nothing upstream blocks the port**
+(checked 2026-12-21 on hisab 3.6.0 and cyrius 6.7.24). hisab's triangulation is exact on the outlines 1.1.0 gets wrong (2026-12-20).
+
+**What hisab weighs** (2026-12-21, `dce = true`, bytes; cyrius drops dead code from an x86_64 ELF file, and its roadmap has aarch64
+next and then PE):
+
+| A program that | x86_64 ELF | aarch64 | PE |
+|---|---:|---:|---:|
+| prints one line | 16,880 | 852,456 | 816,640 |
+| takes one `hvec2f_distance` | 33,280 | 2,621,944 | 2,671,104 |
+| calls `orient2d_sign` | 41,504 | 2,621,976 | 2,670,080 |
+
+Compiling the first takes 0.25 s and the second 0.71 s.
 
 | # | Upstream | Request | Existing issue | Stand-in | Status |
 |---|---|---|---|---|---|
-| L1 | hisab | f32 vectors as records, with no allocation; `Vec2` first; each operation in f64 and rounded once | `hisab/docs/development/issues/2026-12-02-no-f32-value-type-vector-tier.md`, from sharira; raasta's needs added 2026-12-20 | none yet | **open; gates M1** |
-| L2 | hisab | the exact sign of a 2D orientation as a public function, safe on several threads | `hisab/docs/development/issues/2026-12-20-exact-orientation-sign-is-private.md`, filed for raasta | none yet | **open; gates M4** |
+| L1 | hisab | f32 vectors as records, with no allocation; `Vec2` first; each operation in f64 and rounded once | `hisab/docs/development/issues/archived/2026-12-02-no-f32-value-type-vector-tier.md`, from sharira; raasta's needs added 2026-12-20 | none needed | **closed in 3.6.0**: `HVec2f`, `HVec3f`, `hvec2f_*`, `hvec3f_*`. They cover every vector operation 1.1.0 uses but one, the component-wise `abs` of a normal in `mesh3d`, which is three `f32` operations. Each result is the f32 nearest the exact value, which is stricter than what was asked |
+| L2 | hisab | the exact sign of a 2D orientation as a public function, safe on several threads | `hisab/docs/development/issues/archived/2026-12-20-exact-orientation-sign-is-private.md`, filed for raasta | none needed | **closed in 3.6.0**: `orient2d_sign`. It gives the right sign for §3.2's counterexample on three targets, and refuses a NaN. That it holds from several threads is hisab's measurement; P5 repeats it |
+| L3 | hisab | a small bundle with the f32 vectors and `orient2d_sign` alone, for the 1.8 MB above | none found | none needed | **not filed**: it blocks nothing, and waits for the maintainer's word |
 
 ---
 
@@ -458,7 +482,6 @@ program.
 | A repair changes which path a consumer sees | each is a register row and a line of the migration guide; 1.x stays on crates.io |
 | Exact references are slow in Python | small maps for exhaustive rows, and a few large ones; the C compiler is there if a solver needs it |
 | f64 predicates are still wrong somewhere | hisab's exact sign wherever a sign decides structure (L2) |
-| hisab 3.6.0 ships without L1 or L2, or with another shape | M0 does not need either and can go first; the fallback of D9 is one file |
 | Threads differ between targets | results are written by index, and the suite compares them with the serial run on all three |
 | The port is long | one part at a time, each verified and committed before the next |
 
@@ -484,8 +507,13 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-21**: the maintainer: "Accept all", to D1–D21 and E1–E8 as proposed. M0 waits for its own word (D21), and so does filing L3.
+  Checking the audit notes for choices not listed found one: S7, which this plan had settled against the audit's suggestion. It is E9, open.
+- **2026-12-21**: the maintainer asked for a review against the latest hisab and cyrius 6.7.24, and then for its corrections to be made here.
+  hisab 3.6.0 closes L1 and L2, so M1 waits for nothing. D9 says where hisab's functions are called and where f64 is; D7 keeps its answer
+  for another reason; D10 loses its limit of three parameters; the template is falak 2.1.1, for its repair of `owned.cyr`; §10 has
+  hisab's weight on each target, and L3. The 92 findings of §3.3 and the evidence for E1–E8 were not checked again.
 - **2026-12-20**: the maintainer: "note hisab will be update to latest cyrius 6.7.24", then "lets file any issues with hisab that need to
   be repaired before port work can begin, if not already filed". L1 was filed already, and raasta's needs were added to it; L2 is new. D9
   now takes hisab as the source, where this draft first proposed raasta's own records.
-- **2026-12-20**: the maintainer set the goal (quoted at the top). This draft followed. D1–D21 and E1–E8 wait for
-  the maintainer's word.
+- **2026-12-20**: the maintainer set the goal (quoted at the top). The draft of this plan followed.
