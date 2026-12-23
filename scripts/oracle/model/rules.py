@@ -34,6 +34,27 @@ class Rules:
     path_checked: bool = True       # a search spread over frames gives no path that has since been closed (P4)
     radius_checked: bool = True     # G12: a negative or NaN radius stamps nothing
     in_turn: bool = True            # ADR 008: equal requests first come first served; the active ones stay in order
+    # ── navmeshes ──
+    exact_signs: bool = True        # M6, M7, M20, M21: a sign that decides structure is exact (hisab's orient2d_sign)
+    own_origin: bool = True         # M16: a polygon's area and centroid are taken about its own first vertex
+    area_centroid: bool = True      # M11 (E1): a polygon's centroid is its area's
+    zero_tests: bool = True         # M20, M22 to M25: what is tested for zero is compared with zero, at every scale
+    whole_outline: bool = True      # an outline that runs out of ears is refused, not half covered (P4)
+    no_spikes: bool = True          # a merged polygon that turns back on itself is not convex (P4)
+    every_border: bool = True       # a point on a border is in every polygon it touches, for a search (P4)
+    cost_checked: bool = True       # M29: a NaN cost is refused, and a negative one is free
+    walk_to_links: bool = True      # E6: the walk to an off-mesh link and from it is charged
+    nearest_end: bool = True        # M8: a partial path ends at the polygon nearest the goal, not at the nearest centroid
+    partial_charged: bool = True    # M9: a partial path is charged for the cost of the polygons it enters
+    overlap_blocks: bool = True     # M12 (E2): an obstacle blocks the polygons it overlaps
+    finite_only: bool = True        # M28: a point or a direction that is not finite has no answer
+    on_the_mesh: bool = True        # a point given as on the mesh is rounded to one the mesh holds (P4)
+    whole_border: bool = True       # M3: a portal is the whole border of two polygons
+    exact_border: bool = True       # M26: edges that lie exactly along each other meet at any scale
+    far_border: bool = True         # a vertex rounded onto a long edge is still on it far from the origin (P4)
+    once: bool = True               # M13: no waypoint twice in a row
+    loops_cut: bool = True          # a corridor mended by a local search visits no polygon twice (P4)
+    goal_kept: bool = True          # a new goal that cannot be reached leaves the corridor as it was (P4)
 
     def e(self, x):
         """One operation's result, as the evaluation's own type holds it."""

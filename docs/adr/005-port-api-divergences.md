@@ -43,12 +43,12 @@ Accepted 2026-12-21 (plan §3.4), where accuracy alone does not settle the quest
 
 | # | Choice | Rust 1.1.0 | Cyrius 2.0.0 |
 |---|---|---|---|
-| 17 | E1 | a polygon's centroid is the mean of its vertices | its area centroid. Some navmesh costs and paths change |
-| 18 | E2 | a carved obstacle blocks a polygon when it covers the centroid | when the two overlap |
+| 17 | E1 | a polygon's centroid is the mean of its vertices | its area centroid. Some navmesh costs and paths change: on 893 plans of rectangular rooms 5 paths did (P4) |
+| 18 | E2 | a carved obstacle blocks a polygon when it covers the centroid | when the two overlap. Of 240 sets of obstacles 1.1.0 blocks other polygons in 126 (P4) |
 | 19 | E3 | the agent radius is lost across portals and at corners; a portal too narrow is squeezed to its middle | erosion and string pulling keep the radius from every wall; a portal too narrow is reported, with the path still returned |
 | 20 | E4 | a cell is clear of colliders by its centre | when its whole square is clear and inside the boundary. Thin walls block; polygon counts change |
 | 21 | E5 | heightfield erosion and climb count whole cells and voxels | distances in world units: to the cell's square, and between exact heights |
-| 22 | E6 | walking to and from an off-mesh link is free | both walks are charged |
+| 22 | E6 | walking to and from an off-mesh link is free | both walks are charged. Another path on 67 of 1,248 (P4) |
 | 23 | E8 | a Theta\* shortcut costs its grid length | its straight-line length. On 81 open maps of 40 × 40 (P4), 1.1.0's path is longer on 35 and shorter on 12, by 0.3 % on average |
 
 ### Formats
@@ -83,15 +83,41 @@ and rules, but in rows 32, 33 and 35 with only that repair undone.
 | 36 | ADR 008 | `PathBatcher` moves its last request into a gap | the active requests stay in order of priority, then of arrival | out of order after 236 of 3,223 frames |
 | 37 | P4 | `find_path_weighted` with an infinite weight multiplies it by an estimate of 0; `InfluenceMap::new` keeps an infinite cell size | the largest f32 stands for infinity in both, as `NavGrid::new`'s fallback has it | a NaN key at the goal |
 
-**Proposed to the maintainer** (plan §3.4, E10 to E14). The model has them; a row that is not accepted goes.
+**Choices the sweep of the grids raised**, accepted by the maintainer on 2026-12-22 (plan §3.4, E10 to E14):
 
-| # | Choice | Rust 1.1.0 | Cyrius 2.0.0, as proposed | Measured |
+| # | Choice | Rust 1.1.0 | Cyrius 2.0.0 | Measured |
 |---|---|---|---|---|
 | 38 | E10 | `connected_components` joins cells across an infinite cost | a cell of infinite cost is a component of its own | 268 of 1,320 maps, one kind in four with infinite costs, had an id shared by cells that cannot reach each other |
 | 39 | E11 | a Theta\* leg on weighted ground is charged for the cells of Bresenham's line | for each cell it runs through, by the length inside | 5 of 480 paths run through a cell of infinite cost. Against the ground A\*'s path crosses, routes cost 1.05 times as much on average and 3.0 at worst; the port's, 0.99 and 1.006 |
 | 40 | E12 | HPA\* answers "no path" when its graph finds none | it asks the grid's A\* first | 29 of 1,085 answers wrong on maps that changed after the build, closed cells alone being enough. The documentation allows a miss for openings only |
 | 41 | E13 | `IncrementalGridPath` gives a path over cells that closed while it ran | the path is checked when found, and the search starts again if it no longer stands | 50 of 579 |
 | 42 | E14 | D\* Lite loops, or finds a path where there is none, once a cost is so great that a step vanishes beside it | the search notices, and answers by the grid's A\* | in f64 without this, 19 of 64 walks through doors that cost from 3 to 3.4·10³⁸ never arrive |
+
+**Navmeshes, string pulling and corridors** (P4, 2026-12-22), for an agent without a radius. In every row the port's rule gave 0 wrong
+answers on the same cases. Measured with 1.1.0's arithmetic and rules, but in rows 45 and 48 with only that repair undone.
+
+| # | Finding | Rust 1.1.0 | Cyrius 2.0.0 | Measured |
+|---|---|---|---|---|
+| 43 | M6, M7, M20, M21, M27 | signs in f32, with thresholds: what holds a point, ears, convexity, where a ray meets an edge | exact signs (hisab's `orient2d_sign`); a ray asks each vertex once which side of it the vertex lies on | of 540 simple outlines 71 are triangulated wrong and 95 baked wrong. With vertices of mixed scales 470 of 3,174 points get the wrong answer. A ray through a vertex, or with a direction of length 10²⁰, meets nothing |
+| 44 | M16 | areas and centroids from coordinates as they are | from the polygon's first vertex; two centroids' distance from the difference of those vertices | the area of a unit square at 10⁶ is 65,536. Even in f64, centroids taken as they are choose the dearer of two ways that differ by 2·10⁻¹¹ of their cost |
+| 45 | M20, M22 to M25 | what is below 1.2·10⁻⁷, 10⁻⁵ or 10⁻¹² counts as zero | zero is zero, at every scale | no random point on 200 of 1,440 draws, on meshes of 10⁻⁵; 67 of 540 strings of that size do not arrive; `funnel_smooth` drops a right angle with legs of 3·10⁻⁴ |
+| 46 | M3 | a portal is the first overlap of two edges | the whole border of the two polygons | 19.698 where 18 is shortest; up to 3 times as long |
+| 47 | M17, M18, M26, and P4 | edges overlap within 10⁻⁴, by f32 distances, and over more than 10⁻⁴ | edges exactly along each other meet over any length. Others may be apart by 10⁻⁴, or by 2⁻²³ of the largest coordinate where that is more, as rounding a vertex to f32 moves it. A portal's ends are vertices | a corner in the middle of a slanted side has no border with it in 282 of 600 cases; a side 3,000 long shared by two polygons is not seen |
+| 48 | M8, M9 | `find_path_partial` ends at the nearest centroid, and polygon costs do not count | at the nearest polygon; of equals the cheapest to reach, then the lower index. Costs count as in every search | another polygon on 14 of 1,248, a dearer path on 40 |
+| 49 | M13 | string pulling can give a waypoint twice in a row | once | in 273 of 540 sleeves |
+| 50 | M28 | `closest_point` and `raycast` answer for NaN and infinity; for a point too far away the point itself comes back | no answer for what is not finite. Distances are compared by their difference, so a point 10³⁸ away has its nearest point too | always |
+| 51 | M29 | a NaN cost, of a polygon, a link or an agent's factor, makes ground free | refused where it is set; one read from a file closes the polygon. A negative one is free | always |
+| 52 | P4 | `merge_convex` joins triangles round an inner point into a polygon that turns back on itself, which is not convex | it does not | 126 of 240 patches of triangles, most of them with a vertex inside. The triangles of an outline have none, so `bake` is not concerned |
+
+**Choices the sweep of the navmeshes raised**, open until the maintainer takes them (plan §3.4, E15 to E19). The model has the proposed form:
+
+| # | Choice | Rust 1.1.0 | Cyrius 2.0.0, as proposed | Measured |
+|---|---|---|---|---|
+| 53 | E15 | a search from a point on a border starts in the polygon of the lowest index, and ends likewise | in whichever of the polygons that hold the point the cheapest path begins, the walk from the point to the polygon's middle counted | from corners of 695 plans of rooms 102 strings differ. Where they do, 1.1.0's is 11 % longer on average and 2.03 times as long at worst; 19 are shorter, by up to 17 %. From a corner where two rooms touch without a door it can find no path at all |
+| 54 | E16 | `closest_point` and `random_point` round to the nearest f32 point, which the mesh may not hold | to the nearest one that it holds | from outside a random triangle, 1,229 of 3,701 nearest points lie off it, and `find_path` from them fails |
+| 55 | E17 | `replan_local` can leave a corridor that visits a polygon twice | the loop is cut | 44 of 105 agents pushed off their corridor; the string is then up to 2.1 times as long |
+| 56 | E18 | a failed `set_goal` changes the goal and keeps the polygons | it changes nothing | 87 of 1,720 steps left the goal outside the corridor's last polygon |
+| 57 | E19 | `triangulate` and `bake` return what was cut before the ears ran out | an error, and no triangles | two unit squares joined at a corner: one of them comes back. A square with a hole on a slit: nothing does |
 
 ## Consequences
 

@@ -1,0 +1,732 @@
+"""The sweeps of `grid`, `query`, `path`, `influence`, `dstar`, `incremental`, `hpa` and `batch`."""
+import math
+from fractions import Fraction as F
+
+import mpfr_ref as M
+from model import dstar, grid as model, hpa, paths
+from model.rules import PORT
+from truth import grid as truth
+from truth.exact import Roots, Wrong, q, root
+
+from . import BETTER, INF, LIMIT, NAN, needs, sweep
+
+# ── maps ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+COSTS = {
+    "unit": (1.0,), "quarters": (.25, .5, 1.0, 3.0), "roads": (.1, 1.0, 1.0, 5.0), "walls": (.1, 1.0, 1.0, INF), "any": None,
+    "tiny": (0.0, 1e-7, 1e-6, 2e-6), "doors": (1.0, 1.0, 2e7), "vast": (1.0, 1.0, 2e38, INF),
+}
+
+
+def ground(rng, rules, most=11, kinds=COSTS, walls=(0, .15, .3), diagonal=.8):
+    """A random map as the model holds it."""
+    g = model.NavGrid(rng.randint(1, most), rng.randint(1, most), 1.0, rules)
+    g.allow_diagonal, kind, wall = rng.random() < diagonal, rng.choice(list(kinds)), rng.choice(walls)
+    for y in range(g.height):
+        for x in range(g.width):
+            g.set_walkable(x, y, rng.random() >= wall)
+            g.set_cost(x, y, M.f32(rng.uniform(.1, 10)) if COSTS[kind] is None else M.f32(rng.choice(COSTS[kind])))
+    return g
+
+
+def exactly(g):
+    return truth.Grid((g.width, g.height), g.open, g.costs if g.non_unit else None, g.allow_diagonal)
+
+
+def some_cell(rng, g, off=.06):
+    if rng.random() < off:
+        return rng.randint(-3, g.width + 2), rng.randint(-3, g.height + 2)
+    return rng.randrange(g.width), rng.randrange(g.height)
+
+
+def drawn(g, a=None, b=None):
+    """A map in one line, for an example: # closed, ∞ of infinite cost, a letter for each other cost that is not 1."""
+    names = {c: chr(97 + k) for k, c in enumerate(sorted({c for c in g.costs if c not in (1.0, INF)})[:26])}
+    rows = ["".join("#" if not g.open[i] else "∞" if g.costs[i] == INF else names.get(g.costs[i], "." if g.costs[i] == 1 else "?")
+                    for i in range(y * g.width, (y + 1) * g.width)) for y in range(g.height)]
+    costs = ", ".join(f"{n}={c:.9g}" for c, n in list(names.items())[:5])
+    return f"{a}→{b} {'/'.join(rows)}{' ' + costs if costs else ''}{'' if g.allow_diagonal else ' no diagonals'}"
+
+
+# ── paths of least cost ─────────────────────────────────────────────────────────────────────────────────────────────
+
+@sweep(12)
+def least_paths(rng, rules, t):
+    """Every search that promises a least cost, on small maps of every kind of cost, from and to closed and absent cells too."""
+    for _ in range(110):
+        g = ground(rng, rules)
+        for _ in range(rng.choice((0, 0, 3, 40))):              # costs that fall and rise again: the least one is kept in step
+            x, y = some_cell(rng, g)
+            g.set_cost_rect(x, y, x + rng.randint(-1, 3), y + rng.randint(-1, 3), rng.choice((*g.costs, 1.0, .05, -1.0, NAN)))
+        exact, a, b = exactly(g), some_cell(rng, g), some_cell(rng, g)
+        says = drawn(g, a, b)
+        assert (g.min_cost, g.min_cells, g.non_unit) == g.cost_stats(), says
+        for name in ("find_path", "find_path_jps", "find_path_fringe", "find_path_bidirectional"):
+            t.judge(name, says, exact.judge, getattr(g, name)(a, b), a, b)
+        t.judge("find_path_partial", says, exact.judge_partial, g.find_path_partial(a, b), a, b)
+        far = tuple(rng.choice((c, 50, -10 ** 8, -2 ** 31, 2 ** 31 - 1)) for c in b)
+        t.judge("find_path_partial to a far goal", drawn(g, a, far), exact.judge_partial, g.find_path_partial(a, far), a, far)
+        t.judge("flow_field", says, exact.judge_flow, b, g.flow_field(b))
+        w = rng.choice((1.0, 1.5, 3.0, 100.0, .5, -1.0, NAN, INF, 1e38))
+        bound = 0 if not w > 1 else None if w == INF else q(w) - 1
+        t.judge(f"find_path_weighted{'' if bound else ' by 1' if bound == 0 else ' by infinity'}", f"weight {w}: {says}", exact.judge,
+                g.find_path_weighted(a, b, w), a, b, limit=None if bound is None else bound + LIMIT)
+        t.judge("connected_components", says, lambda: exact.judge_components(g.connected_components(), None) or 0)
+        if g.walkable(*a) and g.walkable(*b):
+            query, status = paths.IncrementalGridPath(g, a, b), "in progress"
+            while status == "in progress":
+                status = query.step(g, rng.randint(0, 9))
+            assert query.path() == g.find_path(a, b), says      # the frames change nothing
+        assert rules != PORT or g.find_path_weighted(a, b, 1.0) == g.find_path(a, b)
+
+
+@sweep(6)
+def larger_maps(rng, rules, t):
+    """Unit maps with rooms and scattered walls, where jump points and the two-ended search have room to go wrong."""
+    for _ in range(9):
+        g = model.NavGrid(rng.randint(20, 60), rng.randint(20, 60), 1.0, rules)
+        g.allow_diagonal = rng.random() < .85
+        for _ in range(rng.randint(3, 14)):
+            x, y, w, h = rng.randrange(g.width), rng.randrange(g.height), rng.randint(0, 25), rng.randint(0, 3)
+            g.fill_rect(x, y, x + (w if rng.random() < .5 else h), y + (h if rng.random() < .5 else w), rng.random() < .25)
+        for i in range(len(g.open)):
+            g.open[i] = g.open[i] and rng.random() > .08
+        exact = exactly(g)
+        free = [i for i in range(exact.n) if g.open[i]]
+        for a, b in [(g.cell(rng.choice(free)), g.cell(rng.choice(free))) for _ in range(2)]:
+            for name in ("find_path", "find_path_jps", "find_path_fringe", "find_path_bidirectional"):
+                t.judge(name, f"{g.width}×{g.height} {a}→{b}", exact.judge, getattr(g, name)(a, b), a, b)
+            t.judge("flow_field", f"{g.width}×{g.height} →{b}", exact.judge_flow, b, g.flow_field(b))
+
+
+def two_ways(rng, rules):
+    """Two corridors between the same ends of a long map: one zigzags by d diagonal steps, the other goes down v cells, across and
+    up again. Their costs, across + d(√2 − 1) and across + 2v, differ by 0.01 at the most. Returns the grid and the ends."""
+    d, v = rng.choice(((140, 29), (338, 70), (338, 70), (676, 140), (816, 169)))
+    across, tooth = d + rng.randint(300, 700), rng.randint(8, 30)
+    g = model.NavGrid(across + 1, tooth + v + 2, 1.0, rules)
+    g.open = [False] * len(g.open)
+    x, home, left, flat = 0, tooth, d // 2, across - d
+    while left:                                                 # level, up, level, down: two level cells leave no shorter cut
+        up = min(rng.randint(8, tooth), left)
+        run = 2 + rng.randint(0, max(0, min(60, flat - 4 * (left // 8 + 2))))
+        g.fill_rect(x, home, x + run, home, True)
+        x += run
+        for k in range(up):
+            for foot in (x + k, x + up + 2 + up - 1 - k):       # a diagonal step needs its square open
+                g.fill_rect(foot, home - k - 1, foot + 1, home - k, True)
+        g.fill_rect(x + up, home - up, x + up + 2, home - up, True)
+        x, left, flat = x + 2 * up + 2, left - up, flat - run - 2
+    g.fill_rect(x, home, across, home, True)
+    for x0, y0, x1, y1 in ((0, home, 0, home + v), (0, home + v, across, home + v), (across, home, across, home + v)):
+        g.fill_rect(x0, y0, x1, y1, True)
+    zigzag = model.NavGrid(g.width, home + 1, 1.0)
+    zigzag.open = g.open[:len(zigzag.open)]
+    walk = zigzag.find_path((0, home), (across, home))
+    assert flat >= 0 and sum(p[1] != s[1] for p, s in zip(walk, walk[1:])) == d and len(walk) == across + 1
+    ends = (0, home), (across, home)
+    return g, *(ends if rng.random() < .5 else ends[::-1])
+
+
+@sweep(8)
+def long_walks(rng, rules, t):
+    """Sums of a thousand steps, where the better of two ways is shorter by less than a hundredth of a cell."""
+    for _ in range(3):
+        g, a, b = two_ways(rng, rules)
+        exact, says = exactly(g), f"two corridors, {a}→{b}"
+        for name in ("find_path", "find_path_jps", "find_path_fringe", "find_path_bidirectional"):
+            t.judge(name, says, exact.judge, getattr(g, name)(a, b), a, b)
+        t.judge("flow_field", says, exact.judge_flow, b, g.flow_field(b))
+        search = dstar.DStarLite(g, a, b)
+        search.compute_path()
+        t.judge("D* Lite's path", says, exact.judge, search.path(), a, b)
+
+
+@sweep(4)
+def shared_frames(rng, rules, t):
+    """The search spread over frames, on a map that changes between them: a path that it finds can be walked on the map as it is."""
+    for _ in range(170):
+        g = ground(rng, rules, 9, ("unit", "quarters"), (0, .2))
+        a, b = some_cell(rng, g, 0), some_cell(rng, g, 0)
+        if not g.walkable(*a) or not g.walkable(*b):
+            continue
+        query, status, opened = paths.IncrementalGridPath(g, a, b), "in progress", False
+        while status == "in progress":
+            status = query.step(g, rng.randint(1, 12))
+            if status == "in progress" and rng.random() < .7:
+                c = some_cell(rng, g, 0)
+                opened = opened or not g.walkable(*c)
+                g.set_walkable(*c, not g.walkable(*c))
+        if status == "found" or not opened:
+            t.judge("IncrementalGridPath", drawn(g, a, b), exactly(g).judge, query.path(), a, b, limit=None)
+
+
+# ── any-angle paths ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+ANY_ANGLE = ("find_path_theta", "find_path_lazy_theta")
+
+
+def legs(exact, path, a, b, best):
+    """An any-angle path must exist when a path does, join the ends in legs in sight, and enter no infinite cost."""
+    if path is None or not exact.walkable(a) or not exact.walkable(b):
+        return exact.judge(path, a, b)
+    if (path[0], path[-1]) != (a, b) or len(set(path)) != len(path):
+        raise Wrong("does not join the ends, or turns twice at one cell")
+    length = exact.length_of(path)
+    return 0 if best is None or a == b else F(*float(length).as_integer_ratio()) / F(*float(best).as_integer_ratio()) - 1
+
+
+@sweep(8)
+def any_angle(rng, rules, t):
+    """Theta* and Lazy Theta*: legal legs on every kind of map; on unit maps, how much longer than the shortest any-angle path."""
+    for _ in range(26):
+        g = ground(rng, rules, 12, ("unit",), (.1, .2, .3), 1.0)
+        exact, a, b = exactly(g), some_cell(rng, g), some_cell(rng, g)
+        best = exact.shortest_any_angle(a, b)
+        for name in ANY_ANGLE:
+            t.judge(f"{name} on unit cost", drawn(g, a, b), legs, exact, getattr(g, name)(a, b), a, b, best, limit=None)
+    for _ in range(60):
+        g = ground(rng, rules, 9)
+        exact, a, b = exactly(g), some_cell(rng, g), some_cell(rng, g)
+        for name in ANY_ANGLE:
+            path = getattr(g, name)(a, b)
+            t.judge(name, drawn(g, a, b), legs, exact, path, a, b, None)
+
+
+@sweep(6)
+def weighted_legs(rng, rules, t):
+    """On weighted ground a leg is taken "only when its summed line cost is no higher than the regular step". So no leg may cost
+    more, over the ground it runs through, than a walk by grid steps between its ends; measured against the cheapest."""
+    for _ in range(60):
+        g = ground(rng, rules, 10, ("quarters", "roads", "any", "doors"), (0, .15), 1.0)
+        exact, a, b = exactly(g), some_cell(rng, g, 0), some_cell(rng, g, 0)
+        walk = g.find_path(a, b)
+        if walk is None or a == b:
+            continue
+        # A step is charged the cell it enters; charging a walk's own ground instead adds half the difference of its end cells.
+        least = exact.weight_of(walk)
+        for name in ANY_ANGLE:
+            path = getattr(g, name)(a, b)
+            more = float(exact.weight_of(path)) / float(least) - 1
+            t.add(name, max(more, 0), None, says=drawn(g, a, b))
+            for p, s in zip(path, path[1:]):
+                want = entered(exact, p, s)
+                got = g._line_cost(p, s)
+                t.add(f"{name}, a leg's own cost", abs(got / want - 1), says=f"{p}→{s} costs {want:.6g}, charged {got:.6g}: {drawn(g)}")
+
+
+def entered(exact, a, b):
+    """The cost of a leg over the cells it runs through, the half cell at its start charged at its end's cost."""
+    shares = exact.shares(a, b)
+    half = shares.pop(a)
+    total = sum(s * exact.cost[exact.index(c)] for c, s in shares.items()) + half * exact.cost[exact.index(b)]
+    return math.dist(a, b) * float(total / exact.steps.d)
+
+
+# ── replanning ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+@sweep(12)
+def replans(rng, rules, t):
+    """D* Lite through a run of changes, with the start moving: every step and path against the map as it is."""
+    for _ in range(26):
+        g = ground(rng, rules, 9)
+        a, b = some_cell(rng, g, 0), some_cell(rng, g, 0)
+        lazy, search = rng.random() < .6, dstar.DStarLite(g, a, b)
+        for _ in range(7):
+            search.compute_path(lazy)
+            exact, says = exactly(g), f"{'lazy' if lazy else 'full'}: {drawn(g, a, b)}"
+            assert not search.capped, says
+            t.judge("next_step", says, step_from, exact, a, b, search.next_step())
+            if not lazy:
+                t.judge("path", says, exact.judge, search.path(), a, b)
+            to = search.next_step()
+            if to and rng.random() < .5:
+                a = to
+                search.set_start(a)
+            elif rng.random() < .2:
+                a = some_cell(rng, g, 0)
+                search.set_start(a)
+            for _ in range(rng.choice((0, 1, 1, 2, 5))):
+                c = some_cell(rng, g)
+                if rng.random() < .6:
+                    g.set_walkable(*c, not g.walkable(*c))
+                    search.update_cell(c)
+                elif rng.random() < .5:
+                    g.set_cost(*c, rng.choice(g.costs + [.25, INF]))
+                    search.update_cell(c)
+                else:                                           # a road, cheaper than any ground before it
+                    row = [(c[0], y) if rng.random() < .5 else (x, c[1]) for x, y in zip(range(g.width), range(g.height))]
+                    for c in row:
+                        g.set_cost(*c, M.f32(min(g.costs) / 4 if min(g.costs) > 1e-3 else .5))
+                        search.update_cell(c)
+
+
+def step_from(exact, a, b, then):
+    to = exact.costs_to(b)
+    if exact.index(a) not in to or a == b or not exact.walkable(a):
+        if then != (a if a == b and exact.walkable(b) else None):
+            raise Wrong(f"goes to {then}, where no step is right")
+        return 0
+    if then is None:
+        raise Wrong("no step, where a path exists")
+    return exact.judge_step(a, then, to)
+
+
+@sweep(6)
+def fine_costs(rng, rules, t):
+    """D* Lite where every cost is near f32's epsilon, so that a change of one is smaller than any fixed margin."""
+    for _ in range(50):
+        g = ground(rng, rules, 8, ("tiny",), (0, .15))
+        a, b = some_cell(rng, g, 0), some_cell(rng, g, 0)
+        search = dstar.DStarLite(g, a, b)
+        for _ in range(8):
+            search.compute_path()
+            t.judge("path", drawn(g, a, b), exactly(g).judge, search.path(), a, b)
+            for _ in range(rng.randint(1, 3)):
+                c = some_cell(rng, g, 0)
+                g.set_cost(*c, M.f32(rng.uniform(1e-7, 2.4e-6)))
+                search.update_cell(c)
+
+
+@sweep(12)
+def lazy_replans(rng, rules, t):
+    """The early stop of D* Lite on unit ground, where ties of its keys are the rule: a cell on the way closes, and then another."""
+    for _ in range(420):
+        g = ground(rng, rules, 10, ("unit",), (.1, .25), 1.0)
+        a, b = some_cell(rng, g, 0), some_cell(rng, g, 0)
+        g.set_walkable(*a, True)
+        g.set_walkable(*b, True)
+        search = dstar.DStarLite(g, a, b)
+        search.compute_path(True)
+        for _ in range(3):
+            for _ in range(rng.choice((0, 1, 2))):
+                to = search.next_step()
+                a = to if to and to != b else a
+            search.set_start(a)
+            way = g.find_path(a, b) or ()
+            if len(way) < 4:
+                break
+            c = rng.choice(way[2:-1])
+            g.set_walkable(*c, False)
+            search.update_cell(c)
+            search.compute_path(True)
+            t.judge("next_step", drawn(g, a, b), step_from, exactly(g), a, b, search.next_step())
+
+
+@sweep(4)
+def arrivals(rng, rules, t):
+    """An agent that asks D* Lite for one step at a time gets there, at the least cost, whatever the doors on its way cost."""
+    for _ in range(16):
+        w, h, door = rng.randint(6, 14), rng.randint(4, 14), rng.choice((3.0, 2e7, 1e12, 2.0 ** 52, 1e30, model.F32_MAX))
+        g = model.NavGrid(w, h, 1.0, rules)
+        for x in rng.sample(range(2, w - 1), rng.randint(1, 2)):
+            g.fill_rect(x, 0, x, h - 1, False)
+            y = rng.randrange(h)
+            g.set_walkable(x, y, True)
+            g.set_cost(x, y, M.f32(door))
+        exact, a, b = exactly(g), (0, rng.randrange(h)), (w - 1, rng.randrange(h))
+        says = f"doors of {door:.3g}: {drawn(g, a, b)}"
+        search = dstar.DStarLite(g, a, b)
+        search.compute_path()
+        t.judge("path", says, exact.judge, search.path(), a, b)
+        walk = [a]
+        while walk[-1] != b and len(walk) < 4 * exact.n:
+            search.set_start(walk[-1])
+            search.compute_path(True)
+            to = search.next_step()
+            if to is None:
+                break
+            walk.append(to)
+        t.judge("next_step, until the goal", says, exact.judge, walk if walk[-1] == b else None, a, b)
+
+
+# ── clusters ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def graph_least(exact, clusters, graph, a, b):
+    """The least cost HPA*'s own graph allows: its nodes, joined inside each cluster by the least walks that stay in it, and across
+    each entrance by one step. None when it joins nothing."""
+    names = [*range(len(graph.at)), "goal"]
+    at = dict(zip(names, [*graph.at, b]))
+    inside = {}
+
+    def costs(cell):
+        if cell not in inside:
+            inside[cell] = exact.costs_from(cell, truth.cluster(cell, clusters.size))
+        return inside[cell]
+    todo, done = {"start": 0}, {}
+    at["start"] = a
+    while todo:
+        k = min(todo, key=lambda n: todo[n])
+        done[k] = todo.pop(k)
+        if k == "goal":
+            return done[k]
+        near = costs(at[k])
+        ways = [(n, near[exact.index(at[n])]) for n in names if exact.index(at[n]) in near]
+        if k != "start":
+            other = k ^ 1
+            if exact.cost[exact.index(at[other])] is not None:
+                ways.append((other, exact.steps.one * exact.cost[exact.index(at[other])]))
+        for n, c in ways:
+            if n not in done and done[k] + c < todo.get(n, done[k] + c + 1):
+                todo[n] = done[k] + c
+    return None
+
+
+@sweep(10)
+def clusters(rng, rules, t):
+    """HPA*: a path exactly when there is one, never dearer than its own graph allows, and how much dearer than the least."""
+    for _ in range(45):
+        g = ground(rng, rules, 14, [k for k in COSTS if k != "vast"])
+        size = rng.choice((1, 2, 3, 4, 5, 8, 16))
+        parts = hpa.GridClusters(g, size)
+        graph = hpa.AbstractGraph(g, parts)
+        exact = exactly(g)
+        t.judge("entrances", f"clusters of {size}: {drawn(g)}", entrances, exact, size, parts.entrances, rules.hpa_walls)
+        for _ in range(3):
+            a, b = some_cell(rng, g), some_cell(rng, g)
+            says, path = f"clusters of {size}: {drawn(g, a, b)}", graph.find_path(g, parts, a, b)
+            t.judge(f"find_path, against the least cost, {'weighted' if g.non_unit else 'unit cost'}", says, exact.judge, path, a, b, limit=None)
+            if path is None or a == b:
+                continue
+            home = truth.cluster(a, size)
+            allowed = exact.least(a, b, home) if home(b) else None
+            if allowed is None:
+                allowed = graph_least(exact, parts, graph, a, b)
+            if allowed is not None:
+                try:
+                    t.add("find_path, against its own graph", max(F(exact.cost_of(path) - allowed, allowed), 0), says=says)
+                except Wrong as why:
+                    t.add("find_path, against its own graph", wrong=str(why), says=says)
+
+
+def entrances(exact, size, found, walls):
+    """The longest runs of pairs of cells, open on both sides of a border between two clusters, each run once. With `walls`, a cell of
+    infinite cost is not open here."""
+    def free(c):
+        return exact.walkable(c) and not (walls and exact.cost[exact.index(c)] is None)
+    want = set()
+    for a in map(exact.cell, range(exact.n)):
+        for k in (0, 1):                                        # its neighbour to the right, and the one below
+            b = (a[0] + 1 - k, a[1] + k)
+            if b[k] % size == 0 and free(a) and free(b):
+                want.add((a, b))
+    seen = [pair for run, *_ in found for pair in run]
+    if len(seen) != len(set(seen)) or set(seen) != want:
+        raise Wrong(f"differs in {sorted(set(seen) ^ want)[:2]}")
+    ends = set()
+    for run, a, b in found:
+        along = 0 if run[0][0][0] == run[0][1][0] else 1
+        if any(q_[0][along] != p[0][along] + 1 for p, q_ in zip(run, run[1:])) or \
+                any((c[0] // size, c[1] // size) != side for pair in run for c, side in zip(pair, (a, b))):
+            raise Wrong(f"{run} is no run between {a} and {b}")
+        if (a, b, run[0][0][along]) in ends:
+            raise Wrong("two runs that are one")
+        ends.add((a, b, run[-1][0][along] + 1))
+    return 0
+
+
+@sweep(6)
+def stale_clusters(rng, rules, t):
+    """HPA* on a map that changed after the build: never an illegal path; and none missed when cells were only closed."""
+    for _ in range(50):
+        g = ground(rng, rules, 12, ("unit", "quarters", "walls"))
+        size = rng.choice((2, 3, 4, 6))
+        parts = hpa.GridClusters(g, size)
+        graph = hpa.AbstractGraph(g, parts)
+        opened = False
+        for _ in range(rng.randint(1, 6)):
+            c = some_cell(rng, g, 0)
+            if rng.random() < .75:
+                g.set_walkable(*c, False)
+            elif rng.random() < .5:
+                opened = opened or not g.walkable(*c)
+                g.set_walkable(*c, True)
+            else:
+                g.set_cost(*c, INF)
+        exact = exactly(g)
+        for _ in range(4):
+            a, b = some_cell(rng, g), some_cell(rng, g)
+            path = graph.find_path(g, parts, a, b)
+            if path is None and opened:
+                continue                                        # documented: an opening made after the build may be missed
+            t.judge("find_path, stale", f"clusters of {size}: {drawn(g, a, b)}", exact.judge, path, a, b, limit=None)
+
+
+# ── places ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+SIZES = [M.f32(s) for s in (1, .25, .1, .3, .7, .5, 1.5, 2, 3.3, 10, 1 / 3, 1e-3, 1e-6, 1e6, 2.0 ** -23, 3e38, 1e-40)]
+
+
+def beside(x, n):
+    """The n-th f32 above x, or below it."""
+    b = M.bits32(x)
+    b = b if b < 2 ** 31 else 2 ** 31 - b                       # in order as whole numbers, −0 with +0
+    b += n
+    return M.from_bits32(b if b >= 0 else 2 ** 31 - b)
+
+
+@sweep(6)
+def places(rng, rules, t):
+    """A position's cell, on the last f32 before a cell's edge, on it and after it; a cell's middle; the way there and back."""
+    for _ in range(5000):
+        size = rng.choice(SIZES) if rng.random() < .8 else M.f32(math.exp(rng.uniform(-30, 30)))
+        k = rng.choice((rng.randint(-40, 40), rng.randint(-10 ** 6, 10 ** 6), rng.randint(-2 ** 31, 2 ** 31 - 1)))
+        x = M.f32(k * size)
+        if not math.isinf(x):
+            x = beside(x, rng.choice((-1, 0, 0, 1)))
+        if rng.random() < .1:                                   # k·size less one unit of the size's last place is an f32 itself
+            m, bits = rng.randrange(2 ** 23 + 1, 2 ** 24, 2), rng.randint(24, 31)
+            k = pow(m, -1, 2 ** bits)
+            size, x = m * 2.0 ** -20, (k * m - 1) * 2.0 ** -20
+            if rng.random() < .5:                               # and the same below 0, where −k·size is reached from beneath
+                k, x = -k, -x
+            if M.f32(x) != x:
+                continue
+        if math.isinf(x):
+            continue
+        want = max(-2 ** 31, min(2 ** 31 - 1, truth.cell_of((x,), size)[0]))
+        got = model.cell_along(x, size, rules)
+        t.add("world_to_grid", wrong="" if got == want else f"cell {got}, where {want} is right", says=f"{x!r} by {size!r}")
+        g = model.NavGrid(1, 1, size, rules)
+        middle = truth.centre_of((k,), size)[0]
+        if abs(middle) < 2 ** 128 - 2 ** 103:
+            got = g.grid_to_world((k, k))[0]
+            t.add("grid_to_world, in ulps past a half", max(off_by(got, middle) - F(1, 2), 0), F(1, 2 ** 20), says=f"cell {k} by {size!r}: {got!r}")
+            if truth.cell_of((M.round_exact32(middle),), size)[0] == k:      # where an f32 can hold a point of the cell at its middle
+                t.add("there and back", wrong="" if g.world_to_grid((got, got)) == (k, k) else "another cell", says=f"cell {k} by {size!r}")
+    g = model.NavGrid(3, 3, 1.0, rules)
+    for p in ((NAN, 1.0), (1.0, NAN), (NAN, NAN)):
+        t.add("world_to_grid of a NaN", wrong="a cell" if g.world_to_grid(p) is not None else "", says=str(p))
+    for x in (INF, -INF, 3e38, -3e38):
+        want = 2 ** 31 - 1 if x > 0 else -2 ** 31
+        t.add("world_to_grid far out", wrong="" if g.world_to_grid((x, 0.0)) == (want, 0) else "not the last cell", says=str(x))
+
+
+def off_by(got, exact):
+    """|got − exact| in units of the last place of an f32 at `exact`."""
+    size = abs(exact)
+    if not size:
+        return F(0 if got == 0 else 1)
+    e = max(math.frexp(M.round_exact32(size) or 2.0 ** -149)[1] - 24, -149)
+    if F(2) ** (e + 23) > size and e > -149:                    # rounded up to the next power of two
+        e -= 1
+    return abs(q(got) - exact) / F(2) ** e
+
+
+@sweep(6)
+def areas(rng, rules, t):
+    """The nearest open cell, from on the grid and far off it; cells in a circle; influence maps."""
+    for _ in range(330):
+        g = ground(rng, rules, 9, ("unit",), (0, .3, .7, .95, 1.0))
+        at = rng.choice(((rng.randint(-2, 10), rng.randint(-2, 10)), (rng.randint(-60, 60), rng.randint(-60, 60)),
+                         (rng.choice((-2 ** 31, 2 ** 31 - 1, 5)), rng.randint(-2 ** 31, 2 ** 31 - 1))))
+        got, want = g.nearest_walkable(at) if abs(at[0]) < 99 or rules.nearest else None, exactly(g).nearest_open(at)
+        t.add("nearest_walkable", wrong="" if (got in want if want else got is None) else f"{got}, where {sorted(want)[:2]} is right", says=drawn(g, at))
+    for _ in range(330):
+        w, h, size = rng.randint(1, 12), rng.randint(1, 12), M.f32(rng.choice((1, .1, .25, .3, .7, 2, 1e-3, 1e5)))
+        centre = [M.f32(rng.choice((rng.uniform(-2, 14), rng.randint(0, 24) / 2)) * size) for _ in "xy"]
+        radius = M.f32(rng.choice((0, .1, .5, 1, 5, 2.5, -.1, -3, rng.uniform(0, 8), 1e30, NAN)) * size)
+        says = f"{w}×{h} by {size!r}, centre {centre}, radius {radius!r}"
+        want = set() if math.isnan(radius) else truth.cells_in_circle(w, h, size, centre, radius)
+        g = model.NavGrid(w, h, size, rules)
+        g.fill_circle(centre, radius, False)
+        got = {g.cell(i) for i in range(w * h) if not g.open[i]}
+        t.add("block_circle", wrong="" if got == want else f"differs at {sorted(got ^ want)[:3]}", says=says)
+        m = paths.InfluenceMap(w, h, size, rules)
+        m.stamp_circle(centre, radius, 1.0)
+        got = {(i % w, i // w) for i in range(w * h) if m.values[i]}
+        t.add("stamp_circle", wrong="" if got == want else f"differs at {sorted(got ^ want)[:3]}", says=says)
+        m.values = [float(i + 1) for i in range(w * h)]
+        p = [M.f32(rng.choice((rng.randint(-1, w + 1) * size, rng.uniform(-1, w + 1) * size, NAN, -1e-40, -0.0, INF))) for _ in "xy"]
+        cell = None if any(math.isnan(x) or math.isinf(x) for x in p) else truth.cell_of(p, size)
+        inside = cell and 0 <= cell[0] < w and 0 <= cell[1] < h
+        want = float(cell[1] * w + cell[0] + 1) if inside else 0.0
+        t.add("sample", wrong="" if m.sample(p) == want else f"{m.sample(p)}, where {want} is right", says=f"{p} by {size!r}")
+
+
+@sweep(4)
+def sight(rng, rules, t):
+    """has_line_of_sight, whole numbers in both: every pair of a map's cells, and cells off it."""
+    for _ in range(14):
+        g = ground(rng, rules, 9, ("unit",), (.1, .2, .4))
+        exact = exactly(g)
+        cells = [g.cell(i) for i in range(exact.n)] + [(-1, 0), (g.width, g.height)]
+        for a in cells:
+            for b in cells:
+                got = g.has_line_of_sight(a, b)
+                t.add("has_line_of_sight", wrong="" if got == exact.sees(a, b) else f"answers {got}", says=drawn(g, a, b))
+
+
+@sweep(4)
+def lengths(rng, rules, t):
+    """A path result's length, in units of the f32's last place past the half that one rounding may cost."""
+    for _ in range(60):
+        n, scale, dim = rng.choice((0, 1, 2, 3, 20, 200)), math.exp(rng.uniform(-40, 40)), rng.choice((2, 2, 3))
+        points = [tuple(M.f32(rng.choice((rng.uniform(-1, 1), 0, .5)) * scale) for _ in range(dim)) for _ in range(n)]
+        if n and rng.random() < .3:                             # a long straight diagonal of whole cells
+            size = M.f32(rng.choice((.1, 1)))
+            points = [(M.f32((k + .5) * size),) * dim for k in range(rng.choice((400, 1500)))]
+        got = paths.path_length(points, rules)
+        want = sum((root(sum((q(x) - q(y)) ** 2 for x, y in zip(a, b))) for a, b in zip(points, points[1:])), Roots()) if len(points) < 30 else None
+        value = value_of(want) if want is not None else long_length(points)
+        t.add("length, in ulps past a half", max(off_by(got, value) - F(1, 2), 0), F(1, 2 ** 10), says=f"{len(points)} points, {got!r}")
+
+
+def value_of(roots):
+    n, _ = roots.at(400)
+    return F(n, 2 ** 400)
+
+
+def long_length(points):
+    """The same to 2⁻²⁰⁰ of its size, by whole-number roots."""
+    total = 0
+    for a, b in zip(points, points[1:]):
+        s = sum((q(x) - q(y)) ** 2 for x, y in zip(a, b))
+        total += math.isqrt(s.numerator * s.denominator << 800) * F(1, s.denominator)
+    return total / 2 ** 400
+
+
+# ── requests ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+@sweep(4)
+def requests(rng, rules, t):
+    """The batcher: equal requests start first come first served, no frame expands more than its budget, the most urgent of the
+    active requests is served first, and every answer is a path of the least cost."""
+    for _ in range(45):
+        g = ground(rng, rules, 9, ("unit", "quarters"), (0, .2))
+        exact, batch = exactly(g), paths.PathBatcher(rng.choice((0, 1, 2, 4)), rules)
+        waiting = {}
+        for frame in range(400):
+            while rng.random() < .5 and frame < 12:
+                a, b, urgency = some_cell(rng, g), some_cell(rng, g), rng.randrange(3)
+                name = batch.enqueue(a, b, urgency, g)
+                assert (name is None) == (not g.walkable(*a) or not g.walkable(*b))
+                if name is not None:
+                    waiting[name] = (urgency, a, b)
+            if waiting and rng.random() < .1:
+                name = rng.choice(list(waiting))
+                assert batch.cancel(name) and not batch.cancel(name)
+                del waiting[name]
+            before = {k: x.search.expanded for k, x in batch.active}    # by (priority, id)
+            budget = rng.choice((0, 1, 5, 7, 40))
+            queries = dict(batch.active)
+            done = batch.process(g, budget)
+            queries.update(dict(batch.active))
+            each = [x.search.expanded - before.get(k, 0) for k, x in queries.items()]
+            spent, share = sum(each), max(budget // max(len(queries), 1), 1)
+            t.add("no more than its share", wrong="" if max(each, default=0) <= share or len(queries) > len(before) else f"{each} of {budget}")
+            t.add("budget", wrong="" if spent <= budget else f"{spent} expansions for a budget of {budget}")
+            order = [k for k, _ in batch.active]
+            t.add("the active ones in order", wrong="" if order == sorted(order) else f"{order}")
+            late = [k for k in order if k not in before and any(q_ < k for q_, *_ in batch.queued)]
+            t.add("the most urgent start", wrong=f"{late} started before a more urgent one" if late else "")
+            for name, path in done:
+                urgency, a, b = waiting.pop(name)
+                t.judge("answers", drawn(g, a, b), exact.judge, path, a, b)
+            assert {k for (_, k), *_ in batch.queued + batch.active} == set(waiting)
+            if frame > 12 and not waiting:
+                break
+        assert not waiting
+    batch, g = paths.PathBatcher(1, rules), model.NavGrid(4, 1, 1.0, rules)
+    names = [batch.enqueue((0, 0), (3, 0), 0, g) for _ in range(8)]
+    out = [name for _ in range(40) for name, _ in batch.process(g, 9)]
+    t.add("first come, first served", wrong="" if out == names else str(out))
+
+
+@sweep(1)
+def degenerate(rng, rules, t):
+    """Maps with no cells, one cell or one row, and searches from a cell to itself, from and to closed cells and off the map."""
+    names = ("find_path", "find_path_jps", "find_path_fringe", "find_path_bidirectional", "find_path_partial", *ANY_ANGLE)
+    for w, h in ((0, 0), (0, 3), (3, 0), (1, 1), (1, 6), (6, 1), (2, 2)):
+        for closed in (None, 0, w * h - 1):
+            g = model.NavGrid(w, h, 1.0, rules)
+            if closed is not None and w * h:
+                g.open[closed] = False
+            exact, parts = exactly(g), hpa.GridClusters(g, rng.choice((0, 1, 2, 9)))
+            graph = hpa.AbstractGraph(g, parts)
+            cells = [g.cell(i) for i in range(w * h)] + [(-1, 0), (w, h - 1), (0, h)]
+            for a in cells:
+                for b in cells:
+                    for name in names:
+                        judge = exact.judge_partial if name.endswith("partial") else exact.judge
+                        path = getattr(g, name)(a, b)
+                        if name in ANY_ANGLE and path and h < 2:
+                            path = [(x, 0) for x in range(a[0], b[0] + (1 if b[0] >= a[0] else -1), 1 if b[0] >= a[0] else -1)]
+                        elif name in ANY_ANGLE and path:
+                            continue
+                        t.judge(name, drawn(g, a, b) if w else f"{w}×{h}", judge, path, a, b)
+                    path = graph.find_path(g, parts, a, b)
+                    if parts.wide or path:                      # a clustering of size 0 finds nothing, as documented
+                        t.judge("HPA*", f"{w}×{h} {a}→{b}", exact.judge, path, a, b, limit=None)
+                t.judge("flow_field", f"{w}×{h} →{a}", exact.judge_flow, a, g.flow_field(a))
+                want = exact.nearest_open(a)
+                got = g.nearest_walkable(a)
+                t.add("nearest_walkable", wrong="" if (got in want if want else got is None) else str(got), says=f"{w}×{h} {a}")
+            t.judge("connected_components", f"{w}×{h}", lambda: exact.judge_components(g.connected_components(), None) or 0)
+    for points in ((), ((1.0, 2.0),), ((1.0, 2.0),) * 3):
+        length = paths.path_length(points, rules)
+        t.add("length of no way", wrong="" if M.bits32(length) == 0 else str(length), says=str(points))
+
+
+# ── what the audits published ───────────────────────────────────────────────────────────────────────────────────────
+
+def from_rows(rows, rules):
+    g = model.NavGrid(len(rows[0]), len(rows), 1.0, rules)
+    for y, row in enumerate(rows):
+        for x, c in enumerate(row):
+            g.set_walkable(x, y, c != "#")
+    return g
+
+
+@sweep(1)
+def published(rng, rules, t):
+    """The maps and numbers printed in the audits of 2026-12-20."""
+    g = from_rows(["#..#.", "..#..", ".....", ".....", "##..."], rules)
+    s = dstar.DStarLite(g, (0, 1), (4, 4))
+    s.compute_path(True)
+    s.set_start((1, 2))
+    g.set_walkable(4, 3, False)
+    s.update_cell((4, 3))
+    s.compute_path(True)
+    t.judge("G1, the lazy stop", "5×5", step_from, exactly(g), (1, 2), (4, 4), s.next_step())
+    for cost in (INF, 1000.0):
+        g = model.NavGrid(16, 8, 1.0, rules)
+        g.set_cost(7, 4, cost)
+        c = hpa.GridClusters(g, 8)
+        t.judge("G3, the middle of an entrance", f"cost {cost}", exactly(g).judge, hpa.AbstractGraph(g, c).find_path(g, c, (0, 0), (15, 7)),
+                (0, 0), (15, 7), limit=F(1, 2))
+    m = paths.InfluenceMap(3, 3, 1.0, rules)
+    m.stamp_circle((.5, .5), M.f32(-.1), 1.0)
+    t.add("G12, a negative radius", wrong="a cell is marked" if any(m.values) else "")
+    g = model.NavGrid(24, 24, 1.0, rules)
+    g.fill_rect(3, 0, 3, 23, False)
+    g.set_walkable(3, 12, True)
+    g.set_cost(3, 12, 2e7)
+    exact, s = exactly(g), dstar.DStarLite(g, (22, 20), (0, 5))
+    s.compute_path()
+    t.judge("G4, a door of 2·10⁷", "path", exact.judge, s.path(), (22, 20), (0, 5))
+    for name in ("find_path", "find_path_bidirectional", "find_path_fringe"):
+        t.judge("G5, a door of 2·10⁷", name, exact.judge, getattr(g, name)((0, 5), (22, 20)), (0, 5), (22, 20))
+    g = from_rows(["......"] * 4 + [".#...."] + ["......"] * 4, rules)
+    for name in ANY_ANGLE:
+        path = getattr(g, name)((2, 8), (1, 0))
+        t.add(f"G6, {name}", wrong="" if float(exactly(g).length_of(path)) < 8.41 else f"{float(exactly(g).length_of(path)):.4f}", says=str(path))
+    g = model.NavGrid(100, 100, 1.0, rules)
+    ends = g.find_path_partial((50, 50), (10 ** 8, 50))[-1]
+    t.add("G15, the nearest to a far goal", wrong="" if ends == (99, 50) else f"ends at {ends}")
+    g = model.NavGrid(5, 1, 1.0, rules)
+    g.set_cost(1, 0, M.f32(2e38))
+    g.set_cost(3, 0, M.f32(2e38))
+    t.judge("G16, a cost past f32", "5×1", exactly(g).judge, g.find_path((0, 0), (4, 0)), (0, 0), (4, 0))
+
+
+# Each repair, and the sweep whose judge must object when it is taken away. The last holds what only makes routes better:
+# there the mean excess must rise.
+for rule, names in {
+    "f64": "least_paths long_walks arrivals places areas lengths published", "whole_cells": "places", "nan_refused": "places",
+    "nearest": "areas", "own_ids": "least_paths", "dstar_absorbed": "arrivals replans", "hpa_none_checked": "clusters stale_clusters",
+    "path_checked": "shared_frames", "leg_by_cells": "any_angle weighted_legs", "dstar_margin": "lazy_replans", "dstar_exact": "fine_costs",
+    "hpa_scaled": "clusters", "hpa_walls": "stale_clusters", "hpa_both_ways": "clusters", "radius_checked": "areas published", "in_turn": "requests",
+}.items():
+    needs(rule, names)
+BETTER.update({"straight_theta": "any_angle", "hpa_cheapest": "clusters"})

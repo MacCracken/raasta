@@ -181,6 +181,63 @@ refusals, messages and JSON of these modules are in their own parts too (M2, M3)
 and an any-angle path is measured over the ground it runs through. Each has a second method. `truth_check.py`: 20 checks, 78,294 cases, 62 of
 62 planted faults caught.
 
+## P4 — the conflict sweep, the navmeshes (M0 part 4b, 2026-12-22)
+
+`model/plane.py`, `mesh.py` and `smooth.py` hold the port's own algorithms for `triangulate`, `mesh`, `offmesh`, `smooth` and `corridor`:
+everything but what an agent's radius does, which is part 4c. `sweeps/mesh.py` judges them: **50,334 cases, 0 wrong**, and none at three
+other seeds. With the grids it is 264,713 cases in about a minute. The scenes are stars, staircases, combs, spirals and needles, and plans
+of rooms with doors in the middle of walls; up to 10⁶ from the origin, and from 10⁻⁵ to 10⁴ in size. Points lie inside, on corners, on
+sides, a hair beside them and off the mesh.
+
+**Each of the 20 new repairs is needed** (`--undo`): 38 with the grids'. As 1.1.0 computes, about 11,000 of 50,200 answers are wrong; the
+cases seek out edges, so that is no rate for a real map.
+
+**The audit's findings.** M3, M6 to M9, M11 to M13, M16 to M18, M20 to M23 and M25 to M29 are confirmed, and M24 for `random_point`
+([ADR 005](../adr/005-port-api-divergences.md) rows 17, 18, 22 and 43 to 51). Its published examples come out again under 1.1.0's rules,
+and right under the port's. M1, M2, M4, M5 and the erosion half of M24 are part 4c; M10, M14, M15 and M19 are 4d. Two needed more than the
+audit said:
+
+- **M16**: coordinates moved to the polygon's first vertex are not enough. The centroid itself must not be moved back, or f64 loses at
+  10⁶ what decides between two close ways, and the search's bound breaks (ADR 006).
+- **M28**: in f64 the squared distances to all points of a mesh are equal when seen from 10²⁰ away. The two are subtracted instead.
+
+**New, found by no audit**: the choices E15 to E19 (plan §3.4, rows 53 to 57), which the maintainer has yet to take; that `merge_convex`
+can join a fan of triangles into a polygon that is not convex (row 52); and that a corner rounded to f32 leaves a long slanted side it
+stood on by more than 10⁻⁴, from about 1,000 units out (row 47).
+
+**Readings** of part 3 that this sweep used and found consistent: the walk to an off-mesh link costs what the polygon walked in costs;
+polygons and obstacles that only touch do not overlap; a ray along an edge meets it at its ends.
+
+**Measured, for the documentation the modules will carry:**
+
+| What | Measured |
+|---|---|
+| the string through `find_path`'s corridor, against the shortest way over the mesh | not the shortest for 17 of 330, 0.3 % longer on average and 19 % at worst. The search goes by the middles of polygons, so there is no bound |
+| `replan_local`, against a whole new plan | longer in 3 of 651, by 36 % at worst |
+| E1, area centroids | another path on 5 of 893 plans of rooms, on none of 667 baked outlines |
+
+**For M4**, limits of 1.1.0 that the port keeps and has to document: a corridor over an off-mesh link has no portals, and its string goes by
+way of the polygons' centroids, through walls too; a carver's list of blocked polygons is as old as the last obstacle added or removed;
+`funnel_smooth` knows no walls; an outline that crosses itself may still have ears to cut, and is then not noticed.
+
+**Changed in the solvers**: a polygon of infinite cost can be left; paths between points, their ends on borders, and partial paths have
+judges of their own; so has whether an outline is simple. Each has a second method. `truth_check.py`: 22 checks, 81,462 cases, 71 of 71
+planted faults caught.
+
+**A correction to part 4a**: an assertion in the grids' sweep, that A\* and jump-point search agree, never ran, because it asked whether the
+rules were the same object, and the worker processes have copies. It runs now, and holds on all its cases.
+
+## Planted faults, M0 part 4b
+
+56 faults were put into scratch copies of the models, beside the 20 repairs taken away: **56 are caught.** The first run caught 44 of 48. The
+other four showed gaps: nothing asked whether the mesh keeps its least cost in step (two of them), whether a random point is spread evenly
+within one polygon, or whether an agent pushed back along its corridor is found there. Before that the repairs taken away had shown four
+gaps, among them that no two ways were ever close enough to need the centroid's origin.
+
+**One mistake of the model was hidden by its judge.** `closest_point` gave (10, 0) for (10²⁰, 5) where (10, 5) is nearest, and the judge's
+allowance grew with the distance. It came out only when the audit's published examples were run by themselves. The allowance is now three
+units of the mesh's own last place.
+
 ## Planted faults, M0 part 4a
 
 28 faults were put into scratch copies of the models, beside the 18 repairs taken away: **27 are caught.** The last lets fringe search visit

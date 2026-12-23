@@ -18,10 +18,13 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M0 part 1: steps 0–3 (freeze, scaffold, documents, ADRs 004–009, manifest) | done 2026-12-22 |
 | M0 part 2: the oracle core (`golden`, `rustsrc`, `spec_facts`, `gen`, `literals`); P1, P2, P3 | done 2026-12-22 |
 | M0 part 3: the reference solvers of plan §3.1, each checked against a second method | done 2026-12-22 |
-| M0 part 4a: the model of the grid modules and their conflict sweep (P4) | done 2026-12-22, awaiting the maintainer's commit |
-| M0 part 4b: the same for the navmeshes, string pulling and corridors | next |
-| M0 part 4c, 4d: steering, ORCA and crowds; baking and carving, and the closed forms' bound | — |
-| M0 part 4e: P5 and P6 | — |
+| M0 part 4a: the model of the grid modules and their conflict sweep (P4) | done 2026-12-22 |
+| M0 part 4b: the same for the navmeshes, string pulling and corridors, without a radius | done 2026-12-22; E15–E19 wait for the maintainer |
+| M0 part 4c: what an agent's radius does: erosion, and string pulling round corners (E3) | — |
+| M0 part 4d: 3D, tiled and layered navmeshes | — |
+| M0 part 4e: steering, ORCA and crowds | — |
+| M0 part 4f: baking and carving, and the closed forms' bound | — |
+| M0 part 4g: P5 and P6 | — |
 | M0 part 5: `gates.sh`, surface parity, the test and upstream ledgers, planted faults; CI runs the gates | — |
 | M1–M9 | — |
 
@@ -82,17 +85,26 @@ written** (plan §5).
   taken away answers go wrong, or for two of them routes get worse.
 - **G1 to G18 are confirmed** (ADR 005 rows 23 and 25 to 36), and a search's bound is fixed (ADR 006). Three of the audit's repairs needed a
   correction of their own; see [`port-parity.md`](port-parity.md).
-- **Five new conflicts** change a method or a meaning, and are put to the maintainer: E10 to E14.
+- **Five new conflicts** change a method or a meaning, and the maintainer accepted the proposals: E10 to E14.
 - **A note for `gates.sh` (part 5)**: two of eight PE runs of `cr_verify.py` stopped inside wine, one with "Connection reset by peer", and were
   reported as failures. No value was wrong, and six runs with a wine prefix of their own all passed. Other work on this host shares the
   default prefix, which would explain it but is not proven. The gates should use their own.
 - No Cyrius source changed.
 
+### M0 part 4b, 2026-12-22
+
+- **The model** of `triangulate`, `mesh`, `offmesh`, `smooth` and `corridor`, all but the radius: `model/plane.py`, `mesh.py`, `smooth.py`.
+- **The sweep**, now one file for each family (`sweeps/`): 50,334 new cases, 0 wrong; 264,713 in all. Each of the 20 new repairs is needed.
+- **21 of the audit's 29 findings are confirmed** (ADR 005 rows 43 to 51, and the measures of rows 17, 18 and 22), one of them by half. The rest
+  belong to parts 4c and 4d.
+- **Five new conflicts** change a method or a meaning, and are put to the maintainer: E15 to E19 (plan §3.4).
+- **The search's bound holds on meshes only with centroids kept as an offset from a vertex** (ADR 006).
+- No Cyrius source changed.
+
 ## Open questions
 
-- **E10 to E14**, needed by M2 and M3 (plan §3.4), each with a proposal the model already follows: infinite costs in
-  `connected_components`; the cost of a Theta\* leg on weighted ground; HPA\*'s "no path"; a map that changes under a search spread over frames;
-  D\* Lite and vast costs.
+- **E15–E19**, from P4 on the navmeshes: a search from a border, points rounded onto the mesh, loops in a mended corridor, a goal that cannot be
+  reached, and outlines that run out of ears. The model has the proposed form of each (plan §3.4). M4 needs them.
 - **E9**, needed by M7: does `separation` push harder when a neighbour is closer? Proposed: as it is, with the sentence
   corrected (plan §3.4).
 
@@ -131,5 +143,5 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M0 part 4b: the model of the navmesh modules, string pulling and corridors, and their conflict sweep. It also settles the readings of
-`port-parity.md` that concern them.
+M0 part 4c: what an agent's radius does to a mesh and to a path (E3): the models of erosion and of string pulling round corners, and their
+sweep. It also settles the reading of a sleeve's width in `port-parity.md`.

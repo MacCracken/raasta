@@ -22,7 +22,7 @@ from itertools import count
 
 from . import real as R
 from .exact import ZERO, Wrong, distance, q
-from .plane import border, ccw, centroid, gap2, nearest_on_segment, on_segment, orient, point_gap2
+from .plane import border, ccw, centroid, contains, gap2, nearest_on_segment, on_segment, orient, place, point_gap2
 
 Poly = namedtuple("Poly", "verts neighbors cost layer", defaults=(Fraction(1), 0))
 Link = namedtuple("Link", "start end start_poly end_poly cost both enabled", defaults=(True, True))
@@ -91,25 +91,86 @@ class Graph:
 def mesh_graph(polys, multiplier=None, allowed=None, links=()):
     """The graph of one navmesh. `polys[i]` has the id i. `multiplier(i)` is the agent's own factor, `allowed(i)` the filter, the
     carver or the layers. A link costs its own cost and the walk to its start and from its end (choice E6), each at the cost of
-    the polygon walked in."""
+    the polygon walked in. A polygon of infinite cost can be left, but not entered nor walked in."""
     g, at = Graph(), {}
     for i, p in enumerate(polys):
-        if (allowed is None or allowed(i)) and p.cost != math.inf:
+        if allowed is None or allowed(i):
             at[i] = centroid(p.verts)
             g.node(i)
-    factor = {i: q(polys[i].cost) * (q(multiplier(i)) if multiplier else 1) for i in at}
+    factor = {i: max(q(polys[i].cost), 0) * (max(q(multiplier(i)), 0) if multiplier else 1) for i in at if polys[i].cost != math.inf}
     for i in at:
         for j in polys[i].neighbors:
-            if j in at:
+            if j in factor:
                 g.edge(i, j, distance(at[i], at[j]) * factor[j])
     for k in links:
-        if k.enabled and k.start_poly in at and k.end_poly in at:
+        if k.enabled and k.start_poly in factor and k.end_poly in factor:
             walk = distance(at[k.start_poly], k.start) * factor[k.start_poly]
             walk = walk + distance(k.end, at[k.end_poly]) * factor[k.end_poly] + max(q(k.cost), 0)
             g.edge(k.start_poly, k.end_poly, walk)
             if k.both:
                 g.edge(k.end_poly, k.start_poly, walk)
     return g
+
+
+def holding(polys, p, allowed=None):
+    """The polygons a path may begin or end in, for a point p: those that hold it, up to the first that holds it inside, where all
+    lie side by side; of these the ones of finite cost, if there are any."""
+    out = []
+    for i, r in enumerate(polys):
+        if (allowed is None or allowed(i)) and contains(r.verts, p):
+            out.append(i)
+            if place(r.verts, p) > 0:
+                break
+    return [i for i in out if polys[i].cost != math.inf] or out
+
+
+def between(polys, start, goal, multiplier=None, allowed=None, links=()):
+    """(graph, ends of the start, ends of the goal): `mesh_graph` with the nodes "start" and "goal". The walk from a point to the
+    middle of a polygon that holds it costs what that polygon costs. It is the same for every path when only one does, and decides
+    where a path begins when the point lies on a border."""
+    g = mesh_graph(polys, multiplier, allowed, links)
+    ends = [holding(polys, p, allowed) for p in (start, goal)]
+    for name, p, own in (("start", start, ends[0]), ("goal", goal, ends[1])):
+        g.node(name)
+        for i in own:
+            c = polys[i].cost
+            walk = ZERO if c == math.inf else distance(p, centroid(polys[i].verts)) * (
+                max(q(c), 0) * (max(q(multiplier(i)), 0) if multiplier else 1))
+            g.edge(*((name, i) if name == "start" else (i, name)), walk)
+    return g, *ends
+
+
+def judge_between(path, polys, start, goal, **how):
+    """(cost − least)/least of a path of polygons between two points, or None for no path. A polygon that holds both points is a path
+    by itself."""
+    g, first, last = between(polys, start, goal, **how)
+    both = set(first) & set(last)
+    if both:
+        if path is None or len(path) != 1 or path[0] not in both:
+            raise Wrong(f"{path}, where {sorted(both)} holds both points")
+        return 0.0
+    if path is not None and (path[0] not in first or path[-1] not in last):
+        raise Wrong(f"{path} does not join the points")
+    return g.judge(path and ["start", *path, "goal"], "start", "goal")
+
+
+def judge_partial(path, polys, start, goal):
+    """The same for `find_path_partial`: where no path reaches the goal, the cheapest to a polygon nearest it."""
+    g, first, last = between(polys, start, goal)
+    if not first:
+        if path is None:
+            return 0.0
+        raise Wrong("a path from off the mesh")
+    if path is None:
+        raise Wrong("no path, though the start is on the mesh")
+    if set(first) & set(last) or "goal" in (costs := g.costs_from("start")):
+        return judge_between(path, polys, start, goal)
+    near = nearest_polygons(g, polys, "start", goal)
+    if path[-1] not in near or path[0] not in first:
+        raise Wrong(f"{path} ends where {sorted(near)} are nearest")
+    best = min((costs[i] for i in near))
+    over = g.cost_of(["start", *path]) - best
+    return float(over) / float(best) if over.terms and best.terms else (math.inf if over.terms else 0.0)
 
 
 def layered_graph(layers, connections):
@@ -167,7 +228,7 @@ def tiled_graph(tiles, size):
 
 def nearest_polygons(graph, polys, start, goal):
     """The polygons that can be reached from `start` and lie nearest the goal: where `find_path_partial` may end."""
-    gaps = {i: point_gap2(goal, polys[i].verts) for i in graph.costs_from(start)}
+    gaps = {i: point_gap2(goal, polys[i].verts) for i in graph.costs_from(start) if i not in ("start", "goal")}
     return {i for i, g in gaps.items() if g == min(gaps.values())}
 
 

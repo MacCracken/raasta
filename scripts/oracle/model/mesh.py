@@ -1,0 +1,578 @@
+"""The port's navmesh: triangulation and merging, the mesh, its searches, off-mesh links, carving, nearest points and rays.
+
+The searches are one: `_search`, with what may be entered, a factor on each cost, and links. A heap entry is (f, index), the lower
+first (ADR 008). Neighbours come as the polygon lists them, a cost replaces another only when it is less. Erosion is not here yet."""
+from heapq import heappop, heappush
+from math import inf, isnan
+
+from .plane import (area2, as_middle, between, centroid, corner, cross, distance, finite, gap2, holds, middle, nearer,
+                    nearest_on_polygon, orient_sign, placed, turn, winding)
+from .rules import EPSILON, M, PORT
+
+
+# ── triangulation ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+def triangulate(verts, rules=PORT):
+    """Triangles as triples of indices, counter-clockwise, by cutting ears; [] for an outline without area, or refused because no ear is
+    left to cut, as only one that crosses or touches itself can end."""
+    e = rules.e
+    if len(verts) < 3 or rules.finite_only and not finite(*verts):
+        return []
+
+    def same(i, j):
+        if rules.zero_tests:
+            return verts[i] == verts[j]
+        return gap2(verts[i], verts[j], e) <= e(1e-12)
+    ring = []
+    for i in range(len(verts)):
+        if not ring or not same(ring[-1], i):
+            ring.append(i)
+    while len(ring) > 1 and same(ring[0], ring[-1]):
+        ring.pop()
+    if len(ring) < 3:
+        return []
+    way = winding([verts[i] for i in ring], rules)
+    if way < 0:
+        ring.reverse()
+    elif way == 0 and rules.exact_signs:
+        return []
+    if len(ring) == 3:
+        return [tuple(ring)]
+    out, i, turns = [], 0, len(ring) ** 2
+    while len(ring) > 3 and turns:
+        turns -= 1
+        ear = ring[i - 1], ring[i], ring[(i + 1) % len(ring)]
+        if _is_ear(verts, ring, ear, rules):
+            out.append(ear)
+            del ring[i]
+            if i >= len(ring):
+                i = 0
+        else:
+            i = (i + 1) % len(ring)
+    if len(ring) == 3:
+        out.append(tuple(ring))
+    elif rules.whole_outline:
+        return []
+    return out
+
+
+def _is_ear(verts, ring, ear, rules):
+    a, b, c = (verts[i] for i in ear)
+    return corner(a, b, c, rules) > 0 and not any(_in_triangle(verts[i], a, b, c, rules) for i in ring if i not in ear)
+
+
+def _in_triangle(p, a, b, c, rules):
+    """Whether a counter-clockwise triangle holds p, its border included."""
+    if rules.exact_signs:
+        return turn(a, b, p, rules) >= 0 and turn(b, c, p, rules) >= 0 and turn(c, a, p, rules) >= 0
+    e = rules.e
+    (x0, y0), (x1, y1), (x2, y2) = ((e(q[0] - a[0]), e(q[1] - a[1])) for q in (c, b, p))
+
+    def dot(ux, uy, vx, vy):
+        return e(e(ux * vx) + e(uy * vy))
+    d00, d01, d02, d11, d12 = dot(x0, y0, x0, y0), dot(x0, y0, x1, y1), dot(x0, y0, x2, y2), dot(x1, y1, x1, y1), dot(x1, y1, x2, y2)
+    size = e(e(d00 * d11) - e(d01 * d01))
+    if size == 0.0 or not rules.zero_tests and abs(size) < EPSILON:
+        return False
+    k = e(1.0 / size)
+    u, v = e(e(e(d11 * d02) - e(d01 * d12)) * k), e(e(e(d00 * d12) - e(d01 * d02)) * k)
+    return u >= 0.0 and v >= 0.0 and e(u + v) <= 1.0
+
+
+def merge_convex(verts, triangles, rules=PORT):
+    """Joins pairs that share an edge while the result is convex: the edges by ascending (lower, higher) index, from the start again
+    after each. 1.1.0 walked them in the order of a hash map."""
+    polys = [list(t) for t in triangles]
+    owners = {}
+
+    def edges(poly):
+        return [(min(a, b), max(a, b)) for a, b in zip(poly, poly[1:] + poly[:1])]
+    for k, poly in enumerate(polys):
+        for edge in edges(poly):
+            owners.setdefault(edge, []).append(k)
+    again = True
+    while again:
+        again = False
+        for edge in sorted(owners):
+            if len(owners[edge]) != 2:
+                continue
+            a, b = owners[edge]
+            if a == b or not (joined := _join(verts, polys[a], polys[b], edge, rules)):
+                continue
+            for k in (a, b):
+                for old in edges(polys[k]):
+                    owners[old] = [x for x in owners[old] if x != k]
+            polys[a], polys[b], again = joined, None, True
+            for new in edges(joined):
+                owners.setdefault(new, []).append(a)
+            break
+    return [p for p in polys if p]
+
+
+def _join(verts, one, two, edge, rules):
+    """The polygon of two that share an edge, from the vertex after it in the first; None when it is not convex."""
+    def at(poly):
+        return next(i for i in range(len(poly)) if tuple(sorted((poly[i], poly[(i + 1) % len(poly)]))) == edge)
+    i, j = at(one), at(two)
+    first = [one[(i + 2 + k) % len(one)] for k in range(len(one) - 1)]          # ends with the edge's first vertex
+    second = [two[(j + 2 + k) % len(two)] for k in range(len(two) - 2)]         # the vertices off the edge
+    out = first + second + [one[(i + 1) % len(one)]]
+    return out if _is_convex(verts, out, rules) else None
+
+
+def _is_convex(verts, poly, rules):
+    least = 0.0 if rules.zero_tests else -EPSILON
+    for k in range(len(poly)):
+        a, b, c = (verts[poly[(k + d) % len(poly)]] for d in range(3))
+        s = corner(a, b, c, rules)
+        if s < least:
+            return False
+        if s == 0 and rules.no_spikes and (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) < 0.0:
+            return False
+    return True
+
+
+# ── the mesh ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+class NavPoly:
+    def __init__(self, id, vertices, neighbors=(), cost=1.0, layer=0):
+        self.id, self.vertices, self.neighbors, self.cost, self.layer = id, list(vertices), list(neighbors), cost, layer
+
+
+class Link:
+    """An off-mesh link as its registry holds it."""
+
+    def __init__(self, id, start, end, start_poly, end_poly, cost, both, enabled=True):
+        self.id, self.start, self.end, self.start_poly, self.end_poly = id, start, end, start_poly, end_poly
+        self.cost, self.both, self.enabled = cost, both, enabled
+
+
+class LinkRegistry:
+    def __init__(self, rules=PORT):
+        self.links, self.next_id, self.rules = [], 0, rules
+
+    def add(self, start, end, start_poly, end_poly, cost, both):
+        """The new link's id; None when its cost is NaN."""
+        if isnan(cost):
+            if self.rules.cost_checked:
+                return None
+            cost = 0.0
+        self.links.append(Link(self.next_id, start, end, start_poly, end_poly, max(cost, 0.0), both))
+        self.next_id += 1
+        return self.next_id - 1
+
+    def remove(self, id):
+        """The last link takes the place of the one that goes."""
+        for k, link in enumerate(self.links):
+            if link.id == id:
+                self.links[k] = self.links[-1]
+                self.links.pop()
+                return link
+        return None
+
+    def set_enabled(self, id, on):
+        for link in self.links:
+            if link.id == id:
+                link.enabled = on
+
+    def of_poly(self, id):
+        return [k for k in self.links if k.enabled and (k.start_poly == id or k.both and k.end_poly == id)]
+
+
+class NavMesh:
+    def __init__(self, rules=PORT):
+        self.polys, self.min_cost, self.rules = [], inf, rules
+
+    @classmethod
+    def bake(cls, outline, rules=PORT):
+        mesh = cls(rules)
+        parts = merge_convex(outline, triangulate(outline, rules), rules)
+        owners = {}
+        for k, part in enumerate(parts):
+            for a, b in zip(part, part[1:] + part[:1]):
+                owners.setdefault((min(a, b), max(a, b)), []).append(k)
+        beside = [set() for _ in parts]
+        for who in owners.values():
+            if len(who) == 2:
+                beside[who[0]].add(who[1])
+                beside[who[1]].add(who[0])
+        for k, part in enumerate(parts):
+            mesh.add_poly(NavPoly(k, [outline[i] for i in part], sorted(beside[k])))
+        return mesh
+
+    def add_poly(self, poly):
+        if not isnan(poly.cost):
+            self.min_cost = min(self.min_cost, poly.cost)
+        self.polys.append(poly)
+
+    def get(self, i):
+        """A polygon by its id; None when no polygon has it at its own index."""
+        return self.polys[i] if 0 <= i < len(self.polys) and self.polys[i].id == i else None
+
+    def set_poly_cost(self, i, cost):
+        poly = self.get(i)
+        if poly is None or isnan(cost) and self.rules.cost_checked:
+            return
+        old, poly.cost = poly.cost, EPSILON if isnan(cost) else max(cost, EPSILON)
+        if poly.cost < self.min_cost:
+            self.min_cost = poly.cost
+        elif not old > self.min_cost:
+            self.min_cost = min((p.cost for p in self.polys if not isnan(p.cost)), default=inf)
+
+    # ── points ──
+
+    def find_poly_at(self, p):
+        return next((q.id for q in self.polys if holds(q.vertices, p, self.rules)), None)
+
+    def closest_point(self, p):
+        """The point of the mesh nearest p, as an f32 point that the mesh holds; None for an empty mesh or a point that is not
+        finite. The first of equals, by polygon and then by edge."""
+        rules = self.rules
+        if not self.polys or rules.finite_only and not finite(p):
+            return None
+        if self.find_poly_at(p) is not None:
+            return p
+        found = None
+        for poly in self.polys:
+            near = nearest_on_polygon(p, poly.vertices, rules)
+            if near is None or not rules.finite_only and not distance(p, near, rules.e) < inf:
+                continue
+            if found is None or nearer(p, near, found[0], rules):
+                found = near, poly.vertices
+        if found is None:
+            return None if rules.finite_only else p
+        return placed(*found, rules, [q.vertices for q in self.polys])
+
+    def raycast(self, o, d):
+        """The first point where a ray from o in the direction d meets an edge of a polygon; None when it meets none. An edge along
+        the ray is met at its ends."""
+        if not self.rules.exact_signs:
+            return self._raycast_1_1_0(o, d)
+        if d == (0.0, 0.0) or not finite(o, d):
+            return None
+        best, found = inf, None
+        for poly in self.polys:
+            v = poly.vertices
+            # Which side of the ray a vertex lies on is asked of the vertex, so that both its edges have the same answer.
+            sides = [d[0] * (y - o[1]) - d[1] * (x - o[0]) for x, y in v]
+            for k in range(len(v)):
+                a, b, s, t = v[k], v[(k + 1) % len(v)], sides[k], sides[(k + 1) % len(v)]
+                if s == 0.0:
+                    hit = a
+                elif s < 0.0 < t or t < 0.0 < s:
+                    if orient_sign(a, b, o) * (t - s) <= 0.0:
+                        continue                                # behind the ray, or it starts on the edge
+                    w = s / (s - t)
+                    hit = a[0] + w * (b[0] - a[0]), a[1] + w * (b[1] - a[1])
+                else:
+                    continue
+                along = (hit[0] - o[0]) * d[0] + (hit[1] - o[1]) * d[1]
+                if 0.0 < along < best:
+                    best, found = along, hit
+        return found and (M.f32(found[0]), M.f32(found[1]))
+
+    def _raycast_1_1_0(self, o, d):
+        e, least = self.rules.e, 0.0 if self.rules.zero_tests else EPSILON
+        size = distance(d, (0.0, 0.0), e)
+        if size < EPSILON and not self.rules.zero_tests or not size > 0.0:
+            return None
+        dx, dy = e(d[0] / size), e(d[1] / size)
+        best = inf
+        for poly in self.polys:
+            v = poly.vertices
+            for k in range(len(v)):
+                (ax, ay), (bx, by) = v[k], v[(k + 1) % len(v)]
+                ex, ey, fx, fy = e(bx - ax), e(by - ay), e(ax - o[0]), e(ay - o[1])
+                slope = cross(dx, dy, ex, ey, e)
+                if slope == 0.0 or abs(slope) < least:
+                    continue
+                t, u = e(cross(fx, fy, ex, ey, e) / slope), e(cross(fx, fy, dx, dy, e) / slope)
+                if t > least and 0.0 <= u <= 1.0 and t < best:
+                    best = t
+        return None if best == inf else (M.f32(e(o[0] + e(dx * best))), M.f32(e(o[1] + e(dy * best))))
+
+    def random_point(self, pick, u, v):
+        """A point of the mesh for three numbers of [0, 1): evenly spread over its area when they are."""
+        rules = self.rules
+        e, least = rules.e, 0.0 if rules.zero_tests else EPSILON
+        areas = [e(abs(area2(p.vertices, rules)) * 0.5) if len(p.vertices) > 2 else 0.0 for p in self.polys]
+        total = 0.0
+        for a in areas:
+            total = e(total + a)
+        if not total > least:
+            return None
+        k, _ = _pick(areas, e(pick * total), e)
+        verts = self.polys[k].vertices
+        return placed(self._in_polygon(verts, u, v, e, least), verts, rules, [q.vertices for q in self.polys])
+
+    @staticmethod
+    def _in_polygon(verts, u, v, e, least):
+        ox, oy = verts[0]
+        if len(verts) > 3:
+            spokes = [(e(x - ox), e(y - oy)) for x, y in verts[1:]]
+            fan = [e(abs(cross(*a, *b, e)) * 0.5) for a, b in zip(spokes, spokes[1:])]
+            total = 0.0
+            for a in fan:
+                total = e(total + a)
+            if not total > least:
+                return verts[0]
+            target = e(u * total)
+            k, before = _pick(fan, target, e)
+            u = min(max(e(e(target - before) / fan[k]), 0.0), 1.0) if fan[k] else 1.0
+        else:
+            k = 0
+        (bx, by), (cx, cy) = verts[k + 1], verts[k + 2]
+        if e(u + v) > 1.0:
+            u, v = e(1.0 - u), e(1.0 - v)
+        return (e(e(ox + e(e(bx - ox) * u)) + e(e(cx - ox) * v)), e(e(oy + e(e(by - oy) * u)) + e(e(cy - oy) * v)))
+
+    # ── searches ──
+
+    def _weight(self, i, factor):
+        """What a unit of distance in polygon i costs: ∞ where it cannot be entered."""
+        cost = self.rules.e(self.polys[i].cost * factor(i)) if factor else self.polys[i].cost
+        if self.rules.cost_checked:
+            return inf if isnan(cost) else max(cost, 0.0)
+        return max(0.0, cost) if factor else cost               # Rust's max takes a NaN for 0
+
+    def _ends(self, p, allowed, factor):
+        """The polygons a search may start or end in: those that hold p, up to the first that holds it inside. Those of infinite cost
+        only when there are no others."""
+        out = []
+        for i, poly in enumerate(self.polys):
+            if allowed is None or allowed(poly):
+                where = holds(poly.vertices, p, self.rules)
+                if where:
+                    if not self.rules.every_border:
+                        return [i]
+                    if poly.id == i:
+                        out.append(i)
+                    if where == 2:
+                        break
+        return [i for i in out if self._weight(i, factor) < inf] or out
+
+    def _walks(self, ends, p, at, factor=None):
+        """{end: what the walk between p and its middle costs}. It decides between several, so that a single one needs none."""
+        e, out = self.rules.e, {}
+        for i in ends:
+            w = self._weight(i, factor)
+            out[i] = e(between(as_middle(p), at(i), e) * w) if len(ends) > 1 and w < inf else 0.0
+        return out
+
+    def scale(self):
+        return max(self.min_cost, 0.0) if self.min_cost < 1.0 else 1.0
+
+    def _link_cost(self, link, a, b, factor):
+        """What it costs to go from the middle of the link's first polygon to that of its other."""
+        rules, e = self.rules, self.rules.e
+        if not rules.walk_to_links:
+            return link.cost
+        there = e(between(a, as_middle(link.start), e) * self._weight(link.start_poly, factor))
+        return e(e(there + max(link.cost, 0.0)) + e(between(as_middle(link.end), b, e) * self._weight(link.end_poly, factor)))
+
+    def _search(self, start, goal, allowed=None, factor=None, least=1.0, links=None):
+        """The path of polygon ids of least cost, from the middle of one to that of the next. `least` is a bound below every
+        factor. Where start or goal lies on a border, the walk to the middle of each polygon it touches decides between them."""
+        rules, e, n = self.rules, self.rules.e, len(self.polys)
+        first, last = self._ends(start, allowed, factor), self._ends(goal, allowed, factor)
+        if not first or not last:
+            return None
+        if not rules.every_border and self.polys[first[0]].id == self.polys[last[0]].id:
+            return [self.polys[first[0]].id]                    # 1.1.0 compares ids before it looks a polygon up by one
+        both = [i for i in first if i in last]
+        if both:
+            return [min(both, key=lambda i: (self._weight(i, factor), i))]
+        if any(self.get(i) is None for i in (*first, *last)):
+            return None
+        middles = {}
+
+        def at(i):
+            if i not in middles:
+                middles[i] = middle(self.polys[i].vertices, rules)
+            return middles[i]
+
+        scale = e(self.scale() * least)
+        for link in links.links if links else ():
+            if link.enabled and self.get(link.start_poly) and self.get(link.end_poly):
+                a, b = at(link.start_poly), at(link.end_poly)
+                far = between(a, b, e)
+                if far > (0.0 if rules.zero_tests else EPSILON):
+                    cost = self._link_cost(link, a, b, factor)
+                    scale = min(scale, e(cost / far)) if cost == cost else scale
+        scale, out = max(scale, 0.0), self._walks(last, goal, at, factor)
+
+        def h(i):
+            return min(e(e(between(at(i), at(k), e) * scale) + w) for k, w in out.items())
+        g, back, done, heap = {}, {}, set(), []
+        for i, w in self._walks(first, start, at, factor).items():
+            g[i] = w
+            heappush(heap, (e(w + h(i)), i))
+        best = inf
+        while heap:
+            f, i = heappop(heap)
+            if i == n:
+                return self._path(back, back[n])
+            if i in out:
+                total = e(g[i] + out[i])
+                if total <= f:
+                    return self._path(back, i)
+                if total < best:                                # another end may still be cheaper: this one waits its turn
+                    best, back[n] = total, i
+                    heappush(heap, (total, n))
+            if i in done:
+                continue
+            done.add(i)
+
+            def reach(j, cost):
+                total = e(g[i] + cost)
+                if total < g.get(j, inf):
+                    g[j], back[j] = total, i
+                    heappush(heap, (e(total + h(j)), j))
+            for j in self.polys[i].neighbors:
+                if self.get(j) and j not in done and (allowed is None or allowed(self.polys[j])):
+                    reach(j, e(between(at(i), at(j), e) * self._weight(j, factor)))
+            for link in links.of_poly(i) if links else ():
+                j = link.end_poly if link.start_poly == i else link.start_poly
+                if self.get(j) and j not in done:
+                    reach(j, self._link_cost(link, at(link.start_poly), at(link.end_poly), factor))
+        return None
+
+    @staticmethod
+    def _path(back, i):
+        path = [i]
+        while i in back:
+            i = back[i]
+            path.append(i)
+        return path[::-1]
+
+    def find_path(self, start, goal):
+        return self._search(start, goal)
+
+    def find_path_with_costs(self, start, goal, multipliers):
+        """`multipliers`: {id: the agent's own factor}; 1 where none is given."""
+        least = min([1.0, *(m for m in multipliers.values() if not isnan(m))])
+        return self._search(start, goal, factor=lambda i: multipliers.get(self.polys[i].id, 1.0), least=max(least, 0.0))
+
+    def find_path_with_links(self, start, goal, links):
+        return self._search(start, goal, links=links)
+
+    def find_path_filtered(self, start, goal, exclude=(), include_only=()):
+        return self._search(start, goal, lambda p: p.id not in exclude and (not include_only or p.id in include_only))
+
+    def find_path_carved(self, start, goal, carver):
+        return self._search(start, goal, lambda p: p.id not in carver.blocked)
+
+    def find_path_on_layers(self, start, goal, layers):
+        return self._search(start, goal, lambda p: p.layer in layers)
+
+    def find_path_partial(self, start, goal):
+        """`find_path`, or else the cheapest path to the polygon nearest the goal: of equals the cheapest to reach, then the lower
+        index. None only when no polygon holds the start."""
+        rules, e = self.rules, self.rules.e
+        first = self._ends(start, None, None)
+        if not first:
+            return None
+        path = self._search(start, goal)
+        if path:
+            return path
+        if any(self.get(i) is None for i in first):
+            return None if rules.every_border else [self.polys[first[0]].id]
+        middles = [middle(p.vertices, rules) for p in self.polys]
+        far = {}
+
+        def h(i):                                               # every polygon is visited, so only the order of a search needs it
+            return 0.0 if rules.nearest_end else between(middles[i], as_middle(goal), e)
+        g, back, done, heap = {}, {}, set(), []
+        for i, w in self._walks(first, start, middles.__getitem__).items():
+            g[i] = w
+            heappush(heap, (e(w + h(i)), i))
+        end = first[0]
+        while heap:
+            _, i = heappop(heap)
+            if i in done:
+                continue
+            done.add(i)
+            far[i] = nearest_on_polygon(goal, self.polys[i].vertices, rules) if rules.nearest_end else h(i)
+            if len(done) == 1 or (nearer(goal, far[i], far[end], rules) if rules.nearest_end else far[i] < far[end]):
+                end = i
+            for j in self.polys[i].neighbors:
+                if self.get(j) and j not in done:
+                    cost = between(middles[i], middles[j], e)
+                    if rules.partial_charged:
+                        cost = e(cost * self._weight(j, None))
+                    if e(g[i] + cost) < g.get(j, inf):
+                        g[j], back[j] = e(g[i] + cost), i
+                        heappush(heap, (e(g[j] + h(j)), j))
+        return self._path(back, end)
+
+
+def _pick(sizes, target, e):
+    """(the first index whose running sum reaches the target, the sum before it), skipping sizes of 0; the last one of some size
+    when rounding leaves the target past them all."""
+    total, last = 0.0, (0, 0.0)
+    for k, a in enumerate(sizes):
+        if a > 0.0:
+            last = k, total
+            total = e(total + a)
+            if total >= target:
+                break
+    return last
+
+
+# ── carving ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+class ObstacleCarver:
+    """Obstacles: ("circle", centre, radius) or ("rect", lo, hi). `blocked` holds the ids of the polygons they overlap."""
+
+    def __init__(self, rules=PORT):
+        self.blocked, self.obstacles, self.next_id, self.rules = [], {}, 0, rules
+
+    def add(self, mesh, shape):
+        self.obstacles[self.next_id] = shape
+        self.next_id += 1
+        self._mark(mesh)
+        return self.next_id - 1
+
+    def remove(self, mesh, id):
+        if id not in self.obstacles:
+            return False
+        del self.obstacles[id]
+        self._mark(mesh)
+        return True
+
+    def _mark(self, mesh):
+        self.blocked = [p.id for p in mesh.polys if any(self.blocks(s, p.vertices) for s in self.obstacles.values())]
+
+    def blocks(self, shape, verts):
+        """Whether an obstacle and a polygon share ground. Touching is not sharing."""
+        rules, (kind, a, b) = self.rules, shape
+        e = rules.e
+        if not rules.overlap_blocks:
+            x, y = centroid(verts, rules)
+            if kind == "circle":
+                return gap2(a, (x, y), e) <= e(b * b)
+            return a[0] <= x <= b[0] and a[1] <= y <= b[1]
+        if not verts:
+            return False
+        if kind == "circle":
+            return b > 0.0 and gap2(a, nearest_on_polygon(a, verts, rules), e) < e(b * b)
+        return _box_blocks(a, b, verts, rules)
+
+
+def _box_blocks(lo, hi, verts, rules):
+    """The box is first cut to the polygon's own bounds, so that no coordinate is infinite; then an edge of the polygon must part
+    the two, or they overlap."""
+    if not (lo[0] < hi[0] and lo[1] < hi[1]):
+        return False
+    lo = tuple(max(lo[k], min(v[k] for v in verts)) for k in (0, 1))
+    hi = tuple(min(hi[k], max(v[k] for v in verts)) for k in (0, 1))
+    if not (lo[0] < hi[0] and lo[1] < hi[1]):
+        return False
+    way = winding(verts, rules)
+    corners = [lo, (hi[0], lo[1]), hi, (lo[0], hi[1])]
+    for a, b in zip(verts, verts[1:] + verts[:1]):
+        if a != b:
+            sides = [turn(a, b, c, rules) for c in corners]
+            if way >= 0 and all(s <= 0 for s in sides) or way <= 0 and all(s >= 0 for s in sides):
+                return False
+    return True

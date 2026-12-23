@@ -1,0 +1,785 @@
+"""The sweeps of `triangulate`, `mesh`, `offmesh`, `smooth` and `corridor`: everything but an agent's radius."""
+import math
+from fractions import Fraction as F
+from itertools import product
+
+import mpfr_ref as M
+from model import mesh as model, plane as flat, smooth
+from model.rules import EPSILON
+from truth import mesh as truth, plane
+from truth.exact import Roots, Wrong, distance, point, q, root
+
+from . import INF, NAN, needs, sweep
+
+COSTS = {"unit": (1.0,), "mixed": (.25, .5, 1.0, 3.0), "roads": (.01, 1.0, 1.0), "walls": (1.0, 1.0, .5, INF), "tiny": (EPSILON, 1e-6, 1.0)}
+# Where a mesh lies and how large its unit is.
+FRAMES = ((0, 1), (0, 1), (0, 1), (100, 1), (1e4, 1), (1e6, 1), (0, 1e-2), (0, 1e-5), (0, 1e4))
+
+
+# ── outlines and meshes ─────────────────────────────────────────────────────────────────────────────────────────────
+
+def star(rng, n, size):
+    turns = sorted(rng.random() for _ in range(n))
+    return [(size * r * math.cos(t * math.tau), size * r * math.sin(t * math.tau)) for t in turns for r in [rng.uniform(.25, 1)]]
+
+
+def staircase(rng, n):
+    """Right angles, and vertices in the middle of straight sides."""
+    out, x = [], 0
+    for _ in range(n):
+        y, wide = rng.randint(-3, 0), rng.randint(1, 3)
+        out += [(x, y), (x + wide, y)]
+        x += wide
+    out += [(x, 4), *((k, 4) for k in range(x - 1, 0, -1) if rng.random() < .4), (0, 4)]
+    return [p for k, p in enumerate(out) if p != out[k - 1]]
+
+
+def comb(rng, n):
+    """Teeth one unit wide, as deep as they like."""
+    out = [(2 * n - 1, 0), (2 * n - 1, 1)]
+    for k in range(n - 1, 0, -1):
+        deep = rng.randint(2, 9)
+        out += [(2 * k, 1), (2 * k, deep), (2 * k - 1, deep), (2 * k - 1, 1)]
+    return [(0, 0), *out, (0, 1)]
+
+
+def spiral(rng, n):
+    """A band that winds inwards."""
+    out, back, x, y = [], [], 0.0, 0.0
+    for k in range(n):
+        r, a = 3 + (n - k) * rng.uniform(.9, 1.1), k * .7
+        out.append((r * math.cos(a), r * math.sin(a)))
+        back.append(((r - .6) * math.cos(a), (r - .6) * math.sin(a)))
+    return out + back[::-1]
+
+
+def needle(rng, n):
+    """Points an ulp or so beside a straight line, closed far away."""
+    x = sorted(rng.uniform(0, 10) for _ in range(n))
+    a, b = rng.uniform(-1, 1), rng.uniform(-3, 3)
+    return [(u, a * u + b) for u in x] + [(rng.uniform(4, 6), a * 5 + b + 8)]
+
+
+def outline(rng, frame=None):
+    """A simple outline of f32 vertices, in either winding."""
+    while True:
+        make, n = rng.choice(((star, rng.randint(3, 12)), (staircase, rng.randint(1, 4)), (comb, rng.randint(2, 4)),
+                              (spiral, rng.randint(4, 12)), (needle, rng.randint(2, 8))))
+        far, size = frame or rng.choice(FRAMES)
+        shift = (far * rng.choice((1, -1)), far * rng.choice((1, -1, 0)))
+        points = make(rng, n, 5) if make is star else make(rng, n)
+        points = [tuple(M.f32(c * size + s) for c, s in zip(p, shift)) for p in points]
+        if plane.is_simple(exactly := [point(p) for p in points]) and plane.area2(exactly):
+            k = rng.randrange(len(points))
+            points = points[k:] + points[:k]
+            return points[::-1] if rng.random() < .3 else points
+
+
+def exact_polys(mesh):
+    return [truth.Poly([point(v) for v in p.vertices], p.neighbors, INF if math.isnan(p.cost) else p.cost, p.layer) for p in mesh.polys]
+
+
+def plan(rng, rules, frame=None):
+    """Rooms of a random plan, as rectangles beside each other, joined where they share a side: with corners in the middle of sides,
+    vertices in the middle of straight ones, and either winding."""
+    w, h, owner, rooms = rng.randint(2, 6), rng.randint(2, 5), {}, []
+    for x, y in product(range(w), range(h)):
+        if (x, y) in owner or rng.random() < .15:
+            continue
+        a, b = rng.randint(1, 3), rng.randint(1, 3)
+        cells = list(product(range(x, min(x + a, w)), range(y, min(y + b, h))))
+        if any(c in owner for c in cells):
+            cells = [(x, y)]
+        owner.update(dict.fromkeys(cells, len(rooms)))
+        rooms.append((x, y, max(c[0] for c in cells) + 1, max(c[1] for c in cells) + 1))
+    far, size = frame or rng.choice(FRAMES)
+    xs = [M.f32(far + size * (k + rng.choice((0, 0, rng.uniform(-.3, .3))))) for k in range(w + 1)]
+    ys = [M.f32(-far + size * (k + rng.choice((0, 0, rng.uniform(-.3, .3))))) for k in range(h + 1)]
+    mesh = model.NavMesh(rules)
+    around = rng.random() < .3
+    for k, (x0, y0, x1, y1) in enumerate(rooms):
+        ring = [(x0, y0), *((x, y0) for x in range(x0 + 1, x1) if rng.random() < .3), (x1, y0),
+                *((x1, y) for y in range(y0 + 1, y1) if rng.random() < .3), (x1, y1), (x0, y1)]
+        ring = [(xs[x], ys[y]) for x, y in ring]
+        mesh.add_poly(model.NavPoly(k, ring[::-1] if around or rng.random() < .1 else ring))
+    for (x, y), k in owner.items():
+        for d in ((x + 1, y), (x, y + 1), (x - 1, y), (x, y - 1)):
+            if d in owner and owner[d] != k and owner[d] not in mesh.polys[k].neighbors:
+                mesh.polys[k].neighbors.append(owner[d])
+    return mesh
+
+
+def baked(rng, rules, frame=None):
+    while True:
+        mesh = model.NavMesh.bake(outline(rng, frame), rules)
+        if mesh.polys:
+            return mesh
+
+
+def priced(rng, mesh, kind=None):
+    """The mesh with random costs; some raised again, for the least one that is kept in step."""
+    costs = COSTS[kind or rng.choice(list(COSTS))]
+    for _ in range(rng.choice((1, 1, 2))):
+        for k in range(len(mesh.polys)):
+            mesh.set_poly_cost(k, M.f32(rng.choice(costs)))
+    return mesh
+
+
+def any_mesh(rng, rules, frame=None):
+    return priced(rng, rng.choice((plan, baked))(rng, rules, frame))
+
+
+def spot(rng, mesh, off=.08):
+    """A point of a mesh: anywhere inside, on a vertex, in the middle of a side, or off the mesh."""
+    poly = rng.choice(mesh.polys).vertices
+    way = rng.random()
+    if way < off:
+        return tuple(M.f32(c + rng.uniform(-3, 3) * (abs(c - poly[0][0]) + 1)) for c in poly[0])
+    if way < off + .2:
+        return rng.choice(poly)
+    k = rng.randrange(len(poly))
+    if way < off + .3:
+        return tuple(M.f32((a + b) / 2) for a, b in zip(poly[k], poly[k - 1]))
+    weights = [rng.random() for _ in poly]
+    return tuple(M.f32(sum(w * v[c] for w, v in zip(weights, poly)) / sum(weights)) for c in (0, 1))
+
+
+def shown(mesh, *more):
+    text = "; ".join(f"{p.id}:{[tuple(float(f'{c:.9g}') for c in v) for v in p.vertices]}→{p.neighbors}×{p.cost:.4g}" for p in mesh.polys)
+    return f"{more} {text}"
+
+
+# ── triangulation ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+def judge_parts(points, parts, whole=None):
+    exact = [point(p) for p in points]
+    plane.judge_parts(whole or plane.ccw(exact), [[exact[i] for i in part] for part in parts])
+
+
+@sweep(12)
+def outlines(rng, rules, t):
+    """Triangles, convex parts and their neighbours of every kind of simple outline, wherever it lies and however small it is."""
+    for _ in range(45):
+        frame = rng.choice(FRAMES)
+        points = outline(rng, frame)
+        says = f"{frame} {points}"
+        ring = [p for p in points for _ in range(rng.choice((1, 1, 1, 1, 1, 2)))] + points[:rng.choice((0, 0, 1))]
+        triangles = model.triangulate(ring, rules)
+        t.judge("triangulate", says, judge, judge_triangles, ring, points, triangles)
+        whole = plane.ccw([point(p) for p in points])
+        parts = model.merge_convex(ring, triangles, rules)
+        t.judge("merge_convex", says, judge, judge_parts, ring, parts, whole)
+        mesh = model.NavMesh.bake(points, rules)
+        t.judge("bake", says, judge, judge_bake, mesh, whole)
+
+
+def judge(fn, *args):
+    fn(*args)
+    return 0
+
+
+def judge_triangles(ring, points, triangles):
+    if len(triangles) != len(points) - 2:
+        raise Wrong(f"{len(triangles)} triangles of {len(points)} vertices")
+    judge_parts(ring, triangles, plane.ccw([point(p) for p in points]))
+
+
+def judge_bake(mesh, whole):
+    polys = exact_polys(mesh)
+    plane.judge_parts(whole, [p.verts for p in polys])
+    plane.judge_neighbours([p.verts for p in polys], [p.neighbors for p in polys])
+
+
+@sweep(4)
+def patches(rng, rules, t):
+    """Triangles that also meet inside: squares cut in two or in four, and rings round a point. Merged, they stay convex and cover
+    the same ground."""
+    for _ in range(60):
+        points, triangles = [], []
+
+        def at(p):
+            p = tuple(M.f32(c) for c in p)
+            if p not in points:
+                points.append(p)
+            return points.index(p)
+        if rng.random() < .5:
+            for x, y in product(range(rng.randint(1, 3)), range(rng.randint(1, 3))):
+                a, b, c, d = (at(v) for v in ((x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)))
+                m = at((x + .5, y + .5)) if rng.random() < .4 else None
+                triangles += [(a, b, m), (b, c, m), (c, d, m), (d, a, m)] if m is not None else rng.choice(
+                    ([(a, b, c), (a, c, d)], [(a, b, d), (b, c, d)]))
+        else:
+            n = rng.randint(3, 9)
+            ring = [at((M.f32(4 * math.cos(k * math.tau / n)), M.f32(4 * math.sin(k * math.tau / n)))) for k in range(n)]
+            triangles = [(a, b, at((0, 0))) for a, b in zip(ring, ring[1:] + ring[:1])]
+        rng.shuffle(triangles)
+        exact = [point(p) for p in points]
+        parts = model.merge_convex(points, triangles, rules)
+
+        def ground():
+            polys = [[exact[i] for i in part] for part in parts]
+            if any(not plane.is_convex(p) for p in polys):
+                raise Wrong(f"not convex: {parts}")
+            if any(not plane.apart(p, r) for k, p in enumerate(polys) for r in polys[:k]):
+                raise Wrong("overlap")
+            if sum(map(plane.area2, polys)) != sum(plane.area2([exact[i] for i in tri]) for tri in triangles):
+                raise Wrong("another area")
+        t.judge("merge_convex, points inside", f"{points} {triangles}", judge, ground)
+
+
+# ── points ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def ulp(x):
+    x = abs(M.f32(x))
+    return flat.next32(x, True) - x
+
+
+@sweep(12)
+def spots(rng, rules, t):
+    """What holds a point, the mesh's nearest point to it, and the end of a ray."""
+    for _ in range(35):
+        mesh = any_mesh(rng, rules)
+        polys, says = [p.verts for p in exact_polys(mesh)], shown(mesh)
+        for _ in range(12):
+            p = spot(rng, mesh, .4)
+            if rng.random() < .3:                               # a hair beside a side
+                verts = rng.choice(mesh.polys).vertices
+                k, w = rng.randrange(len(verts)), rng.random()
+                p = tuple(M.f32(a + w * (b - a)) for a, b in zip(verts[k], verts[k - 1]))
+            want = next((i for i, v in enumerate(polys) if plane.contains(v, point(p))), None)
+            got = mesh.find_poly_at(p)
+            t.add("find_poly_at", wrong="" if got == want else f"{got}, not {want}", says=f"{p} {says}")
+            t.judge("closest_point", f"{p} {says}", judge, judge_closest, polys, p, mesh.closest_point(p))
+            far = tuple(rng.choice((c, 1e20, -3e38, INF, -INF, NAN)) for c in p)
+            far = tuple(map(M.f32, far))
+            if all(map(math.isfinite, far)):
+                t.judge("closest_point, far away", f"{far} {says}", judge, judge_closest, polys, far, mesh.closest_point(far))
+            else:
+                nowhere = mesh.closest_point(far) is None and mesh.raycast(far, (1.0, 0.0)) is None and mesh.raycast(p, far) is None
+                t.add("no point, no direction", wrong="" if nowhere else f"{mesh.closest_point(far)}", says=f"{far} {says}")
+            d = tuple(M.f32(rng.choice((0, 1, -1, rng.uniform(-1, 1))) * rng.choice((1, 1, 1e-12, 1e20))) for _ in range(2))
+            if rng.random() < .4:                               # straight at a vertex
+                v = rng.choice(rng.choice(mesh.polys).vertices)
+                d = tuple(M.f32(a - b) for a, b in zip(v, p))
+            t.judge("raycast", f"{p} {d} {says}", judge, judge_ray, polys, p, d, mesh.raycast(p, d))
+
+
+@sweep(4)
+def far_beside(rng, rules, t):
+    """A point level with a plan of rooms, however far away: the nearest point of the mesh is level with it, and a partial path ends
+    in a room that has it."""
+    for _ in range(60):
+        mesh = priced(rng, plan(rng, rules), "unit")
+        polys = [p.verts for p in exact_polys(mesh)]
+        p, k = list(spot(rng, mesh, 0)), rng.randrange(2)
+        p[k] = M.f32(rng.choice((1, -1)) * 10.0 ** rng.randint(3, 38) * (1 + abs(p[k])) ** rng.choice((0, 0, .1)))
+        p = tuple(p)
+        if not math.isfinite(p[k]) or mesh.find_poly_at(p) is not None:
+            continue
+        got, (_, near) = mesh.closest_point(p), plane.nearest_points(polys, point(p))
+        t.add("closest_point, level with it", wrong="" if got and point(got) in near else f"{got}, not {[tuple(map(float, v)) for v in near]}",
+              says=f"{p} {shown(mesh)}")
+        a = spot(rng, mesh, 0)
+        t.judge("find_path_partial, level with it", f"{a} {p} {shown(mesh)}", truth.judge_partial, mesh.find_path_partial(a, p), exact_polys(mesh),
+                point(a), point(p))
+
+
+@sweep(4)
+def middles(rng, rules, t):
+    """A polygon's centroid, as it is returned: the f32 nearest its area's. And the distance of two of them, which a search adds up:
+    as good far from the origin as near it. Two ways 10⁻¹¹ apart in cost are decided by that."""
+    for _ in range(40):
+        polys = any_mesh(rng, rules).polys
+        for p, r in zip(polys, polys[1:]):
+            got = flat.between(flat.middle(p.vertices, rules), flat.middle(r.vertices, rules), rules.e)
+            want = distance(*(plane.centroid([point(v) for v in s.vertices]) for s in (p, r)))
+            wide = max(max(x) - min(x) for x in zip(*p.vertices, *r.vertices))
+            off = abs(got - float(want)) / max(float(want), wide)
+            t.add("distance of two centroids", wrong="" if off <= 2.0 ** -50 else f"{got} is {off:.2g} off", says=f"{p.vertices} {r.vertices}")
+        for poly in polys:
+            got = tuple(map(M.f32, flat.centroid(poly.vertices, rules)))
+            want = plane.centroid([point(v) for v in poly.vertices])
+            noise = max(abs(c) for v in poly.vertices for c in v) * F(1, 2 ** 48)
+            off = [abs(a - b) - q(ulp(float(b))) / 2 for a, b in zip(point(got), want)]
+            t.add("centroid", wrong="" if max(off) <= noise else f"{got}, not {tuple(map(float, want))}", says=f"{poly.vertices}")
+
+
+@sweep(4)
+def scales(rng, rules, t):
+    """Triangles and quads whose vertices lie from 2⁻⁴⁰ to 2²⁰ from the origin, and points on their sides or a hair beside them."""
+    def far():
+        return M.f32(math.ldexp(rng.choice((1, -1)) * rng.choice((1.0, 1.5, rng.uniform(1, 2))), rng.choice((-40, 20, rng.randint(-40, 20)))))
+    for _ in range(400):
+        points = [(far(), far()) for _ in range(rng.choice((3, 3, 4)))]
+        exact = [point(p) for p in points]
+        if not plane.is_simple(exact) or not plane.area2(exact):
+            continue
+        t.judge("triangulate, mixed scales", f"{points}", judge, judge_triangles, points, points, model.triangulate(points, rules))
+        if len(points) == 3:
+            mesh = model.NavMesh(rules)
+            mesh.add_poly(model.NavPoly(0, points))
+            k = rng.randrange(3)
+            for p in ((far(), far()), tuple(M.f32((a + b) / 2) for a, b in zip(points[k], points[k - 1])), tuple(-c for c in points[k])):
+                got, want = mesh.find_poly_at(p) is not None, plane.contains(exact, point(p))
+                t.add("find_poly_at, mixed scales", wrong="" if got == want else f"{got}, not {want}", says=f"{p} {points}")
+
+
+def judge_closest(polys, p, got):
+    if got is None or not all(map(math.isfinite, got)):
+        raise Wrong(f"{got} for the nearest point")
+    least, _ = plane.nearest_points(polys, point(p))
+    if not any(plane.contains(v, point(got)) for v in polys):
+        # A corner sharper than an f32 can fill holds none of the nine points about the one wanted.
+        if all(plane.nearest_points(polys, point(c))[0] for c in nine(got)):
+            return
+        raise Wrong(f"{got} is not on the mesh")
+    if distance(point(p), point(got)) > root(least) + q(3 * max(map(ulp, got))):
+        raise Wrong(f"{got} is {float(distance(point(p), point(got))):.9g} away, the nearest {float(root(least)):.9g}")
+
+
+def nine(p):
+    return [(x, y) for x in (flat.next32(p[0], False), p[0], flat.next32(p[0], True))
+            for y in (flat.next32(p[1], False), p[1], flat.next32(p[1], True))]
+
+
+def judge_ray(polys, o, d, got):
+    want = None if d == (0.0, 0.0) else plane.ray_hit(polys, point(o), point(d))
+    if (got is None) != (want is None):
+        raise Wrong(f"{got}, where {want and [float(a + want * b) for a, b in zip(point(o), point(d))]} is right")
+    if got:
+        hit = tuple(a + want * b for a, b in zip(point(o), point(d)))
+        noise = max(abs(c) for p in (hit, point(o), *(v for r in polys for v in r)) for c in p) * F(1, 2 ** 48)
+        if any(abs(a - b) > q(ulp(float(b))) / 2 + noise for a, b in zip(point(got), hit)):
+            raise Wrong(f"{got} is {float(max(abs(a - b) for a, b in zip(point(got), hit))):.3g} off")
+
+
+@sweep(4)
+def chances(rng, rules, t):
+    """A random point lies on the mesh, and as many as its share of the area on either side of a line."""
+    for _ in range(9):
+        mesh = any_mesh(rng, rules)
+        polys, says = [p.verts for p in exact_polys(mesh)], shown(mesh)
+        for _ in range(40):
+            r = [rng.choice((0.0, 1 - 2.0 ** -24, .5, M.f32(rng.random() * (1 - 2 ** -24)))) for _ in range(3)]
+            got = mesh.random_point(*r)
+            on = got is not None and any(plane.contains(v, point(got)) for v in polys)
+            if got and not on and all(plane.nearest_points(polys, point(c))[0] for c in nine(got)):
+                on = True                                       # a needle's tip
+            t.add("random_point, on the mesh", wrong="" if on else f"{got} for {r}", says=says)
+        n = 4096
+        points = [mesh.random_point(M.f32((k + .5) / n), radical(k, 2), radical(k, 3)) for k in range(n)]
+        whole = sum(abs(plane.area2(v)) for v in polys)
+        for axis, part in product((0, 1), range(1, 8)):
+            lo, hi = (f(p[axis] for v in polys for p in v) for f in (min, max))
+            cut = lo + (hi - lo) * F(part, 8)
+            share = float(sum(below(v, axis, cut) for v in polys) / whole)
+            got = sum((p[axis] < cut) + (p[axis] <= cut) for p in points if p) / (2 * n)      # one on the cut lies on both sides
+            t.add("random_point, evenly spread", wrong="" if abs(got - share) < .02 else f"{got:.3f} below {float(cut)}, not {share:.3f}", says=says)
+
+
+def radical(k, base):
+    x, f = 0.0, 1.0
+    while k:
+        f /= base
+        x += f * (k % base)
+        k //= base
+    return M.f32(min(x, 1 - 2.0 ** -24))
+
+
+def below(verts, axis, cut):
+    """Twice the area of the part of a convex polygon with a coordinate below a value."""
+    out = []
+    for a, b in plane.edges(verts):
+        if a[axis] <= cut:
+            out.append(a)
+        if (a[axis] < cut < b[axis]) or (b[axis] < cut < a[axis]):
+            w = (cut - a[axis]) / (b[axis] - a[axis])
+            out.append(tuple(u + w * (v - u) for u, v in zip(a, b)))
+    return abs(plane.area2(out)) if len(out) > 2 else F(0)
+
+
+# ── searches ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+@sweep(16)
+def mesh_paths(rng, rules, t):
+    """Every search of a mesh, from and to points inside polygons, on their borders and off the mesh."""
+    for _ in range(26):
+        mesh = any_mesh(rng, rules)
+        n, polys = len(mesh.polys), None
+        for p in mesh.polys:
+            p.layer = rng.randrange(3)
+            rng.shuffle(p.neighbors)
+        if rng.random() < .15:
+            rng.choice(mesh.polys).neighbors.clear()
+        polys = exact_polys(mesh)
+        least = min(p.cost for p in mesh.polys)
+        t.add("the least cost of a mesh", wrong="" if mesh.min_cost == least else f"{mesh.min_cost}, not {least}", says=shown(mesh))
+        for _ in range(3):
+            a, b = spot(rng, mesh), spot(rng, mesh)
+            ea, eb, says = point(a), point(b), shown(mesh, a, b)
+
+            def ask(name, path, **how):
+                t.judge(name, says, lambda: truth.judge_between(path, polys, ea, eb, **how))
+            ask("find_path", mesh.find_path(a, b))
+            factor = {k: M.f32(rng.choice((.05, .5, 1.0, 4.0, 0.0))) for k in range(n) if rng.random() < .5}
+            ask("find_path_with_costs", mesh.find_path_with_costs(a, b, factor), multiplier=lambda i: factor.get(i, 1.0))
+            shut = {k for k in range(n) if rng.random() < .15}
+            only = {k for k in range(n) if rng.random() < .8} if rng.random() < .5 else set()
+            ask("find_path_filtered", mesh.find_path_filtered(a, b, shut, only), allowed=lambda i: i not in shut and (not only or i in only))
+            layers = rng.sample(range(3), rng.randint(0, 3))
+            ask("find_path_on_layers", mesh.find_path_on_layers(a, b, layers), allowed=lambda i: polys[i].layer in layers)
+            links, exact = model.LinkRegistry(rules), []
+            for _ in range(rng.randint(1, 4)):
+                i, j = rng.randrange(n), rng.randrange(n)
+                s, e = (rng.choice(mesh.polys[k].vertices) for k in (i, j))
+                cost, both, on = M.f32(rng.choice((0.0, .1, 1.0, 5.0))), rng.random() < .5, rng.random() < .85
+                links.set_enabled(links.add(s, e, i, j, cost, both), on)
+                exact.append(truth.Link(point(s), point(e), i, j, cost, both, on))
+            ask("find_path_with_links", mesh.find_path_with_links(a, b, links), links=exact)
+            t.judge("find_path_partial", says, truth.judge_partial, mesh.find_path_partial(a, b), polys, ea, eb)
+
+
+@sweep(1)
+def odd_inputs(rng, rules, t):
+    """Outlines without area, meshes without polygons, costs that are no costs, ids that are no index."""
+    def says(label, got, want):
+        t.add("odd inputs", wrong="" if got == want else f"{label}: {got}, not {want}", says=label)
+    line = [(0.0, 0.0), (1.0, 1.0), (2.0, 2.0), (3.0, 3.0)]
+    for name, points in (("nothing", []), ("a point", line[:1]), ("two points", line[:2]), ("a line", line), ("a line and back", line + line[1:3][::-1]),
+                         ("one point again and again", line[:1] * 5), ("a NaN", [(0.0, 0.0), (1.0, NAN), (1.0, 1.0)]),
+                         ("an infinity", [(0.0, 0.0), (INF, 0.0), (1.0, 1.0)])):
+        says(f"triangulate {name}", model.triangulate(points, rules), [])
+        says(f"bake {name}", len(model.NavMesh.bake(points, rules).polys), 0)
+    corner = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (2.0, 1.0), (2.0, 2.0), (1.0, 2.0), (1.0, 1.0), (0.0, 1.0)]
+    hole = [(0.0, 0.0), (6.0, 0.0), (6.0, 6.0), (0.0, 6.0), (0.0, 0.0), (2.0, 2.0), (2.0, 4.0), (4.0, 4.0), (4.0, 2.0), (2.0, 2.0)]
+    says("two squares that touch, and a hole on a slit", [model.triangulate(p, rules) for p in (corner, hole)], [[], []])
+    empty, here = model.NavMesh(rules), (.5, .5)
+    says("nowhere", [empty.find_poly_at(here), empty.closest_point(here), empty.raycast(here, (1.0, 0.0)), empty.random_point(.5, .5, .5),
+                     empty.find_path(here, here), empty.find_path_partial(here, here)], [None] * 6)
+
+    def row(*costs, ids=None):
+        """Unit squares from left to right."""
+        mesh = model.NavMesh(rules)
+        for k, c in enumerate(costs):
+            square = [(float(k), 0.0), (k + 1.0, 0.0), (k + 1.0, 1.0), (float(k), 1.0)]
+            mesh.add_poly(model.NavPoly(ids[k] if ids else k, square, [j for j in (k - 1, k + 1) if 0 <= j < len(costs)], c))
+        return mesh
+    far = (2.5, .5)
+    mesh = row(1.0, 1.0, 1.0)
+    mesh.set_poly_cost(1, NAN)
+    says("a NaN cost is refused", mesh.polys[1].cost, 1.0)
+    mesh.set_poly_cost(1, -3.0)
+    says("a cost below the least is the least", mesh.polys[1].cost, EPSILON)
+    mesh.set_poly_cost(7, 2.0)
+    says("no such polygon", [p.cost for p in mesh.polys], [1.0, EPSILON, 1.0])
+    says("a NaN cost in a file is closed", row(1.0, NAN, 1.0).find_path(here, far), None)
+    says("a negative cost in a file is free", row(1.0, -5.0, 1.0).find_path(here, far), [0, 1, 2])
+    says("a closed goal", row(1.0, 1.0, INF).find_path(here, far), None)
+    says("a closed start can be left", row(INF, 1.0, 1.0).find_path(here, far), [0, 1, 2])
+    says("start and goal in one closed polygon", row(INF).find_path(here, here), [0])
+    says("ids that are no index", row(1.0, 1.0, 1.0, ids=(5, 6, 7)).find_path(here, far), None)
+    links = model.LinkRegistry(rules)
+    says("a link of NaN cost", links.add(here, far, 0, 2, NAN, True), None)
+    apart = row(1.0, 1.0, 1.0)
+    apart.polys[1].neighbors = []
+    apart.polys[0].neighbors = []
+    says("a link of negative cost is free", (links.add(here, far, 0, 2, -4.0, False), apart.find_path_with_links(here, far, links)), (0, [0, 2]))
+    says("one way only", apart.find_path_with_links(far, here, links), None)
+    mesh = row(1.0, 1.0, 1.0)
+    says("a factor of NaN closes", mesh.find_path_with_costs(here, far, {1: NAN}), None)
+    says("a factor below 0 is 0", mesh.find_path_with_costs(here, far, {1: -2.0}), [0, 1, 2])
+    says("an empty list allows all", mesh.find_path_filtered(here, far, set(), set()), [0, 1, 2])
+    says("no layer", mesh.find_path_on_layers(here, far, []), None)
+    says("no portals", (smooth.funnel([], rules), smooth.extract_portals(mesh, [], here, far)), ([], []))
+    says("no polygons left", smooth.PathCorridor([], here, far).smooth_path(mesh), [here])
+    says("polygons apart", smooth.extract_portals(mesh, [0, 2], here, far), None)
+
+
+@sweep(4)
+def near_ties(rng, rules, t):
+    """Two ways round, far from the origin, whose costs are all but equal."""
+    for _ in range(25):
+        far, step = rng.choice(((0, 2.0 ** -8), (1e4, 2.0 ** -10), (1e6, .0625), (1e6, .0625), (8e6, .5)))
+
+        def quad(x, y):
+            return [(M.f32(far + (x + dx + rng.randint(-4, 4) / 8) * 8 * step), M.f32(-far + (y + dy + rng.randint(-4, 4) / 8) * 8 * step))
+                    for dx, dy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+
+        def cost(quads):
+            middles = [flat.centroid(v) for v in quads]
+            return sum(math.dist(p, r) for p, r in zip(middles, middles[1:]))
+        first, last = quad(0, 0), quad(8, 0)
+        ways = sorted((cost([first, v, last]), y, v) for y in (4, -4) for v in (quad(4, y) for _ in range(400)))
+        pairs = [(r[0] - p[0], p[2], r[2]) for p, r in zip(ways, ways[1:]) if p[1] != r[1] and p[0] != r[0]]
+        _, over, under = min(pairs)
+        mesh = model.NavMesh(rules)
+        for k, (v, beside) in enumerate(((first, (1, 2)), (over, (0, 3)), (under, (0, 3)), (last, (1, 2)))):
+            mesh.add_poly(model.NavPoly(k, v, beside))
+        a, b = (tuple(M.f32(sum(c) / 4) for c in zip(*v)) for v in (first, last))
+        t.judge("find_path, near ties", shown(mesh, a, b), truth.judge_between, mesh.find_path(a, b), exact_polys(mesh), point(a), point(b))
+
+
+@sweep(6)
+def carved(rng, rules, t):
+    """What an obstacle blocks, and the way round it; obstacles that touch, that hold a polygon, that lie in one, without bounds."""
+    for _ in range(40):
+        mesh = any_mesh(rng, rules)
+        polys, carver, shapes = exact_polys(mesh), model.ObstacleCarver(rules), {}
+        size = max(max(v[k] for p in mesh.polys for v in p.vertices) - min(v[k] for p in mesh.polys for v in p.vertices) for k in (0, 1))
+        for _ in range(rng.randint(1, 4)):
+            c = spot(rng, mesh, .2)
+            if rng.random() < .5:
+                shape = ("circle", c, M.f32(size * rng.choice((.02, .1, .3, 0.0, -.2, rng.random()))))
+            else:
+                far = [M.f32(x + size * rng.choice((.05, .3, rng.random(), -.1))) for x in c]
+                shape = ("rect", c, tuple(rng.choice((x, x, x, INF)) for x in far))
+            if rng.random() < .3:                               # one that touches a side of a room
+                v = rng.choice(mesh.polys).vertices
+                k = rng.randrange(len(v))
+                hi = tuple(max(x, y) for x, y in zip(v[k], v[k - 1]))
+                shape = ("rect", v[k], (hi[0], M.f32(hi[1] + size))) if rng.random() < .5 else ("circle", v[k], M.f32(math.dist(v[k], v[k - 1])))
+            shapes[carver.add(mesh, shape)] = shape
+        if rng.random() < .4:
+            k = rng.choice(list(shapes))
+            del shapes[k]
+            carver.remove(mesh, k)
+        says = shown(mesh, *shapes.values())
+        want = [i for i, p in enumerate(polys) if any(overlaps(p.verts, s) for s in shapes.values())]
+        t.add("blocked polygons", wrong="" if carver.blocked == want else f"{carver.blocked}, not {want}", says=says)
+        a, b = spot(rng, mesh), spot(rng, mesh)
+        t.judge("find_path_carved", f"{a} {b} {says}", lambda: truth.judge_between(
+            mesh.find_path_carved(a, b, carver), polys, point(a), point(b), allowed=lambda i: i not in want))
+
+
+def overlaps(verts, shape):
+    kind, a, b = shape
+    if kind == "circle":
+        return plane.disc_blocks(verts, point(a), q(b))
+    big = q(1e30)
+    return plane.box_blocks(verts, *(tuple(big if c == INF else q(c) for c in p) for p in (a, b)))
+
+
+# ── strings ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+@sweep(12)
+def strung(rng, rules, t):
+    """The borders between the polygons of a path, and the string through them, on meshes of every kind and place."""
+    for _ in range(45):
+        frame = rng.choice(FRAMES)
+        mesh = priced(rng, rng.choice((plan, baked))(rng, rules, frame), rng.choice(("unit", "mixed")))
+        polys, a, b = exact_polys(mesh), spot(rng, mesh, 0), spot(rng, mesh, 0)
+        path = mesh.find_path(a, b)
+        says = f"{frame} {shown(mesh, a, b, path)}"
+        if path is None:
+            continue
+        portals = smooth.extract_portals(mesh, path, a, b)
+        want = [(point(a), point(a)), *truth.corridor(polys, path), (point(b), point(b))]
+        got = portals and [(point(p), point(r)) for p, r in portals]
+        t.add("extract_portals", wrong="" if got == want else f"{portals}, not {[[tuple(map(float, v)) for v in p] for p in want]}", says=says)
+        if not all(plane.contains(polys[path[k]].verts, point(p)) for k, p in ((0, a), (-1, b))):
+            continue                                            # as 1.1.0 finds polygons, an end may lie outside its own
+        line = smooth.PathCorridor(path, a, b).smooth_path(mesh)
+        judge_line(t, "smooth_path", says, line, a, want[1:-1], b)
+
+
+def judge_line(t, label, says, line, a, portals, b, limit=F(1, 2 ** 42)):
+    def excess():
+        got, best = truth.judge_string([point(p) for p in line], point(a), portals, point(b)), truth.shortest_string(point(a), portals, point(b))[0]
+        over = got - best
+        return float(over) / float(best) if over.terms and best.terms else 0.0
+    t.judge(label, says, excess, limit=limit)
+    t.add(f"{label}, no waypoint twice", wrong=f"{line}" if any(p == r for p, r in zip(line, line[1:])) else "", says=says)
+
+
+@sweep(6)
+def sleeves(rng, rules, t):
+    """The string through hand-made portals: triangles in a row, of whole numbers and then moved and shrunk; some repeated, and
+    some that begin or end on a corner."""
+    for _ in range(90):
+        a, portals, b = sleeve(rng, rng.randint(1, 14), rng.choice((2, 4, 12)))
+        for k in range(len(portals)):
+            if rng.random() < .1:
+                portals.insert(k, portals[k])
+        if rng.random() < .15:
+            b = rng.choice(portals[-1])
+        if rng.random() < .15:
+            a = rng.choice(portals[0])
+        size, shift = rng.choice(((1, 0), (1, 0), (2.0 ** -20, 0), (1, 65536), (2.0 ** 12, 0), (2.0 ** -3, 1024))), 0
+        size, shift = size
+
+        def put(p):
+            return tuple(M.f32(c * size + shift) for c in p)
+        a, b, portals = put(a), put(b), [(put(p), put(r)) for p, r in portals]
+        line = smooth.funnel([(a, a), *portals, (b, b)], rules)
+        judge_line(t, "funnel_portals", f"{a} {portals} {b}", line, a, [(point(p), point(r)) for p, r in portals], b)
+
+
+def sleeve(rng, n, reach):
+    while True:
+        left, right = (0, rng.randint(1, reach)), (0, -rng.randint(1, reach))
+        a, portals = (-rng.randint(1, reach), rng.randint(-reach, reach)), [(left, right)]
+        while True:
+            p = tuple((u + v) // 2 + rng.randint(-reach, reach) for u, v in zip(left, right))
+            if plane.orient(right, left, p) >= 0:
+                continue
+            if len(portals) == n:
+                return a, portals, p
+            left, right = (p, right) if rng.random() < .5 else (left, p)
+            portals.append((left, right))
+
+
+@sweep(4)
+def crossings(rng, rules, t):
+    """Two polygons side by side of which one has its corner in the middle of the other's long side, as near to it as an f32 can be:
+    they still have a border, and its ends are theirs."""
+    for _ in range(150):
+        far, size = rng.choice(((0, 1), (0, 100), (1e3, 10), (1e4, 10), (1e5, 100), (1e6, 1000), (0, 1e5)))
+        turn = rng.random() * math.tau
+        u, o = (math.cos(turn), math.sin(turn)), [far * rng.uniform(-1, 1) for _ in range(2)]
+
+        def put(x, y):                                          # x along the border, y across it
+            return M.f32(o[0] + size * (x * u[0] - y * u[1])), M.f32(o[1] + size * (x * u[1] + y * u[0]))
+        lo, hi = sorted((rng.uniform(.05, .4), rng.uniform(.6, .95)))
+        mesh = model.NavMesh(rules)
+        a0, a1 = put(0, 0), put(1, 0)
+        ends = [tuple(M.f32(p + w * (r - p)) for p, r in zip(a0, a1)) for w in (hi, lo)]
+        mesh.add_poly(model.NavPoly(0, [a0, a1, put(1, 1), put(0, 1)], [1]))
+        mesh.add_poly(model.NavPoly(1, [ends[0], ends[1], put(lo, -1), put(hi, -1)], [0]))
+        a, b = put(.5, .5), put(.5, -.5)
+        got = smooth.extract_portals(mesh, [0, 1], a, b)
+        right = got and got[1] == tuple(ends)
+        if got and not rules.exact_border:                      # as 1.1.0 gives a point of the first one's side
+            right = all(math.dist(p, r) < 1e-2 * size for p, r in zip(got[1], ends))
+        t.add("a corner in the middle of a side", wrong="" if right else f"{got and got[1]}, not {ends}", says=shown(mesh, (far, size)))
+
+
+# ── corridors ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+@sweep(8)
+def corridors(rng, rules, t):
+    """An agent on its way, pushed about, given new goals, while polygons open and close. After every step the corridor is a chain of
+    neighbours, the goal is in its last polygon, and its string is the shortest through it."""
+    for _ in range(22):
+        mesh = priced(rng, rng.choice((plan, baked))(rng, rules, rng.choice(FRAMES[:4])), "unit")
+        a, b = spot(rng, mesh, 0), spot(rng, mesh, 0)
+        way = smooth.PathCorridor.find(mesh, a, b)
+        if not way:
+            continue
+        polys, told = exact_polys(mesh), []
+        for _ in range(10):
+            act = rng.choice(("move", "move", "trim", "replan", "local", "local", "goal", "world", "pushed", "pushed"))
+            told.append(act)
+            mended = False
+            if act in ("move", "pushed"):
+                verts = mesh.polys[rng.choice(way.polys[way.current:]) if act == "move" else rng.randrange(len(mesh.polys))].vertices
+                w = [rng.random() for _ in verts]
+                way.move_position(mesh, tuple(M.f32(sum(x * v[c] for x, v in zip(w, verts)) / sum(w)) for c in (0, 1)))
+                held = [plane.contains(polys[i].verts, point(way.position)) for i in way.polys]
+                t.add("the agent is in its polygon", wrong="" if held[way.current] or not any(held) else f"{way.current} of {held}",
+                      says=f"{told} {way.polys} {shown(mesh, way.position)}")
+                if act == "pushed":                             # off its way, and back to it
+                    mended = way.replan_local(mesh, way.current + rng.randint(1, 3))
+            elif act == "trim":
+                way.trim_passed()
+            elif act == "replan":
+                way.replan(mesh)
+            elif act == "local":
+                mended = way.replan_local(mesh, rng.randrange(len(way.polys) + 1))
+            elif act == "goal":
+                way.set_goal(mesh, spot(rng, mesh, .1))
+            else:
+                k = rng.randrange(len(mesh.polys))
+                mesh.set_poly_cost(k, INF if mesh.polys[k].cost == 1 else 1.0)
+            says = f"{told} {way.polys} at {way.current} {shown(mesh, way.position, way.goal)}"
+            rest = way.polys[way.current:]
+            chain = all(j in mesh.polys[i].neighbors for i, j in zip(rest, rest[1:])) and way.current < len(way.polys)
+            ends = plane.contains(polys[rest[-1]].verts, point(way.goal))
+            t.add("a chain that ends at the goal", wrong="" if chain and ends else f"after {act}: {way.polys}, goal {way.goal}", says=says)
+            if mended:
+                twice = len(set(rest)) < len(rest)
+                t.add("replan_local, no polygon twice", wrong=f"{rest}" if twice else "", says=says)
+            if chain and ends and plane.contains(polys[rest[0]].verts, point(way.position)):
+                portals = truth.corridor(polys, rest)
+                line = way.smooth_path(mesh)
+                judge_line(t, "smooth_path on the way", says, line, way.position, portals, way.goal)
+                if mended:
+                    straight = [mesh.find_path(way.position, way.goal)]
+                    if straight[0]:
+                        best = truth.shortest_string(point(way.position), truth.corridor(polys, straight[0]), point(way.goal))[0]
+                        got = sum((distance(point(p), point(r)) for p, r in zip(line, line[1:])), Roots())
+                        t.add("replan_local, against a whole replan", max(0.0, float(got - best) / float(best)) if best.terms else 0, None, says=says)
+
+
+@sweep(4)
+def pushed_off(rng, rules, t):
+    """An agent pushed into a polygon beside its corridor, some way ahead, that is to rejoin it at the next polygon but one."""
+    for _ in range(500):
+        mesh = priced(rng, plan(rng, rules, FRAMES[0]), "unit")
+        way = smooth.PathCorridor.find(mesh, spot(rng, mesh, 0), spot(rng, mesh, 0))
+        if not way or len(way.polys) < 4:
+            continue
+        beside = [j for i in way.polys[2:] for j in mesh.polys[i].neighbors if j not in way.polys]
+        if not beside:
+            continue
+        old, polys = list(way.polys), exact_polys(mesh)
+        way.move_position(mesh, tuple(map(M.f32, flat.centroid(mesh.polys[rng.choice(beside)].vertices))))
+        way.replan_local(mesh, way.current + 1)
+        rest, says = way.polys[way.current:], f"{old} {way.polys} {shown(mesh, way.position, way.goal)}"
+        t.add("pushed off, no polygon twice", wrong=f"{rest}" if len(set(rest)) < len(rest) else "", says=says)
+        judge_line(t, "pushed off, smooth_path", says, way.smooth_path(mesh), way.position, truth.corridor(polys, rest), way.goal)
+
+
+@sweep(4)
+def detours(rng, rules, t):
+    """How much longer the string of `find_path`'s corridor is than the shortest way over the mesh: it goes by the middles of
+    polygons, so there is no bound."""
+    for _ in range(90):
+        mesh = priced(rng, rng.choice((plan, baked))(rng, rules, FRAMES[0]), "unit")
+        polys, a, b = exact_polys(mesh), spot(rng, mesh, 0), spot(rng, mesh, 0)
+        path = mesh.find_path(a, b)
+        if path is None or len(polys) > 9:
+            continue
+        best, stack = None, [[i] for i in truth.holding(polys, point(a))]
+        while stack:
+            way = stack.pop()
+            if plane.contains(polys[way[-1]].verts, point(b)):
+                long = truth.shortest_string(point(a), truth.corridor(polys, way), point(b))[0]
+                best = long if best is None or long < best else best
+            stack += [[*way, j] for j in polys[way[-1]].neighbors if j not in way]
+        got = truth.shortest_string(point(a), truth.corridor(polys, path), point(b))[0]
+        if best is not None and best.terms:
+            t.add("the string of a corridor, against the shortest", max(0.0, float(got - best) / float(best)), None, says=shown(mesh, a, b, path))
+
+
+@sweep(2)
+def simplified(rng, rules, t):
+    """`funnel_smooth` against its sentence: a waypoint goes when the way turns by less than a sine of 0.26 there."""
+    for _ in range(300):
+        size = rng.choice((1, 1, 1e-4, 1e5))
+        points = [(0.0, 0.0)]
+        for _ in range(rng.randint(0, 9)):
+            a, far = rng.choice((rng.uniform(-.4, .4), rng.random() * math.tau)), rng.choice((1, 5, 0)) * size
+            points.append((M.f32(points[-1][0] + far * math.cos(a)), M.f32(points[-1][1] + far * math.sin(a))))
+        want, last = points[:1], points[0]
+        for mid, after in zip(points[1:], points[2:]):
+            (px, py), (mx, my), (ax, ay) = point(last), point(mid), point(after)
+            u, v = (mx - px, my - py), (ax - mx, ay - my)
+            sizes = (u[0] ** 2 + u[1] ** 2) * (v[0] ** 2 + v[1] ** 2)
+            if sizes and ((u[0] * v[1] - u[1] * v[0]) ** 2 > F(26, 100) ** 2 * sizes or u[0] * v[0] + u[1] * v[1] < 0):
+                want.append(mid)
+                last = mid
+        want += points[-1:] if len(points) > 1 else []
+        got = smooth.funnel_smooth(points, rules)
+        t.add("funnel_smooth", wrong="" if got == want else f"{got}, not {want}", says=f"{points}")
+
+
+# E1 changes what a centroid is, so the searches judge it by the costs it gives.
+for rule, names in {
+    "f64": "spots mesh_paths", "exact_signs": "outlines spots scales", "own_origin": "middles near_ties", "area_centroid": "mesh_paths",
+    "zero_tests": "outlines spots chances sleeves simplified", "whole_outline": "odd_inputs", "no_spikes": "patches",
+    "every_border": "mesh_paths carved", "cost_checked": "mesh_paths odd_inputs", "walk_to_links": "mesh_paths",
+    "nearest_end": "mesh_paths far_beside", "partial_charged": "mesh_paths", "overlap_blocks": "carved", "finite_only": "spots",
+    "on_the_mesh": "spots chances", "whole_border": "strung", "exact_border": "strung", "far_border": "crossings",
+    "once": "strung sleeves corridors", "loops_cut": "corridors pushed_off", "goal_kept": "corridors",
+}.items():
+    needs(rule, names)

@@ -64,6 +64,20 @@ def is_convex(poly):
     return len(poly) > 2 and area2(poly) > 0 and all(orient(a, b, p) >= 0 for a, b in edges(poly) for p in poly)
 
 
+def is_simple(poly):
+    """Whether no two edges of a polygon meet but at the vertex they share, and none turns back on the last."""
+    sides, n = edges(poly), len(poly)
+    if n < 3 or any(a == b for a, b in sides):
+        return False
+    for i, (a, b) in enumerate(sides):
+        c = sides[(i + 1) % n][1]
+        if orient(a, b, c) == 0 and (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) < 0:
+            return False
+        if any(cross(a, b, *sides[j]) for j in range(i + 2, n) if (j + 1) % n != i):
+            return False
+    return True
+
+
 def apart(p, r):
     """Whether two convex polygons with area share no interior point: then an edge of one of them separates the two."""
     return any(all(orient(a, b, v) <= 0 for v in two) for one, two in ((p, r), (r, p)) for a, b in edges(one) if a != b)

@@ -2,7 +2,7 @@
 
 > **ACCEPTED, 2026-12-21**: the maintainer took D1–D21 (§0.2) and E1–E8 (§3.4) as proposed. Drafted 2026-12-20, and reviewed
 > 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). **M0 began on 2026-12-22**; [`state.md`](state.md) says how far it is.
-> Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it.
+> Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it. E10–E14 were accepted on 2026-12-22. E15–E19 are proposed.
 >
 > **The goal**, in the maintainer's words (2026-12-20): "Rust is taken as functionality and features - accuracy is the
 > oracle. Moving away from Rust do not make oracles in that language. Bridges can be held until after primary port
@@ -282,16 +282,27 @@ consumer sees gets a row in ADR 005 and a line in the migration guide.
 | E8 | How long is a Theta\* shortcut? The documentation says "any-angle", but the code charges the grid length | **Its straight-line length**, as the published algorithm does. Routes get shorter, and turn at other cells | the grid length, documented |
 | E9 | **Open; needed by M7.** Does `separation` push harder when a neighbour is closer? The documentation says so, but the total is always `max_force`: closeness only weighs the direction among several neighbours | *Proposed:* **as it is, with the sentence corrected**, like E7. No document gives a formula for the size, so a new one would be invented here | scale the force by nearness, by a formula the maintainer picks |
 
-**Found by P4 on the grids, 2026-12-22, and proposed.** Each changes a method or a meaning, so the maintainer decides. The model has
-the proposed form, and 1.1.0's as an option. The measured differences are rows 38 to 42 of [ADR 005](../adr/005-port-api-divergences.md).
+**Found by P4 on the grids, and accepted by the maintainer, 2026-12-22.** Each changes a method or a meaning. The model has
+the accepted form, and 1.1.0's as an option. The measured differences are rows 38 to 42 of [ADR 005](../adr/005-port-api-divergences.md).
 
-| # | Question | Proposed | Otherwise |
+| # | Question | Accepted | Not chosen |
 |---|---|---|---|
 | E10 | `connected_components` promises that cells with one id reach each other. Does a cell of infinite cost join its neighbours? | **No: it has an id of its own**, as nothing can walk into it. A search that *starts* on such a cell can succeed though the ids differ, and the documentation says so | as now, and the promise is corrected |
 | E11 | What does a Theta\* leg cost on weighted ground? E8 settled its length, not this | **The cost of each cell it runs through, times the length inside.** A leg to the next cell then costs what a grid step does, and an infinite cost is never crossed | the mean cost along Bresenham's line, as the audit proposed |
 | E12 | HPA\*'s graph can miss a way that exists: when the one cell chosen for an entrance has closed or been cut off, or where only a diagonal step passes an infinite cost | **Ask the grid's A\* before answering "no path".** Only a search that fails costs more: as much as A\* | keep the false "no path", and document it |
 | E13 | A search spread over frames can end on a path over cells that have closed since | **Check the path when it is found, and start again if it no longer stands** | document that the map must not change |
 | E14 | D\* Lite relies on every step adding to the cost. From about 2⁵³ times a step's cost, f32::MAX among them, it adds nothing | **Notice it, and answer by the grid's A\*** | refuse such costs, or document the limit |
+
+**Found by P4 on the navmeshes, 2026-12-22: OPEN, the maintainer's to accept.** Each changes a method or a meaning. The model has the
+proposed form, and 1.1.0's as an option. The measured differences are rows 53 to 57 of [ADR 005](../adr/005-port-api-divergences.md).
+
+| # | Question | Proposed | Otherwise |
+|---|---|---|---|
+| E15 | A point on the border of several polygons: where does a search start and end? String pulling turns at corners, so its waypoints are such points. 1.1.0 takes the polygon of the lowest index | **In any of them; the cheapest whole path decides.** It counts the walk from the point to each polygon's middle. A polygon that holds both points is the whole path. A point inside one polygon costs nothing more | the lowest index, and document that a path from a corner may take a detour or not be found |
+| E16 | `closest_point` and `random_point` return a point "on the navmesh". Rounded to f32, it often lies just outside, and `find_path` from it fails | **Round to the nearest f32 point that the mesh holds** | round to nearest, and document that the result may be off the mesh by an f32's last place |
+| E17 | `replan_local` joins a new piece to the rest of the corridor. The new piece can run through polygons of the rest, and the corridor then visits them twice | **Cut the loop**: leave the new piece where it first meets the rest | join as now, and document it |
+| E18 | `set_goal` to a goal without a path returns `false`, but keeps the new goal beside the old polygons. The corridor's string then ends outside its last polygon | **Leave the corridor as it was**, its goal included | as now, and document that a failed call spoils the corridor |
+| E19 | `triangulate` and `bake` ask for a simple outline. One that touches or crosses itself can run out of ears: two squares joined at a corner give **half a mesh without a word**, and a hole on a slit gives none | **Report it**: `RAASTA_ERR_INVALID_PARAMETER` and no triangles. The ear cutter knows when it is stuck, so this costs nothing. An outline that crosses itself and still has ears to cut is not noticed | return the part that was cut, as now |
 
 ---
 
@@ -522,6 +533,10 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-22**: P4 is done for the navmeshes, string pulling and corridors, for an agent without a radius: 10 rows of ADR 005 are confirmed,
+  and five choices are put to the maintainer (E15 to E19). Part 4 is split further: 4c the radius (E3), 4d 3D, tiled and layered meshes,
+  4e steering, ORCA and crowds, 4f baking and carving with the closed forms' bound, 4g P5 and P6.
+- **2026-12-22**: the maintainer: "Accept all", to E10–E14 as proposed.
 - **2026-12-22**: P4 is done for the grids: 14 rows of ADR 005 are confirmed, and five choices are put to the maintainer (E10 to E14). Part 4 of
   M0 is taken one family at a time.
 - **2026-12-22**: the maintainer: "lets begin the porting process". M0 began. Two details differ from §5 as written: 1.1.0's README and its two

@@ -555,6 +555,43 @@ def polygons(rng):
     return n
 
 
+def meets(a, b, c, d):
+    """Where the segment a, b meets c, d: the parts of it, by solving a + s(b − a) = c + t(d − c)."""
+    ux, uy, vx, vy, wx, wy = b[0] - a[0], b[1] - a[1], d[0] - c[0], d[1] - c[1], c[0] - a[0], c[1] - a[1]
+    det = uy * vx - ux * vy
+    if det:
+        s, t = F(wy * vx - wx * vy) / det, F(ux * wy - uy * wx) / det
+        return [s] if 0 <= s <= 1 and 0 <= t <= 1 else []
+    if ux * wy != uy * wx:
+        return []
+    size = ux * ux + uy * uy
+    lo, hi = sorted(F((p[0] - a[0]) * ux + (p[1] - a[1]) * uy) / size for p in (c, d))
+    lo, hi = max(lo, F(0)), min(hi, F(1))
+    return [] if lo > hi else [lo] if lo == hi else [lo, hi]
+
+
+@check(2)
+def simple_outlines(rng):
+    """Whether an outline is simple, by what every two of its sides have in common: the vertex between them, or nothing."""
+    n = simple = 0
+    while n < 1500:
+        if rng.random() < .2:
+            poly = staircase(rng, rng.randint(1, 4)) if rng.random() < .5 else star(rng, rng.randint(4, 9), 1)
+            assert plane.is_simple(poly) and plane.is_simple(poly[::-1]), poly
+        else:
+            poly = [exact.point((rng.randint(0, 4), rng.randint(0, 4))) for _ in range(rng.randint(3, 7))]
+        sides, want = list(zip(poly, [*poly[1:], poly[0]])), True
+        if any(a == b for a, b in sides):
+            want = False
+        for i, j in ((i, j) for i in range(len(sides)) for j in range(len(sides)) if want and i != j):
+            shared = [s for s, k in ((F(1), i + 1), (F(0), i - 1)) if k % len(sides) == j]
+            want = meets(*sides[i], *sides[j]) == shared
+        assert plane.is_simple(poly) == want, poly
+        n, simple = n + 1, simple + want
+    assert 200 < simple < 1300
+    return n
+
+
 def hull(points):
     """The convex hull, counter-clockwise, without collinear vertices."""
     points = sorted(set(points))
@@ -807,6 +844,88 @@ def mesh_costs(rng):
         def away(c):
             return sum(max(c[k] - goal[k], goal[k] - c[k] - 1, 0) ** 2 for k in (0, 1))
         assert mesh.nearest_polygons(one, build(cost)[0], ids[a], goal) == {ids[c] for c in reach if away(c) == min(map(away, reach))}
+    return n
+
+
+@check(6)
+def mesh_ends(rng):
+    """Paths between points of a plan of squares, on their corners and sides too, against every simple path from every square that
+    holds the one point to every square that holds the other; closed squares can only be left. Partial paths against all of them."""
+    n = 0
+    for _ in range(14):
+        cells = [c for c in product(range(4), range(3)) if rng.random() < .85]
+        rng.shuffle(cells)
+        cost = {c: rng.choice((F(1), F(1), F(1, 4), F(3), math.inf)) for c in cells}
+        ids = {c: k for k, c in enumerate(cells)}
+        beside = {(x, y): [d for d in ((x + 1, y), (x, y + 1), (x - 1, y), (x, y - 1)) if d in ids] for x, y in cells}
+        polys = [mesh.Poly([exact.point((x + a, y + b)) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))], [ids[d] for d in beside[x, y]], cost[x, y])
+                 for x, y in cells]
+        shut, factor = {c for c in cells if rng.random() < .1}, {c: rng.choice((F(1), F(2), F(1, 2))) for c in cells}
+        for plain in (True, False):
+            a, b = ((F(rng.randint(-1, 17), 4), F(rng.randint(-1, 13), 4)) for _ in range(2))
+            open_ = [c for c in cells if plain or c not in shut]
+            how = {} if plain else {"allowed": lambda i: cells[i] not in shut, "multiplier": lambda i: factor[cells[i]]}
+
+            def of(p):
+                own = [c for c in open_ if all(c[k] <= p[k] <= c[k] + 1 for k in (0, 1))]
+                return [c for c in own if cost[c] != math.inf] or own
+
+            def each(c):
+                return 0 if cost[c] == math.inf else cost[c] * (1 if plain else factor[c])
+
+            def far(p, r):
+                return R.hypot(R.Real(p[0] - r[0]), R.Real(p[1] - r[1]))
+
+            def mid(c):
+                return c[0] + F(1, 2), c[1] + F(1, 2)
+            first, last = of(a), of(b)
+            assert sorted(ids[c] for c in first) == sorted(mesh.holding(polys, a, how.get("allowed")))
+            with R.wide_range():
+                ways = []
+
+                def walk(way, paid):
+                    ways.append((way, paid))
+                    for d in beside[way[-1]]:
+                        if d not in way and d in open_ and cost[d] != math.inf:
+                            walk([*way, d], paid + R.Real(each(d)))         # the middles of two squares lie 1 apart
+                for c in first:
+                    walk([c], far(a, mid(c)) * each(c))
+                whole = [(way, paid + far(b, mid(way[-1])) * each(way[-1])) for way, paid in ways if way[-1] in last]
+
+                def judged(fn, some, least, **more):
+                    """Of the paths: the cheapest is 0 off, any other by what it costs more."""
+                    for way, paid in [min(some, key=lambda w: w[1]), *rng.sample(some, min(4, len(some)))]:
+                        got, want = fn([ids[c] for c in way], polys, a, b, **more), float((paid - least) / least) if least > 0 else 0.0
+                        assert math.isclose(got, want, abs_tol=1e-12, rel_tol=1e-9) or least == 0, (way, got, want)
+                both = set(first) & set(last)
+                if both:
+                    assert all(mesh.judge_between([ids[c]], polys, a, b, **how) == 0 for c in both)
+                    assert all(refuses(mesh.judge_between, [ids[c] for c in way], polys, a, b) for way, _ in ways[:20] if len(way) > 1 and plain)
+                    assert not plain or refuses(mesh.judge_between, None, polys, a, b)
+                elif whole:
+                    judged(mesh.judge_between, whole, min(p for _, p in whole), **how)
+                    if plain:
+                        assert refuses(mesh.judge_between, None, polys, a, b)
+                        short = [ids[c] for c in whole[0][0]]
+                        assert refuses(mesh.judge_between, short[:-1] or [len(polys)], polys, a, b) or cells[short[-2]] in last
+                elif plain:
+                    assert mesh.judge_between(None, polys, a, b) == 0
+                    assert all(refuses(mesh.judge_between, [ids[c] for c in way], polys, a, b) for way, _ in ways[:20])
+                if plain:
+                    if not first:
+                        assert mesh.judge_partial(None, polys, a, b) == 0 and refuses(mesh.judge_partial, [0], polys, a, b)
+                    elif both or whole:
+                        some = [([c], R.Real(0)) for c in both] or whole
+                        judged(mesh.judge_partial, some, min(p for _, p in some))
+                    else:
+                        def away(c):
+                            return sum(max(c[k] - b[k], b[k] - c[k] - 1, 0) ** 2 for k in (0, 1))
+                        near = min(away(w[-1]) for w, _ in ways)
+                        some = [(w, p) for w, p in ways if away(w[-1]) == near]
+                        judged(mesh.judge_partial, some, min(p for _, p in some))
+                        assert refuses(mesh.judge_partial, None, polys, a, b)
+                        assert all(refuses(mesh.judge_partial, [ids[c] for c in w], polys, a, b) for w, _ in ways[:30] if away(w[-1]) != near)
+            n += 1
     return n
 
 
@@ -1544,6 +1663,15 @@ FAULTS = (
     ("mesh.py", "g.edge(i, j, distance(at[i], at[j]) * factor[j])", "g.edge(i, j, distance(at[i], at[j]) * factor[i])", "mesh_costs"),
     ("mesh.py", "walk = walk + distance(k.end, at[k.end_poly])", "walk = walk + distance(k.start, at[k.end_poly])", "mesh_costs"),
     ("mesh.py", "(tile, v), cost)", "(tile, v), cost * 2)", "mesh_costs"),
+    ("mesh.py", "            if j in factor:", "            if j in factor and i in factor:", "mesh_ends"),
+    ("mesh.py", "            if place(r.verts, p) > 0:\n                break", "            break", "mesh_ends"),
+    ("mesh.py", "return [i for i in out if polys[i].cost != math.inf] or out", "return out", "mesh_ends"),
+    ("mesh.py", "walk = ZERO if c == math.inf else distance(p, centroid(polys[i].verts)) * (", "walk = ZERO * (", "mesh_ends"),
+    ("mesh.py", "if path is None or len(path) != 1 or path[0] not in both:", "if path is None or path[0] not in both:", "mesh_ends"),
+    ("mesh.py", "if path[-1] not in near or path[0] not in first:", "if path[0] not in first:", "mesh_ends"),
+    ("mesh.py", "best = min((costs[i] for i in near))", "best = max((costs[i] for i in near))", "mesh_ends"),
+    ("plane.py", "< 0:\n            return False\n        if any(cross(a, b, *sides[j])", "< -99:\n            return False\n        if any(cross(a, b, *sides[j])", "simple_outlines"),
+    ("plane.py", "for j in range(i + 2, n) if (j + 1) % n != i):", "for j in range(i + 3, n) if (j + 1) % n != i):", "simple_outlines"),
     ("mesh.py", "return None if s is None else (s[1], s[0])", "return s", "neighbours"),
     ("mesh.py", "passes(u, v, portals[i:j - 1])", "passes(u, v, portals[i + 1:j - 1])", "strings"),
     ("mesh.py", "if t is None or t[1] < at:\n            return False", "if t is None:\n            return False", "strings"),
