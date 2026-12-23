@@ -16,9 +16,9 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | Part | Status |
 |---|---|
 | M0 part 1: steps 0–3 (freeze, scaffold, documents, ADRs 004–009, manifest) | done 2026-12-22 |
-| M0 part 2: the oracle core (`golden`, `rustsrc`, `spec_facts`, `gen`, `literals`); P1, P2, P3 | done 2026-12-22, awaiting the maintainer's commit |
-| M0 part 3: the reference solvers of plan §3.1, checked against each other | next |
-| M0 part 4: the model and the conflict sweep P4, which fixes the bound; P5, P6 | — |
+| M0 part 2: the oracle core (`golden`, `rustsrc`, `spec_facts`, `gen`, `literals`); P1, P2, P3 | done 2026-12-22 |
+| M0 part 3: the reference solvers of plan §3.1, each checked against a second method | done 2026-12-22, awaiting the maintainer's commit |
+| M0 part 4: the model and the conflict sweep P4, which fixes the bound; P5, P6 | next |
 | M0 part 5: `gates.sh`, surface parity, the test and upstream ledgers, planted faults; CI runs the gates | — |
 | M1–M9 | — |
 
@@ -32,7 +32,7 @@ written** (plan §5).
     the local tag: they are equal.
   - The zugot recipe (`marketplace/raasta.cyml`) moved from 1.0.0 to 1.1.0, with the tag tarball's sha256
     `c306b73e4c20656230ee2b6701ffd5b05eb677b683e8666d391c603bdb274ec7`, and a line in zugot's CHANGELOG. zugot's validator
-    passes on all 571 recipes. Uncommitted in that repo.
+    passes on all 571 recipes.
   - The 2026-12-15T08:30:51Z record (55 benches, 5 of them not usable) is the Rust column of
     [`benchmarks-rust-v-cyrius.md`](../benchmarks-rust-v-cyrius.md).
 - **Step 1, the scaffold**
@@ -63,6 +63,14 @@ written** (plan §5).
 - **P1, P2 and P3 pass on three targets.** Results, costs, decisions and planted faults are in [`port-parity.md`](port-parity.md).
 - **What changed for the modules**: casts to typed pointers are `#inline`; a callback's result binds to the callback's own type; an f32 in JSON is read from
   its text; a bitset word is read as unsigned; `null` in a grid's costs is infinity (ADR 005 row 24).
+
+### M0 part 3, 2026-12-22
+
+- **The solvers** (`scripts/oracle/truth/`): nine modules cover every family of plan §3.1. **Each is held to a second method**
+  (`truth_check.py`): 20 checks, 77,654 cases, 0 failed; 59 of 59 planted faults caught.
+- **34 answers the audits published come out again**, among them ORCA's S1, S2, S4 and S16 and string pulling's M3.
+- **Seven readings** of what the documentation leaves open are listed in [`port-parity.md`](port-parity.md) for P4.
+- No Cyrius source changed.
 
 ## Open questions
 
@@ -104,5 +112,5 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M0 part 3: the reference solvers of plan §3.1, each checked against another method: Dijkstra and visibility graphs over exact
-coordinates, the funnel's shortest path, a triangulation checker, and ORCA's linear program by exact vertices.
+M0 part 4: the port's own algorithms as a Python model, and P4, the conflict sweep: the truth gate over every function and its
+edges. It fixes the bound for closed forms and reports to the maintainer before any module is written. Then P5 and P6.

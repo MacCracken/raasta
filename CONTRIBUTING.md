@@ -75,6 +75,7 @@ python3 -I -B scripts/oracle/gen.py --check .
 python3 -I -B scripts/oracle/gen.py --digests .
 python3 -I -B scripts/oracle/mpfr_ref.py --check .
 python3 -I -B scripts/literals.py --check .
+python3 -I -B scripts/oracle/truth_check.py --self-test
 python3 -I -B scripts/oracle/cr_verify.py --quick
 bash scripts/probes/run.sh
 ```

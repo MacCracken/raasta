@@ -94,6 +94,61 @@ bits on every target.
 are M1 onward. And it cannot see whether a count is checked *before* memory is taken for it: with that check loosened the
 answers are the same, because the file runs out. M5's codec needs a test that measures the allocation.
 
+## The reference solvers (M0 part 3, 2026-12-22)
+
+`scripts/oracle/truth/` holds the truth gate's solvers, `scripts/oracle/truth_check.py` a second method for each: **20 checks,
+77,654 cases, 0 failed**, in 15 to 35 seconds. Each random check also passed on at least 24 seeds of its own. No Rust ran, and no
+solver uses 1.1.0's formula.
+
+| Solver | Second method | Cases |
+|---|---|---:|
+| sums of square roots, and grid costs as integers | 200 decimal digits; equal sums in other words; sums that cancel to 10⁻⁶⁰; the convergents of √2 | 9,000 |
+| 256-bit numbers | rationals, and Taylor series in decimals | 3,200 |
+| least costs on grids and volumes | every path on small maps, relaxation on larger ones | 5,390 |
+| the judges of paths, partial paths, flow fields and components | paths built from first steps, then spoiled; union-find | 600 |
+| line of sight, any-angle paths | the cells between a segment's crossings with the grid lines; all pairs joined through every third cell | 42,489 |
+| cells and circles | a position against its cell's borders; whole numbers of its last place | 8,150 |
+| triangulations and convex parts | polygons cut by ears, then spoiled; points counted against the outline's turns | 360 |
+| overlap, distances, nearest points, rays | the area in common; the best direction that separates; the right angle at the foot | 960 |
+| neighbours, walls, polygon erosion | the cells of a random plan; two erosions known beforehand | 48 |
+| navmesh, tiled and layered searches | every simple path in 256 bits; one ground as a mesh, as tiles and as layers | 1,067 |
+| string pulling | a lower bound from the duals, equal to the length within 10⁻¹¹ | 360 |
+| string pulling with a radius | the same search round 36-sided rings, a little outside and a little inside | 32 |
+| the proof of such a string | other orders of corners, none of which it may accept | 1,081 |
+| ORCA's half-planes | the velocity obstacle by its definition, in rationals | 280 |
+| ORCA's velocity | multipliers that prove it; any order of planes; 1,000 velocities tried | 300 |
+| the closed forms | what each must satisfy, in 110 decimal digits | 480 |
+| polygons in space | right angles and triple products, with no projection | 500 |
+| triangles in columns, slopes, erosion | clipped edges and corners; the angle itself | 2,159 |
+| colliders, cells and cell meshes | separating directions; sampled points; meshes laid here, then spoiled | 1,164 |
+| the solvers together | answers the audits of 2026-12-20 published, from programs that are not kept | 34 |
+
+**The hardest was a string with a radius.** `rounded_path` proves its own answer, and the proof was unsound twice. It accepted a
+string wound once too often round a corner (37.0 where 15.4 is right), then one that ran round behind the last portal (45.4 for
+14.8). The rings found the first, and handing the proof false strings the second. Two stricter forms then refused right
+answers. It now asks that each piece of the path lie in its own convex part of the sleeve, and that each corner it bends round
+be on the border of that ground. Offered 26,111 orders of corners on 640 sleeves, it took only the solver's own string.
+
+**Readings.** Where the documentation leaves a case open, the solvers take the reading below. P4 confirms each or brings it to
+the maintainer.
+
+| Question | Reading |
+|---|---|
+| the width of a sleeve (E3) | only the portals are known, so the sleeve's sides count as walls: a passage from a corner to the opposite side may be too narrow, as well as a portal |
+| an off-mesh link (E6) | the walk to it and from it costs what the polygon walked in costs |
+| polygons that touch (E2) | they do not overlap |
+| a ray along an edge | it meets the edge at its ends, as 1.1.0 skips parallel edges |
+| tiles whose edges meet within 5 % of a tile | exactly 5 % is within it |
+| a negative padding | it has a meaning for a circle only |
+| `separation` with no push left | below 2⁻²³ it is zero |
+
+## Planted faults, M0 part 3
+
+`truth_check.py --self-test` first requires every check to pass, then plants 59 faults in copies of the solvers, one at a
+time: **59 of 59 are caught**. The first run caught 46 of 53. Six misses were gaps in the checks, now closed; the seventh fault
+changed no answer, for an f64 quotient of two f32s never crosses a whole number, and was replaced. One run said 56 of 56 while a
+check was failing with nothing planted, which is why the checks must now pass first.
+
 ## Planted faults, M0 part 2
 
 Each was put into a scratch copy or a generated driver, and removed.
