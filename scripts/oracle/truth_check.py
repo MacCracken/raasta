@@ -654,11 +654,18 @@ def distances(rng):
         n += 1
         shift = exact.point((rng.randint(-12, 12), rng.randint(-12, 12)))
         r = [tuple(a + b for a, b in zip(v, shift)) for v in r]
-        assert plane.apart(p, r) == (common_area(p, r) == 0), (p, r)
+        assert plane.apart(p, r) == (common_area(p, r) == 0) == (not plane.sunk(p, r, 0)), (p, r)
+        a, b, near = (rng.randint(1, 9), rng.randint(1, 9)), (rng.randint(-9, 9), rng.randint(-9, 9)), F(rng.randint(0, 12), 4)
+        c = tuple(x + rng.randint(1, 9) for x in b)                         # two boxes: how far one must move to be off the other
+        deep = min(min(x - y, z) for x, y, z in zip(a, b, c))
+        one, two = ([exact.point(v) for v in ((lo[0], lo[1]), (hi[0], lo[1]), hi, (lo[0], hi[1]))] for lo, hi in (((0, 0), a), (b, c)))
+        assert plane.sunk(one, two, near) == plane.sunk(two, one, near) == (deep > near), (one, two, near)
         for a, b in ((p, r), (p, r[:2]), (p, r[:1]), (p[:2], r[:2])):
             assert plane.polygon_gap2(a, b) == plane.polygon_gap2(b, a) == (split_gap2(a, b) or 0), (a, b)
-        c = r[0]
+        c, some = r[0], [[tuple(a + rng.randint(-20, 20) * k for k, a in zip((0, 1)[::rng.choice((1, -1))], v)) for v in r[:2]] for _ in range(4)]
         assert plane.point_gap2(c, p) == (split_gap2([c], p) or 0)
+        assert plane.least_gap2(p, some) == min(split_gap2(p, s) or 0 for s in some), (p, some)
+        assert plane.least_gap2([shift], some) == min(split_gap2([shift], s) or 0 for s in some), (shift, some)
         g, spots = plane.nearest_points([p, r], shift)
         for s in spots:
             assert plane.gap2(s, shift) == g and (g == 0 or any(
@@ -741,6 +748,11 @@ def neighbours(rng):
         for a, b in found:
             m = tuple((x + y) / 2 for x, y in zip(a, b))
             assert sum(plane.contains(p, m) for p in polys) == 1
+        shut = {frozenset((k, j)) for k, s in enumerate(want) for j in s if rng.random() < .4}
+        more = sum(c in owner and frozenset((k, owner[c])) in shut
+                   for (x, y), k in owner.items() for c in ((x + 1, y), (x, y + 1), (x - 1, y), (x, y - 1)))
+        found = plane.walls(polys, lambda j, k: frozenset((j, k)) not in shut)
+        assert sum((exact.distance(a, b) for a, b in found), exact.ZERO) == edges + more       # a shut door is a wall on either side
         n += 1
     box = [exact.point(v) for v in ((0, 0), (10, 0), (10, 10), (0, 10))]
     for r in (F(1, 4), F(1), F(9, 2)):
@@ -751,6 +763,11 @@ def neighbours(rng):
         assert plane.lost_ground([box], [inner], r, p) == []
         kept = sum(r <= min(x, y, 10 - x, 10 - y) for x, y in p)
         assert len(plane.lost_ground([box], [], r, p)) == kept
+        off = F(rng.randint(1, 20), 100)                        # by what it is allowed
+        assert plane.judge_erosion([box], [inner], r + off, off) == (r / (r + off)) ** 2
+        assert refuses(plane.judge_erosion, [box], [inner], r + off, off * F(99, 100))
+        p = [(r - off, F(5))]
+        assert plane.lost_ground([box], [inner], r - off, p, off) == [] and plane.lost_ground([box], [inner], r - off, p, off * F(99, 100)) == [0]
     hall = [exact.point(v) for v in ((10, 4), (20, 4), (20, 6), (10, 6))]
     inner = [exact.point(v) for v in ((1, 1), (10, 1), (10, 9), (1, 9))]        # what 1.1.0 leaves of the room's right wall
     assert refuses(plane.judge_erosion, [box, hall], [inner], F(1))
@@ -1035,8 +1052,8 @@ def false_strings(rng):
     start, goal = exact.point((-2, -3)), exact.point((-4, 6))
     portals = [tuple(map(exact.point, ab)) for ab in (((0, 7), (0, -5)), ((0, 7), (7, 10)))]
     where = {(portals[0][0], 1): 0, (portals[0][1], -1): 0, (portals[1][1], -1): 1}
-    corners = [(float(x), float(y), side) for (x, y), side in where]
-    first, last = ((float(x), float(y), 0) for x, y in (start, goal))
+    corners = [(float(x), float(y), side, 1) for (x, y), side in where]
+    first, last = ((float(x), float(y), 0, 0) for x, y in (start, goal))
     radius = F(rng.randint(1, 24), 16)
 
     def prove(*order):
@@ -1068,8 +1085,8 @@ def false_strings(rng):
         for a, b in portals:
             where.setdefault((a, 1), len(where))
             where.setdefault((b, -1), len(where))
-        corners = [(float(x), float(y), side) for (x, y), side in where]
-        first, last = ((float(x), float(y), 0) for x, y in (start, goal))
+        corners = [(float(x), float(y), side, 1) for (x, y), side in where]
+        first, last = ((float(x), float(y), 0, 0) for x, y in (start, goal))
         orders = [o for m in range(4) for o in product(range(len(corners)), repeat=m) if all(a != b for a, b in zip(o, o[1:]))]
         for order in rng.sample(orders, min(len(orders), 90)):
             try:
@@ -1082,24 +1099,114 @@ def false_strings(rng):
     return n
 
 
-def ringed(start, portals, goal, radius, out, many=36):
+@check(12)
+def berths(rng):
+    """How much room the narrowest place of a sleeve leaves: a path among points on circles a little smaller comes through, and none
+    does with circles a little larger."""
+    n = 0
+    while n < 4:
+        start, portals, goal = sleeve(rng, rng.randint(1, 4), 9, apart=True)
+        room = math.sqrt(mesh.berth2(start, portals, goal, 100))
+        assert mesh.berth2(start, portals, goal, F(room) / 2) == (F(room) / 2) ** 2
+        ends = {p for ab in portals for p in ab}
+        walls = [*((p, p) for p in ends), *((a, b) for _, _, a, b in mesh.sides(portals))]
+        assert ringed(start, portals, goal, .97 * room, 1, walls=walls) < math.inf, (start, portals, goal, room)
+        near = min(math.sqrt(plane.gap2(p, e)) for p in (start, goal) for e in ends) < 1.04 * room
+        assert near or ringed(start, portals, goal, 1.03 * room, -1, walls=walls) == math.inf, (start, portals, goal, room)
+        n += 1
+    return n
+
+
+@check(12)
+def among(rng):
+    """The string of an agent through some of the rooms of a plan, among the walls of them all, between the same two paths. Some rooms are
+    two joined, and there a wall can end halfway along the side of the corridor."""
+    n = fits = held = 0
+    while n < 5 or not fits or held < 2:
+        w, h = rng.randint(2, 4), rng.randint(2, 4)
+        cells, boxes = [c for c in product(range(w), range(h)) if rng.random() < .85], []
+        while cells:
+            x, y = cells.pop(0)
+            far = next((c for c in rng.sample([(x + 1, y), (x, y + 1)], 2) if c in cells and rng.random() < .4), (x, y))
+            if far != (x, y):
+                cells.remove(far)
+            boxes.append((3 * x, 3 * y, 3 * far[0] + 3, 3 * far[1] + 3))
+        if len(boxes) < 2:
+            continue
+        rooms = [[exact.point(v) for v in ((a, b), (c, b), (c, d), (a, d))] for a, b, c, d in boxes]
+
+        def meet(p, q):
+            across, up = (min(p[k + 2], q[k + 2]) - max(p[k], q[k]) for k in (0, 1))
+            return min(across, up) == 0 < max(across, up)
+        beside = {k: [j for j, q in enumerate(boxes) if meet(p, q)] for k, p in enumerate(boxes)}
+        shut = {frozenset((k, j)) for k in beside for j in beside[k] if rng.random() < .25}
+        walls = plane.walls(rooms, lambda j, k: frozenset((j, k)) not in shut)
+        ends = {p for wall in walls for p in wall}
+        for _ in range(30):
+            way = [rng.randrange(len(rooms))]
+            while len(way) < 4 and (on := [j for j in beside[way[-1]] if j not in way and frozenset((j, way[-1])) not in shut]):
+                way.append(rng.choice(on))
+            radius, parts = F(rng.randint(1, 13), 8), [rooms[k] for k in way]
+            start, goal = (tuple(rooms[k][0][c] + F(rng.randint(0, 8 * (boxes[k][c + 2] - boxes[k][c])), 8) for c in (0, 1))
+                           for k in (way[0], way[-1]))
+            if start == goal or any(plane.least_gap2([p], walls) < radius ** 2 for p in (start, goal)):
+                continue
+            portals = [mesh.portal(a, b) for a, b in zip(parts, parts[1:])]
+            lone = [p for p in ends if plane.gap2(p, plane.nearest_on_segment(p, start, goal)) < radius ** 2]
+            lone = any(plane.contains(part, p) for p in lone if not any(p in ab for ab in portals) for part in parts)
+            if lone or n - held < 4:
+                break
+        else:
+            continue
+        held += lone
+        thin = plane.walls(parts, lambda j, k: abs(j - k) == 1)
+        spots = [p for ab in portals for p in ab if not any(plane.on_segment(p, *wall) for wall in walls)]
+        lower, upper = (ringed(start, portals, goal, float(radius), k, 24, walls, thin, spots, parts) for k in (-1, 1))
+        n += 1
+        if upper == math.inf:                                   # hardly room, or none
+            assert lower < math.inf or refuses(mesh.string_among, start, portals, goal, radius, parts, walls, by=(Wrong, ArithmeticError))
+            continue
+        fits += 1
+        length, line, _ = mesh.string_among(start, portals, goal, radius, parts, walls)
+        assert lower - 1e-9 <= float(length) <= upper + 1e-9 and upper - lower < .05 * upper, (lower, float(length), upper, start, goal, radius, way)
+        assert min(plane.polygon_gap2(leg, wall) for leg in zip(line, line[1:]) for wall in walls) >= radius ** 2 * (1 - F(1, 10 ** 9))
+        ends, *some = ([[(-x, y) for x, y in s[::-1]] for s in shapes] for shapes in ([(start, goal)], portals, parts, walls))
+        again, _, _ = mesh.string_among(ends[0][1], some[0], ends[0][0], radius, *some[1:])            # in a mirror
+        assert abs(float(again) - float(length)) < 1e-12 * float(length), (length, again)
+    return n
+
+
+def ringed(start, portals, goal, radius, out, many=36, walls=None, thin=None, spots=(), ground=None):
     """The least length by way of `many` points round each corner: outside it, so that a leg may touch the circle but not cut it;
-    or on it (`out` −1), where a leg may cut in as far as the chord between two of the points does."""
+    or on it (`out` −1), where a leg may cut in as far as the chord between two of the points does. Corners are the ends of `walls`,
+    which every leg keeps off, or else those of the portals. No leg crosses a `thin` line: the sides of the sleeve, or others. It may
+    turn at `spots` as well. `ground` is where the points have to lie."""
     bend = math.cos(math.pi / many)
     ring = radius / bend if out > 0 else radius
     keep = (radius if out > 0 else radius * bend) * (1 - 1e-12)
-    ends = [tuple(map(float, p)) for p in dict.fromkeys(p for ab in portals for p in ab)]
+    ends = [tuple(map(float, p)) for p in dict.fromkeys(p for ab in walls or portals for p in ab)]
     ports = [[tuple(map(float, p)) for p in ab] for ab in portals]
     chains = [(a[k], b[k]) for a, b in zip(ports, ports[1:]) for k in (0, 1) if a[k] != b[k]]
-    dots = [tuple(map(float, start)), tuple(map(float, goal))]
+    if thin is not None:
+        chains = [tuple(tuple(map(float, p)) for p in ab) for ab in thin]
+    long = [tuple(tuple(map(float, p)) for p in ab) for ab in walls or () if ab[0] != ab[1]]
+    dots = [tuple(map(float, p)) for p in (start, goal, *spots)]
     dots += [(x + ring * math.cos(math.tau * k / many), y + ring * math.sin(math.tau * k / many)) for x, y in ends for k in range(many)]
     dots = [p for p in dots if all(math.dist(p, e) >= keep for e in ends)]
+    if ground:
+        dots = dots[:2] + [p for p in dots[2:] if any(plane.contains(g, exact.point(p)) for g in ground)]
 
     def side(a, b, p):
         return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
 
+    def off(p, a, b):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        t = min(1, max(0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)))
+        return math.hypot(a[0] + t * dx - p[0], a[1] + t * dy - p[1])
+
     def leg(u, v):
-        """The portals' crossings along a leg, [t or None]; None when the leg is barred."""
+        """The portals' crossings along a leg, [t or None], and whether it can be walked forth and back: through a portal only the right
+        way. None when the leg is barred."""
         dx, dy = v[0] - u[0], v[1] - u[1]
         full = dx * dx + dy * dy
         if not full:
@@ -1108,20 +1215,29 @@ def ringed(start, portals, goal, radius, out, many=36):
             t = min(1, max(0, ((x - u[0]) * dx + (y - u[1]) * dy) / full))
             if (u[0] + t * dx - x) ** 2 + (u[1] + t * dy - y) ** 2 < keep * keep:
                 return None
+        for a, b in long:
+            if min(off(u, a, b), off(v, a, b)) < keep or side(a, b, u) * side(a, b, v) < 0 and side(u, v, a) * side(u, v, b) < 0:
+                return None
         for a, b in chains:                                     # the sides of the sleeve
             if side(a, b, u) * side(a, b, v) < 0 and side(u, v, a) * side(u, v, b) < 0:
                 return None
-        cut = []
+        cut, ways = [], [True, True]
         for a, b in ports:
             s, t = side(a, b, u), side(a, b, v)
             cut.append(s / (s - t) if s * t <= 0 and s != t and side(u, v, a) * side(u, v, b) <= 0 else None)
-        return cut
+            if s * t < 0 and cut[-1] is not None:
+                ways[s < 0] = False
+        return cut, ways
     legs = {}
     for i, u in enumerate(dots):
         for j, v in enumerate(dots[:i]):
-            cut = leg(u, v)
-            if cut is not None:
-                legs[i, j], legs[j, i] = cut, [None if t is None else 1 - t for t in cut]
+            found = leg(u, v)
+            if found:
+                cut, (forth, back) = found
+                if forth:
+                    legs[i, j] = cut
+                if back:
+                    legs[j, i] = [None if t is None else 1 - t for t in cut]
     near = {}
     for (i, j), cut in legs.items():
         near.setdefault(i, []).append((j, cut, math.dist(dots[i], dots[j])))
@@ -1656,10 +1772,15 @@ FAULTS = (
     ("plane.py", "return any(all(orient(a, b, v) <= 0 for v in two)", "return any(all(orient(a, b, v) < 0 for v in two)", "distances"),
     ("plane.py", "return min(min(point_gap2(v, r) for v in p), min(point_gap2(v, p) for v in r))", "return min(point_gap2(v, r) for v in p)", "distances"),
     ("plane.py", "if along > 0 and (best is None", "if along >= 0 and (best is None", "distances"),
+    ("plane.py", "if least is not None and g >= least:", "if least is not None:", "distances"),
+    ("plane.py", "max(min(a) - max(b), min(b) - max(a), 0) ** 2", "max(min(a) - min(b), min(b) - min(a), 0) ** 2", "distances"),
     ("plane.py", "return (lo, hi) if along(lo) < along(hi) else None", "return (lo, hi)", "neighbours"),
     ("plane.py", "key=along), max((s[1] for s in parts), key=along)", "key=along), min((s[1] for s in parts), key=along)", "audits"),
     ("plane.py", "                at = max(at, hi)", "                at = lo", "neighbours"),
-    ("plane.py", "if g < (1 - slack) ** 2:", "if g < 0:", "neighbours"),
+    ("plane.py", "if g < max(Fraction(radius) - near, Fraction(0)) ** 2:", "if g < 0:", "neighbours"),
+    ("plane.py", "and (joined is None or joined(j, k))", "", "neighbours"),
+    ("plane.py", "s * s <= near * near * gap2(a, b)", "s * s <= near * gap2(a, b)", "distances"),
+    ("plane.py", "near * near and point_gap2(p, new) <= near * near", "near and point_gap2(p, new) <= near", "neighbours"),
     ("mesh.py", "g.edge(i, j, distance(at[i], at[j]) * factor[j])", "g.edge(i, j, distance(at[i], at[j]) * factor[i])", "mesh_costs"),
     ("mesh.py", "walk = walk + distance(k.end, at[k.end_poly])", "walk = walk + distance(k.start, at[k.end_poly])", "mesh_costs"),
     ("mesh.py", "(tile, v), cost)", "(tile, v), cost * 2)", "mesh_costs"),
@@ -1678,7 +1799,12 @@ FAULTS = (
     ("mesh.py", "g = best[i, si][0] + distance(u, v)\n                if (j, sj) not in best or g < best[j, sj][0]:",
      "g = best[i, si][0] + distance(u, v)\n                if (j, sj) not in best:", "strings"),
     ("mesh.py", "length = length + turn * r", "length = length + turn * r * 2", "rounded"),
-    ("mesh.py", "s = (b[2] - a[2]) * r / size\n", "s = (b[2] + a[2]) * r / size\n", "rounded"),
+    ("mesh.py", "s = (sb - sa) * r / size\n", "s = (sb + sa) * r / size\n", "rounded"),
+    ("mesh.py", "*(g / 4 for g, *_ in _narrow(portals, radius))", "*(g for g, *_ in _narrow(portals, radius))", "berths"),
+    ("mesh.py", "out += [gap2(p, q) for q, between in", "out += [4 * gap2(p, q) for q, between in", "berths"),
+    ("mesh.py", "more.append((w, 1 if side > 0 else -1))", "more.append((w, 1))", "among"),
+    ("mesh.py", "free = {p for p in ends if not any(on_segment(p, *w) for w in walls)}", "free = ()", "among"),
+    ("mesh.py", "        if not near:\n            break", "        break", "among"),
     ("orca.py", "if _dot(x, c) <= leg2:", "if True:", "orca_planes"),
     ("orca.py", "foot = t if s < 1 else _scaled(t, s)", "foot = _scaled(t, s)", "orca_planes"),
     ("orca.py", "+ b / 2 for a, b in zip(va, u)", "+ b for a, b in zip(va, u)", "orca_planes"),
@@ -1707,8 +1833,10 @@ FAULTS = (
 )
 
 
-def self_test(asked):
+def self_test(only, asked):
     """Plants each fault in a copy of the solvers and runs the check named beside it, which must fail. Returns the misses."""
+    asked_for = [k for k, fault in enumerate(FAULTS) if only in fault[3]]
+
     def one(k):
         name, old, new, by = FAULTS[k]
         with tempfile.TemporaryDirectory(prefix="truth-") as d:
@@ -1727,10 +1855,10 @@ def self_test(asked):
         print(f"caught by {by}: {name}: {new.strip().splitlines()[0][:70] if new.strip() else 'a line removed'}  ({said[0][8:90]})")
         return None
     with ThreadPoolExecutor(jobs_for(asked)) as pool:
-        missed = [m for m in pool.map(one, range(len(FAULTS))) if m]
+        missed = [m for m in pool.map(one, asked_for) if m]
     for m in missed:
         print("MISSED", m)
-    print(f"truth_check --self-test: {len(FAULTS) - len(missed)} of {len(FAULTS)} planted faults caught")
+    print(f"truth_check --self-test: {len(asked_for) - len(missed)} of {len(asked_for)} planted faults caught")
     return missed
 
 
@@ -1745,7 +1873,7 @@ def main():
     a.add_argument("--self-test", action="store_true")
     a = a.parse_args()
     if a.self_test:                                             # a check that fails anyway would catch every fault
-        return 1 if run_all("", a.jobs) or self_test(a.jobs) else 0
+        return 1 if run_all(a.only, a.jobs) or self_test(a.only, a.jobs) else 0
     return run_all(a.only, a.jobs)
 
 

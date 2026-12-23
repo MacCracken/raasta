@@ -59,8 +59,17 @@ def place(poly, p):
     return 1 if inside else -1
 
 
-def is_convex(poly):
-    """Counter-clockwise, with area, and every vertex on the left of every edge or on it. Collinear vertices are allowed."""
+def is_convex(poly, near=0):
+    """Counter-clockwise, with area, and every vertex on the left of every edge or on it. Collinear vertices are allowed, and so is one
+    that lies within `near` of the line between its neighbours, on the wrong side of it."""
+    poly, k = list(poly), 0
+    while near and len(poly) > 3 and k < len(poly):
+        a, b, c = poly[k - 1], poly[k], poly[(k + 1) % len(poly)]
+        if orient(a, b, c) < 0 and gap2(b, nearest_on_segment(b, a, c)) <= near * near:
+            del poly[k]
+            k = 0
+        else:
+            k += 1
     return len(poly) > 2 and area2(poly) > 0 and all(orient(a, b, p) >= 0 for a, b in edges(poly) for p in poly)
 
 
@@ -81,6 +90,12 @@ def is_simple(poly):
 def apart(p, r):
     """Whether two convex polygons with area share no interior point: then an edge of one of them separates the two."""
     return any(all(orient(a, b, v) <= 0 for v in two) for one, two in ((p, r), (r, p)) for a, b in edges(one) if a != b)
+
+
+def sunk(p, r, near):
+    """Whether two convex polygons overlap by more than `near`: then each edge of either has a corner of the other that far inside."""
+    return not any(all((s := orient(a, b, v)) <= 0 or s * s <= near * near * gap2(a, b) for v in two)
+                   for one, two in ((p, r), (r, p)) for a, b in edges(one) if a != b)
 
 
 def runs_inside(poly, a, b):
@@ -157,8 +172,9 @@ def judge_neighbours(polys, neighbours):
             raise Wrong(f"polygon {k} lists {sorted(neighbours[k])} and touches {sorted(want)}")
 
 
-def walls(polys):
-    """The parts of the edges that no other polygon shares: the border of the walkable ground, for polygons that do not overlap."""
+def walls(polys, joined=None):
+    """The parts of the edges that no other polygon shares: the border of the walkable ground, for polygons that do not overlap.
+    `joined(j, k)` says whether the border of two of them is open; without it each one is."""
     out = []
     for k, p in enumerate(polys):
         for a, b in edges(p):
@@ -168,7 +184,7 @@ def walls(polys):
                 continue
             cuts = []
             for j, r in enumerate(polys):
-                for c, d in edges(r) if j != k else ():
+                for c, d in edges(r) if j != k and (joined is None or joined(j, k)) else ():
                     s = shared_part(a, b, c, d)
                     if s:
                         cuts.append([((v[0] - a[0]) * u[0] + (v[1] - a[1]) * u[1]) / Fraction(full) for v in s])
@@ -219,6 +235,27 @@ def polygon_gap2(p, r):
     return min(min(point_gap2(v, r) for v in p), min(point_gap2(v, p) for v in r))
 
 
+def _box_gap2(p, r):
+    """The square of the distance between the boxes round two sets of points: no more than between what they enclose."""
+    out = 0
+    for c in (0, 1):
+        a, b = [v[c] for v in p], [v[c] for v in r]
+        out += max(min(a) - max(b), min(b) - max(a), 0) ** 2
+    return out
+
+
+def least_gap2(p, others):
+    """The least polygon_gap2 from p to any of the others, or point_gap2 for p of one point. They are taken by the distance of their
+    boxes, until that alone is as far."""
+    least = None
+    for g, k in sorted((_box_gap2(p, r), k) for k, r in enumerate(others)):
+        if least is not None and g >= least:
+            break
+        found = polygon_gap2(p, others[k]) if len(p) > 1 else point_gap2(p[0], others[k])
+        least = found if least is None else min(least, found)
+    return least
+
+
 def nearest_points(polys, p):
     """(square of the least distance to any polygon, the points at that distance)."""
     found = [(Fraction(0), p)] if any(contains(poly, p) for poly in polys) else [
@@ -256,32 +293,34 @@ def ray_hit(polys, o, d):
 
 # ── erosion and carving ─────────────────────────────────────────────────────────────────────────────────────────────
 
-def judge_erosion(polys, eroded, radius, slack=Fraction(0)):
-    """Every eroded polygon must be convex, lie on the old ground and keep `radius`·(1 − slack) from its walls (choice E3).
-    Returns the least clearance found, over the radius, squared; None when nothing is left."""
-    border_of, least = walls(polys), None
+def judge_erosion(polys, eroded, radius, near=Fraction(0), joined=None):
+    """Every eroded polygon must be convex, lie on the old ground, overlap no other and keep the radius from the walls (choice E3), all
+    but for `near`. Returns the least clearance found, over the radius, squared; None when nothing is left."""
+    border_of, least = walls(polys, joined), None
     for k, p in enumerate(eroded):
-        if not is_convex(p):
+        if not is_convex(p, near):
             raise Wrong(f"eroded polygon {k} is not convex")
-        if not any(contains(old, p[0]) for old in polys):
+        if not any(point_gap2(inner_point(p), old) <= near * near for old in polys):
             raise Wrong(f"eroded polygon {k} leaves the ground")
         for j in range(k):
-            if not apart(p, eroded[j]):
+            if sunk(p, eroded[j], near):
                 raise Wrong(f"eroded polygons {j} and {k} overlap")
-        g = min(polygon_gap2(p, w) for w in border_of) / Fraction(radius) ** 2
-        if g < (1 - slack) ** 2:
-            raise Wrong(f"eroded polygon {k} comes within {float(g) ** .5:.6g} of the radius")
+        g = least_gap2(p, border_of)
+        if g < max(Fraction(radius) - near, Fraction(0)) ** 2:
+            raise Wrong(f"eroded polygon {k} comes within {float(g) ** .5 / float(radius):.6g} of the radius")
+        g /= Fraction(radius) ** 2
         least = g if least is None else min(least, g)
     return least
 
 
-def lost_ground(polys, eroded, radius, points):
-    """Of the points that keep the radius from every wall, those no eroded polygon holds: [(clearance/radius)² − 1], the ground
-    the erosion gave away."""
-    border_of, out = walls(polys), []
+def lost_ground(polys, eroded, radius, points, near=Fraction(0), joined=None):
+    """Of the points that keep the radius from every wall, those that lie further than `near` from every eroded polygon:
+    [(clearance/radius)² − 1], the ground the erosion gave away."""
+    border_of, out = walls(polys, joined), []
     for p in points:
-        if any(contains(old, p) for old in polys) and not any(contains(new, p) for new in eroded):
-            g = min(point_gap2(p, w) for w in border_of) / Fraction(radius) ** 2
+        if any(contains(old, p) for old in polys) and not any(
+                _box_gap2([p], new) <= near * near and point_gap2(p, new) <= near * near for new in eroded):
+            g = least_gap2([p], border_of) / Fraction(radius) ** 2
             if g >= 1:
                 out.append(g - 1)
     return out

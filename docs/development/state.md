@@ -19,8 +19,8 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M0 part 2: the oracle core (`golden`, `rustsrc`, `spec_facts`, `gen`, `literals`); P1, P2, P3 | done 2026-12-22 |
 | M0 part 3: the reference solvers of plan §3.1, each checked against a second method | done 2026-12-22 |
 | M0 part 4a: the model of the grid modules and their conflict sweep (P4) | done 2026-12-22 |
-| M0 part 4b: the same for the navmeshes, string pulling and corridors, without a radius | done 2026-12-22; E15–E19 wait for the maintainer |
-| M0 part 4c: what an agent's radius does: erosion, and string pulling round corners (E3) | — |
+| M0 part 4b: the same for the navmeshes, string pulling and corridors, without a radius | done 2026-12-22 |
+| M0 part 4c: what an agent's radius does: erosion, and string pulling round corners (E3) | done 2026-12-23; E20 to E23 are open |
 | M0 part 4d: 3D, tiled and layered navmeshes | — |
 | M0 part 4e: steering, ORCA and crowds | — |
 | M0 part 4f: baking and carving, and the closed forms' bound | — |
@@ -97,14 +97,24 @@ written** (plan §5).
 - **The sweep**, now one file for each family (`sweeps/`): 50,334 new cases, 0 wrong; 264,713 in all. Each of the 20 new repairs is needed.
 - **21 of the audit's 29 findings are confirmed** (ADR 005 rows 43 to 51, and the measures of rows 17, 18 and 22), one of them by half. The rest
   belong to parts 4c and 4d.
-- **Five new conflicts** change a method or a meaning, and are put to the maintainer: E15 to E19 (plan §3.4).
+- **Five new conflicts** change a method or a meaning, and the maintainer accepted the proposals: E15 to E19 (plan §3.4).
 - **The search's bound holds on meshes only with centroids kept as an offset from a vertex** (ADR 006).
+- No Cyrius source changed.
+
+### M0 part 4c, 2026-12-23
+
+- **The model** of `erode_navmesh`, and of `funnel_portals` and `smooth_path` with a radius: `model/erode.py`, `pull.py`.
+- **The sweep** (`sweeps/radius.py`): 4,295 new cases, 0 wrong; 269,012 in all, with four added to the navmeshes'. Each of the 5 new repairs is needed: 43 with the others.
+- **M1, M2, M4, M5 and the rest of M24 are confirmed** (ADR 005 rows 45 and 58 to 61), and two more conflicts are found (rows 62 and 63).
+- **Four choices are put to the maintainer**: E20 to E23 (plan §3.4).
+- **82 of 86 planted faults are caught**; the other four change no answer that can be called wrong. New seeds found five mistakes of the model
+  that no fault could show, each in one string or two among some 36,000 checks. They are repaired, and each has a fixed case.
 - No Cyrius source changed.
 
 ## Open questions
 
-- **E15–E19**, from P4 on the navmeshes: a search from a border, points rounded onto the mesh, loops in a mended corridor, a goal that cannot be
-  reached, and outlines that run out of ears. The model has the proposed form of each (plan §3.4). M4 needs them.
+- **E20 to E23**, needed by M4 (plan §3.4): an eroded polygon can become several; "too narrow" is reported as the clearance that is kept;
+  `smooth_path` uses the mesh's real walls; arcs in steps of 22.5°.
 - **E9**, needed by M7: does `separation` push harder when a neighbour is closer? Proposed: as it is, with the sentence
   corrected (plan §3.4).
 
@@ -143,5 +153,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M0 part 4c: what an agent's radius does to a mesh and to a path (E3): the models of erosion and of string pulling round corners, and their
-sweep. It also settles the reading of a sleeve's width in `port-parity.md`.
+M0 part 4d: 3D, tiled and layered navmeshes: their models and their sweep. The audit's M10, M14, M15 and M19 belong to it.

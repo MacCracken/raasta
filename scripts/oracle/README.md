@@ -34,7 +34,7 @@ side by side.
 | `cr_verify.py` | probe P2: ganita's functions over raasta's arguments, against MPFR |
 | `truth/` | the truth gate's reference solvers, in exact arithmetic; its `__init__.py` lists the modules |
 | `truth_check.py` | a second method for each of them, and the faults that prove the checks can fail |
-| `model/` | the port's own algorithms in Python, for the bits gate: `grid.py`, `dstar.py`, `hpa.py`, `paths.py` (results, the incremental search, the batcher, influence maps), `plane.py` (signs, areas, borders), `mesh.py` (triangulation, the mesh, its searches, links, carving), `smooth.py` (portals, the funnel, corridors), `jsontext.py` (the JSON of every serialized type) and `navbytes.py` (the binary navmeshes). `rules.py` names each repair of 1.1.0, and can take it away |
+| `model/` | the port's own algorithms in Python, for the bits gate: `grid.py`, `dstar.py`, `hpa.py`, `paths.py` (results, the incremental search, the batcher, influence maps), `plane.py` (signs, areas, borders), `mesh.py` (triangulation, the mesh, its searches, links, carving), `smooth.py` (portals, the funnel, corridors), `erode.py` and `pull.py` (what an agent's radius does to a mesh and to a string), `jsontext.py` (the JSON of every serialized type) and `navbytes.py` (the binary navmeshes). `rules.py` names each repair of 1.1.0, and can take it away |
 | `sweep.py`, `sweeps/` | probe P4: the models' answers, judged by `truth/`. `sweeps/` has a file for each family, and names the sweep that needs each repair |
 
 To come in M0: the models of what an agent's radius does to a mesh and a path, of 3D, tiled and layered meshes, of motion, and of

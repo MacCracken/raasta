@@ -22,7 +22,7 @@ from itertools import count
 
 from . import real as R
 from .exact import ZERO, Wrong, distance, q
-from .plane import border, ccw, centroid, contains, gap2, nearest_on_segment, on_segment, orient, place, point_gap2
+from .plane import border, ccw, centroid, contains, edges, gap2, nearest_on_segment, on_segment, orient, place, point_gap2, polygon_gap2
 
 Poly = namedtuple("Poly", "verts neighbors cost layer", defaults=(Fraction(1), 0))
 Link = namedtuple("Link", "start end start_poly end_poly cost both enabled", defaults=(True, True))
@@ -328,6 +328,21 @@ def sides(portals):
 def pinches(portals, radius):
     """Where the sleeve is narrower than twice the radius: [(i, side, j)], from the end i of that side to the opposite end j, or to
     the opposite side of the sleeve between the portals j and j + 1. Only the portals are given, so the sides are its walls."""
+    return sorted({(i, side, j) for _, i, side, j in _narrow(portals, radius)})
+
+
+def berth2(start, portals, goal, radius):
+    """The square of the least distance from the walls of a sleeve that every path through it must come down to, the radius at most:
+    half the way across where it is narrowest, or where the path begins and ends."""
+    out = [Fraction(radius) ** 2, *(g / 4 for g, *_ in _narrow(portals, radius))]
+    for k, ends in enumerate(portals):
+        for p in ends:
+            out += [gap2(p, q) for q, between in ((start, portals[:k]), (goal, portals[k + 1:][::-1])) if passes(p, q, between[::-1])]
+    return min(out)
+
+
+def _narrow(portals, radius):
+    """[(the square of the gap, i, side, j)] of the pinches."""
     out, least = [], 4 * Fraction(radius) ** 2
     walls = [(k, side, a, b, 1) for k, side, a, b in sides(portals)]
     walls += [(k, side, ends[m], ends[m], 0) for k, ends in enumerate(portals) for m, side in ((0, 1), (1, -1))]
@@ -340,24 +355,25 @@ def pinches(portals, radius):
                 # `near` lies on portal j, or past it by `more`; the portals between it and p must be crossed on the way.
                 between = portals[i + 1:j + more] if j >= i else portals[j + 1:i][::-1]
                 if gap2(p, near) < least and passes(p, near, between):
-                    out.append((i, mine, j))
-    return sorted(set(out))
+                    out.append((gap2(p, near), i, mine, j))
+    return out
 
 
 def _tangent(a, b, r, sqrt):
-    """The leg between two items (x, y, side): (unit direction, from, to), on the right of a left corner and the left of a right
-    one, at distance r of each."""
+    """The leg between two items (x, y, side, 1 to keep the distance r from it or 0): (unit direction, from, to), on the right of a
+    left corner and the left of a right one."""
     dx, dy = b[0] - a[0], b[1] - a[1]
     size = sqrt(dx * dx + dy * dy)
     dx, dy = dx / size, dy / size
-    s = (b[2] - a[2]) * r / size
+    sa, sb = a[2] * a[3], b[2] * b[3]
+    s = (sb - sa) * r / size
     rest = 1 - s * s
     if rest < -1e-12:
         return None
     c = sqrt(rest) if rest > 0 else 0 * rest                    # two corners just twice the radius apart leave room for one point
     u = (dx * c + dy * s, dy * c - dx * s)                      # so that the left normal n of u has n·(b − a) = (sb − sa)·r
     n = (-u[1], u[0])
-    return u, (a[0] - a[2] * r * n[0], a[1] - a[2] * r * n[1]), (b[0] - b[2] * r * n[0], b[1] - b[2] * r * n[1])
+    return u, (a[0] - sa * r * n[0], a[1] - sa * r * n[1]), (b[0] - sb * r * n[0], b[1] - sb * r * n[1])
 
 
 def _turn(u, v, atan2):
@@ -388,7 +404,7 @@ def _tighten(items, corners, r, sqrt, atan2):
                 along = (c[0] - p[0]) * u[0] + (c[1] - p[1]) * u[1]
                 if along <= 0 or along >= size:
                     continue
-                gap = float(((c[1] - p[1]) * u[0] - (c[0] - p[0]) * u[1]) * c[2] - r)
+                gap = float(((c[1] - p[1]) * u[0] - (c[0] - p[0]) * u[1]) * c[2] - r * c[3])
                 # Between two radii the string moves little: a corner far on its other side lies elsewhere in the sleeve.
                 if -2 * r < gap < -1e-12 * r and (worst is None or gap < worst[0]) and c not in items:
                     worst = (gap, k + 1, c)
@@ -398,25 +414,33 @@ def _tighten(items, corners, r, sqrt, atan2):
     return None
 
 
-@R.wide
 def rounded_path(start, portals, goal, radius):
-    """(length, polyline) of the shortest path that crosses the portals in order and keeps the radius from all their ends. The
-    polyline follows it, a little outside its arcs (5e-4 of the radius at most), to show which way it goes. Raises ArithmeticError
-    when it cannot prove its own answer."""
+    return rounded_string(start, portals, goal, radius)[:2]
+
+
+@R.wide
+def rounded_string(start, portals, goal, radius, parts=None, free=(), more=()):
+    """(length, polyline, length of its arcs) of the shortest path that crosses the portals in order and keeps the radius from all
+    their ends but the `free` ones. The polyline follows it, a little outside its arcs (5e-4 of the radius at most), to show which way
+    it goes. `parts` are the convex polygons between the portals, where they are known: the path has to stay in them. `more` are corners beside them:
+    [(point, side)], to keep the radius from as well. Raises ArithmeticError when it cannot prove its own answer."""
     if radius <= 0:
         raise ValueError("rounded_path: no radius")
-    if pinches(portals, radius):
+    if parts is None and pinches(portals, radius):
         raise Wrong("a passage is narrower than twice the radius")
     where, corners = {}, []
     for k, ends in enumerate(portals):
         for side, p in zip((1, -1), ends):
             if (p, side) not in where:
                 where[p, side] = len(corners)
-                corners.append((float(p[0]), float(p[1]), side))
-    if any(gap2(p, end) < Fraction(radius) ** 2 for p, _ in where for end in (start, goal)):
+                corners.append((float(p[0]), float(p[1]), side, int(p not in free)))
+    for p, side in more:
+        where[p, side] = len(corners)
+        corners.append((float(p[0]), float(p[1]), side, 1))
+    if any(gap2(p, end) < Fraction(radius) ** 2 for p, _ in where if p not in free for end in (start, goal)):
         raise Wrong("start or goal lies within the radius of a corner")
     _, touched = shortest_string(start, portals, goal)
-    first, last = ((float(p[0]), float(p[1]), 0) for p in (start, goal))
+    first, last = ((float(p[0]), float(p[1]), 0, 0) for p in (start, goal))
     for steps in (16, 256):
         # The string changes little when the radius does, so it is followed from a radius of 0, where it is known exactly.
         items = [first, *(corners[where[portals[k][0 if side > 0 else 1], side]] for k, side in touched), last]
@@ -425,16 +449,39 @@ def rounded_path(start, portals, goal, radius):
             items = items and _tighten(items, corners, float(radius) * n / steps, math.sqrt, math.atan2)
         if items:
             try:
-                return _proved(items, corners, start, portals, goal, radius, where)
+                return _proved(items, corners, start, portals, goal, radius, where, parts, more)
             except ArithmeticError:
                 if steps == 256:
                     raise
     raise ArithmeticError("rounded_path: found no taut string")
 
 
-def _proved(items, corners, start, portals, goal, radius, where):
-    exact = [(R.Real(p[0]), R.Real(p[1]), side) for p, side in where]
-    ends = [(R.Real(p[0]), R.Real(p[1]), 0) for p in (start, goal)]
+def string_among(start, portals, goal, radius, parts, walls):
+    """The same through the polygons `parts` of a mesh without overlaps, keeping the radius from every one of its walls. Only the ends
+    of walls hold a string, since it is straight elsewhere: those on a portal, and those that a string which does not know them comes
+    too close to."""
+    ends = {p for portal in portals for p in portal}
+    free = {p for p in ends if not any(on_segment(p, *w) for w in walls)}
+    more, least = [], Fraction(radius) ** 2 * (1 - Fraction(1, 2 ** 40))
+    while True:
+        found = rounded_string(start, portals, goal, radius, parts, free, more)
+        legs = list(zip(found[1], found[1][1:]))
+        near = [(gap2(w, nearest_on_segment(w, *leg)), w, leg) for w in {p for wall in walls for p in wall} for leg in legs]
+        near = [(g, w, orient(*leg, w)) for g, w, leg in near if g < least and leg[0] != leg[1]]
+        if not near:
+            break
+        _, w, side = min(near)
+        if not side or len(more) > 20 or w in (p for p, _ in more) or w in ends - free:
+            raise ArithmeticError("string_among: finds no string that keeps off a wall")
+        more.append((w, 1 if side > 0 else -1))
+    if any(polygon_gap2(leg, w) < least for leg in legs for w in walls):
+        raise ArithmeticError("string_among: comes too close to a wall")
+    return found
+
+
+def _proved(items, corners, start, portals, goal, radius, where, parts=None, more=()):
+    exact = [(R.Real(p[0]), R.Real(p[1]), side, c[3]) for (p, side), c in zip(where, corners)]
+    ends = [(R.Real(p[0]), R.Real(p[1]), 0, 0) for p in (start, goal)]
     path = [ends[0], *(exact[corners.index(x)] for x in items[1:-1]), ends[1]]
     r, tiny = R.Real(Fraction(radius)), R.tiny(160)
     legs = [_tangent(a, b, r, R.sqrt) for a, b in zip(path, path[1:])]
@@ -447,7 +494,7 @@ def _proved(items, corners, start, portals, goal, radius, where):
             t = (c[0] - p[0]) * u[0] + (c[1] - p[1]) * u[1]
             size = (w[0] - p[0]) * u[0] + (w[1] - p[1]) * u[1]
             t = R.Real(0) if t < 0 else size if t > size else t
-            if R.hypot(c[0] - p[0] - t * u[0], c[1] - p[1] - t * u[1]) < r * (1 - tiny):
+            if R.hypot(c[0] - p[0] - t * u[0], c[1] - p[1] - t * u[1]) < r * c[3] * (1 - tiny):
                 raise ArithmeticError("rounded_path: a leg cuts a corner")
         if k + 1 == len(legs):
             break
@@ -456,19 +503,19 @@ def _proved(items, corners, start, portals, goal, radius, where):
             turn = turn + 2 * R.pi()
         if turn < 0:
             raise ArithmeticError("rounded_path: an arc bends the wrong way")
-        length = length + turn * r
+        length = length + turn * r * path[k + 1][3]
         turns.append(turn)
-        for o in exact:                                         # and so does every arc: its ends are the legs'
+        for o in exact if path[k + 1][3] else ():               # and so does every arc: its ends are the legs'
             d = (o[0] - path[k + 1][0], o[1] - path[k + 1][1])
             far = R.hypot(*d)
-            if 0 < far < 2 * r * (1 - tiny):
+            if 0 < far < (1 + o[3]) * r * (1 - tiny):
                 side = path[k + 1][2]
                 past = _turn((u[1] * side, -u[0] * side), d, R.atan2) * side       # from where the arc begins to the corner
                 if 0 < (past if past > 0 else past + 2 * R.pi()) < turn:
                     raise ArithmeticError("rounded_path: an arc meets another corner")
     line, bends = [start], []
     for k, turn in enumerate(turns):                            # the corners of a polyline drawn round each arc
-        c, w, pieces = path[k + 1], legs[k][2], 1 + int(float(turn) * 16)
+        c, w, pieces = path[k + 1], legs[k][2], 1 + int(float(turn) * 16) * path[k + 1][3]
         half = turn / pieces * c[2] / 2
         co, si = R.cos(half), R.sin(half)
         grow = (1 + R.tiny(100)) / co
@@ -480,9 +527,11 @@ def _proved(items, corners, start, portals, goal, radius, where):
             line.append((R.ratio(c[0] + x), R.ratio(c[1] + y)))
             x, y = x * co - y * si, x * si + y * co
     line.append(goal)
-    part_of = _parts_of(line, start, portals, goal)
+    part_of = _parts_of(line, start, portals, goal, parts)
 
     def on_border(p, side, arc):
+        if (p, side) in more:
+            return True
         for k, ends in enumerate(portals):                      # seen from the arc, across the portals between
             if ends[0 if side > 0 else 1] == p and any(
                     passes(line[n], p, portals[part_of[n]:k] if k >= part_of[n] else portals[k + 1:part_of[n]][::-1]) for n in arc):
@@ -496,15 +545,18 @@ def _proved(items, corners, start, portals, goal, radius, where):
         return False
     if not all(on_border(*bend) for bend in bends):
         raise ArithmeticError("rounded_path: bends round a corner of another part, which lies over this one")
-    return length, line
+    return length, line, sum((turn * r * c[3] for turn, c in zip(turns, path[1:])), R.Real(0))
 
 
-def _parts_of(line, start, portals, goal):
+def _parts_of(line, start, portals, goal, polys=None):
     """The part of the sleeve that each point of a line lies in: 0 before the first portal, k between the portals k − 1 and k.
     Raises ArithmeticError unless each piece of the line, from where it crosses one portal to where it crosses the next, lies in
     its own part."""
-    (a, b), (c, d) = portals[0], portals[-1]
-    parts = [[(b, a)], *([(v, y), (y, x), (x, u), (u, v)] for (u, v), (x, y) in zip(portals, portals[1:])), [(c, d)]]
+    if polys:
+        parts = [edges(ccw(p)) for p in polys]
+    else:
+        (a, b), (c, d) = portals[0], portals[-1]
+        parts = [[(b, a)], *([(v, y), (y, x), (x, u), (u, v)] for (u, v), (x, y) in zip(portals, portals[1:])), [(c, d)]]
 
     def least(part, p):
         return min(orient(a, b, p) for a, b in part if a != b)

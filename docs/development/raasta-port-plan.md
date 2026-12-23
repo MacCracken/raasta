@@ -2,7 +2,8 @@
 
 > **ACCEPTED, 2026-12-21**: the maintainer took D1–D21 (§0.2) and E1–E8 (§3.4) as proposed. Drafted 2026-12-20, and reviewed
 > 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). **M0 began on 2026-12-22**; [`state.md`](state.md) says how far it is.
-> Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it. E10–E14 were accepted on 2026-12-22. E15–E19 are proposed.
+> Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it. E10–E14 were accepted on 2026-12-22, and E15–E19 on 2026-12-23. E20–E23
+> were found on 2026-12-23 and are open; M4 needs them.
 >
 > **The goal**, in the maintainer's words (2026-12-20): "Rust is taken as functionality and features - accuracy is the
 > oracle. Moving away from Rust do not make oracles in that language. Bridges can be held until after primary port
@@ -224,7 +225,7 @@ measured again. The rates are the audit's.
 |---|---|---|---|---|
 | — | `merge_convex`, and `bake` through it | walks a randomly seeded `HashMap` | **one outline, baked twice, can give two meshes**: a plus shape gave 4 decompositions, of 3 or 4 polygons | edges in ascending order (D12) |
 | M1 | `erode_navmesh` | keeps the whole of an edge that touches a neighbour anywhere | a 10 m room beside a corridor: clearance **0** at any radius | the wall parts of an edge are cut, the shared part is not |
-| M2, M4, M5 | erosion and string pulling round a corner | ignores walls across a portal; moves portal ends along the portal; squeezes a narrow portal to its middle | clearance 0.707 for a radius of 1; broken in 87 % of random sleeves | **choice E3** |
+| M2, M4, M5 | erosion and string pulling round a corner | ignores walls across a portal; moves portal ends along the portal; squeezes a narrow portal to its middle | clearance 0.707 for a radius of 1; broken in 87 % of random sleeves | **choice E3**; its form is E20 to E23 |
 | M3 | `extract_portals` | takes the first overlap of two edges, not the whole | 19.698 where the shortest path is 18 | the union of the overlaps |
 | M6 | `contains_point` | f32 sign | a point on a shared edge is in neither polygon in 3 to 4 % | f64 sign: 0 of 120,000 |
 | M7 | `raycast` | judges each edge alone | a ray at a vertex leaves unseen in 1.6 to 3.1 % | one side test per vertex |
@@ -293,16 +294,26 @@ the accepted form, and 1.1.0's as an option. The measured differences are rows 3
 | E13 | A search spread over frames can end on a path over cells that have closed since | **Check the path when it is found, and start again if it no longer stands** | document that the map must not change |
 | E14 | D\* Lite relies on every step adding to the cost. From about 2⁵³ times a step's cost, f32::MAX among them, it adds nothing | **Notice it, and answer by the grid's A\*** | refuse such costs, or document the limit |
 
-**Found by P4 on the navmeshes, 2026-12-22: OPEN, the maintainer's to accept.** Each changes a method or a meaning. The model has the
-proposed form, and 1.1.0's as an option. The measured differences are rows 53 to 57 of [ADR 005](../adr/005-port-api-divergences.md).
+**Found by P4 on the navmeshes, and accepted by the maintainer, 2026-12-23.** Each changes a method or a meaning. The model has the
+accepted form, and 1.1.0's as an option. The measured differences are rows 53 to 57 of [ADR 005](../adr/005-port-api-divergences.md).
 
-| # | Question | Proposed | Otherwise |
+| # | Question | Accepted | Not chosen |
 |---|---|---|---|
 | E15 | A point on the border of several polygons: where does a search start and end? String pulling turns at corners, so its waypoints are such points. 1.1.0 takes the polygon of the lowest index | **In any of them; the cheapest whole path decides.** It counts the walk from the point to each polygon's middle. A polygon that holds both points is the whole path. A point inside one polygon costs nothing more | the lowest index, and document that a path from a corner may take a detour or not be found |
 | E16 | `closest_point` and `random_point` return a point "on the navmesh". Rounded to f32, it often lies just outside, and `find_path` from it fails | **Round to the nearest f32 point that the mesh holds** | round to nearest, and document that the result may be off the mesh by an f32's last place |
 | E17 | `replan_local` joins a new piece to the rest of the corridor. The new piece can run through polygons of the rest, and the corridor then visits them twice | **Cut the loop**: leave the new piece where it first meets the rest | join as now, and document it |
 | E18 | `set_goal` to a goal without a path returns `false`, but keeps the new goal beside the old polygons. The corridor's string then ends outside its last polygon | **Leave the corridor as it was**, its goal included | as now, and document that a failed call spoils the corridor |
 | E19 | `triangulate` and `bake` ask for a simple outline. One that touches or crosses itself can run out of ears: two squares joined at a corner give **half a mesh without a word**, and a hole on a slit gives none | **Report it**: `RAASTA_ERR_INVALID_PARAMETER` and no triangles. The ear cutter knows when it is stuck, so this costs nothing. An outline that crosses itself and still has ears to cut is not noticed | return the part that was cut, as now |
+
+**Found by P4 on the radius, 2026-12-23: OPEN, the maintainer's to accept.** E3 says what a radius does; these say in what form it comes
+out. The model has the proposed form. The measured differences are rows 58 to 67 of [ADR 005](../adr/005-port-api-divergences.md).
+
+| # | Question | Proposed | Otherwise |
+|---|---|---|---|
+| E20 | Ground that keeps its distance from walls is not convex: corners cut arcs out of it, and a wall's end can split it. What does `erode_navmesh` return for a polygon like that? | **Several convex polygons, with new ids in a row**, each with the cost and layer of the one it comes from. 1.1.0 already gives new ids when a polygon vanishes | the largest convex piece alone. One polygon stays one, and good ground is given up, doors among it |
+| E21 | How is a portal too narrow for the agent reported, when the path comes back as well? | **As the clearance the string really keeps**, through an out-pointer that may be 0. It equals the radius when there is room, so one comparison answers the question, and otherwise it says how large an agent would fit. It is 0 without a radius or without a string | an error code or a flag beside the path, which does not say how much is missing |
+| E22 | `funnel_portals` is given portals and no mesh, `smooth_path` has the mesh. Do both treat the sides of the corridor as walls? | **`smooth_path` uses the mesh's real walls**; `funnel_portals` takes the sides for walls, as it cannot know better | both by the portals: one algorithm and less code, but 16 of 244 corridors then seem to have room and do not, and 40 have room and are called too narrow |
+| E23 | How finely are arcs divided? More segments keep more ground and make more polygons | **At most 22.5° each**: 1.96 % of the radius is given away at most, so a door closes for good between 2 and 2.04 radii | 45°: 3 polygons in 10 fewer, 8.2 % given away, and doors close between 2 and 2.16 radii |
 
 ---
 
@@ -533,6 +544,9 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-23**: P4 is done for the radius (E3): M1, M2, M4, M5 and the erosion half of M24 are confirmed, two more conflicts are found, and
+  four choices are put to the maintainer (E20 to E23).
+- **2026-12-23**: the maintainer: "Accept all", to E15–E19 as proposed.
 - **2026-12-22**: P4 is done for the navmeshes, string pulling and corridors, for an agent without a radius: 10 rows of ADR 005 are confirmed,
   and five choices are put to the maintainer (E15 to E19). Part 4 is split further: 4c the radius (E3), 4d 3D, tiled and layered meshes,
   4e steering, ORCA and crowds, 4f baking and carving with the closed forms' bound, 4g P5 and P6.

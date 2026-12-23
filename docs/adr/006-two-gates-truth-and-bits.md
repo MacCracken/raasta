@@ -36,7 +36,7 @@ Every function passes two gates.
 
 Who wins, in order: what the function's documentation and its published algorithm promise; the exact mathematics; then Rust
 1.1.0, for everything else (signatures, guards, defaults, messages, and the choice of method). A choice none of them settles is
-the maintainer's (E1–E19).
+the maintainer's (E1–E23).
 
 ## Consequences
 

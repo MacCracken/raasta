@@ -55,6 +55,12 @@ class Rules:
     once: bool = True               # M13: no waypoint twice in a row
     loops_cut: bool = True          # a corridor mended by a local search visits no polygon twice (P4)
     goal_kept: bool = True          # a new goal that cannot be reached leaves the corridor as it was (P4)
+    # ── an agent's radius ──
+    wall_parts: bool = True         # M1: erosion cuts the wall parts of an edge, and only those
+    across_portals: bool = True     # M2 (E3): a wall takes ground from every polygon within the radius, not only from its own
+    round_corners: bool = True      # M4 (E3): a string goes round the ends of portals at the radius, not through shrunken portals
+    narrow_reported: bool = True    # M5 (E3): the clearance a string really keeps is reported
+    walls_known: bool = True        # a corridor's string knows its polygons' walls, and leaves open ground out of account (P4)
 
     def e(self, x):
         """One operation's result, as the evaluation's own type holds it."""

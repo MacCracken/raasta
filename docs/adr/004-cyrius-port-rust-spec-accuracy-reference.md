@@ -1,7 +1,7 @@
 # 004 — Port to Cyrius as 2.0.0: Rust 1.1.0 is the functional spec, accuracy is the reference
 
 **Status**: Accepted
-**Date**: 2026-12-21 (the maintainer accepted the port plan's decisions D1–D21 and choices E1–E8: "Accept all"; E10–E14 on 2026-12-22, in the same words). The port began
+**Date**: 2026-12-21 (the maintainer accepted the port plan's decisions D1–D21 and choices E1–E8: "Accept all"; E10–E14 on 2026-12-22 and E15–E19 on 2026-12-23, in the same words). The port began
 on 2026-12-22.
 
 ## Context

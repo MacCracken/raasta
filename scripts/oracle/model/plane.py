@@ -202,22 +202,38 @@ def placed(p, verts, rules=PORT, others=()):
 
 # ── borders ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-def edge_overlap(a0, a1, b0, b1, rules=PORT):
+def edge_overlap(a0, a1, b0, b1, rules=PORT, near=NEAR):
     """The part of a0 → a1 that b0–b1 lies along, as (first, last) in a's direction; None when they do not lie along each other over
-    some length. Exactly collinear edges meet over any length. Others may be apart by NEAR, or by what rounding a vertex to f32
-    can move it where that is more, and must then meet over more than that."""
+    some length. Exactly collinear edges meet over any length. Others may be apart by as much as rounding their vertices to f32 can
+    part them, or by `near`, and must then meet over more than that. It is the shorter one's ends that are measured, from the line of
+    the longer: the line through two rounded vertices close to each other leads anywhere."""
+    part = _overlap(a0, a1, b0, b1, rules, near) if rules.exact_border else _overlap_1_1_0(a0, a1, b0, b1, rules)
+    return part and part[:2]
+
+
+def border_slack(points):
+    """How far apart the borders of polygons with these vertices may be and still count as one."""
+    return max(NEAR, 2.0 * EPSILON * max(abs(c) for p in points for c in p))
+
+
+def _overlap(a0, a1, b0, b1, rules, near):
+    """The same, and whether the two are exactly collinear."""
     e = rules.e
-    if not rules.exact_border:
-        return _overlap_1_1_0(a0, a1, b0, b1, rules)
     if a0 == a1 or b0 == b1 or not finite(a0, a1, b0, b1):
         return None
-    dx, dy = e(a1[0] - a0[0]), e(a1[1] - a0[1])
-    size, slack = e(sqrt(e(e(dx * dx) + e(dy * dy)))), 0.0
-    if turn(a0, a1, b0, rules) != 0 or turn(a0, a1, b1, rules) != 0:
-        slack = _slack(a0, a1, b0, b1, rules)
-        for b in (b0, b1):
-            if not abs(e(cross(dx, dy, e(b[0] - a0[0]), e(b[1] - a0[1]), e) / size)) <= slack:
-                return None
+    dx, dy, slack = e(a1[0] - a0[0]), e(a1[1] - a0[1]), 0.0
+    exact = turn(a0, a1, b0, rules) == 0 and turn(a0, a1, b1, rules) == 0
+    if not exact:
+        far, size, off, ends = a0, distance(a0, a1, e), 0.0, (b0, b1)
+        if distance(b0, b1, e) > size:
+            dx, dy, far, size, ends = e(b1[0] - b0[0]), e(b1[1] - b0[1]), b0, distance(b0, b1, e), (a0, a1)
+        for p in ends:
+            off = max(off, abs(e(cross(dx, dy, e(p[0] - far[0]), e(p[1] - far[1]), e) / size)))
+        slack = 2.0 * EPSILON * max(abs(c) for p in (a0, a1, b0, b1) for c in p) if rules.far_border else 0.0
+        if off > slack:
+            slack = near
+        if off > slack:
+            return None
     axis = 0 if abs(dx) >= abs(dy) else 1                       # the order along a line is that of one coordinate, which is exact
     up = 1.0 if a1[axis] > a0[axis] else -1.0
 
@@ -229,12 +245,27 @@ def edge_overlap(a0, a1, b0, b1, rules=PORT):
     last = b1 if along(b1) < along(a1) else a1
     if along(first) >= along(last) or slack and distance(first, last, e) <= slack:
         return None
-    return first, last
+    return first, last, exact
 
 
-def _slack(a0, a1, b0, b1, rules):
-    far = max(abs(c) for p in (a0, a1, b0, b1) for c in p)
-    return max(NEAR, EPSILON * far) if rules.far_border else NEAR
+def border_parts(one, two, rules=PORT, near=NEAR):
+    """[(edge of the first, first, last)] of the border of two convex polygons that lie beside each other. Their edges run against
+    each other there, when both are wound the same way. Two needles can seem to meet on both sides: then the border is where they meet
+    exactly, or else where they meet longest."""
+    way, other = winding(one, rules), winding(two, rules)
+    found = []
+    for k, (a0, a1) in enumerate(zip(one, one[1:] + one[:1])):
+        for b0, b1 in zip(two, two[1:] + two[:1]):
+            along = (a1[0] - a0[0]) * (b1[0] - b0[0]) + (a1[1] - a0[1]) * (b1[1] - b0[1])
+            if other and way and (along > 0) == ((way > 0) == (other > 0)):
+                continue                                        # side by side, not face to face
+            part = _overlap(a0, a1, b0, b1, rules, near)
+            if part:
+                found.append((k, *part))
+    if not found:
+        return []
+    _, u, v, _ = max(found, key=lambda f: (f[3], gap2(f[1], f[2], rules.e)))
+    return [(k, p, q) for k, p, q, _ in found if (v[0] - u[0]) * (q[0] - p[0]) + (v[1] - u[1]) * (q[1] - p[1]) > 0.0]
 
 
 def _overlap_1_1_0(a0, a1, b0, b1, rules):

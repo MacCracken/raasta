@@ -1,4 +1,4 @@
-"""The sweeps of `triangulate`, `mesh`, `offmesh`, `smooth` and `corridor`: everything but an agent's radius."""
+"""The sweeps of `triangulate`, `mesh`, `offmesh`, `smooth` and `corridor`: everything but an agent's radius, which `radius` has."""
 import math
 from fractions import Fraction as F
 from itertools import product
@@ -493,6 +493,15 @@ def odd_inputs(rng, rules, t):
     says("no portals", (smooth.funnel([], rules), smooth.extract_portals(mesh, [], here, far)), ([], []))
     says("no polygons left", smooth.PathCorridor([], here, far).smooth_path(mesh), [here])
     says("polygons apart", smooth.extract_portals(mesh, [0, 2], here, far), None)
+    small, hair = 1e-5, 2.0 ** -16
+    one, two = [(0.0, 0.0), (small, 0.0), (small, small), (0.0, small)], [(small / 2, 2 * small), (2 * small, 2 * small), (2 * small, 3 * small)]
+    says("nearer than borders may be apart, but no longer than that", smooth.shared_border(one, two, rules), None)
+    one, two = [(0.0, -2 * hair), (1.0, -2 * hair), (.75, -hair), (.25, -hair)], [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    says("the way out of a needle", [x for x, _ in smooth.shared_border(one, two, rules) or ()], [0.0, 1.0])
+    one, two = [(0.0, -hair), (1.0, -hair), (.75, 0.0), (.25, 0.0)], [(.25, 0.0), (.75, 0.0), (1.0, hair), (0.0, hair)]
+    says("two needles that seem to meet on both sides", [x for x, _ in smooth.shared_border(one, two, rules) or ()], [0.0, 1.0])
+    one, two = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (1 - hair, 2.0), (0.0, 2.0)], [(1.0, 0.0), (2.0, 0.0), (2.0, 2.0), (1.0, 2.0)]
+    says("a border of which half is exact", [y for _, y in smooth.shared_border(one, two, rules) or ()], [2.0, 0.0])
 
 
 @sweep(4)

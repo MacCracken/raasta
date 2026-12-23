@@ -1,7 +1,7 @@
 """The port's string pulling and path corridors: smooth.rs and corridor.rs, for an agent without a radius."""
 from math import sqrt
 
-from .plane import centroid, cross, edge_overlap, holds, turn, winding
+from .plane import NEAR, border_parts, centroid, cross, edge_overlap, holds, turn, winding
 from .rules import EPSILON, M, PORT
 
 
@@ -39,33 +39,25 @@ def extract_portals(mesh, path, start, goal):
     return [*out, (goal, goal)]
 
 
-def shared_border(one, two, rules=PORT):
-    """(left, right) of the border of two convex polygons, as one sees it walking from the first into the second. Their edges run
-    against each other there, when both are wound the same way; collinear edges make one border together."""
+def shared_border(one, two, rules=PORT, near=NEAR):
+    """(left, right) of the border of two convex polygons, as one sees it walking from the first into the second: all of it, whatever
+    vertices lie along it."""
     if len(one) < 3 or len(two) < 2:
         return None
-    way, other = winding(one, rules), winding(two, rules)
-    first = last = None
-    for a0, a1 in zip(one, one[1:] + one[:1]):
-        for b0, b1 in zip(two, two[1:] + two[:1]):
-            part = edge_overlap(a0, a1, b0, b1, rules)
-            if part is None:
-                continue
-            if not rules.whole_border:
-                return part[::-1] if way >= 0 else part
-            along = (a1[0] - a0[0]) * (b1[0] - b0[0]) + (a1[1] - a0[1]) * (b1[1] - b0[1])
-            if other and way and (along > 0) == ((way > 0) == (other > 0)):
-                continue                                        # side by side, not face to face
-            if first is None:
-                axis = 0 if abs(a1[0] - a0[0]) >= abs(a1[1] - a0[1]) else 1
-                up = 1.0 if a1[axis] > a0[axis] else -1.0
-                first, last = part
-            else:
-                first = min(first, part[0], key=lambda p: p[axis] * up)
-                last = max(last, part[1], key=lambda p: p[axis] * up)
-    if first is None:
+    if rules.whole_border and rules.exact_border:
+        parts = [part[1:] for part in border_parts(one, two, rules, near)]
+    else:
+        parts = [part for a0, a1 in zip(one, one[1:] + one[:1]) for b0, b1 in zip(two, two[1:] + two[:1])
+                 if (part := edge_overlap(a0, a1, b0, b1, rules, near))]
+    if not parts:
         return None
-    return (last, first) if way >= 0 else (first, last)
+    first, last = parts[0]
+    if rules.whole_border:
+        axis = 0 if abs(last[0] - first[0]) >= abs(last[1] - first[1]) else 1
+        up = 1.0 if last[axis] > first[axis] else -1.0
+        first = min((p for p, _ in parts), key=lambda p: p[axis] * up)
+        last = max((q for _, q in parts), key=lambda p: p[axis] * up)
+    return (last, first) if winding(one, rules) >= 0 else (first, last)
 
 
 # ── the funnel ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -182,7 +174,8 @@ class PathCorridor:
         if portals:
             return funnel(portals, mesh.rules)
         middle = [centroid(p.vertices, mesh.rules) for i in rest if (p := mesh.get(i))]
-        return [self.position, *((M.f32(x), M.f32(y)) for x, y in middle), self.goal]
+        path = [self.position, *((M.f32(x), M.f32(y)) for x, y in middle), self.goal]
+        return [p for k, p in enumerate(path) if not k or p != path[k - 1] or not mesh.rules.once]
 
     def set_goal(self, mesh, goal):
         old, self.goal = self.goal, goal

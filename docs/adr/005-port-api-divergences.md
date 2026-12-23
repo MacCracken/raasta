@@ -100,24 +100,45 @@ answers on the same cases. Measured with 1.1.0's arithmetic and rules, but in ro
 |---|---|---|---|---|
 | 43 | M6, M7, M20, M21, M27 | signs in f32, with thresholds: what holds a point, ears, convexity, where a ray meets an edge | exact signs (hisab's `orient2d_sign`); a ray asks each vertex once which side of it the vertex lies on | of 540 simple outlines 71 are triangulated wrong and 95 baked wrong. With vertices of mixed scales 470 of 3,174 points get the wrong answer. A ray through a vertex, or with a direction of length 10²⁰, meets nothing |
 | 44 | M16 | areas and centroids from coordinates as they are | from the polygon's first vertex; two centroids' distance from the difference of those vertices | the area of a unit square at 10⁶ is 65,536. Even in f64, centroids taken as they are choose the dearer of two ways that differ by 2·10⁻¹¹ of their cost |
-| 45 | M20, M22 to M25 | what is below 1.2·10⁻⁷, 10⁻⁵ or 10⁻¹² counts as zero | zero is zero, at every scale | no random point on 200 of 1,440 draws, on meshes of 10⁻⁵; 67 of 540 strings of that size do not arrive; `funnel_smooth` drops a right angle with legs of 3·10⁻⁴ |
+| 45 | M20, M22 to M25 | what is below 1.2·10⁻⁷, 10⁻⁵ or 10⁻¹² counts as zero | zero is zero, at every scale | no random point on 200 of 1,440 draws, on meshes of 10⁻⁵; 67 of 540 strings of that size do not arrive; `funnel_smooth` drops a right angle with legs of 3·10⁻⁴; erosion drops a square of side 3.4·10⁻⁴ |
 | 46 | M3 | a portal is the first overlap of two edges | the whole border of the two polygons | 19.698 where 18 is shortest; up to 3 times as long |
-| 47 | M17, M18, M26, and P4 | edges overlap within 10⁻⁴, by f32 distances, and over more than 10⁻⁴ | edges exactly along each other meet over any length. Others may be apart by 10⁻⁴, or by 2⁻²³ of the largest coordinate where that is more, as rounding a vertex to f32 moves it. A portal's ends are vertices | a corner in the middle of a slanted side has no border with it in 282 of 600 cases; a side 3,000 long shared by two polygons is not seen |
+| 47 | M17, M18, M26, and P4 | edges overlap within 10⁻⁴, by f32 distances, and over more than 10⁻⁴ | edges exactly along each other meet over any length. Others may be apart by 10⁻⁴, or by 2⁻²² of the largest coordinate where that is more, as rounding the vertices of both to f32 moves them. It is measured from the line of the longer edge. Where two needles seem to meet on both sides, the exact border counts. A portal's ends are vertices | a corner in the middle of a slanted side has no border with it in 282 of 600 cases; a side 3,000 long shared by two polygons is not seen |
 | 48 | M8, M9 | `find_path_partial` ends at the nearest centroid, and polygon costs do not count | at the nearest polygon; of equals the cheapest to reach, then the lower index. Costs count as in every search | another polygon on 14 of 1,248, a dearer path on 40 |
-| 49 | M13 | string pulling can give a waypoint twice in a row | once | in 273 of 540 sleeves |
+| 49 | M13 | string pulling can give a waypoint twice in a row, and so can the way by the centroids where there are no portals | once | in 273 of 540 sleeves |
 | 50 | M28 | `closest_point` and `raycast` answer for NaN and infinity; for a point too far away the point itself comes back | no answer for what is not finite. Distances are compared by their difference, so a point 10³⁸ away has its nearest point too | always |
 | 51 | M29 | a NaN cost, of a polygon, a link or an agent's factor, makes ground free | refused where it is set; one read from a file closes the polygon. A negative one is free | always |
 | 52 | P4 | `merge_convex` joins triangles round an inner point into a polygon that turns back on itself, which is not convex | it does not | 126 of 240 patches of triangles, most of them with a vertex inside. The triangles of an outline have none, so `bake` is not concerned |
 
-**Choices the sweep of the navmeshes raised**, open until the maintainer takes them (plan §3.4, E15 to E19). The model has the proposed form:
+**Choices the sweep of the navmeshes raised**, accepted by the maintainer on 2026-12-23 (plan §3.4, E15 to E19):
 
-| # | Choice | Rust 1.1.0 | Cyrius 2.0.0, as proposed | Measured |
+| # | Choice | Rust 1.1.0 | Cyrius 2.0.0 | Measured |
 |---|---|---|---|---|
 | 53 | E15 | a search from a point on a border starts in the polygon of the lowest index, and ends likewise | in whichever of the polygons that hold the point the cheapest path begins, the walk from the point to the polygon's middle counted | from corners of 695 plans of rooms 102 strings differ. Where they do, 1.1.0's is 11 % longer on average and 2.03 times as long at worst; 19 are shorter, by up to 17 %. From a corner where two rooms touch without a door it can find no path at all |
 | 54 | E16 | `closest_point` and `random_point` round to the nearest f32 point, which the mesh may not hold | to the nearest one that it holds | from outside a random triangle, 1,229 of 3,701 nearest points lie off it, and `find_path` from them fails |
 | 55 | E17 | `replan_local` can leave a corridor that visits a polygon twice | the loop is cut | 44 of 105 agents pushed off their corridor; the string is then up to 2.1 times as long |
 | 56 | E18 | a failed `set_goal` changes the goal and keeps the polygons | it changes nothing | 87 of 1,720 steps left the goal outside the corridor's last polygon |
 | 57 | E19 | `triangulate` and `bake` return what was cut before the ears ran out | an error, and no triangles | two unit squares joined at a corner: one of them comes back. A square with a hole on a slit: nothing does |
+
+**What an agent's radius does** (P4, 2026-12-23), the measured half of row 19 (E3). In every row the port's rule gave 0 wrong answers on
+the same cases.
+
+| # | Finding | Rust 1.1.0 | Cyrius 2.0.0 | Measured |
+|---|---|---|---|---|
+| 58 | M1 | `erode_navmesh` keeps the whole of an edge that meets a neighbour anywhere | the parts of the edge that are wall are eroded, and the border is not | a room of 10 × 10 beside a corridor 2 wide keeps a clearance of 0 at any radius. With this undone 126 of 224 meshes keep ground nearer to a wall than the radius |
+| 59 | M2 | only a polygon's own walls cut it, by straight lines | the walls of every polygon within the radius do, and round the ends of walls the cut is an arc of short segments | three rooms in an L keep the ground up to the corner, and a path passes it at 0.707 for a radius of 1. As 1.1.0 computes, 90 of 224 meshes keep ground too near a wall, and 73 lose more than the arcs explain |
+| 60 | M4 | `funnel_portals` moves the ends of a portal along it by the radius | the ends are circles, and the string runs along their tangents and arcs | 344 of 416 strings through random sleeves come nearer to a wall than the radius they claim |
+| 61 | M5 | a portal too narrow is squeezed to its middle, without a word | the string runs through the middle, and the clearance that it really keeps comes back with it | 187 of 416 random sleeves have less room than the radius somewhere |
+| 62 | P4 | `smooth_path` knows only the corridor's portals, so their ends hold the string where there is no wall, and walls beside the corridor do not | it knows the mesh's walls. An open corner holds nothing, and the end of a wall behind an open border does | of 244 corridors, 40 have room for the agent only when the walls are known, and 16 only seem to have it by the portals. Where both have room, the portals' string is longer on 35 of 184, by 4 % on average and 34 % at worst, and on 23 comes nearer to a wall than the radius, to 0.26 of it |
+| 63 | P4 | eroded polygons keep their neighbours, also those they no longer meet | neighbours are those with which a border is left | 39 of 224 meshes: a path then leads through a door that erosion has closed |
+
+**Choices the sweep of the radius raised**, open until the maintainer takes them (plan §3.4, E20 to E23). The model has the proposed form:
+
+| # | Choice | Rust 1.1.0 | Cyrius 2.0.0, as proposed | Measured |
+|---|---|---|---|---|
+| 64 | E20 | an eroded polygon stays one polygon | what is left of a polygon can be several, each convex, with ids of their own | 1,955 polygons of 448 meshes become 3,520. Half of the meshes do not grow, and one grows 7.7 times |
+| 65 | E21 | nothing says that a way is too narrow | `funnel_portals` and `smooth_path` give the clearance that is kept: the radius, or less where there is no room | see row 61 |
+| 66 | E22 | `smooth_path` and `funnel_portals` know the same | `smooth_path` keeps away from the mesh's real walls. `funnel_portals` is given no mesh, and takes the lines between the ends of its portals for walls | see row 62 |
+| 67 | E23 | no arcs | an arc becomes segments of at most 22.5°, outside the circle by at most 1.96 % of the radius | with 45° it is 8.2 %, and 2,448 polygons instead of 3,520. Ground is lost by .7 % more on average, and by 25 % in the worst mesh |
 
 ## Consequences
 

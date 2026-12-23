@@ -134,7 +134,7 @@ the maintainer.
 
 | Question | Reading |
 |---|---|
-| the width of a sleeve (E3) | only the portals are known, so the sleeve's sides count as walls: a passage from a corner to the opposite side may be too narrow, as well as a portal |
+| the width of a sleeve (E3) | only the portals are known, so the sleeve's sides count as walls: a passage from a corner to the opposite side may be too narrow, as well as a portal. Part 4c kept it for `funnel_portals`; `smooth_path` knows the real walls (E22) |
 | an off-mesh link (E6) | the walk to it and from it costs what the polygon walked in costs |
 | polygons that touch (E2) | they do not overlap |
 | a ray along an edge | it meets the edge at its ends, as 1.1.0 skips parallel edges |
@@ -201,7 +201,7 @@ audit said:
   10⁶ what decides between two close ways, and the search's bound breaks (ADR 006).
 - **M28**: in f64 the squared distances to all points of a mesh are equal when seen from 10²⁰ away. The two are subtracted instead.
 
-**New, found by no audit**: the choices E15 to E19 (plan §3.4, rows 53 to 57), which the maintainer has yet to take; that `merge_convex`
+**New, found by no audit**: the choices E15 to E19 (plan §3.4, rows 53 to 57), since accepted; that `merge_convex`
 can join a fan of triangles into a polygon that is not convex (row 52); and that a corner rounded to f32 leaves a long slanted side it
 stood on by more than 10⁻⁴, from about 1,000 units out (row 47).
 
@@ -226,6 +226,77 @@ planted faults caught.
 
 **A correction to part 4a**: an assertion in the grids' sweep, that A\* and jump-point search agree, never ran, because it asked whether the
 rules were the same object, and the worker processes have copies. It runs now, and holds on all its cases.
+
+## P4 — the conflict sweep, the radius (M0 part 4c, 2026-12-23)
+
+`model/erode.py` holds the port's `erode_navmesh`, and `model/pull.py` its `funnel_portals` and `smooth_path` for an agent with a radius
+(E3). `sweeps/radius.py` judges them: **4,295 cases, 0 wrong**, and none at 19 other seeds, or 59 for `smooth_path`. With the grids and
+the navmeshes, which got four more cases, it is 269,012 cases in about a minute. As 1.1.0 computes, 1,148 of 3,329 answers are wrong; the
+cases seek out walls and narrow places, so that is no rate for a real map. **Each of the 5 new repairs is needed** (`--undo`).
+
+**How it works.**
+
+- **Erosion** takes from each polygon a strip along every wall within the radius, whichever polygon has it, and a fan at every corner the
+  ground turns round. What remains is cut into convex pieces, and pieces that make a convex polygon together are joined again.
+- **The string** starts as the funnel, with circles for the ends of portals and tangents for directions. It is then pulled taut: a corner
+  it does not press on is left out, and one it goes into is put in, also the end of a wall beside the corridor. Where the way is narrower
+  than twice the radius the circles are smaller, and the string runs through the middle.
+- **The clearance** is measured on the finished string, against the walls of the mesh.
+
+**The audit's findings.** M1, M2, M4 and M5 are confirmed, and the half of M24 that part 4b left ([ADR 005](../adr/005-port-api-divergences.md)
+rows 45 and 58 to 61). The published examples come out right.
+
+**New, found by no audit**: `smooth_path` takes portals for walls and does not see the walls beside its corridor (row 62), and eroded
+polygons keep neighbours that they no longer meet (row 63). Four choices are the maintainer's, E20 to E23 (plan §3.4, rows 64 to 67).
+
+**What the sweep asks.** Of an eroded mesh: that every piece is convex, on the old ground and off every wall by the radius; that no more
+is lost than the arcs explain; and that pieces list each other exactly where they meet. Of a string: that it stays in its corridor, keeps
+the clearance it claims, claims as much as the narrowest place allows, is as short as the solver's, and is the same from the goal back to
+the start. The meshes are plans of rooms, long streets, halls with pillars, and baked outlines: turned, moved to 10⁶, 10⁻⁵ in size, or
+with corners that miss each other by a hair.
+
+**For M4**, limits that the port has to document:
+
+- What is narrower than 10⁻⁴ is neither a wall nor a gap, because the borders of a mesh may be that far apart. A mesh not much larger than
+  that must have its corners meet exactly, and then it is eroded exactly.
+- A radius smaller than the looseness of a mesh has no effect that can be told from it. A clearance that falls short by no more than the
+  looseness counts as the radius.
+- A string's arcs stand outside the circles by up to 1.96 % of the radius, so it is longer than the shortest by up to that share of its
+  arcs.
+- An agent that already stands nearer to a wall than its radius gets a string whose clearance is no more than where it stands.
+
+**Changed in the solvers**: a string can be asked for among all the walls of a mesh, and not only through portals; the narrowest place of a
+sleeve can be asked for; an eroded mesh is judged with doors that are shut and with an allowance for loose corners. `truth_check.py`:
+24 checks, 81,582 cases, 81 of 81 planted faults caught.
+
+## Planted faults, M0 part 4c
+
+86 faults were put into scratch copies of `erode.py`, `pull.py` and what they use, beside the 5 repairs taken away: **82 are caught**, two
+of them only with more cases than one run of the sweep has. The other four change no answer that can be called wrong:
+
+- the test that joined pieces are convex, which never refuses one;
+- which of two corners at one place is kept;
+- portals between the corners as they are given, where the model takes them as erosion joins them: they differ by the looseness of the mesh;
+- whether a line through a point counts as crossing there, which matters only where there is no room at all.
+
+The first run caught 67 of 89 and showed gaps: no corners in the middle of open sides, no halls whose corners miss each other, no long
+streets, no goal close to a wall. Code that no fault could show to be needed was taken out, after comparing the strings with and without it.
+
+**Mistakes that no fault could show**, in the model itself. The first was found by a scene laid by hand, the others by some 36,000 checks at
+a time on new seeds, in one string or two each:
+
+- a line of reference through the sleeve ran along a border that it was to cross, when all gates lie on one line;
+- a leg that misses its last gate went round a wall beside it on the wrong side;
+- a goal on the line of its own gate sent the string once round that gate's end;
+- a wall that rounding lets into a room by 10⁻⁷ was passed on its far side;
+- at 10⁶ a goal three f32 steps from a corner was taken for the corner;
+- half of a door became a wall, on a loose mesh where the other half happened to lie exactly in line. This one was in the borders that
+  erosion and portals share.
+
+Each has a fixed case in the sweep now. The last 60 seeds showed no other.
+
+The 56 faults of part 4b are caught too, on the code that the two parts share. Two of them needed a new case each: the borders of a needle
+and of polygons smaller than 10⁻⁴.
 
 ## Planted faults, M0 part 4b
 
