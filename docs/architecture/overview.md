@@ -1,10 +1,33 @@
-# Raasta Architecture
+# Architecture Overview
 
-## Overview
+> Raasta — navigation and pathfinding for the AGNOS ecosystem
 
-Raasta provides navigation and pathfinding for the AGNOS ecosystem. It is a flat library crate with feature-gated optional dependencies.
+Raasta is mid-port from Rust to Cyrius. This page gives the Cyrius library's planned modules, then the map of the Rust 1.1.0 crate they
+are ported from. What has landed is in [`state.md`](../development/state.md).
 
-## Modules
+## Module map: Cyrius 2.0.0 (planned)
+
+One bundle, `dist/raasta.cyr`, and `dist/raasta-parallel.cyr` for `parallel` alone. The order is the dependency order in `cyrius.cyml`
+`[lib]`, and no `src/` file includes another.
+
+| Module | Milestone | Content |
+|---|---|---|
+| `constants` | M1 | generated from the spec record |
+| `mathx` | M1 | Rust's float rules and casts; formulas in f64, rounded once ([ADR 007](../adr/007-f32-data-f64-evaluation.md)) |
+| `owned`, `heap` | M1 | owned record arrays with fallible growth; one heap with a total order ([ADR 008](../adr/008-specified-orders.md)) |
+| `error`, `json`, `logging` | M1 | `RAASTA_ERR_*` and `RaastaError`; the JSON parts ([ADR 009](../adr/009-formats-compatible-with-1x.md)); spans under `-D RAASTA_LOGGING` |
+| `path` | M1 | path requests, results and status |
+| `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow` | M2 | the grid and its codecs; A\* and its variants; jump point search; any-angle search; flow fields |
+| `query`, `influence` | M2 | reusable scratch; influence maps |
+| `dstar`, `incremental`, `hpa`, `batch` | M3 | replanning, time-sliced search, hierarchical search, request batching |
+| `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `smooth`, `corridor` | M4 | triangulation and merging; the navmesh, its search, erosion and carving; string pulling; path corridors |
+| `mesh3d`, `tiled`, `multilayer` | M5 | 3D, tiled and layered navmeshes |
+| `region_mesh`, `collider_nav`, `heightfield`, `voxel` | M6 | the bakers, and voxel volumes |
+| `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo`, `crowd` | M7 | steering, agents, formations, collision avoidance and crowds |
+| `parallel`, `debug_draw`, `soorat` | M8 | batches on worker threads; debug geometry; the visualization structs |
+| `bridge` | 2.1.0 | held until the port, its audit and its repairs are done (D19) |
+
+## The functional spec: Rust 1.1.0 (`rust-old/src/`)
 
 | Module | Responsibility |
 |--------|---------------|
@@ -48,9 +71,11 @@ Raasta provides navigation and pathfinding for the AGNOS ecosystem. It is a flat
 - **kiran** — game engine (NPC navigation, crowd movement)
 - **joshua** — simulation (agent pathfinding)
 - **impetus** — physics (collision-aware steering)
+- **soorat** — rendering (the visualization structs)
 
 ## Dependencies
 
-- `hisab` — math types (Vec2, Vec3, geometry)
-- `serde` — serialization for all public types
-- `tracing` — structured logging (feature-gated)
+- **hisab** — the f32 vector records and the exact orientation sign
+- **The Cyrius stdlib** — the leaves named in `cyrius.cyml`
+
+1.1.0 also used serde, and tracing and rayon behind features. The port has its own codecs (D7), sakshi (D14) and the stdlib's threads (D6).

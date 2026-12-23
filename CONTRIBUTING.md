@@ -1,46 +1,133 @@
 # Contributing to Raasta
 
+Raasta is being ported from Rust to Cyrius ([port plan](docs/development/raasta-port-plan.md)). The Rust crate 1.1.0 is frozen
+in `rust-old/` as the functional spec: it is read as text, never edited, compiled or run.
+
 ## Getting Started
 
 ```bash
-git clone https://github.com/MacCracken/raasta
+git clone https://github.com/MacCracken/raasta.git
 cd raasta
-cargo test
+cyrius deps                             # vendors the pinned stdlib and hisab into lib/
+cyrius build src/main.cyr build/raasta
+cyrius test
 ```
 
-## Development Workflow
+You need the Cyrius toolchain at the version pinned in `cyrius.cyml`. The reference tooling also needs Python 3 (standard
+library only), MPFR (`libmpfr.so.6`) and gcc; the three-target runs need `qemu-aarch64` and `wine`. No Rust.
 
-1. Fork and create a feature branch
-2. Write code + tests
-3. Run checks:
+## Development Process
+
+### P(-1): Scaffold Hardening
+
+Run before any new features to establish a solid baseline.
+
+0. Read the roadmap, the port plan, CHANGELOG, and open issues — know what was intended before auditing what was built
+1. Test + benchmark sweep of existing code
+2. Cleanliness check (see below)
+3. Get baseline benchmarks
+4. Internal deep review — gaps, optimizations, security, logging/errors, docs
+5. External research — domain completeness, missing capabilities, best practices, world-class accuracy
+6. Cleanliness check — must be clean after review
+7. Additional tests/benchmarks from findings
+8. Post-review benchmarks — prove the wins
+9. Repeat if heavy
+
+### Work Loop
+
+1. Work phase — during the port, one part at a time in the plan's milestone order (§7)
+2. Cleanliness check
+3. Test + benchmark additions: truth rows, golden rows, step sequences, invariants, JSON and binary round trips, the Rust
+   tests ported, bench twins
+4. Run benchmarks, recorded against the Rust record (`docs/benchmarks-rust-v-cyrius.md`)
+5. Internal review — performance, memory, security, throughput, correctness, and the surface against 1.1.0's
+6. Cleanliness check — must be clean after review
+7. Deeper tests/benchmarks from review observations
+8. Run benchmarks again — prove the wins
+9. If the review was heavy, return to step 5
+10. Documentation — update CHANGELOG, `state.md`, roadmap, docs
+11. Version check — `VERSION`, `cyrius.cyml` (`${file:VERSION}`) and the zugot recipe all in sync
+12. Return to step 1
+
+### Cleanliness Check
+
+Every cycle requires a clean pass through all of these:
 
 ```bash
-cargo fmt --check
-cargo clippy --all-features --all-targets -- -D warnings
-cargo test --all-features
-RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
-./scripts/coverage-check.sh  # must be >= 80%
+cyrius fmt --check <files>
+cyrius lint <files>                     # exits 0 with warnings: read its output
+cyrius vet src/main.cyr
+cyrius doc --check <files>              # every public fn documented
+cyrius build src/main.cyr build/raasta
+cyrius test                             # must be warning-free, not just passing
+cyrius test --bounds
+cyrius bench
+cyrius fuzz --poison
+cyrius deps --locked
+cyrius audit                            # never pipe it: you would read the last command's exit status
 ```
 
-4. Run benchmarks if touching performance-critical code:
+The suites run on three targets, one at a time: x86_64 ELF, x86_64 PE (`cyrius test --win`, under wine) and aarch64
+(`cyrius test --aarch64`, under qemu). Wine can lose output and still exit 0, so read the summary lines.
 
-```bash
-./scripts/bench-history.sh
-```
+### Task Sizing
 
-5. Update CHANGELOG.md
-6. Open a PR
+- **Low/Medium effort** — batch freely, multiple items per work loop cycle.
+- **Large effort** — small bites only. Break into sub-tasks, verify each before moving on. Never batch large items together.
+- **If unsure** — treat it as large. Smaller bites are always safer than overcommitting.
 
-## Code Standards
+### Refactoring
 
-- `#[must_use]` on all pure functions
-- `#[inline]` on hot-path functions
-- `#[non_exhaustive]` on all public enums
-- `#[cfg_attr(feature = "logging", instrument)]` on public operations
-- No `unwrap()` or `panic!()` in library code
-- `write!` over `format!` to avoid temporary allocations
-- Vec arena over HashMap where indices are sequential
-- All public types must be serializable (serde)
+- Refactor when the code tells you to — duplication, unclear boundaries, performance bottlenecks.
+- Never refactor speculatively. Wait for the third instance before extracting an abstraction.
+- Refactoring is part of the work loop, not a separate phase.
+- Every refactor must pass the same cleanliness + benchmark gates as new code.
+
+## Key Principles
+
+- **Accuracy is the reference** (ADRs 004 and 006). Rust says what to port; the truth decides the value.
+- **Never skip benchmarks.** Numbers don't lie. A claim of a speedup carries its numbers.
+- **Tests + benchmarks are the way.** Minimum 80%+ coverage target.
+- **Own the stack.** Vectors are hisab's (ADRs 002 and 007).
+- **No magic.** Every operation is measurable, auditable, traceable.
+- **Every order is specified** (ADR 008). The same input gives the same path on every target, every time.
+- **No abort path in library code.** Every fallible operation returns a code.
+- **Enums are append-only**, and pure functions are `#must_use`.
+- **Arrays over hash maps.** Grid cells are indexed, not hashed.
+- **Keep the dependency list lean.** A stdlib leaf joins with its first caller.
+
+## DO NOTs
+
+- Do not add unnecessary dependencies.
+- Do not edit `rust-old/` or `lib/`.
+- Do not add Rust to the tooling.
+- Do not skip benchmarks before claiming performance improvements.
+
+## Code Style
+
+- `cyrius fmt` decides the format.
+- Every public function has a doc comment.
+- Use clear, imperative-mood commit messages:
+  ```
+  add jump point search
+  fix corner cutting in lazy theta*
+  ```
+
+## Testing
+
+- All public API changes must include tests, in `.tcyr` suites named by topic, never by sequence.
+- A test that ports Rust tests names them in its comment: `# rust src/grid.rs: find_path_straight, …`.
+- Bug fixes require a regression test, shown to fail before the fix.
+- Tests must validate against the reference or a value worked out by hand, not against what the code printed.
+
+## Pull Request Process
+
+1. **Fork and branch** — create a feature branch from `main`.
+2. **Keep commits focused** — one logical change per commit.
+3. **Write tests** — new features require tests; bug fixes require a regression test.
+4. **Run the cleanliness check locally** before pushing.
+5. **Open a PR** against `main` with a clear description of the change.
+6. **Address review feedback** — maintainers may request changes before merging.
 
 ## License
 

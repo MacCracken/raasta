@@ -1,0 +1,168 @@
+# alloc_cx.cyr — heap allocator for the cyrius-x (cx) bytecode target.
+# Drop-in peer of alloc.cyr's Linux arm / alloc_macos.cyr / alloc_agnos.cyr.
+# API-compatible: alloc_init(), alloc(size), alloc_reset(), alloc_used().
+#
+# WHY A BUMP HEAP OVER THE GUEST BREAK (6.7.14). A .cyx guest has no allocatable host
+# address space: cxvm gives it ONE flat region (`_cx_mem`, 8 MiB since 6.7.12 —
+# programs/cxvm.cyr) holding code, data and a downward stack, and guest pointers are OFFSETS into
+# that region. A host mmap is useless here twice over (cxvm captures only r2..r6, and since
+# 6.7.14's D55 answers it -38; a host address is meaningless as a guest offset). brk (12) is the
+# exception: cxvm SERVES it in guest space — the break starts at the image end and grows into the
+# free guest memory below the stack (programs/cxvm.cyr `_cx_guest_brk`). Until 6.7.14 the heap was
+# a static 128 KB buffer (`_cx_heap_buf`, sized at v6.6.6 for the 1 MB guest) written into every
+# allocating .cyx — 151 KB for a program that allocated 16 bytes — and it was exhausted by any
+# program needing more than 128 KB though the guest had ~7 MiB free (audit_walk's two 2 MB
+# buffers). A .cyx built by this cycc_cx needs a cxvm that serves brk (6.7.14 or later); an older
+# one answers it -38 or with a host address, and alloc_init says so. CHANGELOG [6.7.14]
+#
+# This is why `cycc_cx` could not compile `lib/assert.cyr` at all before
+# v6.6.6: alloc.cyr's arms are per-target `#ifdef`s and the cx driver
+# predefined no CYRIUS_TARGET_* macro, so NONE of them compiled and every
+# stdlib module that allocates resolved to nothing — `undefined function(s)
+# called (cx backend): alloc, vec_get, alloc_reset, sys_exit`. No .tcyr could
+# run on cxvm. CHANGELOG [6.6.6]
+#
+# Single-threaded by construction (cxvm has one interpreter loop), so there is
+# no lock — alloc.cyr's `_alloc_lock_acquire`/`_release` are no-ops without an
+# arch macro anyway.
+
+# The allocation-scope state this alloc() tests (alloc_push; CHANGELOG [6.7.19]). lib/alloc.cyr
+# has already included it, so here it is a no-op unless this file is read on its own.
+include "lib/alloc_scope.cyr"
+
+var _heap_base = 0;       # start of the heap: the guest break alloc_init found (0 until then)
+var _heap_ptr = 0;        # bump pointer
+var _heap_end = 0;        # the guest break: one past the last usable byte
+var _heap_used = 0;       # bytes handed out since the last init/reset
+# alloc_reset() calls that rewound a live heap. A memo kept on this heap compares it to know its
+# block was zeroed and issued again: lib/io.cyr's environment block and lib/niyama.cyr's matcher
+# memos, which the other targets keep in a mapping cx cannot make. CHANGELOG [6.7.19]
+var _cx_heap_resets = 0;
+
+# Maximum single allocation — matches alloc.cyr so a size check written
+# against the Linux arm behaves the same here. The real bound is the guest break.
+var ALLOC_MAX = 0x80000000;
+
+# The break grows in 64 KB steps, so a run of small allocations asks cxvm once per 64 KB; a step
+# cxvm refuses (the stack reserve) is retried at the exact size before alloc gives up.
+var _CX_HEAP_GRAIN = 65536;
+
+# brk(addr) through cxvm: the break after the call (unchanged when the move is refused).
+fn _cx_brk(addr): i64 {
+    return syscall(12, addr);
+}
+
+# Write `v` in decimal on stderr (the exhaustion message; this file includes nothing).
+fn _cx_heap_put_dec(v): i64 {
+    var b[24];
+    var i = 23;
+    if (v == 0) { store8(&b + i, 48); i = i - 1; }
+    while (v > 0) {
+        store8(&b + i, 48 + v % 10);
+        i = i - 1;
+        v = v / 10;
+    }
+    syscall(1, 2, &b + i + 1, 23 - i);
+    return 0;
+}
+
+# Grow the break so the heap reaches `need`: 1 when it does, 0 when cxvm refuses.
+fn _cx_heap_grow(need): i64 {
+    var want = (need + _CX_HEAP_GRAIN - 1) & (0 - _CX_HEAP_GRAIN);
+    var got = _cx_brk(want);
+    if (got < need) { got = _cx_brk(need); }
+    if (got < need) { return 0; }
+    _heap_end = got;
+    return 1;
+}
+
+# Initialize the heap allocator. Idempotent: once the heap is up, a re-call is
+# a no-op returning the existing base. Optional — alloc() lazy-inits.
+fn alloc_init(): i64 {
+    if (_heap_base != 0) { return _heap_base; }
+    var b = _cx_brk(0);
+    if (b <= 0) {
+        syscall(1, 2, "alloc: this cxvm does not serve brk (12): ", 42);
+        syscall(1, 2, "a .cyx from cycc_cx 6.7.14 or later needs cxvm 6.7.14 or later\n", 63);
+        syscall(60, 1);
+    }
+    b = (b + 15) & (0 - 16);
+    _heap_base = b;
+    _heap_ptr = b;
+    _heap_end = b;
+    _heap_used = 0;
+    return _heap_base;
+}
+
+# Allocate `size` bytes from the heap, 8-byte aligned, growing the guest break as
+# it goes. Returns 0 for a non-positive or absurd size; a genuine exhaustion (cxvm
+# refuses to move the break: the guest stack keeps 1 MiB below its live frame)
+# aborts LOUDLY rather than returning 0, because a null store in a .cyx guest is
+# a trap far from the cause, and the message names the size the heap reached.
+fn alloc(size): i64 {
+    if (size <= 0) { return 0; }
+    if (size > ALLOC_MAX) { return 0; }
+    if (_alloc_scope != 0) {       # an open scope takes it (alloc_push; CHANGELOG [6.7.19])
+        if (_threads_active == 0) { return _alloc_scoped(size); }
+    }
+    size = (size + 7) & (0 - 8);
+    if (_heap_base == 0) { alloc_init(); }
+    if (_heap_ptr + size > _heap_end) {
+        if (_cx_heap_grow(_heap_ptr + size) == 0) {
+            syscall(1, 2, "alloc: cx heap exhausted at ", 28);
+            _cx_heap_put_dec(_heap_end - _heap_base);
+            syscall(1, 2, " B (the guest break cannot grow by ", 35);
+            _cx_heap_put_dec(_heap_ptr + size - _heap_end);
+            syscall(1, 2, " B more)\n", 9);
+            syscall(60, 1);
+        }
+    }
+    var ptr = _heap_ptr;
+    _heap_ptr = ptr + size;
+    _heap_used = _heap_used + size;
+    return ptr;
+}
+
+# Grow the heap block [blk, blk + o8) to n8 bytes where it stands: 1 when it is the TOP block
+# (its end is the bump pointer) and the guest break reaches, or can be moved to, blk + n8; 0 when
+# nothing changed (a refused break leaves the copy to alloc(), which reports the exhaustion). The
+# bytes it gains were never issued since alloc_reset scrubbed the heap, so they read zero.
+# _bump_realloc's in-place path (CHANGELOG [6.7.19]).
+fn _alloc_top_resize(blk, o8, n8): i64 {
+    if (_heap_base == 0) { return 0; }
+    if (blk < _heap_base) { return 0; }
+    if (blk + o8 != _heap_ptr) { return 0; }
+    if (blk + n8 > _heap_end) {
+        if (_cx_heap_grow(blk + n8) == 0) { return 0; }
+    }
+    _heap_ptr = blk + n8;
+    _heap_used = _heap_used + n8 - o8;
+    return 1;
+}
+
+# Batch-free: rewind the bump pointer. Scrubs the reused span first, for the
+# same memory-reuse information-leak reason alloc.cyr's Linux arm does —
+# alloc_reset is the only point this allocator hands an address to a new
+# owner. The break stays where it is. ⚠ Invalidates every pointer it has handed out.
+fn alloc_reset(): i64 {
+    # Under CYRIUS_POISON every listed block dies here and its address is re-issued, as on the
+    # other targets: a poison_alloc block re-issued while still listed was linked twice, a cycle
+    # in the bump list (`poison_forget_all`'s contract says the reset does this itself under the
+    # flag). CHANGELOG [6.7.19]
+    #ifdef CYRIUS_POISON
+    poison_forget_all();
+    #endif
+    if (_heap_base == 0) { return 0; }
+    var span = _heap_ptr - _heap_base;
+    if (span > 0) { _alloc_zero(_heap_base, span); }
+    _heap_ptr = _heap_base;
+    _heap_used = 0;
+    _arena_spare_drop();     # lib/alloc.cyr: the spare chunks sit in what this re-issues
+    _cx_heap_resets = _cx_heap_resets + 1;
+    return 0;
+}
+
+# Return the number of heap bytes handed out since the last init/reset.
+fn alloc_used(): i64 {
+    return _heap_used;
+}

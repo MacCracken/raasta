@@ -1,0 +1,74 @@
+# raasta: the scaffold's suite. It holds what the port stands on, before any module exists: the stdlib links, and
+# hisab's f32 records and exact orientation sign give the right answers on the target it runs on (ADR 007).
+# Stdlib leaves and hisab are included by cyrius.cyml.
+
+# The stdlib links.
+fn test_stdlib() {
+    test_group("stdlib");
+    var v = vec_new();
+    vec_push(v, 42);
+    assert_eq(vec_get(v, 0), 42, "a vec holds what was pushed");
+    assert_eq(vec_len(v), 1, "...and counts it");
+    return 0;
+}
+
+# hisab's f32 records: two f32 in 8 bytes, and a distance rounded once.
+fn test_hisab_vectors() {
+    test_group("hisab: f32 vectors");
+    assert_eq(sizeof(HVec2f), 8, "an HVec2f is two f32");
+    assert_eq(sizeof(HVec3f), 12, "an HVec3f is three");
+    var a: HVec2f;
+    var b: HVec2f;
+    a.x = 1.0;
+    a.y = 2.0;
+    b.x = 4.0;
+    b.y = 6.0;
+    var d: f64 = hvec2f_distance(&a, &b);
+    assert_eq(f64_eq(d, 5.0), 1, "the distance from (1, 2) to (4, 6) is 5");
+    return 0;
+}
+
+# hisab's exact orientation sign: (tag, sign) of the triangle a, b, c.
+fn test_hisab_orientation() {
+    test_group("hisab: orient2d_sign");
+    var t0, left = orient2d_sign(0.0, 0.0, 1.0, 0.0, 0.0, 1.0);
+    assert_eq(t0, 0, "a counter-clockwise triangle has a sign");
+    assert_eq(left, 1, "...and it is +1");
+    var t1, right = orient2d_sign(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
+    assert_eq(t1, 0, "a clockwise triangle has a sign");
+    assert_eq(right, 0 - 1, "...and it is -1");
+
+    # (2^-40, 0), (2^20, 2^20), (-2^20, -2^20) turn left by 2^-19. The f64 determinant is 0 (port plan §3.2).
+    var tiny: f64 = 0.0000000000009094947017729282379150390625;
+    var big: f64 = 1048576.0;
+    var neg: f64 = -big;
+    var l: f64 = (big - tiny) * (neg - 0.0);
+    var r: f64 = (neg - tiny) * (big - 0.0);
+    var det: f64 = l - r;
+    assert_eq(f64_eq(det, 0.0), 1, "plain f64 calls a near-collinear triangle collinear");
+    var t2, exact = orient2d_sign(tiny, 0.0, big, big, neg, neg);
+    assert_eq(t2, 0, "the exact sign of the same triangle exists");
+    assert_eq(exact, 1, "...and it is +1");
+
+    var zero: f64 = 0.0;
+    var nan: f64 = zero / zero;
+    var t3, e = orient2d_sign(nan, 0.0, 1.0, 0.0, 0.0, 1.0);
+    assert_eq(t3, 1, "a NaN coordinate is refused");
+    return 0;
+}
+
+# Runs the suite; returns assert_summary()'s failure count (clamped to 1 below).
+fn main() {
+    alloc_init();
+    test_stdlib();
+    test_hisab_vectors();
+    test_hisab_orientation();
+    return assert_summary();
+}
+
+var exit_code = main();
+# Clamp before exiting: assert_summary() returns the raw failure COUNT, and a
+# wait status is only 8 bits — an unclamped 256 / 512 / 768 failures would exit
+# 0 and score PASS. Any failure at all is exit 1.
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

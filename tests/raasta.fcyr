@@ -1,0 +1,18 @@
+# raasta fuzz harness
+
+# Fuzz target: checks the `len` bytes at `data`; returns 0 when they are handled.
+fn fuzz_main(data, len) {
+    if (len == 0) { return 0; }
+    return 0;
+}
+
+# Runs fuzz_main once on a fixed input and reports it.
+fn main() {
+    alloc_init();
+    fuzz_main("test", 4);
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

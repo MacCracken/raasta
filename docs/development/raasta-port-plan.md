@@ -1,8 +1,8 @@
 # raasta Rust → Cyrius port plan
 
 > **ACCEPTED, 2026-12-21**: the maintainer took D1–D21 (§0.2) and E1–E8 (§3.4) as proposed. Drafted 2026-12-20, and reviewed
-> 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). No code has moved: the Rust tree is as tagged. M0 begins when the
-> maintainer says so (D21), and nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it.
+> 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). **M0 began on 2026-12-22**; [`state.md`](state.md) says how far it is.
+> Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it.
 >
 > **The goal**, in the maintainer's words (2026-12-20): "Rust is taken as functionality and features - accuracy is the
 > oracle. Moving away from Rust do not make oracles in that language. Bridges can be held until after primary port
@@ -17,7 +17,7 @@
 | Thing | Value | Source |
 |---|---|---|
 | Rust source (spec) | raasta **1.1.0** (tag `1.1.0`, commit 8c66325; `main` has added only documents since)<br>• **9,719** library code lines (no tests, comments or blanks) in 35 files. The largest: `grid` 1,519, `mesh` 1,323, `heightfield` 699, `hpa` 550, `mesh3d` 523, `tiled` 480, `rvo` 464<br>• **316** public functions and methods; 68 public structs; 9 public enums<br>• **68** public serde types<br>• 3 features: `soorat-compat` (empty), `logging`, `parallel` | `Cargo.toml`, `src/`; counted 2026-12-20 over the non-test part of each file |
-| Rust tests | **744**: 732 unit, 10 integration, 2 doc. 4 examples | `#[test]` counts; the total is `CLAUDE.md`'s. Not re-run for this plan |
+| Rust tests | **744**: 732 unit, 10 integration, 2 doc. 4 examples | `#[test]` counts; the total is `rust-old/docs/guides/testing.md`'s. Not re-run for this plan |
 | Rust's math | **f32 on glam `Vec2` / `Vec3`**, with f64 in `heightfield` and one line of `formation`. Few transcendentals: `cos` 4, `sin` 2, `hypot` 1, `sqrt` 7 | pattern counts over the same text |
 | Rust's text and formats | JSON through serde; two binary formats, `RNAV` (v2, reads v1) and `RNV3`; one error type with three messages | `mesh.rs`, `mesh3d.rs`, `error.rs` |
 | Rust's state | No globals. 11 hand-written `Ord` impls for heap entries; hash maps in `mesh`, `multilayer`, `tiled`, `triangulate`, `rvo`, `hpa` and `crowd` | `src/` |
@@ -341,7 +341,10 @@ tracing, tracing-subscriber and criterion.
    until M9.
 3. **`cyrius.cyml`**: pin 6.7.24, `version = "${file:VERSION}"`, `dce = true`, `[lib]` and `[lib.parallel]`, and
    `[deps.hisab]` at tag 3.6.0 with `modules = ["dist/hisab.cyr"]`. It is a production dependency, so a consumer's own
-   `cyrius deps` brings it. A stdlib leaf joins with its first caller.
+   `cyrius deps` brings it. **The whole bundle, not single modules**: `cyrius deps` resolves hisab once for a program, so if raasta named
+   six modules and came first, a library that needs the rest would not build (tried 2026-12-21 on 6.7.24). By the maintainer's word cyrius
+   6.8.0 repairs this; the port is not on it, and tries it again when the pin moves there. An application that wants the small size names
+   the modules itself (§10, L3). A stdlib leaf joins with its first caller.
 4. **The oracle**: falak's core re-pointed (§1.1 says which tag), plus the reference solvers of §3.1, `spec_facts.txt` and `gates.sh`.
 5. **Probes**, each a script with a recorded result in `docs/development/port-parity.md`:
 
@@ -468,9 +471,10 @@ Compiling the first takes 0.25 s and the second 0.71 s.
 
 | # | Upstream | Request | Existing issue | Stand-in | Status |
 |---|---|---|---|---|---|
-| L1 | hisab | f32 vectors as records, with no allocation; `Vec2` first; each operation in f64 and rounded once | `hisab/docs/development/issues/archived/2026-12-02-no-f32-value-type-vector-tier.md`, from sharira; raasta's needs added 2026-12-20 | none needed | **closed in 3.6.0**: `HVec2f`, `HVec3f`, `hvec2f_*`, `hvec3f_*`. They cover every vector operation 1.1.0 uses but one, the component-wise `abs` of a normal in `mesh3d`, which is three `f32` operations. Each result is the f32 nearest the exact value, which is stricter than what was asked |
+| L1 | hisab | f32 vectors as records, with no allocation; `Vec2` first; each operation in f64 and rounded once | `hisab/docs/development/issues/archived/2026-12-02-no-f32-value-type-vector-tier.md`, from sharira; raasta's needs added 2026-12-20 | none needed | **closed in 3.6.0**: `HVec2f`, `HVec3f`, `hvec2f_*`, `hvec3f_*`. They cover every vector operation 1.1.0 uses but one, the component-wise `abs` of a normal in `mesh3d` (L4). Each result is the f32 nearest the exact value, which is stricter than what was asked |
 | L2 | hisab | the exact sign of a 2D orientation as a public function, safe on several threads | `hisab/docs/development/issues/archived/2026-12-20-exact-orientation-sign-is-private.md`, filed for raasta | none needed | **closed in 3.6.0**: `orient2d_sign`. It gives the right sign for §3.2's counterexample on three targets, and refuses a NaN. That it holds from several threads is hisab's measurement; P5 repeats it |
-| L3 | hisab | a small bundle with the f32 vectors and `orient2d_sign` alone, for the 1.8 MB above | none found | none needed | **not filed**: it blocks nothing, and waits for the maintainer's word |
+| L3 | hisab | a small bundle with the f32 vectors and `orient2d_sign` alone, for the 1.8 MB above | `hisab/docs/development/issues/2026-12-21-no-small-bundle-for-the-f32-vectors-and-orient2d-sign.md`, filed for raasta | none needed | **open, for later; blocks nothing.** An application can name the six modules in its own `[deps.hisab]` today: 524,824 bytes on aarch64 where the bundle gives 2,228,760. The migration guide says so |
+| L4 | hisab | component-wise `abs` for the value-type vectors | `hisab/docs/development/issues/2026-12-21-no-component-wise-abs-for-value-type-vectors.md`, filed for raasta | three scalar `abs` in `mesh3d`, marked `UPSTREAM(L4)` | **open, for later; blocks nothing** |
 
 ---
 
@@ -507,6 +511,10 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-22**: the maintainer: "lets begin the porting process". M0 began. Two details differ from §5 as written: 1.1.0's README and its two
+  guides are frozen in `rust-old/` too, because they hold promises the truth gate is judged by; and `[lib]` joins `cyrius.cyml` with the
+  first module, as falak's did.
+- **2026-12-21**: the maintainer: "file the hisab items for later repair". L3 and L4 are filed in hisab. Neither holds a milestone.
 - **2026-12-21**: the maintainer: "Accept all", to D1–D21 and E1–E8 as proposed. M0 waits for its own word (D21), and so does filing L3.
   Checking the audit notes for choices not listed found one: S7, which this plan had settled against the audit's suggestion. It is E9, open.
 - **2026-12-21**: the maintainer asked for a review against the latest hisab and cyrius 6.7.24, and then for its corrections to be made here.

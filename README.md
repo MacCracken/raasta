@@ -4,6 +4,19 @@
 
 Built on [hisab](https://github.com/MacCracken/hisab) for math. Used by [kiran](https://github.com/MacCracken/kiran) (game engine), [joshua](https://github.com/MacCracken/joshua) (simulation), and [impetus](https://github.com/MacCracken/impetus) (physics).
 
+## Status
+
+**Raasta is being ported from Rust to Cyrius, and the port has no library modules yet.** It ships as 2.0.0. Progress is in [`state.md`](docs/development/state.md), and the [port plan](docs/development/raasta-port-plan.md) says what comes when.
+
+Until then, use the Rust crate. 1.1.0 is the final Rust release; it stays on crates.io and receives no new features. Its examples are in [its README](rust-old/README.md) and [its usage guide](rust-old/docs/guides/usage.md).
+
+```toml
+[dependencies]
+raasta = "1"
+```
+
+The features below are 1.1.0's, which is the port's functional spec. Where 1.1.0 is not accurate, 2.0.0 is: [ADR 005](docs/adr/005-port-api-divergences.md) lists every difference. 1.1.0's bridges to impetus, jantu and pavan follow in 2.1.0.
+
 ## Features
 
 ### Grid Pathfinding
@@ -53,69 +66,38 @@ Built on [hisab](https://github.com/MacCracken/hisab) for math. Used by [kiran](
 - **Request batching** — priority queue with per-frame budget
 - **Query objects** — pre-allocated scratch buffers, zero per-path allocation
 - **SOA RVO** — struct-of-arrays layout with pre-allocated work buffers
-- **Parallel pathfinding** — rayon-powered batch operations (feature-gated)
-- **55 criterion benchmarks** with CSV history tracking
-
-## Quick Start
-
-```rust
-use raasta::{NavGrid, GridPos};
-
-let mut grid = NavGrid::new(20, 20, 1.0);
-grid.set_walkable(10, 5, false); // wall
-
-let path = grid.find_path(GridPos::new(0, 0), GridPos::new(19, 19));
-assert!(path.is_some());
-```
-
-### NavMesh Pathfinding
-
-```rust
-use raasta::{NavMesh, Vec2};
-
-let mesh = NavMesh::bake(&[
-    Vec2::new(0.0, 0.0),
-    Vec2::new(100.0, 0.0),
-    Vec2::new(100.0, 100.0),
-    Vec2::new(0.0, 100.0),
-]);
-
-let path = mesh.find_path(Vec2::new(5.0, 5.0), Vec2::new(95.0, 95.0));
-```
-
-### RVO Collision Avoidance
-
-```rust
-use raasta::{RvoSimulation, RvoAgent, Vec2};
-
-let mut sim = RvoSimulation::new(2.0);
-let a = sim.add_agent(RvoAgent::new(Vec2::ZERO, 0.5, 2.0));
-sim.set_preferred_velocity(a, Vec2::new(1.0, 0.0));
-sim.step(0.016);
-```
+- **Parallel pathfinding** — batch operations on worker threads (a bundle of its own)
 
 ## Feature Flags
 
-| Flag | Description | Default |
-|------|-------------|---------|
-| `logging` | Structured tracing on all operations | off |
-| `soorat-compat` | Visualization data for soorat renderer | off |
-| `parallel` | Rayon-powered parallel pathfinding | off |
+| 1.1.0 | 2.0.0 |
+|---|---|
+| `logging` | the build flag `-D RAASTA_LOGGING` |
+| `soorat-compat` | part of the one bundle |
+| `parallel` | a bundle of its own, `dist/raasta-parallel.cyr` |
+
+## Building the port
+
+```sh
+cyrius deps                              # vendors the pinned stdlib and hisab into lib/
+cyrius build src/main.cyr build/raasta   # compile
+cyrius test                              # run the suites
+```
 
 ## Dependency Stack
 
 ```
 raasta (navigation/pathfinding)
-  └── hisab (math — Vec2, Vec3, geometry)
-        └── glam (SIMD linear algebra)
+  └── hisab (math — f32 vector records, the exact orientation sign)
 ```
 
 ## Documentation
 
 - [Architecture Overview](docs/architecture/overview.md)
 - [Roadmap](docs/development/roadmap.md)
-- [Usage Guide](docs/guides/usage.md)
-- [Testing Guide](docs/guides/testing.md)
+- [Port plan](docs/development/raasta-port-plan.md) and [state](docs/development/state.md)
+- [Decision records](docs/adr/README.md)
+- [Getting started](docs/guides/getting-started.md)
 - [Changelog](CHANGELOG.md)
 
 ## License

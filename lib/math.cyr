@@ -1,0 +1,2242 @@
+# math.cyr — extended math functions for f64
+# Usage: include "lib/math.cyr"
+# Includes: lib/cpuid.cyr (f64_fma's FMA3 test); the rest uses the f64 builtins directly
+#
+# Provides: the F64_* constants; the polyfills behind the f64_exp / f64_ln /
+#           f64_log2 / f64_exp2 / f64_atan builtins on aarch64 and behind
+#           f64_sin / f64_cos on EVERY target (6.6.9);
+#           f64_clamp, f64_min, f64_max, f64_lerp, f64_sign,
+#           f64_fract, f64_fmod, f64_rem_euclid, f32_fmod, f32_rem_euclid
+#           (exact; CHANGELOG [6.7.21]), gcd, lcm, f64_parse, f64_parse_n, f64_parse_ok
+#           (correctly rounded — a port of bayan 1.5.10's parser, CHANGELOG [6.6.13];
+#           f64_parse_n, the length-bounded form, CHANGELOG [6.7.9]); f32_parse, f32_parse_n,
+#           f32_parse_ok (the decimal rounded once to binary32), f32_from_i64, f32_from_u64
+#           (an integer rounded once; CHANGELOG [6.7.23]); f16_from, f16_to (binary16; CHANGELOG [6.7.23]);
+#           Rust's f64 / f32 surface (CHANGELOG [6.7.21]): the typed F64_MAX ..
+#           F64_NAN / F32_MAX .. F32_NAN constants, f64_is_nan / _is_finite /
+#           _is_infinite / _is_normal, f64_copysign, f64_sin_cos, f64_total_cmp,
+#           f64_fract_trunc, f64_round_ties_away, f64_from_u64, u64_add_sat, the
+#           saturating f64_to_{i8,i16,i32,i64,u8,u16,u32,u64}_sat, and the f32 forms
+#           (f32_min, f32_max, f32_clamp, f32_is_*, f32_copysign, f32_total_cmp,
+#           f32_fract_trunc, f32_round_ties_away, f32_to_*_sat).
+#           f64_fma, a·b + c rounded once (CHANGELOG [6.7.23]).
+#           (sinh, cosh, tanh, pow and hypot live in lib/ganita.cyr.)
+# All f64 functions operate on f64 bit patterns; an f32 one takes binary32 bits in the
+# low 32 (what f32_from gives).
+
+include "lib/cpuid.cyr"
+
+# Constants (f64 bit patterns)
+#
+# Universal mathematical constants (f64 bit patterns).
+# Covers the set every downstream math consumer needs.
+# Literals are in hex for traceability — each byte group maps
+# directly to the IEEE 754 sign/exponent/mantissa split.
+var F64_ONE           = 0x3FF0_0000_0000_0000;   # 1.0
+var F64_TWO           = 0x4000_0000_0000_0000;   # 2.0
+var F64_HALF          = 0x3FE0_0000_0000_0000;   # 0.5
+var F64_ONE_HALF      = 0x3FF8_0000_0000_0000;   # 1.5
+var F64_TWO_HALF      = 0x4004_0000_0000_0000;   # 2.5
+var F64_PI            = 0x4009_21FB_5444_2D18;   # π
+var F64_PI_2          = 0x3FF9_21FB_5444_2D18;   # π/2
+var F64_PI_4          = 0x3FE9_21FB_5444_2D18;   # π/4
+var F64_PI_6          = 0x3FE0_C152_382D_7365;   # π/6 ≈ 0.5235987755982988
+var F64_2_PI          = 0x3FE4_5F30_6DC9_C883;   # 2/π ≈ 0.6366197723675814
+var F64_TAU           = 0x4019_21FB_5444_2D18;   # 2π
+var F64_E             = 0x4005_BF0A_8B14_5769;   # e
+var F64_LN2           = 0x3FE6_2E42_FEFA_39EF;   # ln(2)
+var F64_LN10          = 0x4002_6BB1_BBB5_5516;   # ln(10)
+var F64_LOG2E         = 0x3FF7_1547_652B_82FE;   # 1/ln(2) ≈ 1.4426950408889634 (v5.8.4)
+var F64_FRAC_1_SQRT2  = 0x3FE6_A09E_667F_3BCD;   # 1/√2
+var F64_SQRT2         = 0x3FF6_A09E_667F_3BCD;   # √2
+
+# Double-double constants from the v6.4.25 trig reduction, which 6.6.9 replaced with
+# fdlibm's (see the sin / cos section). Nothing in this file uses them any more; they
+# stay because they are public — prakash builds its own Dekker products on
+# F64_DD_SPLIT. The _SH/_SL pairs are the Dekker split (top 26 bits / the rest) of
+# the 2/π and π/2 hi words; _LO is each constant's second word.
+var F64_DD_SPLIT      = 0x41A0_0000_0200_0000;   # 2^27+1 (Dekker split factor)
+var F64_TRIG_BIG      = 0x40C0_0000_0000_0000;   # 8192.0 — the old dd-path threshold
+var F64_2PI_LO        = 0xBC86_B01E_C541_7056;   # 2/π low word (dd tail)
+var F64_2PI_SH        = 0x3FE4_5F30_7000_0000;   # split-hi of 2/π hi word
+var F64_2PI_SL        = 0xBE31_B1BB_E800_0000;   # split-lo of 2/π hi word
+var F64_PI2_LO        = 0x3C91_A626_3314_5C07;   # π/2 low word (dd tail)
+var F64_PI2_SH        = 0x3FF9_21FB_5800_0000;   # split-hi of π/2 hi word
+var F64_PI2_SL        = 0xBE4D_DE97_4000_0000;   # split-lo of π/2 hi word
+
+# Rust's f64:: / f32:: constants, TYPED, so `F64_EPSILON * x` is float arithmetic — the untyped
+# F64_* words above are integers to the compiler (`F64_PI * x` multiplies bit patterns) and stay
+# as they are. The f64 ones are bit patterns; the finite f32 ones are float literals, each a
+# binary32 value the compiler stores exactly; the f32 infinities and NaN are binary32 patterns
+# (no float literal spells them). F64_MIN is not here: Rust's MIN is -MAX, C's DBL_MIN is
+# MIN_POSITIVE. CHANGELOG [6.7.21]
+var F64_MAX: f64          = 0x7FEF_FFFF_FFFF_FFFF;   # 1.7976931348623157e308, the largest finite
+var F64_MIN_POSITIVE: f64 = 0x0010_0000_0000_0000;   # 2^-1022, the least normal
+var F64_EPSILON: f64      = 0x3CB0_0000_0000_0000;   # 2^-52, the gap above 1.0
+var F64_INFINITY: f64     = 0x7FF0_0000_0000_0000;
+var F64_NEG_INFINITY: f64 = 0xFFF0_0000_0000_0000;
+var F64_NAN: f64          = 0x7FF8_0000_0000_0000;   # a quiet NaN, positive (Rust's f64::NAN)
+var F32_MAX: f32          = 340282346638528859811704183484516925440.0;   # (2 - 2^-23)·2^127, 0x7F7FFFFF
+var F32_MIN_POSITIVE: f32 = 0.000000000000000000000000000000000000011754943508222875;  # 2^-126, 0x00800000
+var F32_EPSILON: f32      = 0.00000011920928955078125;   # 2^-23, 0x34000000
+var F32_INFINITY: f32     = 0x7F80_0000;
+var F32_NEG_INFINITY: f32 = 0xFF80_0000;
+var F32_NAN: f32          = 0x7FC0_0000;   # Rust's f32::NAN
+
+# ============================================================
+# The exp / ln family: f64_exp, f64_ln, f64_log2, f64_exp2.
+# ============================================================
+# x86 lowers these builtins to native x87 (fyl2x, f2xm1, fscale). aarch64 has no
+# such instructions, so its backend calls the `_f64_*_polyfill` fns below; they
+# compile on every target and the gates call them directly on x86 too.
+#
+# The contract, on EVERY target (CHANGELOG [6.6.8]):
+#   * finite results are within 1 ulp of the correctly rounded value. NEITHER path is
+#     correctly rounded: x87 misrounds about 5 % of normal exp results, and the exp /
+#     exp2 polyfills about 0.1 % (measured against MPFR, CHANGELOG [6.7.21]). A program
+#     that needs the correctly rounded value calls lib/ganita.cyr's `_cr` tier
+#     (ganita_f64_exp_cr, ganita_f64_ln_cr, ganita_f64_log2_cr, ...);
+#   * IEEE-754 / C special values: ln/log2 of +0 or -0 is -inf, of any NEGATIVE
+#     number (not only -1 or -inf) is NaN, of +inf is +inf; exp/exp2 overflow to
+#     +inf and underflow through the subnormals to +0; NaN in gives NaN out;
+#   * results are NOT promised bit-identical across targets. x87 and these
+#     ports are both within 1 ulp, but not always the same ulp. A program that
+#     needs identical bits on every target calls the `_f64_*_polyfill` fns
+#     directly — they are pure f64 add/sub/mul/div and integer bit operations,
+#     so they give the same bits everywhere (on every target, not across cyrius
+#     versions: 6.7.21 changed the last bit of about 10 % of normal and 0.9 % of
+#     subnormal exp / exp2 results, all but ~0.15 % of those to the correctly
+#     rounded value).
+#
+# ln and log2 are ports of fdlibm 5.3 (e_log.c) and FreeBSD msun (e_log2.c +
+# k_log.h), which carry a < 1 ulp bound; exp and exp2 are Arm's table-driven design
+# (below). They replaced Taylor-series polyfills (v5.7.31 exp/ln, v5.8.4 log2,
+# v6.4.25 exp2) that had no special-value handling in ln and no range check on the
+# 2^n exponent pack in exp/exp2, and were 200-2,300 ulp off: ln of every negative
+# number other than -2^k came back a large POSITIVE finite value, and exp(1000)
+# came back negative.
+
+# ln's Cody-Waite two-word ln2. ln2_hi has 21 trailing zero bits, so k·ln2_hi is
+# exact for |k| ≤ 2^21.
+var _F64_LN2_HI    = 0x3FE62E42FEE00000;
+var _F64_LN2_LO    = 0x3DEA39EF35793C76;
+
+# exp / exp2 — Arm's optimized-routines (math/exp.c, exp2.c, exp_data.c; MIT licence),
+# the design glibc ships since 2.28, without FMA. It replaced fdlibm's e_exp.c kernel
+# (6.6.8 – 6.7.20), which rounded y to 53 bits and then rounded a subnormal result a
+# SECOND time in its final 2^-1000 multiply (exp(-708.625718966676) one subnormal ulp
+# low), and whose rational kernel misrounded about 10 % of normal results. Against
+# MPFR this one misrounds about 0.1 % of normal results and 0.002 % of subnormal ones
+# (tests/gates/stdlib/exp_polyfill_mpfr_oracle.sh). CHANGELOG [6.7.21]
+#
+# x = k/128 + r (exp: r = x − k·ln2/128 in two words), |r| ≤ 1/256, and
+# 2^(k/128) = 2^((k−j)/128) · H_j · (1 + T_j) with j = k & 127; the result is
+# scale + scale·tmp, scale = 2^((k−j)/128)·H_j, tmp = T_j + (the order-5 polynomial
+# for e^r − 1 or 2^r − 1). k is rounded to nearest by adding 1.5·2^52 (exp2: /128)
+# and read from that sum's low bits; adding k << 45 to the table's H_j bits − (j << 45)
+# puts (k − j)/128 into the exponent field with integer wrap-around, which
+# `_f64_exp_scale` undoes for the arguments near overflow and underflow.
+
+# 2^(j/128) ≈ H_j·(1 + T_j) for j = 0 … 127, two words per j: T_j's bits at 2j, and
+# H_j's bits − (j << 45) at 2j + 1. H_j is 2^(j/128) correctly rounded, T_j the
+# relative rest (2^(j/128) − H_j)/H_j rounded: computed with MPFR at 300 bits, and
+# equal word for word to glibc's __exp_data.tab. tests/gates/stdlib/
+# exp_polyfill_mpfr_oracle.sh re-derives every word; tests/tcyr/crossos/
+# f64_log_exp_polyfill.tcyr checks exp2(j/128) is 2^(j/128) correctly rounded.
+var _F64_EXP_T: i64[256] = {
+    0x0000000000000000, 0x3FF0000000000000, 0x3C9B3B4F1A88BF6E, 0x3FEFF63DA9FB3335,
+    0xBC7160139CD8DC5D, 0x3FEFEC9A3E778061, 0xBC905E7A108766D1, 0x3FEFE315E86E7F85,
+    0x3C8CD2523567F613, 0x3FEFD9B0D3158574, 0xBC8BCE8023F98EFA, 0x3FEFD06B29DDF6DE,
+    0x3C60F74E61E6C861, 0x3FEFC74518759BC8, 0x3C90A3E45B33D399, 0x3FEFBE3ECAC6F383,
+    0x3C979AA65D837B6D, 0x3FEFB5586CF9890F, 0x3C8EB51A92FDEFFC, 0x3FEFAC922B7247F7,
+    0x3C3EBE3D702F9CD1, 0x3FEFA3EC32D3D1A2, 0xBC6A033489906E0B, 0x3FEF9B66AFFED31B,
+    0xBC9556522A2FBD0E, 0x3FEF9301D0125B51, 0xBC5080EF8C4EEA55, 0x3FEF8ABDC06C31CC,
+    0xBC91C923B9D5F416, 0x3FEF829AAEA92DE0, 0x3C80D3E3E95C55AF, 0x3FEF7A98C8A58E51,
+    0xBC801B15EAA59348, 0x3FEF72B83C7D517B, 0xBC8F1FF055DE323D, 0x3FEF6AF9388C8DEA,
+    0x3C8B898C3F1353BF, 0x3FEF635BEB6FCB75, 0xBC96D99C7611EB26, 0x3FEF5BE084045CD4,
+    0x3C9AECF73E3A2F60, 0x3FEF54873168B9AA, 0xBC8FE782CB86389D, 0x3FEF4D5022FCD91D,
+    0x3C8A6F4144A6C38D, 0x3FEF463B88628CD6, 0x3C807A05B0E4047D, 0x3FEF3F49917DDC96,
+    0x3C968EFDE3A8A894, 0x3FEF387A6E756238, 0x3C875E18F274487D, 0x3FEF31CE4FB2A63F,
+    0x3C80472B981FE7F2, 0x3FEF2B4565E27CDD, 0xBC96B87B3F71085E, 0x3FEF24DFE1F56381,
+    0x3C82F7E16D09AB31, 0x3FEF1E9DF51FDEE1, 0xBC3D219B1A6FBFFA, 0x3FEF187FD0DAD990,
+    0x3C8B3782720C0AB4, 0x3FEF1285A6E4030B, 0x3C6E149289CECB8F, 0x3FEF0CAFA93E2F56,
+    0x3C834D754DB0ABB6, 0x3FEF06FE0A31B715, 0x3C864201E2AC744C, 0x3FEF0170FC4CD831,
+    0x3C8FDD395DD3F84A, 0x3FEEFC08B26416FF, 0xBC86A3803B8E5B04, 0x3FEEF6C55F929FF1,
+    0xBC924AEDCC4B5068, 0x3FEEF1A7373AA9CB, 0xBC9907F81B512D8E, 0x3FEEECAE6D05D866,
+    0xBC71D1E83E9436D2, 0x3FEEE7DB34E59FF7, 0xBC991919B3CE1B15, 0x3FEEE32DC313A8E5,
+    0x3C859F48A72A4C6D, 0x3FEEDEA64C123422, 0xBC9312607A28698A, 0x3FEEDA4504AC801C,
+    0xBC58A78F4817895B, 0x3FEED60A21F72E2A, 0xBC7C2C9B67499A1B, 0x3FEED1F5D950A897,
+    0x3C4363ED60C2AC11, 0x3FEECE086061892D, 0x3C9666093B0664EF, 0x3FEECA41ED1D0057,
+    0x3C6ECCE1DAA10379, 0x3FEEC6A2B5C13CD0, 0x3C93FF8E3F0F1230, 0x3FEEC32AF0D7D3DE,
+    0x3C7690CEBB7AAFB0, 0x3FEEBFDAD5362A27, 0x3C931DBDEB54E077, 0x3FEEBCB299FDDD0D,
+    0xBC8F94340071A38E, 0x3FEEB9B2769D2CA7, 0xBC87DECCDC93A349, 0x3FEEB6DAA2CF6642,
+    0xBC78DEC6BD0F385F, 0x3FEEB42B569D4F82, 0xBC861246EC7B5CF6, 0x3FEEB1A4CA5D920F,
+    0x3C93350518FDD78E, 0x3FEEAF4736B527DA, 0x3C7B98B72F8A9B05, 0x3FEEAD12D497C7FD,
+    0x3C9063E1E21C5409, 0x3FEEAB07DD485429, 0x3C34C7855019C6EA, 0x3FEEA9268A5946B7,
+    0x3C9432E62B64C035, 0x3FEEA76F15AD2148, 0xBC8CE44A6199769F, 0x3FEEA5E1B976DC09,
+    0xBC8C33C53BEF4DA8, 0x3FEEA47EB03A5585, 0xBC845378892BE9AE, 0x3FEEA34634CCC320,
+    0xBC93CEDD78565858, 0x3FEEA23882552225, 0x3C5710AA807E1964, 0x3FEEA155D44CA973,
+    0xBC93B3EFBF5E2228, 0x3FEEA09E667F3BCD, 0xBC6A12AD8734B982, 0x3FEEA012750BDABF,
+    0xBC6367EFB86DA9EE, 0x3FEE9FB23C651A2F, 0xBC80DC3D54E08851, 0x3FEE9F7DF9519484,
+    0xBC781F647E5A3ECF, 0x3FEE9F75E8EC5F74, 0xBC86EE4AC08B7DB0, 0x3FEE9F9A48A58174,
+    0xBC8619321E55E68A, 0x3FEE9FEB564267C9, 0x3C909CCB5E09D4D3, 0x3FEEA0694FDE5D3F,
+    0xBC7B32DCB94DA51D, 0x3FEEA11473EB0187, 0x3C94ECFD5467C06B, 0x3FEEA1ED0130C132,
+    0x3C65EBE1ABD66C55, 0x3FEEA2F336CF4E62, 0xBC88A1C52FB3CF42, 0x3FEEA427543E1A12,
+    0xBC9369B6F13B3734, 0x3FEEA589994CCE13, 0xBC805E843A19FF1E, 0x3FEEA71A4623C7AD,
+    0xBC94D450D872576E, 0x3FEEA8D99B4492ED, 0x3C90AD675B0E8A00, 0x3FEEAAC7D98A6699,
+    0x3C8DB72FC1F0EAB4, 0x3FEEACE5422AA0DB, 0xBC65B6609CC5E7FF, 0x3FEEAF3216B5448C,
+    0x3C7BF68359F35F44, 0x3FEEB1AE99157736, 0xBC93091FA71E3D83, 0x3FEEB45B0B91FFC6,
+    0xBC5DA9B88B6C1E29, 0x3FEEB737B0CDC5E5, 0xBC6C23F97C90B959, 0x3FEEBA44CBC8520F,
+    0xBC92434322F4F9AA, 0x3FEEBD829FDE4E50, 0xBC85CA6CD7668E4B, 0x3FEEC0F170CA07BA,
+    0x3C71AFFC2B91CE27, 0x3FEEC49182A3F090, 0x3C6DD235E10A73BB, 0x3FEEC86319E32323,
+    0xBC87C50422622263, 0x3FEECC667B5DE565, 0x3C8B1C86E3E231D5, 0x3FEED09BEC4A2D33,
+    0xBC91BBD1D3BCBB15, 0x3FEED503B23E255D, 0x3C90CC319CEE31D2, 0x3FEED99E1330B358,
+    0x3C8469846E735AB3, 0x3FEEDE6B5579FDBF, 0xBC82DFCD978E9DB4, 0x3FEEE36BBFD3F37A,
+    0x3C8C1A7792CB3387, 0x3FEEE89F995AD3AD, 0xBC907B8F4AD1D9FA, 0x3FEEEE07298DB666,
+    0xBC55C3D956DCAEBA, 0x3FEEF3A2B84F15FB, 0xBC90A40E3DA6F640, 0x3FEEF9728DE5593A,
+    0xBC68D6F438AD9334, 0x3FEEFF76F2FB5E47, 0xBC91EEE26B588A35, 0x3FEF05B030A1064A,
+    0x3C74FFD70A5FDDCD, 0x3FEF0C1E904BC1D2, 0xBC91BDFBFA9298AC, 0x3FEF12C25BD71E09,
+    0x3C736EAE30AF0CB3, 0x3FEF199BDD85529C, 0x3C8EE3325C9FFD94, 0x3FEF20AB5FFFD07A,
+    0x3C84E08FD10959AC, 0x3FEF27F12E57D14B, 0x3C63CDAF384E1A67, 0x3FEF2F6D9406E7B5,
+    0x3C676B2C6C921968, 0x3FEF3720DCEF9069, 0xBC808A1883CCB5D2, 0x3FEF3F0B555DC3FA,
+    0xBC8FAD5D3FFFFA6F, 0x3FEF472D4A07897C, 0xBC900DAE3875A949, 0x3FEF4F87080D89F2,
+    0x3C74A385A63D07A7, 0x3FEF5818DCFBA487, 0xBC82919E2040220F, 0x3FEF60E316C98398,
+    0x3C8E5A50D5C192AC, 0x3FEF69E603DB3285, 0x3C843A59AC016B4B, 0x3FEF7321F301B460,
+    0xBC82D52107B43E1F, 0x3FEF7C97337B9B5F, 0xBC892AB93B470DC9, 0x3FEF864614F5A129,
+    0x3C74B604603A88D3, 0x3FEF902EE78B3FF6, 0x3C83C5EC519D7271, 0x3FEF9A51FBC74C83,
+    0xBC8FF7128FD391F0, 0x3FEFA4AFA2A490DA, 0xBC8DAE98E223747D, 0x3FEFAF482D8E67F1,
+    0x3C8EC3BC41AA2008, 0x3FEFBA1BEE615A27, 0x3C842B94C3A9EB32, 0x3FEFC52B376BBA97,
+    0x3C8A64A931D185EE, 0x3FEFD0765B6E4540, 0xBC8E37BAE43BE3ED, 0x3FEFDBFDAD9CBE14,
+    0x3C77893B4D91CD9D, 0x3FEFE7C1819E90D8, 0x3C5305C14160CC89, 0x3FEFF3C22B8F71F1
+};
+
+# exp / exp2 near overflow and underflow (exp |x| ≥ 512, exp2 |x| > 928), where
+# scale's exponent field (sbits) may have wrapped. k > 0 (bit 31 of ki clear,
+# |k| < 2^31): `ub` binades (1009 for exp, 1 for exp2) come out of the exponent and
+# are multiplied back in after the add, so the result overflows to +inf only there.
+# k < 0: the result is 2^-1022 · y. When y < 1 the result is subnormal, and y is
+# rounded ONCE, at the subnormal's ulp: hi = 1 + y has ulp 2^-52 (2^-1074 after the
+# scale), lo carries y's own rounding error, (hi + lo) − 1 is exact, and so is the
+# final multiply. Rounding y to 53 bits and then multiplying it into the subnormal
+# range rounds twice — fdlibm's defect. (hi + lo) − 1 is +0, never -0, when it
+# cancels: cyrius rounds to nearest.
+fn _f64_exp_scale(tmp, sbits, ki, ub): i64 {
+    if ((ki & 0x80000000) == 0) {
+        var su = sbits - (ub << 52);
+        return f64_mul((ub + 1023) << 52, f64_add(su, f64_mul(su, tmp)));
+    }
+    var s = sbits + (1022 << 52);
+    var st = f64_mul(s, tmp);
+    var y = f64_add(s, st);
+    if (f64_lt(y, F64_ONE) == 1) {
+        var lo = f64_add(f64_sub(s, y), st);
+        var hi = f64_add(F64_ONE, y);
+        lo = f64_add(f64_add(f64_sub(F64_ONE, hi), y), lo);
+        y = f64_sub(f64_add(hi, lo), F64_ONE);
+    }
+    return f64_mul(0x0010000000000000, y);                      # 2^-1022
+}
+
+# exp(x). ⛔ The range checks read x's OWN bits, before x·128/ln2 is formed: for a
+# large |x| that product no longer leaves k in the shift sum's low bits, and for x
+# near -DBL_MAX it overflows to -inf; a product trusted that way used to turn into a
+# plausible FINITE answer (exp(-1e19) was 1.0, exp(-DBL_MAX) was +inf; CHANGELOG [6.6.8]).
+fn _f64_exp_polyfill(x): i64 {
+    var top = (x >> 52) & 0x7FF;
+    if (top < 0x3C9) { return f64_add(F64_ONE, x); }          # |x| < 2^-54: 1 + x
+    var slow = 0;
+    if (top >= 0x408) {                                        # |x| ≥ 512, inf or NaN
+        if (top >= 0x409) {                                    # |x| ≥ 1024
+            if (x == 0xFFF0000000000000) { return 0; }         # exp(-inf) = +0
+            if (top == 0x7FF) { return f64_add(F64_ONE, x); }  # NaN (quieted), +inf
+            if (((x >> 63) & 1) == 1) { return 0; }            # underflow to +0
+            return 0x7FF0000000000000;                         # overflow to +inf
+        }
+        slow = 1;
+    }
+    var kd = f64_add(f64_mul(0x40671547652B82FE, x), 0x4338000000000000);   # x·128/ln2 + 1.5·2^52
+    var ki = kd;
+    kd = f64_sub(kd, 0x4338000000000000);                      # k
+    var r = f64_add(x, f64_mul(kd, 0xBF762E42FEFA0000));       # - k·ln2/128, hi word (exact)
+    r = f64_add(r, f64_mul(kd, 0xBD0CF79ABC9E3B3A));           #   ... and lo word
+    var j = (ki & 127) << 1;
+    var sbits = _F64_EXP_T[j + 1] + (ki << 45);
+    var r2 = f64_mul(r, r);
+    # T_j + r + r²·(C2 + r·C3) + r⁴·(C4 + r·C5), summed in that order. C2..C5 are
+    # optimized-routines exp_data.c's `poly` (abs error 1.555·2^-66 for |r| ≤ ln2/256).
+    var tmp = f64_add(_F64_EXP_T[j], r);
+    tmp = f64_add(tmp, f64_mul(r2, f64_add(0x3FDFFFFFFFFFFDBD, f64_mul(r, 0x3FC555555555543C))));
+    tmp = f64_add(tmp, f64_mul(f64_mul(r2, r2), f64_add(0x3FA55555CF172B91, f64_mul(r, 0x3F81111167A4D017))));
+    if (slow == 1) { return _f64_exp_scale(tmp, sbits, ki, 1009); }
+    return f64_add(sbits, f64_mul(sbits, tmp));
+}
+
+# exp2(x) = 2^x. The range checks read x's own bits first, for the same reason as exp's.
+fn _f64_exp2_polyfill(x): i64 {
+    var top = (x >> 52) & 0x7FF;
+    if (top < 0x3C9) { return f64_add(F64_ONE, x); }          # |x| < 2^-54: 1 + x
+    var slow = 0;
+    if (top >= 0x408) {                                        # |x| ≥ 512, inf or NaN
+        var ax = x & 0x7FFFFFFFFFFFFFFF;
+        if (top >= 0x409) {                                    # |x| ≥ 1024
+            if (x == 0xFFF0000000000000) { return 0; }         # exp2(-inf) = +0
+            if (top == 0x7FF) { return f64_add(F64_ONE, x); }  # NaN (quieted), +inf
+            if (((x >> 63) & 1) == 0) { return 0x7FF0000000000000; }   # x ≥ 1024
+            if (ax >= 0x4090CC0000000000) { return 0; }        # x ≤ -1075 (2^-1075 ties to +0)
+        }
+        if (ax > 0x408D000000000000) { slow = 1; }             # |x| > 928
+    }
+    var kd = f64_add(x, 0x42C8000000000000);                   # x + 1.5·2^52/128
+    var ki = kd;
+    kd = f64_sub(kd, 0x42C8000000000000);                      # k/128
+    var r = f64_sub(x, kd);                                    # exact
+    var j = (ki & 127) << 1;
+    var sbits = _F64_EXP_T[j + 1] + (ki << 45);
+    var r2 = f64_mul(r, r);
+    # T_j + r·C1 + r²·(C2 + r·C3) + r⁴·(C4 + r·C5), summed in that order. C1..C5 are
+    # optimized-routines exp_data.c's `exp2_poly` (abs error 1.2195·2^-65 for |r| ≤ 1/256).
+    var tmp = f64_add(_F64_EXP_T[j], f64_mul(r, 0x3FE62E42FEFA39EF));
+    tmp = f64_add(tmp, f64_mul(r2, f64_add(0x3FCEBFBDFF82C424, f64_mul(r, 0x3FAC6B08D70CF4B5))));
+    tmp = f64_add(tmp, f64_mul(f64_mul(r2, r2), f64_add(0x3F83B2ABD24650CC, f64_mul(r, 0x3F55D7E09B4E3A84))));
+    if (slow == 1) { return _f64_exp_scale(tmp, sbits, ki, 1); }
+    return f64_add(sbits, f64_mul(sbits, tmp));
+}
+
+# The special values ln and log2 share. Returns the answer for a NaN, a zero, a
+# negative or +inf, and 1 (not a double any of those can produce) for a positive
+# finite x that needs the real computation. Keyed on the BIT PATTERN, before any
+# arithmetic: the pre-6.6.8 polyfill split every input as if it were a positive
+# normal, so ln(-1.5) came back +4.27e9 — every negative except -2^k and -inf.
+fn _f64_log_special(x): i64 {
+    var ax = x & 0x7FFFFFFFFFFFFFFF;
+    if (ax > 0x7FF0000000000000) { return f64_add(x, x); }   # NaN (quieted)
+    if (ax == 0) { return 0xFFF0000000000000; }              # log(±0) = -inf
+    if (((x >> 63) & 1) == 1) { return 0x7FF8000000000000; } # log(negative) = NaN
+    if (ax == 0x7FF0000000000000) { return x; }              # log(+inf) = +inf
+    return 1;
+}
+
+# fdlibm's normalisation, shared by ln and log2: x = 2^k · m with m in
+# [sqrt(2)/2, sqrt(2)). Returns m (an f64). A subnormal is first scaled by 2^54,
+# so it gets no phantom implicit bit; `_f64_log_k` below applies the matching -54.
+fn _f64_log_m(x): i64 {
+    if (x < 0x0010000000000000) { x = f64_mul(x, 0x4350000000000000); }   # 2^54, exact
+    var hx = (x >> 32) & 0x000FFFFF;
+    var i = (hx + 0x95F64) & 0x100000;               # m ≥ sqrt(2): use m/2 (and k + 1)
+    return (x & 0x000FFFFFFFFFFFFF) | ((i ^ 0x3FF00000) << 32);
+}
+
+# The k of `_f64_log_m`: the unbiased exponent, -54 for a subnormal, +1 when m was halved.
+fn _f64_log_k(x): i64 {
+    var k = 0;
+    if (x < 0x0010000000000000) {
+        k = 0 - 54;
+        x = f64_mul(x, 0x4350000000000000);
+    }
+    var hx = x >> 32;
+    k = k + ((hx >> 20) - 1023);
+    return k + ((((hx & 0x000FFFFF) + 0x95F64) & 0x100000) >> 20);
+}
+
+# fdlibm's log kernel: with s = f/(2+f), log(1+f) = f - s·(f - R), where R is this
+# Remez polynomial in s² (Lg1..Lg7), split into odd and even halves (t2 + t1) the way
+# e_log.c and k_log.h evaluate it — the evaluation order is part of the < 1 ulp bound.
+fn _f64_log_R(s): i64 {
+    var z = f64_mul(s, s);
+    var w = f64_mul(z, z);
+    var t1 = f64_mul(w, 0x3FC39A09D078C69F);                     # Lg6
+    t1 = f64_mul(w, f64_add(0x3FCC71C51D8E78AF, t1));             # Lg4
+    t1 = f64_mul(w, f64_add(0x3FD999999997FA04, t1));             # Lg2
+    var t2 = f64_mul(w, 0x3FC2F112DF3E5244);                     # Lg7
+    t2 = f64_mul(w, f64_add(0x3FC7466496CB03DE, t2));             # Lg5
+    t2 = f64_mul(w, f64_add(0x3FD2492494229359, t2));             # Lg3
+    t2 = f64_mul(z, f64_add(0x3FE5555555555593, t2));             # Lg1
+    return f64_add(t2, t1);
+}
+
+# ln(x) — fdlibm e_log.c.
+fn _f64_ln_polyfill(x): i64 {
+    var sp = _f64_log_special(x);
+    if (sp != 1) { return sp; }
+    var k = _f64_log_k(x);
+    var mb = _f64_log_m(x);
+    var hx = (mb >> 32) & 0x000FFFFF;                # the mantissa's top 20 bits
+    var f = f64_sub(mb, F64_ONE);
+    var dk = f64_from(k);
+    if ((0x000FFFFF & (2 + hx)) < 3) {               # |f| < 2^-20
+        if (f == 0) {
+            if (k == 0) { return 0; }
+            return f64_add(f64_mul(dk, _F64_LN2_HI), f64_mul(dk, _F64_LN2_LO));
+        }
+        var rr = f64_mul(f64_mul(f, f), f64_sub(F64_HALF, f64_mul(0x3FD5555555555555, f)));
+        if (k == 0) { return f64_sub(f, rr); }
+        var rlo = f64_sub(rr, f64_mul(dk, _F64_LN2_LO));
+        return f64_sub(f64_mul(dk, _F64_LN2_HI), f64_sub(rlo, f));
+    }
+    var s = f64_div(f, f64_add(F64_TWO, f));
+    var R = _f64_log_R(s);
+    var khi = f64_mul(dk, _F64_LN2_HI);
+    var klo = f64_mul(dk, _F64_LN2_LO);
+    var ij = (hx - 0x6147A) | (0x6B851 - hx);
+    if (ij > 0) {                                    # m far from 1: split out f²/2
+        var hfsq = f64_mul(F64_HALF, f64_mul(f, f));
+        var shr = f64_mul(s, f64_add(hfsq, R));
+        if (k == 0) { return f64_sub(f, f64_sub(hfsq, shr)); }
+        return f64_sub(khi, f64_sub(f64_sub(hfsq, f64_add(shr, klo)), f));
+    }
+    var sfr = f64_mul(s, f64_sub(f, R));
+    if (k == 0) { return f64_sub(f, sfr); }
+    return f64_sub(khi, f64_sub(f64_sub(sfr, klo), f));
+}
+
+# log2(x) — FreeBSD msun e_log2.c + k_log.h. Computed DIRECTLY as
+# k + log(m)·(1/ln2) in extra precision, never as f64_ln(x)·log2e: that product
+# rounds, so log2(8) came back 2.9999999999999996, and on x86 `f64_ln` is the
+# native x87 op, so the "polyfill" was not the same code on the two targets.
+# log2(2^k) is exactly k (f = 0 collapses everything below to k + 0).
+fn _f64_log2_polyfill(x): i64 {
+    var sp = _f64_log_special(x);
+    if (sp != 1) { return sp; }
+    var y = f64_from(_f64_log_k(x));
+    var f = f64_sub(_f64_log_m(x), F64_ONE);
+    var hfsq = f64_mul(F64_HALF, f64_mul(f, f));
+    # k_log1p(f) = s·(hfsq + R)
+    var s = f64_div(f, f64_add(F64_TWO, f));
+    var r = f64_mul(s, f64_add(hfsq, _f64_log_R(s)));
+    # f - hfsq split as hi + lo (hi keeps its top 20 mantissa bits) so the
+    # multiply by the two-word 1/ln2 below does not lose the cancellation near 1.
+    var hi = f64_sub(f, hfsq) & 0xFFFFFFFF00000000;
+    var lo = f64_add(f64_sub(f64_sub(f, hi), hfsq), r);
+    var vhi = f64_mul(hi, 0x3FF7154765200000);                       # ivln2hi
+    var vlo = f64_mul(f64_add(lo, hi), 0x3DE705FC2EEFA200);          # ivln2lo
+    vlo = f64_add(vlo, f64_mul(lo, 0x3FF7154765200000));
+    # y + vhi, with what that sum drops carried into vlo (Dekker's Fast2Sum).
+    var ws = f64_add(y, vhi);
+    vlo = f64_add(vlo, f64_add(f64_sub(y, ws), vhi));
+    return f64_add(vlo, ws);
+}
+
+# ============================================================
+# sin / cos / atan: f64_sin, f64_cos (every target) and f64_atan (aarch64).
+# ============================================================
+# Every target lowers f64_sin / f64_cos to `_f64_sin_polyfill` / `_f64_cos_polyfill`:
+# aarch64 has no trig instructions, and x86 (Linux, PE, x86 Mach-O) stopped emitting
+# the x87 fsin / fcos, which reduce with a 66-bit π — sin(π) came back 1.6e11 ulp
+# off, error grew from 2^10 up, and |x| ≥ 2^63 was returned UNCHANGED (sin(1e19)
+# = 1e19). f64_atan stays x87 fpatan on x86 (< 1 ulp) and calls
+# `_f64_atan_polyfill` on aarch64.
+#
+# The contract, on EVERY target (CHANGELOG [6.6.9]):
+#   * finite results are within 1 ulp of the correctly rounded value, for EVERY
+#     finite argument — sin(DBL_MAX) included — not just small ones;
+#   * sin(±0) = ±0, sin/atan of a tiny x is x (sign and subnormals kept),
+#     sin(±inf) = cos(±inf) = NaN, NaN in gives NaN out, atan(±inf) = ±π/2,
+#     atan(±1) = ±π/4 exactly (the double nearest π/4);
+#   * sin and cos are the SAME BITS on every target (pure f64 add/sub/mul/div and
+#     integer ops, no FMA), except the sign of a NaN. atan's builtin is not: x87 and
+#     this port are both within 1 ulp, not always the same one.
+#
+# Ports of FreeBSD msun (fdlibm 5.3): e_rem_pio2.c + k_rem_pio2.c (the argument
+# reduction), k_sin.c / k_cos.c (the kernels, which take the reduced argument as
+# a head + tail pair) and s_atan.c. They replaced Taylor-series polyfills
+# (v6.4.16 sin/cos, v6.4.25 atan) that reduced with a ONE-word π/2 below 8192
+# (millions of ulp near every kπ/2, sin(π) = -0), a two-word 2/π above it (wrong
+# past ~2^50, |sin| > 1 or inf past 2^55) and read atan(1) 26 ulp off.
+
+var _F64_INVPIO2 = 0x3FE45F306DC9C883;   # 2/π, 53 bits
+var _F64_PIO2_1  = 0x3FF921FB54400000;   # first 33 bits of π/2
+var _F64_PIO2_1T = 0x3DD0B4611A626331;   # π/2 - PIO2_1
+var _F64_PIO2_2  = 0x3DD0B4611A600000;   # second 33 bits of π/2
+var _F64_PIO2_2T = 0x3BA3198A2E037073;   # π/2 - (PIO2_1 + PIO2_2)
+var _F64_PIO2_3  = 0x3BA3198A2E000000;   # third 33 bits of π/2
+var _F64_PIO2_3T = 0x397B839A252049C1;   # π/2 - (PIO2_1 + PIO2_2 + PIO2_3)
+var _F64_TOINT   = 0x4338000000000000;   # 1.5·2^52: (t + TOINT) - TOINT rounds t to an integer
+var _F64_TWO24   = 0x4170000000000000;   # 2^24
+var _F64_TWON24  = 0x3E70000000000000;   # 2^-24
+
+# z · 2^n for a z and n whose product stays a normal double (every use below does).
+fn _f64_trig_scale(z, n): i64 {
+    return f64_mul(z, (1023 + n) << 52);
+}
+
+# Chunk i (0..65) of the binary expansion of 2/π, 24 bits each: fdlibm's ipio2[],
+# as hex text, 16 chunks per literal, read in place (no init, nothing to race).
+fn _f64_trig_ipio2(i): i64 {
+    var p = "A2F9836E4E441529FC2757D1F534DDC0DB6295993C439041FE5163ABDEBBC561B7246E3A424DD2E006492EEA09D1921C";
+    if (i >= 16) {
+        p = "FE1DEB1CB129A73EE88235F52EBB4484E99C7026B45F7E413991D639835339F49C845F8BBDF9283B1FF897FFDE05980F";
+    }
+    if (i >= 32) {
+        p = "EF2F118B5A0A6D1F6D367ECF27CB09B74F463F669E5FEA2D7527BAC7EBE5F17B3D0739F78A5292EA6BFB5FB11F8D5D08";
+    }
+    if (i >= 48) {
+        p = "56033046FC7B6BABF0CFBC209AF4361DA9E391615EE61B086599855F14A068408DFFD8804D73273106061556CA73A8C9";
+    }
+    if (i >= 64) {
+        p = "60E27BC08C6B";
+    }
+    var v = 0;
+    var k = 0;
+    var c = 0;
+    while (k < 6) {
+        c = load8(p + (i % 16) * 6 + k);
+        if (c >= 65) { c = c - 55; } else { c = c - 48; }
+        v = (v << 4) | c;
+        k = k + 1;
+    }
+    return v;
+}
+
+# π/2 in 24-bit chunks: fdlibm's PIo2[k], k = 0..7.
+fn _f64_trig_pio2(k): i64 {
+    if (k == 0) { return 0x3FF921FB40000000; }
+    if (k == 1) { return 0x3E74442D00000000; }
+    if (k == 2) { return 0x3CF8469880000000; }
+    if (k == 3) { return 0x3B78CC5160000000; }
+    if (k == 4) { return 0x39F01B8380000000; }
+    if (k == 5) { return 0x387A252040000000; }
+    if (k == 6) { return 0x36E3822280000000; }
+    return 0x3569F31D00000000;
+}
+
+# fdlibm __kernel_rem_pio2 at double precision (prec 1, jk = jp = 4). `xp` holds nx
+# 24-bit chunks of |x|·2^-e0 as doubles; writes the reduced argument's head and
+# tail to yp[0], yp[1] and returns the quadrant (n mod 8). Multiplies |x| by as
+# many bits of 2/π as the cancellation needs (the `again` loop) — this is what
+# makes the reduction exact for every double up to DBL_MAX.
+fn _f64_trig_rem_big(xp, yp, e0, nx): i64 {
+    var iq: i64[20];
+    var f: i64[20];
+    var fq: i64[20];
+    var q: i64[20];
+    var jk = 4;
+    var jx = nx - 1;
+    var jv = (e0 - 3) / 24;
+    if (jv < 0) { jv = 0; }
+    var q0 = e0 - 24 * (jv + 1);
+    var i = 0;
+    var j = jv - jx;
+    var k = 0;
+    var m = jx + jk;
+    var fw = 0;
+    var z = 0;
+    var n = 0;
+    var ih = 0;
+    var carry = 0;
+    var again = 1;
+    # f[0..jx+jk] = ipio2[jv-jx .. jv+jk] (zero below the table)
+    while (i <= m) {
+        if (j < 0) {
+            store64(&f + i * 8, 0);
+        } else {
+            store64(&f + i * 8, f64_from(_f64_trig_ipio2(j)));
+        }
+        i = i + 1;
+        j = j + 1;
+    }
+    # q[i] = sum x[j]·f[jx+i-j]
+    i = 0;
+    while (i <= jk) {
+        fw = 0;
+        j = 0;
+        while (j <= jx) {
+            fw = f64_add(fw, f64_mul(load64(xp + j * 8), load64(&f + (jx + i - j) * 8)));
+            j = j + 1;
+        }
+        store64(&q + i * 8, fw);
+        i = i + 1;
+    }
+    var jz = jk;
+    while (again == 1) {
+        again = 0;
+        # distill q[] into iq[], 24 bits at a time, highest last
+        i = 0;
+        j = jz;
+        z = load64(&q + jz * 8);
+        while (j > 0) {
+            fw = f64_from(f64_to(f64_mul(_F64_TWON24, z)));
+            store64(&iq + i * 8, f64_to(f64_sub(z, f64_mul(_F64_TWO24, fw))));
+            z = f64_add(load64(&q + (j - 1) * 8), fw);
+            i = i + 1;
+            j = j - 1;
+        }
+        # n = the integer part mod 8, z = the fraction
+        z = _f64_trig_scale(z, q0);
+        z = f64_sub(z, f64_mul(0x4020000000000000, f64_from(f64_to(f64_mul(z, 0x3FC0000000000000)))));
+        n = f64_to(z);
+        z = f64_sub(z, f64_from(n));
+        ih = 0;
+        if (q0 > 0) {
+            i = load64(&iq + (jz - 1) * 8) >> (24 - q0);
+            n = n + i;
+            store64(&iq + (jz - 1) * 8, load64(&iq + (jz - 1) * 8) - (i << (24 - q0)));
+            ih = load64(&iq + (jz - 1) * 8) >> (23 - q0);
+        } elif (q0 == 0) {
+            ih = load64(&iq + (jz - 1) * 8) >> 23;
+        } elif (f64_lt(z, F64_HALF) == 0) {
+            ih = 2;
+        }
+        if (ih > 0) {
+            # the fraction is ≥ 1/2: take 1 - q, and round n up
+            n = n + 1;
+            carry = 0;
+            i = 0;
+            while (i < jz) {
+                j = load64(&iq + i * 8);
+                if (carry == 0) {
+                    if (j != 0) {
+                        carry = 1;
+                        store64(&iq + i * 8, 0x1000000 - j);
+                    }
+                } else {
+                    store64(&iq + i * 8, 0xFFFFFF - j);
+                }
+                i = i + 1;
+            }
+            if (q0 == 1) { store64(&iq + (jz - 1) * 8, load64(&iq + (jz - 1) * 8) & 0x7FFFFF); }
+            if (q0 == 2) { store64(&iq + (jz - 1) * 8, load64(&iq + (jz - 1) * 8) & 0x3FFFFF); }
+            if (ih == 2) {
+                z = f64_sub(F64_ONE, z);
+                if (carry != 0) { z = f64_sub(z, _f64_trig_scale(F64_ONE, q0)); }
+            }
+        }
+        # a zero fraction with all-zero low chunks: take more bits of 2/π and redo
+        if (f64_eq(z, 0) == 1) {
+            j = 0;
+            i = jz - 1;
+            while (i >= jk) {
+                j = j | load64(&iq + i * 8);
+                i = i - 1;
+            }
+            if (j == 0) {
+                k = 1;
+                while (load64(&iq + (jk - k) * 8) == 0) { k = k + 1; }
+                i = jz + 1;
+                while (i <= jz + k) {
+                    store64(&f + (jx + i) * 8, f64_from(_f64_trig_ipio2(jv + i)));
+                    fw = 0;
+                    j = 0;
+                    while (j <= jx) {
+                        fw = f64_add(fw, f64_mul(load64(xp + j * 8), load64(&f + (jx + i - j) * 8)));
+                        j = j + 1;
+                    }
+                    store64(&q + i * 8, fw);
+                    i = i + 1;
+                }
+                jz = jz + k;
+                again = 1;
+            }
+        }
+    }
+    # chop off zero chunks, or split z into 24-bit chunks
+    if (f64_eq(z, 0) == 1) {
+        jz = jz - 1;
+        q0 = q0 - 24;
+        while (load64(&iq + jz * 8) == 0) {
+            jz = jz - 1;
+            q0 = q0 - 24;
+        }
+    } else {
+        z = _f64_trig_scale(z, 0 - q0);
+        if (f64_lt(z, _F64_TWO24) == 0) {
+            fw = f64_from(f64_to(f64_mul(_F64_TWON24, z)));
+            store64(&iq + jz * 8, f64_to(f64_sub(z, f64_mul(_F64_TWO24, fw))));
+            jz = jz + 1;
+            q0 = q0 + 24;
+            store64(&iq + jz * 8, f64_to(fw));
+        } else {
+            store64(&iq + jz * 8, f64_to(z));
+        }
+    }
+    # the chunks back to doubles: q[i] = iq[i]·2^(q0 - 24(jz - i))
+    fw = _f64_trig_scale(F64_ONE, q0);
+    i = jz;
+    while (i >= 0) {
+        store64(&q + i * 8, f64_mul(fw, f64_from(load64(&iq + i * 8))));
+        fw = f64_mul(fw, _F64_TWON24);
+        i = i - 1;
+    }
+    # fq[jz-i] = sum PIo2[k]·q[i+k]
+    i = jz;
+    while (i >= 0) {
+        fw = 0;
+        k = 0;
+        while (k <= 4 && k <= jz - i) {
+            fw = f64_add(fw, f64_mul(_f64_trig_pio2(k), load64(&q + (i + k) * 8)));
+            k = k + 1;
+        }
+        store64(&fq + (jz - i) * 8, fw);
+        i = i - 1;
+    }
+    # compress fq[] into head + tail
+    fw = 0;
+    i = jz;
+    while (i >= 0) {
+        fw = f64_add(fw, load64(&fq + i * 8));
+        i = i - 1;
+    }
+    if (ih == 0) { store64(yp, fw); } else { store64(yp, fw ^ 0x8000000000000000); }
+    fw = f64_sub(load64(&fq), fw);
+    i = 1;
+    while (i <= jz) {
+        fw = f64_add(fw, load64(&fq + i * 8));
+        i = i + 1;
+    }
+    if (ih == 0) { store64(yp + 8, fw); } else { store64(yp + 8, fw ^ 0x8000000000000000); }
+    return n & 7;
+}
+
+# fdlibm __ieee754_rem_pio2: x = n·(π/2) + (yp[0] + yp[1]) with |yp[0] + yp[1]| ≤ ~π/4.
+# Returns n (only n mod 4 matters to the callers). Below 2^20·(π/2), Cody-Waite with
+# π/2 in three 33-bit words, the later words applied only when the first cancels
+# enough bits to need them; above it, `_f64_trig_rem_big`. ±inf and NaN give NaN.
+fn _f64_rem_pio2(x, yp): i64 {
+    var ix = (x >> 32) & 0x7FFFFFFF;
+    if (ix < 0x413921FB) {
+        var kf = f64_sub(f64_add(f64_mul(x, _F64_INVPIO2), _F64_TOINT), _F64_TOINT);
+        var n = f64_to(kf);
+        var r = f64_sub(x, f64_mul(kf, _F64_PIO2_1));   # exact: kf < 2^21, PIO2_1 has 33 bits
+        var w = f64_mul(kf, _F64_PIO2_1T);
+        var j = ix >> 20;
+        var y0 = f64_sub(r, w);
+        var t = 0;
+        if (j - ((y0 >> 52) & 0x7FF) > 16) {            # lost > 16 bits: second word
+            t = r;
+            w = f64_mul(kf, _F64_PIO2_2);
+            r = f64_sub(t, w);
+            w = f64_sub(f64_mul(kf, _F64_PIO2_2T), f64_sub(f64_sub(t, r), w));
+            y0 = f64_sub(r, w);
+            if (j - ((y0 >> 52) & 0x7FF) > 49) {        # lost > 49 bits: third word
+                t = r;
+                w = f64_mul(kf, _F64_PIO2_3);
+                r = f64_sub(t, w);
+                w = f64_sub(f64_mul(kf, _F64_PIO2_3T), f64_sub(f64_sub(t, r), w));
+                y0 = f64_sub(r, w);
+            }
+        }
+        store64(yp, y0);
+        store64(yp + 8, f64_sub(f64_sub(r, y0), w));
+        return n;
+    }
+    if (ix >= 0x7FF00000) {                              # inf or NaN
+        var nan = f64_sub(x, x);
+        store64(yp, nan);
+        store64(yp + 8, nan);
+        return 0;
+    }
+    # |x| = z·2^e0 with z in [2^23, 2^24): three 24-bit chunks of z
+    var e0 = (ix >> 20) - 1046;
+    var z = ((ix - (e0 << 20)) << 32) | (x & 0xFFFFFFFF);
+    var tx: i64[3];
+    var ty: i64[2];
+    store64(&tx, f64_from(f64_to(z)));
+    z = f64_mul(f64_sub(z, load64(&tx)), _F64_TWO24);
+    store64(&tx + 8, f64_from(f64_to(z)));
+    z = f64_mul(f64_sub(z, load64(&tx + 8)), _F64_TWO24);
+    store64(&tx + 16, z);
+    var nx = 3;
+    while (load64(&tx + (nx - 1) * 8) == 0) { nx = nx - 1; }
+    var nb = _f64_trig_rem_big(&tx, &ty, e0, nx);
+    if (((x >> 63) & 1) == 1) {
+        store64(yp, load64(&ty) ^ 0x8000000000000000);
+        store64(yp + 8, load64(&ty + 8) ^ 0x8000000000000000);
+        return 0 - nb;
+    }
+    store64(yp, load64(&ty));
+    store64(yp + 8, load64(&ty + 8));
+    return nb;
+}
+
+# fdlibm __kernel_sin: sin(x + y) for |x| ≤ ~π/4, y the tail of x (iy = 0: no tail).
+# S1..S6 are the Remez coefficients of k_sin.c.
+fn _f64_k_sin(x, y, iy): i64 {
+    var S1 = 0xBFC5555555555549;
+    var z = f64_mul(x, x);
+    var w = f64_mul(z, z);
+    var r = f64_add(0xBF2A01A019C161D5, f64_mul(z, 0x3EC71DE357B1FE7D));        # S3 + z·S4
+    r = f64_add(0x3F8111111110F8A6, f64_mul(z, r));                           # S2 + z·(…)
+    var r2 = f64_add(0xBE5AE5E68A2B9CEB, f64_mul(z, 0x3DE5D93A5ACFD57C));     # S5 + z·S6
+    r = f64_add(r, f64_mul(f64_mul(z, w), r2));
+    var v = f64_mul(z, x);
+    if (iy == 0) { return f64_add(x, f64_mul(v, f64_add(S1, f64_mul(z, r)))); }
+    var u = f64_sub(f64_mul(z, f64_sub(f64_mul(F64_HALF, y), f64_mul(v, r))), y);
+    return f64_sub(x, f64_sub(u, f64_mul(v, S1)));
+}
+
+# fdlibm __kernel_cos (FreeBSD form): cos(x + y) for |x| ≤ ~π/4, y the tail of x.
+# C1..C6 are the Remez coefficients of k_cos.c.
+fn _f64_k_cos(x, y): i64 {
+    var z = f64_mul(x, x);
+    var w = f64_mul(z, z);
+    var r = f64_add(0xBF56C16C16C15177, f64_mul(z, 0x3EFA01A019CB1590));        # C2 + z·C3
+    r = f64_mul(z, f64_add(0x3FA555555555554C, f64_mul(z, r)));               # z·(C1 + z·(…))
+    var r2 = f64_add(0x3E21EE9EBDB4B1C4, f64_mul(z, 0xBDA8FAE9BE8838D4));     # C5 + z·C6
+    r2 = f64_mul(f64_mul(w, w), f64_add(0xBE927E4F809C52AD, f64_mul(z, r2))); # w²·(C4 + z·(…))
+    r = f64_add(r, r2);
+    var hz = f64_mul(F64_HALF, z);
+    w = f64_sub(F64_ONE, hz);
+    return f64_add(w, f64_add(f64_sub(f64_sub(F64_ONE, w), hz), f64_sub(f64_mul(z, r), f64_mul(x, y))));
+}
+
+# sin(x), x in radians — fdlibm s_sin.c. The builtin f64_sin on every target.
+fn _f64_sin_polyfill(x): i64 {
+    var ix = (x >> 32) & 0x7FFFFFFF;
+    if (ix <= 0x3FE921FB) {                              # |x| ≤ ~π/4: no reduction
+        if (ix < 0x3E500000) { return x; }               # |x| < 2^-26: sin(x) = x, -0 kept
+        return _f64_k_sin(x, 0, 0);
+    }
+    if (ix >= 0x7FF00000) { return f64_sub(x, x); }      # ±inf, NaN → NaN
+    var y: i64[2];
+    var n = _f64_rem_pio2(x, &y) & 3;
+    if (n == 0) { return _f64_k_sin(load64(&y), load64(&y + 8), 1); }
+    if (n == 1) { return _f64_k_cos(load64(&y), load64(&y + 8)); }
+    if (n == 2) { return _f64_k_sin(load64(&y), load64(&y + 8), 1) ^ 0x8000000000000000; }
+    return _f64_k_cos(load64(&y), load64(&y + 8)) ^ 0x8000000000000000;
+}
+
+# cos(x), x in radians — fdlibm s_cos.c. The builtin f64_cos on every target.
+fn _f64_cos_polyfill(x): i64 {
+    var ix = (x >> 32) & 0x7FFFFFFF;
+    if (ix <= 0x3FE921FB) {
+        if (ix < 0x3E46A09E) { return F64_ONE; }         # |x| < 2^-27·√2: cos(x) = 1
+        return _f64_k_cos(x, 0);
+    }
+    if (ix >= 0x7FF00000) { return f64_sub(x, x); }
+    var y: i64[2];
+    var n = _f64_rem_pio2(x, &y) & 3;
+    if (n == 0) { return _f64_k_cos(load64(&y), load64(&y + 8)); }
+    if (n == 1) { return _f64_k_sin(load64(&y), load64(&y + 8), 1) ^ 0x8000000000000000; }
+    if (n == 2) { return _f64_k_cos(load64(&y), load64(&y + 8)) ^ 0x8000000000000000; }
+    return _f64_k_sin(load64(&y), load64(&y + 8), 1);
+}
+
+# atan(x) → [-π/2, π/2] — fdlibm s_atan.c. The builtin f64_atan on aarch64.
+# |x| is folded onto one of four breakpoints c in {0.5, 1, 1.5, inf} as
+# atan(x) = atan(c) + atan((x - c)/(1 + x·c)), atan(c) carried as hi + lo; the
+# remainder goes through an 11-term Remez odd polynomial. atan(±1) is exactly
+# ±atanhi[1], the double nearest π/4.
+fn _f64_atan_polyfill(x): i64 {
+    var hx = (x >> 32) & 0xFFFFFFFF;
+    var ix = hx & 0x7FFFFFFF;
+    var neg = (x >> 63) & 1;
+    var id = 0 - 1;
+    var hi = 0;
+    var lo = 0;
+    if (ix >= 0x44100000) {                              # |x| ≥ 2^66, inf or NaN
+        if (ix > 0x7FF00000) { return f64_add(x, x); }   # NaN
+        if (ix == 0x7FF00000) {
+            if ((x & 0xFFFFFFFF) != 0) { return f64_add(x, x); }
+        }
+        if (neg == 1) { return 0xBFF921FB54442D18; }    # -(atanhi[3] + atanlo[3])
+        return 0x3FF921FB54442D18;
+    }
+    if (ix < 0x3FDC0000) {                               # |x| < 0.4375
+        if (ix < 0x3E400000) { return x; }               # |x| < 2^-27: atan(x) = x, -0 kept
+    } else {
+        x = x & 0x7FFFFFFFFFFFFFFF;
+        if (ix < 0x3FF30000) {                           # |x| < 1.1875
+            if (ix < 0x3FE60000) {                       # 7/16 ≤ |x| < 11/16
+                id = 0;
+                x = f64_div(f64_sub(f64_mul(F64_TWO, x), F64_ONE), f64_add(F64_TWO, x));
+            } else {                                     # 11/16 ≤ |x| < 19/16
+                id = 1;
+                x = f64_div(f64_sub(x, F64_ONE), f64_add(x, F64_ONE));
+            }
+        } else {
+            if (ix < 0x40038000) {                       # |x| < 2.4375
+                id = 2;
+                x = f64_div(f64_sub(x, F64_ONE_HALF), f64_add(F64_ONE, f64_mul(F64_ONE_HALF, x)));
+            } else {                                     # 2.4375 ≤ |x| < 2^66
+                id = 3;
+                x = f64_div(0xBFF0000000000000, x);
+            }
+        }
+    }
+    var z = f64_mul(x, x);
+    var w = f64_mul(z, z);
+    # the sum of aT[i]·z^(i+1), split into odd (s1) and even (s2) halves in w = z²
+    var s1 = 0x3F90AD3AE322DA11;                                   # aT10
+    s1 = f64_add(0x3FA97B4B24760DEB, f64_mul(w, s1));               # aT8
+    s1 = f64_add(0x3FB10D66A0D03D51, f64_mul(w, s1));               # aT6
+    s1 = f64_add(0x3FB745CDC54C206E, f64_mul(w, s1));               # aT4
+    s1 = f64_add(0x3FC24924920083FF, f64_mul(w, s1));               # aT2
+    s1 = f64_mul(z, f64_add(0x3FD555555555550D, f64_mul(w, s1)));   # aT0
+    var s2 = 0xBFA2B4442C6A6C2F;                                   # aT9
+    s2 = f64_add(0xBFADDE2D52DEFD9A, f64_mul(w, s2));               # aT7
+    s2 = f64_add(0xBFB3B0F2AF749A6D, f64_mul(w, s2));               # aT5
+    s2 = f64_add(0xBFBC71C6FE231671, f64_mul(w, s2));               # aT3
+    s2 = f64_mul(w, f64_add(0xBFC999999998EBC4, f64_mul(w, s2)));   # aT1
+    if (id < 0) { return f64_sub(x, f64_mul(x, f64_add(s1, s2))); }
+    if (id == 0) { hi = 0x3FDDAC670561BB4F; lo = 0x3C7A2B7F222F65E2; }
+    if (id == 1) { hi = 0x3FE921FB54442D18; lo = 0x3C81A62633145C07; }
+    if (id == 2) { hi = 0x3FEF730BD281F69B; lo = 0x3C7007887AF0CBBD; }
+    if (id == 3) { hi = 0x3FF921FB54442D18; lo = 0x3C91A62633145C07; }
+    z = f64_sub(hi, f64_sub(f64_sub(f64_mul(x, f64_add(s1, s2)), lo), x));
+    if (neg == 1) { return z ^ 0x8000000000000000; }
+    return z;
+}
+
+# clamp(x, lo, hi) — clamp x to [lo, hi]
+fn f64_clamp(x, lo, hi): i64 {
+    if (f64_lt(x, lo) == 1) { return lo; }
+    if (f64_gt(x, hi) == 1) { return hi; }
+    return x;
+}
+
+# min/max for f64: Rust's f64::min / max — a NaN operand is ignored on EITHER side (the compare
+# alone dropped a NaN only as `a`). For a quiet NaN that is IEEE 754-2008 minNum / maxNum (C's
+# fmin / fmax); a signalling NaN is ignored the same way, where minNum / glibc's fmin return a
+# quiet NaN. Both NaN (Rust documents only "a NaN"; rustc returns a), or equal operands (+0 / -0
+# included), return b. The NaN test is on the bits (exponent all ones, mantissa nonzero).
+# CHANGELOG [6.7.21]
+fn f64_min(a, b): i64 {
+    if ((b & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000) {
+        if ((a & 0x7FFFFFFFFFFFFFFF) <= 0x7FF0000000000000) { return a; }
+    }
+    if (f64_lt(a, b) == 1) { return a; }
+    return b;
+}
+# Return the larger of two f64 values; a NaN operand is ignored as in f64_min
+fn f64_max(a, b): i64 {
+    if ((b & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000) {
+        if ((a & 0x7FFFFFFFFFFFFFFF) <= 0x7FF0000000000000) { return a; }
+    }
+    if (f64_gt(a, b) == 1) { return a; }
+    return b;
+}
+
+# f64_le / f64_ge / f64_trunc are compiler builtins since 6.6.13 (no include needed);
+# NaN -> 0 for le/ge is the backend `<=` / `>=` lowering. CHANGELOG [6.6.13]
+
+var _F64_ZERO = 0;
+
+# ================================================================
+# f64 UTILITIES
+# ================================================================
+# Extracted from abaco/dsp.cyr — foundational primitives that belong
+# in stdlib, not application code.
+
+# Linear interpolation: lerp(a, b, 0) = a, lerp(a, b, 1) = b
+fn f64_lerp(a, b, t): i64 {
+    return f64_add(a, f64_mul(t, f64_sub(b, a)));
+}
+
+# Sign: -1.0 if x < 0, +1.0 if x > 0, 0.0 if x == 0
+fn f64_sign(x): i64 {
+    var zero = f64_from(0);
+    if (f64_lt(x, zero) == 1) { return f64_neg(f64_from(1)); }
+    if (f64_gt(x, zero) == 1) { return f64_from(1); }
+    return zero;
+}
+
+# Fractional part, FLOOR-based: x - floor(x), in [0, 1] — fract(3.7) = 0.7, fract(-2.75) = 0.25.
+# The subtraction rounds, so a tiny negative x gives 1.0 (f64_fract(-1e-20) = 1.0).
+# Rust's fract / C's modf are trunc-based (-0.75 there): f64_fract_trunc. CHANGELOG [6.7.21]
+fn f64_fract(x): i64 {
+    return f64_sub(x, f64_floor(x));
+}
+
+# ================================================================
+# FLOATING-POINT REMAINDER — exact (CHANGELOG [6.7.21])
+# ================================================================
+# f64_fmod(x, y) is C's fmod and Rust's f64 `%`: x - n·y with n = trunc(x / y) taken as an
+# EXACT integer, not from the rounded quotient. That value is always representable, so it
+# never rounds; it has x's sign and |r| < |y|. The inline forms x - trunc(x/y)·y and
+# x - floor(x/y)·y round the quotient (both give 0 for fmod(1, 0.1) = 0.09999999999999995).
+# C11 F.10.7.1's specials: x = ±inf or y = ±0 → 0xFFF8000000000000 (glibc x86-64's NaN, which
+# ganita_f64_fmod returns too); a NaN operand comes back quieted, x's if x is one, else y's;
+# y = ±inf with x finite → x; x = ±0 → x; an exact multiple → a zero with x's sign.
+# Integer operations only, plus one f64_from that is exact below 2^53 (the count of leading
+# zeros cyrius lacks), so every target gives the same bits and no flush-to-zero mode can
+# touch a subnormal. f64 `%` is still the integer remainder of the bits (6.7.13's D12).
+const _F64M_ABS  = 0x7FFF_FFFF_FFFF_FFFF;
+const _F64M_SIGN = 0x8000_0000_0000_0000;
+const _F64M_INF  = 0x7FF0_0000_0000_0000;
+const _F64M_QBIT = 0x0008_0000_0000_0000;
+const _F64M_DNAN = 0xFFF8_0000_0000_0000;
+const _F64M_IMPL = 0x0010_0000_0000_0000;   # 2^52, the implicit bit
+const _F64M_FRAC = 0x000F_FFFF_FFFF_FFFF;
+
+# The core the stdlib's own callers use: a consumer's own public `f64_fmod` (hisab's) may
+# win the name without --strict, and f64_rem_euclid must not change with it.
+# |x| = mx·2^(ex-1075), |y| = my·2^(ey-1075) (a subnormal takes e = 1 without the implicit
+# bit); the remainder is (mx·2^n) mod my over the exponent gap n, ten binades a `%` step:
+# r < my < 2^53, so r << 10 stays a positive i64 (eleven could wrap).
+fn _f64_fmod(x, y): i64 {
+    var hx = x & _F64M_ABS;
+    var hy = y & _F64M_ABS;
+    var sx = x & _F64M_SIGN;
+    if (hy == 0 || hx >= _F64M_INF || hy > _F64M_INF) {
+        if (hx > _F64M_INF) { return x | _F64M_QBIT; }
+        if (hy > _F64M_INF) { return y | _F64M_QBIT; }
+        return _F64M_DNAN;
+    }
+    if (hx <= hy) {
+        if (hx == hy) { return sx; }
+        return x;
+    }
+    var ex = hx >> 52;
+    var mx = hx & _F64M_FRAC;
+    if (ex == 0) { ex = 1; } else { mx = mx | _F64M_IMPL; }
+    var ey = hy >> 52;
+    var my = hy & _F64M_FRAC;
+    if (ey == 0) { ey = 1; } else { my = my | _F64M_IMPL; }
+    var n = ex - ey;
+    var r = mx % my;
+    while (n >= 10) {
+        r = (r << 10) % my;
+        n = n - 10;
+    }
+    if (n > 0) { r = (r << n) % my; }
+    if (r == 0) { return sx; }
+    # s = 52 - floor(log2 r) puts r's top bit at bit 52; f64_from(r)'s exponent field is
+    # 1023 + floor(log2 r). Below the normal range s stops at ey - 1: a subnormal.
+    var s = 1075 - (f64_from(r) >> 52);
+    if (s >= ey) { s = ey - 1; }
+    return sx | (((ey - 1 - s) << 52) + (r << s));
+}
+
+# x - trunc(x / y)·y, exact, with x's sign (C's fmod, Rust's f64 `%`; the specials above)
+fn f64_fmod(x, y): i64 {
+    return _f64_fmod(x, y);
+}
+
+# Rust's f64::rem_euclid: f64_fmod, plus |y| when it is negative. The add rounds, so a tiny
+# negative x can give |y| itself (rem_euclid(-1e-20, 24) = 24.0, as Rust documents); -0 stays
+# -0, rem_euclid(-1, ±inf) = +inf, a NaN in gives the NaN f64_fmod gives.
+fn f64_rem_euclid(x, y): i64 {
+    var r = _f64_fmod(x, y);
+    if (f64_lt(r, 0) == 1) { return f64_add(r, y & _F64M_ABS); }
+    return r;
+}
+
+# binary32 fmod (f32 bits in the low 32): C's fmodf, Rust's f32 `%`. A NaN operand comes back
+# quieted (bit 22) the way f64_fmod quiets one, decided on the bits; the invalid cases give
+# 0xFFC00000. Otherwise both operands widen exactly, the f64 core runs and the result
+# narrows exactly (it is x - n·y, which binary32 holds) — the same bits on every target.
+fn f32_fmod(x, y): i64 {
+    if ((x & 0x7FFFFFFF) > 0x7F800000) { return (x & 0xFFFFFFFF) | 0x00400000; }
+    if ((y & 0x7FFFFFFF) > 0x7F800000) { return (y & 0xFFFFFFFF) | 0x00400000; }
+    var r = _f64_fmod(f32_to(x), f32_to(y));
+    if (r == _F64M_DNAN) { return 0xFFC00000; }
+    return f32_from(r);
+}
+
+# Rust's f32::rem_euclid: f32_fmod, plus |y| when it is negative, rounded to binary32. The add
+# runs in binary64 and narrows; 53 >= 2·24 + 2 bits, so rounding twice gives the correctly
+# rounded binary32 sum (Figueroa), what Rust's f32 add gives.
+fn f32_rem_euclid(x, y): i64 {
+    var r = f32_fmod(x, y);
+    var w = f32_to(r);
+    if (f64_lt(w, 0) == 1) { return f32_from(f64_add(w, f32_to(y) & _F64M_ABS)); }
+    return r;
+}
+
+# ================================================================
+# FUSED MULTIPLY-ADD — a·b + c rounded ONCE (CHANGELOG [6.7.23])
+# ================================================================
+# f64_fma(a, b, c) is IEEE 754's fusedMultiplyAdd, C's fma and Rust's mul_add: the exact a·b + c
+# rounded once, to nearest, ties to even — a subnormal result too. `a * b + c` rounds twice: with
+# a = 1 + 2^-30, b = 1 - 2^-30 and c = -1 it is 0, where the answer is -2^-60.
+# x86_64 runs FMA3's vfmadd231sd where the CPU has it AND the OS saves the AVX state (_simd_fma3,
+# lib/cpuid.cyr: the instruction is VEX-encoded, so the CPU bit alone can end in SIGILL); aarch64
+# runs fmadd, part of the base architecture; an x86_64 without FMA3 and cx run `_f64_fma_soft`. One
+# rounding leaves one answer, so every path gives the same bits. A NaN is the exception (x86 and
+# ARM disagree on its sign and payload), so every NaN result is 0xFFF8000000000000, f64_fmod's.
+
+# floor(log2 x) for an x in 1 .. 2^63-1: the exponent f64_from gives it. `x & ~(x >> 1)` keeps the
+# top bit and clears the one below, so the conversion cannot round up to the next power of two.
+fn _f64_fma_top(x): i64 { return (f64_from(x & ~(x >> 1)) >> 52) - 1023; }
+
+# The fma in integer operations (and one exact f64_from, for the count of leading zeros): what
+# f64_fma runs without the instruction, callable on every target so a test can compare the two.
+# The product of the two 53-bit significands, each shifted up by 10, is the 128-bit hi:lo in
+# [2^124, 2^126); c's significand sits at the same height, [2^125, 2^126). The term with the lower
+# exponent is shifted right onto the other, the bits shifted out OR-ed into bit 0 (sticky). Those
+# bits are only ever lost past a shift of 20 (the product's low 20 bits are zero), and then the
+# difference keeps its top bits, so a cancellation is always exact. hi < 2^62 leaves the sum positive.
+fn _f64_fma_soft(a, b, c): i64 {
+    var ha = a & _F64M_ABS;
+    var hb = b & _F64M_ABS;
+    var hc = c & _F64M_ABS;
+    var sp = (a ^ b) & _F64M_SIGN;
+    var sc = c & _F64M_SIGN;
+    if (ha >= _F64M_INF || hb >= _F64M_INF || hc >= _F64M_INF) {
+        if (ha > _F64M_INF || hb > _F64M_INF || hc > _F64M_INF) { return _F64M_DNAN; }
+        if (ha < _F64M_INF && hb < _F64M_INF) { return c; }
+        if (ha == 0 || hb == 0) { return _F64M_DNAN; }          # inf · 0
+        if (hc == _F64M_INF && sc != sp) { return _F64M_DNAN; }  # inf - inf
+        return sp | _F64M_INF;
+    }
+    if (ha == 0 || hb == 0) {
+        if (hc != 0) { return c; }
+        return sp & sc;                                          # ±0 + ±0: -0 only when both are
+    }
+    # |x| = m·2^(e-1075) with m in [2^52, 2^53); a subnormal gets an e below 1.
+    var ea = ha >> 52;
+    var ma = ha & _F64M_FRAC;
+    if (ea != 0) { ma = ma | _F64M_IMPL; } else {
+        ea = _f64_fma_top(ma) - 51;
+        ma = ma << (1 - ea);
+    }
+    var eb = hb >> 52;
+    var mb = hb & _F64M_FRAC;
+    if (eb != 0) { mb = mb | _F64M_IMPL; } else {
+        eb = _f64_fma_top(mb) - 51;
+        mb = mb << (1 - eb);
+    }
+    ma = ma << 10;
+    mb = mb << 10;
+    var hi = mulh64(ma, mb);
+    var lo = ma * mb;
+    var e = ea + eb - 2170;                                      # |a·b| = hi:lo · 2^e
+    var sign = sp;
+    if (hc != 0) {
+        var ec = hc >> 52;
+        var zh = hc & _F64M_FRAC;
+        if (ec != 0) { zh = zh | _F64M_IMPL; } else {
+            ec = _f64_fma_top(zh) - 51;
+            zh = zh << (1 - ec);
+        }
+        zh = zh << 9;                                            # |c| = zh:zl · 2^(ec-1148)
+        var zl = 0;
+        var d = e - (ec - 1148);
+        if (d > 0) {
+            # c is the lower term: zh:0 >> d
+            if (d < 64) { zl = zh << (64 - d); zh = zh >> d; }
+            elif (d < 128) {
+                zl = zh >> (d - 64);
+                if ((zl << (d - 64)) != zh) { zl = zl | 1; }
+                zh = 0;
+            } else { zl = 1; zh = 0; }
+        } elif (d < 0) {
+            # the product is the lower term: hi:lo >> n
+            var n = 0 - d;
+            e = e + n;
+            if (n < 64) {
+                var out = lo << (64 - n);
+                lo = (hi << (64 - n)) | (lo >> n);
+                hi = hi >> n;
+                if (out != 0) { lo = lo | 1; }
+            } elif (n < 128) {
+                var q = hi >> (n - 64);
+                if ((q << (n - 64)) != hi || lo != 0) { q = q | 1; }
+                lo = q;
+                hi = 0;
+            } else { lo = 1; hi = 0; }
+        }
+        # unsigned 64-bit compares: both sign bits flipped, then a signed one
+        if (sp == sc) {
+            lo = lo + zl;
+            hi = hi + zh + ((lo ^ _F64M_SIGN) < (zl ^ _F64M_SIGN));
+        } else {
+            var borrow = (lo ^ _F64M_SIGN) < (zl ^ _F64M_SIGN);
+            lo = lo - zl;
+            hi = hi - zh - borrow;
+            if (hi < 0) {
+                sign = sc;
+                lo = 0 - lo;
+                hi = ~hi;
+                if (lo == 0) { hi = hi + 1; }
+            }
+            if (hi == 0) {
+                if (lo == 0) { return 0; }                       # an exact cancellation is +0
+                hi = (lo >> 1) | (lo & 1);
+                lo = 0;
+                e = e - 63;
+            }
+        }
+    }
+    # Normalise to one word m in [2^62, 2^63), the rest sticky in bit 0: |a·b + c| = m·2^(e+64).
+    var up = 62 - _f64_fma_top(hi);
+    if (up > 0) {
+        hi = (hi << up) | (lo >> (64 - up));
+        lo = lo << up;
+        e = e - up;
+    }
+    if (lo != 0) { hi = hi | 1; }
+    # Round once, at the result's own last bit: m >> 10 is a normal's 53 bits (its bit 52 adds the
+    # exponent's last 1), and a subnormal drops more. A carry out of the significand moves into the
+    # exponent, up to the smallest normal or to infinity.
+    var ex = e + 1149;
+    if (ex >= 0x7FF) { return sign | _F64M_INF; }
+    var drop = 10;
+    var r = 0;
+    if (ex > 0) { r = (ex - 1) << 52; } else {
+        drop = 11 - ex;
+        if (drop > 63) { return sign; }                          # below half the least subnormal
+    }
+    var half = 1 << (drop - 1);
+    var rest = hi & ((half << 1) - 1);
+    r = r + (hi >> drop);
+    if (rest > half || (rest == half && (r & 1) == 1)) { r = r + 1; }
+    return sign | r;
+}
+
+# a·b + c rounded once (C's fma, Rust's mul_add), the same bits on every target; a NaN result is
+# always 0xFFF8000000000000
+fn f64_fma(a: f64, b: f64, c: f64): f64 {
+    var r: f64 = 0.0;
+    #ifdef CYRIUS_ARCH_X86
+    if (_fma_cache == 2) { _simd_fma3(); }
+    if (_fma_cache != 1) { return _f64_fma_soft(a, b, c); }
+    asm {
+        # Frame: [rbp-32] = r, the first local after three params.
+        param_load(rax, 0);
+        param_load(rcx, 1);
+        param_load(rdx, 2);
+        0x66; 0x48; 0x0F; 0x6E; 0xC0;  # movq xmm0, rax
+        0x66; 0x48; 0x0F; 0x6E; 0xC9;  # movq xmm1, rcx
+        0x66; 0x48; 0x0F; 0x6E; 0xD2;  # movq xmm2, rdx
+        0xC4; 0xE2; 0xF1; 0xB9; 0xD0;  # vfmadd231sd xmm2, xmm1, xmm0   ; xmm1·xmm0 + xmm2
+        0x66; 0x48; 0x0F; 0x7E; 0xD0;  # movq rax, xmm2
+        0x48; 0x89; 0x45; 0xE0;        # mov [rbp-32], rax
+    }
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
+    asm {
+        # Frame: [x29-32] = r.
+        param_load(x0, 0);
+        param_load(x1, 1);
+        param_load(x2, 2);
+        0x00; 0x00; 0x67; 0x9E;        # fmov d0, x0
+        0x21; 0x00; 0x67; 0x9E;        # fmov d1, x1
+        0x42; 0x00; 0x67; 0x9E;        # fmov d2, x2
+        0x00; 0x08; 0x41; 0x1F;        # fmadd d0, d0, d1, d2           ; d0·d1 + d2
+        0x00; 0x00; 0x66; 0x9E;        # fmov x0, d0
+        0xA0; 0x03; 0x1E; 0xF8;        # stur x0, [x29, #-32]
+    }
+    #endif
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_ARCH_AARCH64
+    return _f64_fma_soft(a, b, c);
+    #endif
+    #endif
+    if (f64_is_nan(r) == 1) { return _F64M_DNAN; }
+    return r;
+}
+
+# ================================================================
+# RUST'S f64 / f32 SURFACE (CHANGELOG [6.7.21])
+# ================================================================
+# The f64 / f32 methods a Rust port needs, each a private copy in every port until now
+# (issues/archived/2026-11-11-f64-min-max-drop-nan-only-as-first-operand.md): the class tests, copysign,
+# sin_cos, total_cmp, the trunc-based fract, round half away from zero, `u64 as f64`, an unsigned
+# saturating add and Rust's saturating `as` from a float to each integer type. Where Rust's
+# answer is defined on the bits they are bit tests and integer operations, so every target gives
+# the same bits. An f32 argument is a binary32 pattern in the low 32 bits (what f32_from gives);
+# the high half is ignored, as f32_to ignores it, and an f32 result comes back in the low 32.
+# A NaN a fn computes (not one it returns as given) is quieted, as f64_fmod quiets one.
+const _F32M_ABS  = 0x7FFF_FFFF;
+const _F32M_SIGN = 0x8000_0000;
+const _F32M_INF  = 0x7F80_0000;
+const _F32M_QBIT = 0x0040_0000;
+const _F64M_TWO52 = 0x4330_0000_0000_0000;   # 2^52: every f64 at or above it is an integer
+const _F64M_TWO63 = 0x43E0_0000_0000_0000;   # 2^63
+const _F64M_TWO64 = 0x43F0_0000_0000_0000;   # 2^64
+
+# 1 when x is a NaN (quiet or signalling, either sign), else 0 — Rust's is_nan
+fn f64_is_nan(x): i64 { return (x & _F64M_ABS) > _F64M_INF; }
+# 1 when x is neither infinite nor a NaN — Rust's is_finite
+fn f64_is_finite(x): i64 { return (x & _F64M_ABS) < _F64M_INF; }
+# 1 when x is +inf or -inf — Rust's is_infinite
+fn f64_is_infinite(x): i64 { return (x & _F64M_ABS) == _F64M_INF; }
+# 1 when x is normal: not ±0, a subnormal, ±inf or a NaN — Rust's is_normal
+fn f64_is_normal(x): i64 {
+    var e = (x >> 52) & 0x7FF;
+    if (e == 0 || e == 0x7FF) { return 0; }
+    return 1;
+}
+# |x| with y's sign bit (a NaN's sign too) — Rust's copysign
+fn f64_copysign(x, y): i64 { return (x & _F64M_ABS) | (y & _F64M_SIGN); }
+
+# (sin x, cos x) — Rust's sin_cos: the two polyfills the f64_sin / f64_cos builtins call on every
+# target, so each value has the builtin's bits
+fn f64_sin_cos(x): (f64, f64) {
+    return (_f64_sin_polyfill(x), _f64_cos_polyfill(x));
+}
+
+# Rust's total_cmp: -1, 0 or 1 in the IEEE 754 totalOrder of the bits —
+# -NaN < -inf < .. < -0 < +0 < .. < +inf < +NaN — a deterministic sort key with NaN and signed
+# zeros among the keys. A negative value's magnitude bits are flipped, then compared as an i64.
+fn f64_total_cmp(a, b): i64 {
+    var ka = a ^ ((a >>> 63) >> 1);
+    var kb = b ^ ((b >>> 63) >> 1);
+    if (ka < kb) { return 0 - 1; }
+    if (ka > kb) { return 1; }
+    return 0;
+}
+
+# Rust's fract / C's modf: x - trunc(x), with x's sign — f64_fract_trunc(-2.75) = -0.75 (f64_fract
+# is floor-based: 0.25). Exact. An integer (±0 too) gives +0, as Rust's x - x does; ±inf gives the
+# NaN 0xFFF8000000000000 (x86's inf - inf), a NaN comes back quieted.
+fn f64_fract_trunc(x): i64 {
+    var ax = x & _F64M_ABS;
+    if (ax >= _F64M_TWO52) {
+        if (ax > _F64M_INF) { return x | _F64M_QBIT; }
+        if (ax == _F64M_INF) { return _F64M_DNAN; }
+        return 0;
+    }
+    return f64_sub(x, f64_trunc(x));
+}
+
+# Rust's round: the nearest integer, a half rounded AWAY from zero — 0.5 → 1, -0.5 → -1, 2.5 → 3
+# (f64_round rounds a half to EVEN: 0.5 → 0, 2.5 → 2). x - trunc(x) is exact, so one compare with
+# 0.5 decides: 0.49999999999999994 → 0, 2^52 + 1 stays. -0.4 → -0; ±inf kept, a NaN quieted.
+fn f64_round_ties_away(x): i64 {
+    var ax = x & _F64M_ABS;
+    if (ax >= _F64M_TWO52) {
+        if (ax > _F64M_INF) { return x | _F64M_QBIT; }
+        return x;
+    }
+    var t = f64_trunc(x);
+    if (f64_ge(f64_sub(x, t) & _F64M_ABS, F64_HALF) == 1) {
+        return f64_add(t, (x & _F64M_SIGN) | F64_ONE);
+    }
+    return t;
+}
+
+# Rust's `u as f64` for a u64: the nearest double, ties to even (f64_from reads the word as a
+# SIGNED i64, so 2^63 became -2^63). At or above 2^63 the word is halved with its low bit kept as
+# a sticky bit, converted (the one rounding) and doubled exactly: 2^63 + 2^11 + 1 → 2^63 + 2^12,
+# u64::MAX → 2^64.
+fn f64_from_u64(u): i64 {
+    if (u >= 0) { return f64_from(u); }
+    var h = (u >> 1) | (u & 1);
+    var f = f64_from(h);
+    return f64_add(f, f);
+}
+
+# Rust's `n as f32` for an i64: the nearest binary32, ties to even, as its pattern.
+# f32_from(f64_from(n)) rounds twice past 2^53: 1152921573326323713 (2^60 + 2^36 + 1) went onto the
+# f32 midpoint 2^60 + 2^36 and then to the even 0x5D800000, for 0x5D800001. There the low 11 bits are
+# folded into bit 11 as a sticky bit first: what is left fits an f64 exactly (|n| <= 2^63 is 52 bits
+# above bit 11) and lies on n's side of every f32 midpoint (bit 29 and up). A negative n folds
+# toward the odd multiple of 2^11 as well, in two's complement.
+# (issues/archived/2026-11-12-no-f32-decimal-parse.md) CHANGELOG [6.7.23]
+fn f32_from_i64(n): i64 {
+    var a = n >> 63;                        # 1 for a negative n; |n| below, as a u64
+    a = (n ^ (0 - a)) + a;
+    if ((a >> 53) == 0) { return f32_from(f64_from(n)); }
+    return f32_from(f64_from((n | ((n & 2047) + 2047)) & 0xFFFFFFFFFFFFF800));
+}
+
+# Rust's `u as f32` for a u64: f32_from_i64, and at or above 2^63 the word halved with its low bit
+# kept as a sticky bit, converted once and doubled through the exponent field. CHANGELOG [6.7.23]
+fn f32_from_u64(u): i64 {
+    if (u >= 0) { return f32_from_i64(u); }
+    return f32_from_i64((u >> 1) | (u & 1)) + 0x800000;
+}
+
+# a + b as u64s, u64::MAX on a carry out of bit 63 — Rust's u64 / usize saturating_add (the `+|`
+# operator saturates SIGNED i64)
+fn u64_add_sat(a, b): i64 {
+    var s = a + b;
+    if ((s ^ _F64M_SIGN) < (a ^ _F64M_SIGN)) { return 0xFFFF_FFFF_FFFF_FFFF; }
+    return s;
+}
+
+# Rust's `as` from a float to an integer type of at most 32 bits: a NaN → 0, otherwise truncated
+# toward zero and clamped to [lo, hi] (both exact in f64), ±inf included
+fn _f64_to_sat(x, lo, hi): i64 {
+    if ((x & _F64M_ABS) > _F64M_INF) { return 0; }
+    if (f64_le(x, f64_from(lo)) == 1) { return lo; }
+    if (f64_ge(x, f64_from(hi)) == 1) { return hi; }
+    return f64_to(x);
+}
+# Rust's `x as i8`: NaN → 0, truncated, clamped to [-128, 127]
+fn f64_to_i8_sat(x): i64 { return _f64_to_sat(x, 0 - 128, 127); }
+# Rust's `x as i16`: NaN → 0, truncated, clamped to [-32768, 32767]
+fn f64_to_i16_sat(x): i64 { return _f64_to_sat(x, 0 - 32768, 32767); }
+# Rust's `x as i32`: NaN → 0, truncated, clamped to [-2^31, 2^31 - 1] — f64_to(1e10) is 1e10
+fn f64_to_i32_sat(x): i64 { return _f64_to_sat(x, 0 - 2147483648, 2147483647); }
+# Rust's `x as i64`: exactly f64_to (NaN → 0, saturating at both ends on every target since 6.6.8)
+fn f64_to_i64_sat(x): i64 { return f64_to(x); }
+# Rust's `x as u8`: NaN and every negative → 0, truncated, clamped to 255
+fn f64_to_u8_sat(x): i64 { return _f64_to_sat(x, 0, 255); }
+# Rust's `x as u16`: NaN and every negative → 0, truncated, clamped to 65535 (70000.0 → 65535)
+fn f64_to_u16_sat(x): i64 { return _f64_to_sat(x, 0, 65535); }
+# Rust's `x as u32`: NaN and every negative → 0, truncated, clamped to 2^32 - 1
+fn f64_to_u32_sat(x): i64 { return _f64_to_sat(x, 0, 4294967295); }
+# Rust's `x as u64` / `as usize`: NaN and every negative → 0, truncated, u64::MAX from 2^64 up.
+# The word is a u64's bits: at or above 2^63 it reads as a negative i64.
+fn f64_to_u64_sat(x): i64 {
+    if ((x & _F64M_ABS) > _F64M_INF) { return 0; }
+    if (f64_le(x, 0) == 1) { return 0; }
+    if (f64_ge(x, _F64M_TWO64) == 1) { return 0xFFFF_FFFF_FFFF_FFFF; }
+    if (f64_ge(x, _F64M_TWO63) == 1) { return f64_to(f64_sub(x, _F64M_TWO63)) | _F64M_SIGN; }   # exact
+    return f64_to(x);
+}
+
+# ---- binary32: the same rules on f32 bits; a compare runs on the exact widening f32_to ----
+
+# The smaller of two f32 values, a NaN operand on either side ignored (f64_min's rule; Rust's
+# f32::min): both NaN → b; equal operands (+0 / -0 too) → b
+fn f32_min(a, b): i64 {
+    if ((b & _F32M_ABS) > _F32M_INF) {
+        if ((a & _F32M_ABS) <= _F32M_INF) { return a & 0xFFFF_FFFF; }
+    }
+    if (f64_lt(f32_to(a), f32_to(b)) == 1) { return a & 0xFFFF_FFFF; }
+    return b & 0xFFFF_FFFF;
+}
+# The larger of two f32 values, a NaN operand ignored as in f32_min (Rust's f32::max)
+fn f32_max(a, b): i64 {
+    if ((b & _F32M_ABS) > _F32M_INF) {
+        if ((a & _F32M_ABS) <= _F32M_INF) { return a & 0xFFFF_FFFF; }
+    }
+    if (f64_gt(f32_to(a), f32_to(b)) == 1) { return a & 0xFFFF_FFFF; }
+    return b & 0xFFFF_FFFF;
+}
+# x clamped to [lo, hi]; a NaN x passes through (f64_clamp's rule, Rust's f32::clamp)
+fn f32_clamp(x, lo, hi): i64 {
+    if (f64_lt(f32_to(x), f32_to(lo)) == 1) { return lo & 0xFFFF_FFFF; }
+    if (f64_gt(f32_to(x), f32_to(hi)) == 1) { return hi & 0xFFFF_FFFF; }
+    return x & 0xFFFF_FFFF;
+}
+# 1 when the f32 x is a NaN (quiet or signalling, either sign), else 0
+fn f32_is_nan(x): i64 { return (x & _F32M_ABS) > _F32M_INF; }
+# 1 when the f32 x is neither infinite nor a NaN
+fn f32_is_finite(x): i64 { return (x & _F32M_ABS) < _F32M_INF; }
+# 1 when the f32 x is +inf or -inf
+fn f32_is_infinite(x): i64 { return (x & _F32M_ABS) == _F32M_INF; }
+# 1 when the f32 x is normal: not ±0, a subnormal, ±inf or a NaN
+fn f32_is_normal(x): i64 {
+    var e = (x >> 23) & 0xFF;
+    if (e == 0 || e == 0xFF) { return 0; }
+    return 1;
+}
+# The f32 |x| with y's sign bit
+fn f32_copysign(x, y): i64 { return (x & _F32M_ABS) | (y & _F32M_SIGN); }
+# Rust's f32::total_cmp: -1, 0 or 1 in totalOrder (f64_total_cmp's order) of the binary32 bits
+fn f32_total_cmp(a, b): i64 {
+    var sa = (a << 32) >>> 32;   # the pattern sign-extended to an i64
+    var sb = (b << 32) >>> 32;
+    var ka = sa ^ ((sa >>> 63) >> 33);
+    var kb = sb ^ ((sb >>> 63) >> 33);
+    if (ka < kb) { return 0 - 1; }
+    if (ka > kb) { return 1; }
+    return 0;
+}
+# Rust's f32::fract: x - trunc(x), with x's sign (f64_fract_trunc's rules; ±inf → 0xFFC00000).
+# Exact: the f64 result is a binary32 value.
+fn f32_fract_trunc(x): i64 {
+    var ax = x & _F32M_ABS;
+    if (ax > _F32M_INF) { return (x & 0xFFFF_FFFF) | _F32M_QBIT; }
+    if (ax == _F32M_INF) { return 0xFFC0_0000; }
+    return f32_from(f64_fract_trunc(f32_to(x)));
+}
+# Rust's f32::round: a half away from zero (2.5 → 3.0, 0x40400000), through the exact widening
+# (the result is an integer below 2^24, or x itself)
+fn f32_round_ties_away(x): i64 {
+    if ((x & _F32M_ABS) > _F32M_INF) { return (x & 0xFFFF_FFFF) | _F32M_QBIT; }
+    return f32_from(f64_round_ties_away(f32_to(x)));
+}
+# Rust's `x as i8` from an f32 (bhava's f32::round(..) as i8)
+fn f32_to_i8_sat(x): i64 { return f64_to_i8_sat(f32_to(x)); }
+# Rust's `x as i16` from an f32
+fn f32_to_i16_sat(x): i64 { return f64_to_i16_sat(f32_to(x)); }
+# Rust's `x as i32` from an f32
+fn f32_to_i32_sat(x): i64 { return f64_to_i32_sat(f32_to(x)); }
+# Rust's `x as i64` from an f32
+fn f32_to_i64_sat(x): i64 { return f64_to(f32_to(x)); }
+# Rust's `x as u8` from an f32
+fn f32_to_u8_sat(x): i64 { return f64_to_u8_sat(f32_to(x)); }
+# Rust's `x as u16` from an f32 (sharira's (n as f32 * 0.4).max(1.0) as u16)
+fn f32_to_u16_sat(x): i64 { return f64_to_u16_sat(f32_to(x)); }
+# Rust's `x as u32` from an f32
+fn f32_to_u32_sat(x): i64 { return f64_to_u32_sat(f32_to(x)); }
+# Rust's `x as u64` from an f32
+fn f32_to_u64_sat(x): i64 { return f64_to_u64_sat(f32_to(x)); }
+
+# ================================================================
+# BINARY16 (CHANGELOG [6.7.23])
+# ================================================================
+# The half-precision float a GPU image or vertex buffer holds (16 bits: sign, 5 of exponent, 10 of
+# fraction). Every port that fills one kept its own conversion
+# (issues/archived/2026-11-15-f32-returns-consts-and-f16.md). Integer operations only, so every target gives
+# the same bits; no CPU dispatch (x86's F16C gives these answers too, a NaN's included).
+
+# x rounded to the nearest binary16, ties to even, as its pattern in the low 16 bits. From 65520 up it
+# is an infinity, at or below 2^-25 a zero of x's sign, below 2^-14 a subnormal; a NaN stays one,
+# quieted, its sign and top payload bits kept.
+fn f16_from(x: f32): i64 {
+    var b = load32(&x);
+    var s = (b >> 16) & 0x8000;
+    var a = b & _F32M_ABS;
+    if (a > _F32M_INF) { return s | 0x7E00 | ((a >> 13) & 0x3FF); }
+    if (a >= 0x477F_F000) { return s | 0x7C00; }
+    if (a <= 0x3300_0000) { return s; }
+    var e = a >> 23;
+    var r = (a - 0x3800_0000) >> 13;    # normal: the exponent rebased by 127 - 15, the top 10 fraction bits
+    var m = a;
+    var sh = 13;
+    if (e < 113) {                      # below 2^-14: whole units of 2^-24
+        m = (a & 0x7F_FFFF) | 0x80_0000;
+        sh = 126 - e;
+        r = m >> sh;
+    }
+    var half = 1 << (sh - 1);
+    var rem = m & ((1 << sh) - 1);
+    # A carry out of the fraction is the next exponent, and the least normal after the last subnormal.
+    if (rem > half || (rem == half && (r & 1) == 1)) { r = r + 1; }
+    return s | r;
+}
+
+# The f32 of the binary16 pattern in h's low 16 bits: exact, a subnormal and both infinities included;
+# a NaN is quieted.
+fn f16_to(h): f32 {
+    var s = (h & 0x8000) << 16;
+    var e = (h >> 10) & 31;
+    var m = h & 0x3FF;
+    if (e == 31) {
+        if (m == 0) { return s | _F32M_INF; }
+        return s | _F32M_INF | _F32M_QBIT | (m << 13);
+    }
+    if (e == 0) {
+        if (m == 0) { return s; }
+        e = 1;
+        while (m < 0x400) { m = m << 1; e = e - 1; }
+        m = m & 0x3FF;
+    }
+    return s | ((e + 112) << 23) | (m << 13);
+}
+
+# ================================================================
+# INTEGER UTILITIES
+# ================================================================
+
+# Greatest common divisor (Euclidean algorithm). Handles negatives.
+fn gcd(a, b): i64 {
+    if (a < 0) { a = 0 - a; }
+    if (b < 0) { b = 0 - b; }
+    while (b != 0) {
+        var t = b;
+        b = a % b;
+        a = t;
+    }
+    return a;
+}
+
+# Least common multiple.
+fn lcm(a, b): i64 {
+    if (a == 0 || b == 0) { return 0; }
+    var g = gcd(a, b);
+    var result = (a / g) * b;
+    if (result < 0) { result = 0 - result; }
+    return result;
+}
+
+# ================================================================
+# f64 PARSING — correctly rounded (port of bayan 1.5.10's bayan_f64_parse,
+# CHANGELOG [6.6.13])
+# ================================================================
+# f64_parse returns the double NEAREST the decimal (ties to even) for every input,
+# subnormals and both range ends included. Three tiers:
+#   1. Clinger's fast path: <= 19 significant digits held exactly in an integer W
+#      with W < 2^53 and |E| <= 22 -> one IEEE f64_mul / f64_div by an exact power
+#      of ten, which rounds once.
+#   2. A DiyFp approximation over 87 cached 64-bit powers of ten (rapidjson /
+#      Grisu's table). It answers only outside a +/-16-unit window around a
+#      rounding boundary, where its error cannot flip the result.
+#   3. Go strconv's exact decimal (800 digits) for everything tier 2 declines.
+# The previous f64_parse accumulated digits in f64 and scaled by repeated *10, so
+# ~23% of two-decimal literals came back 1 ulp off, 0.0001e310 overflowed to Inf
+# and subnormals flushed to 0.
+#
+# Names carry a private _f64p_ / _F64P_ prefix: cycc resolves a duplicate fn or global
+# "last definition wins" with only a warning, so a shared name would silently swap one
+# definition's body for another's. (lib/bayan.cyr folded a second copy of this parser
+# under _d_ / _D_ until bayan 1.5.14, which delegates to f64_parse_n; its Grisu2
+# formatter keeps the _d_ / _D_ names.) The tables are typed array initializers, written into the
+# program image: no lazy init, so nothing to race between threads, and no decode
+# per lookup (they were hex text decoded on every read until 6.7.10 — tier 2 paid
+# ~50 ns a parse for it; CHANGELOG [6.7.10]).
+# The exact tier keeps 1,656 B of scratch on the stack (dg[800], tmp[832], st[24]),
+# so the parser is reentrant.
+
+var _F64P_MASK32 = 0xFFFFFFFF;
+var _F64P_BIT63  = 0x8000000000000000;
+
+# Cached power idx (0..86) as a DiyFp significand (u64, bit 63 set):
+# sig * 2^binexp == 10^decexp correctly rounded to 64 bits, decexp = -348 + 8*idx.
+# bayan's _D_POW10_SIG values (0.5-ULP validated against double-conversion, and
+# against exact rationals when this table replaced the hex text, 6.7.10).
+var _F64P_POW10_SIG: u64[87] = {
+    0xFA8FD5A0081C0288, 0xBAAEE17FA23EBF76, 0x8B16FB203055AC76, 0xCF42894A5DCE35EA, 0x9A6BB0AA55653B2D,
+    0xE61ACF033D1A45DF, 0xAB70FE17C79AC6CA, 0xFF77B1FCBEBCDC4F, 0xBE5691EF416BD60C, 0x8DD01FAD907FFC3C,
+    0xD3515C2831559A83, 0x9D71AC8FADA6C9B5, 0xEA9C227723EE8BCB, 0xAECC49914078536D, 0x823C12795DB6CE57,
+    0xC21094364DFB5637, 0x9096EA6F3848984F, 0xD77485CB25823AC7, 0xA086CFCD97BF97F4, 0xEF340A98172AACE5,
+    0xB23867FB2A35B28E, 0x84C8D4DFD2C63F3B, 0xC5DD44271AD3CDBA, 0x936B9FCEBB25C996, 0xDBAC6C247D62A584,
+    0xA3AB66580D5FDAF6, 0xF3E2F893DEC3F126, 0xB5B5ADA8AAFF80B8, 0x87625F056C7C4A8B, 0xC9BCFF6034C13053,
+    0x964E858C91BA2655, 0xDFF9772470297EBD, 0xA6DFBD9FB8E5B88F, 0xF8A95FCF88747D94, 0xB94470938FA89BCF,
+    0x8A08F0F8BF0F156B, 0xCDB02555653131B6, 0x993FE2C6D07B7FAC, 0xE45C10C42A2B3B06, 0xAA242499697392D3,
+    0xFD87B5F28300CA0E, 0xBCE5086492111AEB, 0x8CBCCC096F5088CC, 0xD1B71758E219652C, 0x9C40000000000000,
+    0xE8D4A51000000000, 0xAD78EBC5AC620000, 0x813F3978F8940984, 0xC097CE7BC90715B3, 0x8F7E32CE7BEA5C70,
+    0xD5D238A4ABE98068, 0x9F4F2726179A2245, 0xED63A231D4C4FB27, 0xB0DE65388CC8ADA8, 0x83C7088E1AAB65DB,
+    0xC45D1DF942711D9A, 0x924D692CA61BE758, 0xDA01EE641A708DEA, 0xA26DA3999AEF774A, 0xF209787BB47D6B85,
+    0xB454E4A179DD1877, 0x865B86925B9BC5C2, 0xC83553C5C8965D3D, 0x952AB45CFA97A0B3, 0xDE469FBD99A05FE3,
+    0xA59BC234DB398C25, 0xF6C69A72A3989F5C, 0xB7DCBF5354E9BECE, 0x88FCF317F22241E2, 0xCC20CE9BD35C78A5,
+    0x98165AF37B2153DF, 0xE2A0B5DC971F303A, 0xA8D9D1535CE3B396, 0xFB9B7CD9A4A7443C, 0xBB764C4CA7A44410,
+    0x8BAB8EEFB6409C1A, 0xD01FEF10A657842C, 0x9B10A4E5E9913129, 0xE7109BFBA19C0C9D, 0xAC2820D9623BF429,
+    0x80444B5E7AA7CF85, 0xBF21E44003ACDD2D, 0x8E679C2F5E44FF8F, 0xD433179D9C8CB841, 0x9E19DB92B4E31BA9,
+    0xEB96BF6EBADF77D9, 0xAF87023B9BF0EE6B
+};
+fn _f64p_sig(idx): i64 { return load64(&_F64P_POW10_SIG + idx * 8); }
+
+# 10^e (0..22) as an EXACT f64 bit pattern — the powers of ten a double holds
+# exactly, which is what makes tier 1 a single rounding. A table in the image (it
+# was an if-chain, which beat the hex-decoded table it replaced: 198 vs 281 ms per
+# 2e6 short parses; CHANGELOG [6.7.10]). Callers pass 0 <= e <= 22.
+var _F64P_POW10_EXACT: u64[23] = {
+    0x3FF0000000000000, 0x4024000000000000, 0x4059000000000000, 0x408F400000000000, 0x40C3880000000000,
+    0x40F86A0000000000, 0x412E848000000000, 0x416312D000000000, 0x4197D78400000000, 0x41CDCD6500000000,
+    0x4202A05F20000000, 0x42374876E8000000, 0x426D1A94A2000000, 0x42A2309CE5400000, 0x42D6BCC41E900000,
+    0x430C6BF526340000, 0x4341C37937E08000, 0x4376345785D8A000, 0x43ABC16D674EC800, 0x43E158E460913D00,
+    0x4415AF1D78B58C40, 0x444B1AE4D6E2EF50, 0x4480F0CF064DD592
+};
+fn _f64p_pow10_exact(e): i64 { return load64(&_F64P_POW10_EXACT + e * 8); }
+
+# floor(a / b) for b > 0 (cyrius `/` truncates toward zero).
+fn _f64p_floordiv(a, b): i64 {
+    var q = a / b;
+    if (a < 0) { if (q * b != a) { q = q - 1; } }
+    return q;
+}
+fn _f64p_decexp(idx): i64 { return (0 - 348) + 8 * idx; }
+# binexp = floor(decexp * log2(10)) - 63, with log2(10) ~= 108853/32768 (exact
+# for every table entry, validated).
+fn _f64p_binexp(idx): i64 { return _f64p_floordiv(_f64p_decexp(idx) * 108853, 32768) - 63; }
+# integer 10^n for small nonneg n (0..18).
+fn _f64p_pow10_i(n): i64 {
+    var r = 1;
+    var i = 0;
+    while (i < n) { r = r * 10; i = i + 1; }
+    return r;
+}
+
+# ---- unsigned 64-bit helpers (i64 holds u64 bit patterns) ----
+# a < b as u64: flip both sign bits, then a signed compare yields the u64 order.
+fn _f64p_ult(a, b): i64 { return (a ^ 0x8000000000000000) < (b ^ 0x8000000000000000); }
+
+# High 64 bits of (a*b), rounded, both treated as u64 — the DiyFp significand
+# multiply (rapidjson DiyFp::Multiply). Splits into 32-bit pieces so each partial
+# product fits a register; `>>` is logical so the bit patterns are true unsigned
+# products even when the i64 sign bit is set.
+fn _f64p_mul_hi(a, b): i64 {
+    var ah = (a >> 32) & _F64P_MASK32;
+    var al = a & _F64P_MASK32;
+    var bh = (b >> 32) & _F64P_MASK32;
+    var bl = b & _F64P_MASK32;
+    var ac = ah * bh;
+    var bc = al * bh;
+    var ad = ah * bl;
+    var bd = al * bl;
+    var tmp = ((bd >> 32) & _F64P_MASK32) + (ad & _F64P_MASK32) + (bc & _F64P_MASK32);
+    tmp = tmp + 0x80000000;   # round-to-nearest of the discarded low half (1<<31)
+    return ac + ((ad >> 32) & _F64P_MASK32) + ((bc >> 32) & _F64P_MASK32) + ((tmp >> 32) & _F64P_MASK32);
+}
+
+# Tier 2's error bound, in units of the last bit of its 64-bit significand rf:
+#   * the cached power is correctly rounded (<= 0.5 for all 87 entries, checked
+#     against exact rationals) and _f64p_mul_hi rounds its product (<= 0.5 + 2^-32),
+#     so |rf - exact| < 1 after the first multiply;
+#   * the renormalizing shift can double that: < 2;
+#   * the residual 10^r is exact and its multiply rounds once more: < 2 + 0.5,
+#     doubled again by its renormalizing shift: < 5.01.
+# The measured maximum over 200,000 random (W, E) is 3.25. The window is 16, three
+# times the derived bound, so a factor-of-two slip anywhere in the derivation
+# still lands inside it. Tier 3 then runs for 33 of the 2048 low-bit patterns,
+# about 1.6% of the inputs that reach tier 2.
+var _F64P_WINDOW = 16;
+# Tier 2's "no answer". All-ones is a NaN pattern that no tier returns.
+var _F64P_UNDECIDED = 0xFFFFFFFFFFFFFFFF;
+
+# Round a normalized DiyFp (f: 64-bit, bit63 set; value ~= f*2^e, sign in `neg`)
+# to an f64 bit pattern. Returns _F64P_UNDECIDED when f is within _F64P_WINDOW of a
+# rounding boundary, where tier 2's error could flip the answer. Handles
+# subnormals and overflow (-> +/-Inf).
+fn _f64p_diyfp_round(f, e, neg): i64 {
+    var sign = 0;
+    if (neg != 0) { sign = _F64P_BIT63; }
+    # unbiased exponent of the leading (bit-63) 1 is (e + 63); biased for the
+    # 53-bit form (hidden bit at 2^52) is that + 1023.
+    var biased = e + 63 + 1023;
+    if (biased >= 2047) { return sign | 0x7FF0000000000000; }   # overflow -> Inf
+    var drop = 11;                                              # 64 -> 53 bits
+    if (biased <= 0) {
+        # subnormal: shift right an extra (1 - biased) bits, exponent field = 0.
+        drop = drop + (1 - biased);
+        biased = 0;
+        # Below 2^-1074 the halfway point 2^-1075 no longer falls inside f's 64
+        # bits. This used to return 0, which is wrong for all of [2^-1075,
+        # 2^-1074): those round UP, to bit pattern 1. Tier 3 decides it exactly.
+        if (drop >= 64) { return _F64P_UNDECIDED; }
+    }
+    var low = f & ((1 << drop) - 1);                           # dropped bits
+    var m = f >> drop;                                         # kept significand
+    var halfway = 1 << (drop - 1);
+    # Within the error bound of halfway, the true value may be on either side.
+    # This test is the fix for bayan issue 2026-09-22: `low == halfway` used to be
+    # rounded as an exact tie, and a decimal is almost never a binary midpoint.
+    var dist = low - halfway;
+    if (dist < 0) { dist = 0 - dist; }
+    if (dist <= _F64P_WINDOW) { return _F64P_UNDECIDED; }
+    if (low > halfway) { m = m + 1; }
+    # rounding carry can bump into the next binade
+    if (biased == 0) {
+        # subnormal: if m reached 2^52 it becomes the smallest normal (biased 1);
+        # the bit layout is continuous, so just OR the sign onto m.
+        return sign | m;
+    }
+    if (m >= 0x0020000000000000) {          # 2^53: mantissa overflowed
+        m = m >> 1;
+        biased = biased + 1;
+        if (biased >= 2047) { return sign | 0x7FF0000000000000; }
+    }
+    # m is in [2^52, 2^53): drop the hidden bit, splice exponent.
+    return sign | (biased << 52) | (m & 0x000FFFFFFFFFFFFF);
+}
+
+# Tiers 1 and 2. Significand W (u64, the first <= 19 significant digits as an
+# integer), decimal exponent E (value == W * 10^E), sign. Returns the correctly
+# rounded f64 bits, or _F64P_UNDECIDED.
+fn _f64p_approx(W, E, neg): i64 {
+    var sign = 0;
+    if (neg != 0) { sign = _F64P_BIT63; }
+    if (W == 0) { return sign; }
+    # gross range gates. W < 2^64 ~= 1.8e19, so E < -342 puts the value under
+    # 1.9e-324, below 2^-1075 ~= 2.47e-324 (rounds to 0); E > 309 puts it at
+    # >= 10^310 (overflows).
+    if (E > 309) { return sign | 0x7FF0000000000000; }
+    if (E < (0 - 342)) { return sign; }
+    # Clinger fast path: W and 10^|E| both exactly representable as doubles
+    # (W < 2^53, |E| <= 22) -> a single f64 mul/div is IEEE-correctly-rounded.
+    if (_f64p_ult(W, 0x0020000000000000) == 1) {
+        if (E >= (0 - 22)) {
+            if (E <= 22) {
+                var fv = f64_from(W);
+                if (E >= 0) { fv = f64_mul(fv, _f64p_pow10_exact(E)); }
+                else        { fv = f64_div(fv, _f64p_pow10_exact(0 - E)); }
+                return fv | sign;
+            }
+        }
+    }
+    # normalize W into a DiyFp {wf, we}: bit 63 set.
+    var wf = W;
+    var we = 0;
+    while ((wf & _F64P_BIT63) == 0) { wf = wf << 1; we = we - 1; }
+    # cached power of ten for decimal exponent E (nearest table entry <= E within
+    # 8), then correct the residual (E - decexp) with an exact integer 10^r factor.
+    var idx = _f64p_decexp_index(E);
+    var cf = _f64p_sig(idx);
+    var cbe = _f64p_binexp(idx);
+    var cdec = _f64p_decexp(idx);
+    # multiply the two DiyFps
+    var rf = _f64p_mul_hi(wf, cf);
+    var re = we + cbe + 64;
+    # renormalize (mul_hi may leave bit 63 clear by one)
+    if ((rf & _F64P_BIT63) == 0) { rf = rf << 1; re = re - 1; }
+    # apply the residual decimal exponent r = E - cdec (0 <= r < 8) by an exact
+    # power-of-ten DiyFp multiply so the cached-power table stays 8-spaced.
+    var r = E - cdec;
+    if (r > 0) {
+        var pf = _f64p_pow10_i(r);           # r in (0,8): exact, < 2^27
+        var pe = 0;
+        while ((pf & _F64P_BIT63) == 0) { pf = pf << 1; pe = pe - 1; }
+        rf = _f64p_mul_hi(rf, pf);
+        re = re + pe + 64;
+        if ((rf & _F64P_BIT63) == 0) { rf = rf << 1; re = re - 1; }
+    }
+    return _f64p_diyfp_round(rf, re, neg);
+}
+
+# table index whose decimal exponent is the largest multiple-of-8 entry <= E.
+fn _f64p_decexp_index(E): i64 {
+    # decexp(idx) = -348 + 8*idx ; want floor((E+348)/8), clamped to [0,86].
+    var idx = _f64p_floordiv(E + 348, 8);
+    if (idx < 0) { idx = 0; }
+    if (idx > 86) { idx = 86; }
+    return idx;
+}
+
+# ---- tier 3: an exact decimal (Go strconv's `decimal`) ----
+# A value is 0.d[0]d[1]..d[nd-1] * 10^dp, digits stored as 0..9 (not ASCII) with
+# no trailing zeros. `trunc` records that nonzero digits past the capacity were
+# dropped, so the true value is a little ABOVE the stored one. That decides the
+# one case the stored digits cannot: a final 5 that looks like an exact tie.
+# 800 digits are enough because an f64 midpoint has at most 767 significant
+# decimal digits; past them, only whether ANY nonzero digit follows matters.
+# The state lives in a caller-owned block so the parser stays reentrant:
+#   st+0 nd, st+8 dp, st+16 trunc. Buffers: digits _F64P_DEC_CAP bytes, shift scratch
+#   _F64P_DEC_CAP + 32 (a shift adds at most 18 digits, _f64p_dec_lsh), both sized by this
+#   const (6.7.6).
+const _F64P_DEC_CAP = 800;
+# Largest shift per step. Every intermediate stays below 10 * 2^59 < 2^63, so the
+# signed compares and `/` on i64 are exact.
+var _F64P_DEC_MAXSH = 59;
+
+fn _f64p_dec_trim(dg, st): i64 {
+    var nd = load64(st);
+    while (nd > 0 && load8(dg + nd - 1) == 0) { nd = nd - 1; }
+    store64(st, nd);
+    return 0;
+}
+
+# Shift for one scaling step when the decimal point is n places from [0.5, 1):
+# the largest k with 2^k <= 10^n, i.e. floor(n * log2 10) (the 108853/32768
+# approximation _f64p_binexp uses, exact for n <= 18), capped at _F64P_DEC_MAXSH.
+# Never overshoots, so a left shift cannot carry the value past 1. n == 0 only
+# occurs at dp == 0 with a value below 0.5, where doubling is safe.
+fn _f64p_dec_step(n): i64 {
+    if (n == 0) { return 1; }
+    if (n >= 18) { return _F64P_DEC_MAXSH; }
+    return (n * 108853) / 32768;
+}
+
+# value /= 2^k, 1 <= k <= _F64P_DEC_MAXSH. In place: the write index never passes
+# the read index.
+fn _f64p_dec_rsh(dg, st, k): i64 {
+    var nd = load64(st);
+    var r = 0;
+    var w = 0;
+    var n = 0;
+    # pick up enough leading digits that the first quotient digit is nonzero
+    while ((n >> k) == 0) {
+        if (r >= nd) {
+            if (n == 0) { store64(st, 0); return 0; }
+            while ((n >> k) == 0) { n = n * 10; r = r + 1; }
+            break;
+        }
+        n = n * 10 + load8(dg + r);
+        r = r + 1;
+    }
+    store64(st + 8, load64(st + 8) - (r - 1));
+    var mask = (1 << k) - 1;
+    # pick up a digit, put down a digit
+    while (r < nd) {
+        var c = load8(dg + r);
+        store8(dg + w, n >> k);
+        w = w + 1;
+        n = (n & mask) * 10 + c;
+        r = r + 1;
+    }
+    # put down the quotient's remaining digits
+    while (n > 0) {
+        var dig = n >> k;
+        n = (n & mask) * 10;
+        if (w < _F64P_DEC_CAP) { store8(dg + w, dig); w = w + 1; }
+        elif (dig > 0) { store64(st + 16, 1); }
+    }
+    store64(st, w);
+    _f64p_dec_trim(dg, st);
+    return 0;
+}
+
+# value *= 2^k, 1 <= k <= _F64P_DEC_MAXSH. The product's digits come out least
+# significant first, so they are built in `tmp` (nd + 18 <= 818 digits) and
+# copied back reversed. Their count is how many leading digits the shift added;
+# Go reads that from a table instead.
+fn _f64p_dec_lsh(dg, tmp, st, k): i64 {
+    var nd = load64(st);
+    if (nd == 0) { return 0; }
+    var t = 0;
+    var n = 0;
+    var r = nd - 1;
+    while (r >= 0) {
+        n = n + (load8(dg + r) << k);
+        var q = n / 10;
+        store8(tmp + t, n - q * 10);
+        t = t + 1;
+        n = q;
+        r = r - 1;
+    }
+    while (n > 0) {
+        var q2 = n / 10;
+        store8(tmp + t, n - q2 * 10);
+        t = t + 1;
+        n = q2;
+    }
+    store64(st + 8, load64(st + 8) + (t - nd));
+    var keep = t;
+    if (keep > _F64P_DEC_CAP) { keep = _F64P_DEC_CAP; }
+    var i = 0;
+    while (i < keep) {
+        store8(dg + i, load8(tmp + t - 1 - i));
+        i = i + 1;
+    }
+    # the low digits that did not fit
+    var j = 0;
+    while (j < t - keep) {
+        if (load8(tmp + j) != 0) { store64(st + 16, 1); }
+        j = j + 1;
+    }
+    store64(st, keep);
+    _f64p_dec_trim(dg, st);
+    return 0;
+}
+
+# value *= 2^k for any k (negative divides), in steps of at most _F64P_DEC_MAXSH.
+fn _f64p_dec_shift(dg, tmp, st, k): i64 {
+    while (k > _F64P_DEC_MAXSH) {
+        _f64p_dec_lsh(dg, tmp, st, _F64P_DEC_MAXSH);
+        k = k - _F64P_DEC_MAXSH;
+    }
+    if (k > 0) { _f64p_dec_lsh(dg, tmp, st, k); }
+    while (k < (0 - _F64P_DEC_MAXSH)) {
+        _f64p_dec_rsh(dg, st, _F64P_DEC_MAXSH);
+        k = k + _F64P_DEC_MAXSH;
+    }
+    if (k < 0) { _f64p_dec_rsh(dg, st, 0 - k); }
+    return 0;
+}
+
+# The integer nearest the value, ties to even, with `trunc` breaking a tie
+# upward. Called only on a value below 2^53, so dp <= 16 and n cannot overflow.
+fn _f64p_dec_round(dg, st): i64 {
+    var nd = load64(st);
+    var dp = load64(st + 8);
+    var n = 0;
+    var i = 0;
+    while (i < dp) {
+        n = n * 10;
+        if (i < nd) { n = n + load8(dg + i); }
+        i = i + 1;
+    }
+    if (dp < 0) { return n; }
+    if (dp >= nd) { return n; }
+    var c = load8(dg + dp);
+    if (c == 5 && dp + 1 == nd) {
+        # a 5 and nothing after it: exactly halfway, unless digits were dropped
+        if (load64(st + 16) != 0) { return n + 1; }
+        if (dp > 0) {
+            if ((load8(dg + dp - 1) & 1) == 1) { return n + 1; }
+        }
+        return n;
+    }
+    if (c >= 5) { return n + 1; }
+    return n;
+}
+
+# Load the mantissa text s[0..n) (digits and at most one '.', exactly as
+# _f64_parse_n scanned it) and the explicit exponent `xe` into the decimal.
+# `nsig` counts EVERY significant digit, stored or not, so an integer part longer
+# than the capacity still puts the decimal point in the right place.
+fn _f64p_dec_set(dg, st, s, n, xe): i64 {
+    var nd = 0;
+    var nsig = 0;
+    var dp = 0;
+    var sawdot = 0;
+    var i = 0;
+    store64(st + 16, 0);
+    while (i < n) {
+        var c = load8(s + i);
+        if (c == 46) {
+            sawdot = 1;
+            dp = nsig;
+        } elif (c == 48 && nsig == 0) {
+            dp = dp - 1;           # a leading zero moves the point; not a digit
+        } else {
+            if (nd < _F64P_DEC_CAP) {
+                store8(dg + nd, c - 48);
+                nd = nd + 1;
+            } elif (c != 48) {
+                store64(st + 16, 1);
+            }
+            nsig = nsig + 1;
+        }
+        i = i + 1;
+    }
+    if (sawdot == 0) { dp = nsig; }
+    store64(st, nd);
+    store64(st + 8, dp + xe);
+    _f64p_dec_trim(dg, st);
+    return 0;
+}
+
+# The answers outside the finite range, in the target format: `b32` 0 is binary64, 1 binary32
+# (its pattern in the low 32 bits, the high half 0). CHANGELOG [6.7.23]
+fn _f64p_nan(b32): i64 {
+    if (b32 != 0) { return 0x7FC00000; }
+    return 0x7FF8000000000000;
+}
+fn _f64p_inf(neg, b32): i64 {
+    if (b32 != 0) { return (neg << 31) | 0x7F800000; }
+    return (neg << 63) | 0x7FF0000000000000;
+}
+
+# Tier 3: `s`/`n` is the mantissa text, `xe` the clamped explicit exponent, `neg` 0 or 1.
+# Scales the decimal into [0.5, 1) by exact binary shifts, counting them, then reads off the
+# format's top bits (53, or 24 for binary32) with one correct rounding (Go: decimal.floatBits).
+# The 800 digits kept hold a binary32 midpoint too (at most 113 significant digits).
+fn _f64p_exact(s, n, xe, neg, b32): i64 {
+    var dg[_F64P_DEC_CAP];
+    var tmp[_F64P_DEC_CAP + 32];
+    var st[24];
+    var mb = 53;                 # significand bits, the hidden one included
+    var bias = 1023;
+    var sign = neg << 63;
+    if (b32 != 0) { mb = 24; bias = 127; sign = neg << 31; }
+    _f64p_dec_set(&dg, &st, s, n, xe);
+    if (load64(&st) == 0) { return sign; }
+    # gross range: at 10^310 it overflows; under 10^-330 it is below half the
+    # smallest subnormal (~4.94e-324) and rounds to 0. Both hold for binary32 too.
+    if (load64(&st + 8) > 310) { return _f64p_inf(neg, b32); }
+    if (load64(&st + 8) < (0 - 330)) { return sign; }
+    var exp = 0;
+    while (load64(&st + 8) > 0) {
+        var kr = _f64p_dec_step(load64(&st + 8));
+        _f64p_dec_shift(&dg, &tmp, &st, 0 - kr);
+        exp = exp + kr;
+    }
+    # dp < 0, or dp == 0 below 0.5: double until the value is in [0.5, 1)
+    while (1 == 1) {
+        var dp = load64(&st + 8);
+        if (dp > 0) { break; }
+        if (dp == 0) {
+            if (load8(&dg) >= 5) { break; }
+        }
+        var kl = _f64p_dec_step(0 - dp);
+        _f64p_dec_shift(&dg, &tmp, &st, kl);
+        exp = exp - kl;
+    }
+    # [0.5, 1) * 2^exp == [1, 2) * 2^(exp - 1)
+    exp = exp - 1;
+    # under the smallest normal exponent (1 - bias): denormalize
+    if (exp < 1 - bias) {
+        var kd = 1 - bias - exp;
+        _f64p_dec_shift(&dg, &tmp, &st, 0 - kd);
+        exp = exp + kd;
+    }
+    if (exp > bias) { return _f64p_inf(neg, b32); }
+    # the top mb bits, rounded once
+    _f64p_dec_shift(&dg, &tmp, &st, mb);
+    var mant = _f64p_dec_round(&dg, &st);
+    if ((mant >> mb) != 0) {                # rounding carried out to 2^mb
+        mant = mant >> 1;
+        exp = exp + 1;
+        if (exp > bias) { return _f64p_inf(neg, b32); }
+    }
+    # no hidden bit: subnormal (or 0), exponent field 0
+    var hid = 1 << (mb - 1);
+    if ((mant & hid) == 0) { return sign | mant; }
+    return sign | ((exp + bias) << (mb - 1)) | (mant & (hid - 1));
+}
+
+# 1 when the f64 `d` lies exactly halfway between two neighbouring binary32 values (the overflow
+# threshold 2^128 - 2^103 and the subnormal midpoints, odd multiples of 2^-150, included). Only
+# there can decimal -> f64 -> f32 differ from decimal -> f32: every midpoint is an f64, so a
+# decimal on one side of it never rounds to an f64 on the other, only onto the midpoint itself.
+# From 2^128 up the pattern test may answer 1 for a value that is none; tier 3 reads it as inf.
+fn _f32p_mid(d): i64 {
+    var be = (d >> 52) & 0x7FF;
+    if (be < 873) { return 0; }             # below 2^-150, half the smallest subnormal
+    var k = 28;                             # the bit below a normal binary32's last one
+    if (be < 897) { k = 925 - be; }         # below 2^-126: the bit of weight 2^-150
+    var m = (d & 0x000FFFFFFFFFFFFF) | 0x0010000000000000;
+    if ((m & ((2 << k) - 1)) == (1 << k)) { return 1; }
+    return 0;
+}
+
+# Parse a decimal number to an f64 bit pattern, reading at most `n` bytes from `s`
+# and stopping at the first non-number byte. Handles sign, integer/fraction, e/E
+# exponent, Inf/NaN. The exponent accumulator SATURATES past the mantissa text's length
+# + 400 (no O(exp) loop -> no DoS), so any exponent whose sum is in range is exact.
+# Any n/N start reads as NaN and any i/I start as +/-Inf (bayan's JSON leniency),
+# so this core stays internal: f64_parse_n is the public bounded entry and screens
+# those starts first with the strict front (bayan keeps its leniency on its side).
+# With `b32` 1 the answer is the nearest binary32's pattern instead, rounded ONCE: tiers 1 and 2
+# decide the f64 and its narrowing is the answer, unless that f64 is a binary32 midpoint
+# (_f32p_mid); then, as when they do not decide, tier 3 reads the decimal itself off 24 bits.
+# CHANGELOG [6.7.23]
+fn _f64_parse_n(s, n, b32 = 0): i64 {
+    var i = 0;
+    var neg = 0;
+    while (i < n && (load8(s + i) == 32 || load8(s + i) == 9)) { i = i + 1; }
+    if (i < n && load8(s + i) == 45) { neg = 1; i = i + 1; }
+    elif (i < n && load8(s + i) == 43) { i = i + 1; }
+    # NaN / Inf (JSON emits null for these, but accept literals defensively)
+    var c0 = 0;
+    if (i < n) { c0 = load8(s + i); }
+    if (c0 == 110 || c0 == 78) { return _f64p_nan(b32); }              # n/N -> NaN (also 'null')
+    if (c0 == 105 || c0 == 73) { return _f64p_inf(neg, b32); }         # i/I -> Inf
+    var ms = i;            # the mantissa text starts here; tier 3 re-reads it
+    var W = 0;
+    var ndig = 0;          # SIGNIFICANT digits accumulated into W (leading zeros excluded)
+    var dexp = 0;          # decimal exponent adjustment from position
+    var seen = 0;
+    var trunc = 0;         # a NONZERO significant digit past the 19th was dropped
+    # integer part — skip leading zeros (they aren't significant digits)
+    while (i < n && load8(s + i) >= 48 && load8(s + i) <= 57) {
+        var d = load8(s + i) - 48;
+        if (d != 0 || W != 0) {
+            if (ndig < 19) { W = W * 10 + d; ndig = ndig + 1; }
+            else {
+                dexp = dexp + 1;         # 20th+ digit: place value bumps the exponent
+                if (d != 0) { trunc = 1; }
+            }
+        }
+        seen = 1;
+        i = i + 1;
+    }
+    # fraction
+    if (i < n && load8(s + i) == 46) {
+        i = i + 1;
+        while (i < n && load8(s + i) >= 48 && load8(s + i) <= 57) {
+            var d2 = load8(s + i) - 48;
+            if (d2 != 0 || W != 0) {
+                # significant fraction digit
+                if (ndig < 19) { W = W * 10 + d2; ndig = ndig + 1; dexp = dexp - 1; }
+                elif (d2 != 0) { trunc = 1; }
+            } else {
+                dexp = dexp - 1;         # leading fraction zero: shifts magnitude, not significant
+            }
+            seen = 1;
+            i = i + 1;
+        }
+    }
+    var me = i;
+    if (seen == 0) { return 0; }
+    # exponent
+    var xe = 0;
+    if (i < n && (load8(s + i) == 101 || load8(s + i) == 69)) {
+        i = i + 1;
+        var esign = 1;
+        if (i < n && load8(s + i) == 45) { esign = 0 - 1; i = i + 1; }
+        elif (i < n && load8(s + i) == 43) { i = i + 1; }
+        # SATURATE past any offset the mantissa text can make (|dexp| and tier 3's |dp|
+        # are at most its length), not at a fixed bound: an exponent cut short there still
+        # puts |dexp + xe| past 400, where both gross gates answer 0 or inf, and the loop
+        # stays O(n) with no O(exp) work -> no DoS. CHANGELOG [6.7.20]
+        var cap = (me - ms) + 400;
+        var ev = 0;
+        while (i < n && load8(s + i) >= 48 && load8(s + i) <= 57) {
+            if (ev <= cap) { ev = ev * 10 + (load8(s + i) - 48); }
+            i = i + 1;
+        }
+        xe = esign * ev;
+    }
+    dexp = dexp + xe;
+    var r = _F64P_UNDECIDED;
+    if (trunc == 0) { r = _f64p_approx(W, dexp, neg); }
+    else {
+        # Digits were dropped, so the true significand lies in (W, W + 1). If
+        # both ends round to the same double, everything between them does too.
+        # This used to parse W alone, which read an input just ABOVE a midpoint
+        # as the midpoint itself.
+        var lo = _f64p_approx(W, dexp, neg);
+        if (lo != _F64P_UNDECIDED) {
+            if (_f64p_approx(W + 1, dexp, neg) == lo) { r = lo; }
+        }
+    }
+    if (r != _F64P_UNDECIDED) {
+        if (b32 == 0) { return r; }
+        if (_f32p_mid(r) == 0) { return f32_from(r); }
+    }
+    return _f64p_exact(s + ms, me - ms, xe, neg, b32);
+}
+
+# Parse the decimal number in the span s[0..n) to the correctly rounded f64 bit
+# pattern, reading at most n bytes: a field inside a larger buffer (the (ptr, len)
+# a JSON / TOML / CSV reader holds) needs no NUL and no copy, and the bytes after
+# it are never read. f64_parse_n("2.57,", 3) == 2.5. The grammar is f64_parse's:
+# leading spaces/tabs, then an optional sign; a strict `nan` (any case, sign
+# ignored) -> quiet NaN, a strict `inf` -> +/-Inf, each whole inside the span (at
+# n = 2, "na" is 0), any other n/N/i/I start -> 0. Otherwise digits, an optional
+# fraction and an optional e/E exponent; the scan stops at n or the first
+# non-number byte (a NUL inside the span is one). No digits, or n <= 0 -> 0;
+# "-0" -> -0.0. The exponent is exact whenever the value is finite and nonzero: its
+# accumulator saturates only past the mantissa text's length + 400, where the value is
+# 0 or +/-Inf whatever the remaining digits (CHANGELOG [6.7.20]). The cost is O(n),
+# with no O(exp) loop (CHANGELOG [6.4.69]), and tier 3's scaling is bounded by the
+# gross range gates (|dp| <= 330).
+fn f64_parse_n(s, n): i64 { return _f64p_strict_n(s, n, 0); }
+
+# Parse a NUL-terminated cstring to the correctly rounded f64 bit pattern: the
+# grammar and results of f64_parse_n, the span running to the NUL (the scan stops
+# there, as at any non-number byte, and never reads past it).
+fn f64_parse(s): i64 { return _f64p_strict_n(s, 2147483647, 0); }
+
+# The binary32 nearest the decimal in s[0..n), ties to even, as its pattern (what f32_from gives:
+# the low 32 bits, the high half 0) — serde_json's `float_roundtrip`, C's strtof and Rust's
+# `str::parse::<f32>` answer. The decimal is rounded ONCE: f32_from(f64_parse_n(s, n)) rounds twice
+# and reads 1.0000000596046448 as 1.0 (0x3F800000, for 0x3F800001), 3.4028235677973366e38 as +inf
+# (for f32::MAX) and 7.038531e-26, a binary32's own shortest text, one ulp high. The grammar and the
+# bounds are f64_parse_n's: strict `nan` -> 0x7FC00000, strict `inf` -> 0x7F800000 / 0xFF800000, no
+# digits or n <= 0 -> 0, "-0" -> 0x80000000; past 2^128 - 2^103 (a tie there included) -> +/-inf.
+# (issues/archived/2026-11-12-no-f32-decimal-parse.md) CHANGELOG [6.7.23]
+fn f32_parse_n(s, n): i64 { return _f64p_strict_n(s, n, 1); }
+
+# The NUL-terminated form of f32_parse_n, as f64_parse is f64_parse_n's.
+fn f32_parse(s): i64 { return _f64p_strict_n(s, 2147483647, 1); }
+
+# The strict word at s[0..n), any case: 1 for `nan`, 2 for `inf`, 0 for neither. Read byte by
+# byte, each read inside the span and only after the one before it matched: a NUL-terminated "n"
+# is never read past its NUL.
+fn _f64p_word(s, n): i64 {
+    if (n < 3) { return 0; }
+    var c = load8(s) | 32;
+    if (c == 110) {
+        if ((load8(s + 1) | 32) == 97) {
+            if ((load8(s + 2) | 32) == 110) { return 1; }
+        }
+    }
+    if (c == 105) {
+        if ((load8(s + 1) | 32) == 110) {
+            if ((load8(s + 2) | 32) == 102) { return 2; }
+        }
+    }
+    return 0;
+}
+
+# The one strict front the f64 and f32 entries share (`b32` picks the format), under the private
+# prefix: a program that defines its own f64_parse_n (last definition wins) cannot swap
+# f64_parse's body.
+fn _f64p_strict_n(s, n, b32): i64 {
+    var i = 0;
+    var neg = 0;
+    while (i < n && (load8(s + i) == 32 || load8(s + i) == 9)) { i = i + 1; }
+    if (i < n && load8(s + i) == 45) { neg = 1; i = i + 1; }
+    elif (i < n && load8(s + i) == 43) { i = i + 1; }
+    var c = 0;
+    if (i < n) { c = load8(s + i); }
+    if (c == 78 || c == 110 || c == 73 || c == 105) {
+        var w = _f64p_word(s + i, n - i);
+        if (w == 1) { return _f64p_nan(b32); }
+        if (w == 2) { return _f64p_inf(neg, b32); }
+        return 0;
+    }
+    return _f64_parse_n(s, n, b32);
+}
+
+# 1 when the NUL-terminated s starts with a number: spaces / tabs and one sign, then a digit, a
+# `.` with a digit after it, or the strict `nan` / `inf`. The gate of the _ok entries: they took
+# any n/N/i/I start and a bare `.`, so "null", "north" and "." answered 1 with 0.0 in *out.
+# CHANGELOG [6.7.23]
+fn _f64p_starts(s): i64 {
+    var i = 0;
+    while (load8(s + i) == 32 || load8(s + i) == 9) { i = i + 1; }
+    if (load8(s + i) == 45 || load8(s + i) == 43) { i = i + 1; }
+    var c = load8(s + i);
+    if (c == 46) { c = load8(s + i + 1); }
+    elif (_f64p_word(s + i, 3) != 0) { return 1; }
+    if (c < 48) { return 0; }
+    if (c > 57) { return 0; }
+    return 1;
+}
+
+# Parse with success flag: 1 with the f64 in *out (8 bytes), 0 with *out unchanged when s does not
+# start with a number (_f64p_starts). Shares f64_parse's correctly rounded parser: on success
+# *out == f64_parse(s), bit for bit, the bytes after the number ignored as there.
+fn f64_parse_ok(s, out): i64 {
+    if (_f64p_starts(s) == 0) { return 0; }
+    store64(out, f64_parse(s));
+    return 1;
+}
+
+# f32_parse with f64_parse_ok's success flag: 1 with the binary32 pattern in *out (8 bytes, as an
+# i64), 0 with *out unchanged when s does not start with a number. CHANGELOG [6.7.23]
+fn f32_parse_ok(s, out): i64 {
+    if (_f64p_starts(s) == 0) { return 0; }
+    store64(out, f32_parse(s));
+    return 1;
+}

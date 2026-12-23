@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+The port to Cyrius, which ships as 2.0.0 ([port plan](docs/development/raasta-port-plan.md)). `VERSION` stays at 1.1.0 until the release milestone.
+
+### Added
+- **M0 part 1, the scaffold** (`cyrius port`, toolchain 6.7.24) — `cyrius.cyml` and its lock, the vendored stdlib leaves and hisab 3.6.0 in `lib/`, the scaffold binary, and Cyrius CI and release workflows. The scaffold's suite checks hisab's f32 records and its exact orientation sign on three targets
+- **docs** — ADRs 004–009: the port and its decisions, the divergence register, the two gates, f32 data with f64 evaluation, specified orders, and formats compatible with 1.x. `docs/benchmarks-rust-v-cyrius.md` holds 1.1.0's recorded 55 benchmarks as the Rust column; five are marked as unusable baselines
+
+### Changed
+- **The Rust 1.1.0 crate moved to `rust-old/`**, unchanged, with its README and its two guides. It is the port's functional spec, read as text and never built
+- **docs** — `CLAUDE.md`, `CONTRIBUTING.md`, the README, the roadmap and the architecture overview describe the port. ADRs 002 and 003 carry an amendment for 2.0.0
+
 ## [1.1.0] — 2026-12-14
 
 Toolchain/dependency update plus a full P(-1) audit of all 34 modules: 74

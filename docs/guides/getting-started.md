@@ -1,0 +1,29 @@
+# Getting started with raasta
+
+Raasta is mid-port from Rust to Cyrius. Until modules land there is no library to call: this guide covers building the tree
+and adding a module to it. The Rust crate's guides are in [`rust-old/docs/guides/`](../../rust-old/docs/guides/).
+
+## Build
+
+```sh
+cyrius deps                              # vendors the pinned stdlib and hisab into lib/
+cyrius build src/main.cyr build/raasta   # compile
+cyrius test                              # run tests/*.tcyr
+```
+
+## Layout
+
+- `src/main.cyr` — the scaffold binary; it links no library module.
+- `src/<module>.cyr` — library modules, listed in dependency order in `cyrius.cyml` `[lib]`. No `src/` file includes another.
+- `tests/` — suites (`.tcyr`), benchmarks (`.bcyr`) and fuzz harnesses (`.fcyr`).
+- `rust-old/` — the frozen Rust 1.1.0 crate: the functional spec, read as text. It says what to port. It is not the oracle:
+  correct values come from the two gates ([ADR 006](../adr/006-two-gates-truth-and-bits.md)).
+
+## Adding a module
+
+1. Write its truth from the definition, and its Python model of the port's algorithm, before any Cyrius.
+2. Run the truth gate on the model. A conflict changes the model and gets a row in
+   [ADR 005](../adr/005-port-api-divergences.md).
+3. Write `src/<module>.cyr` from the model and append it to `[lib]`.
+4. Port its Rust tests and benches, and add its golden rows, format round trips and range edges.
+5. Run the cleanliness check in [CONTRIBUTING.md](../../CONTRIBUTING.md), then update `state.md` and the CHANGELOG.

@@ -1,0 +1,39 @@
+[package]
+name = "raasta"
+version = "${file:VERSION}"
+description = "Raasta — navigation and pathfinding engine: grids, navmeshes, baking, steering, collision avoidance and crowds"
+license = "GPL-3.0-only"
+repository = "https://github.com/MacCracken/raasta"
+language = "cyrius"
+cyrius = "6.7.24"
+
+[build]
+entry = "src/main.cyr"
+output = "build/raasta"
+dce = true
+
+# stdlib leaves, vendored into lib/ by `cyrius deps` and prepended to every compile. A leaf joins with its first caller,
+# so the list never names a module nothing uses. Today's set is what the scaffold (src/main.cyr and the test, bench and
+# fuzz stubs) and hisab's bundle need. Planned (port plan §5 step 3):
+#   bayan       src/json.cyr: the JSON tree (D7; M1)
+#   float_text  src/json.cyr and src/error.cyr: serde_json's text of an f32, and Rust `{}`'s (D7, D8; M1)
+#   freelist    src/owned.cyr: owned record arrays with `_drop` (D11; M1)
+#   sakshi      src/logging.cyr, under -D RAASTA_LOGGING (D14; M1)
+#   thread      src/parallel.cyr alone, in the parallel bundle (D6; M8)
+[deps]
+stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "fnptr", "result", "math", "ganita"]
+
+# The f32 vector records and the exact orientation sign (D9, ADR 007). A production dependency: a consumer's own `cyrius
+# deps` brings it. The whole bundle and not single modules, because one program resolves hisab once: a library that named a
+# few modules and came first would leave the next one without the rest (port plan §5 step 3).
+[deps.hisab]
+git = "https://github.com/MacCracken/hisab.git"
+tag = "3.6.0"
+modules = ["dist/hisab.cyr"]
+
+# [lib] (dist/raasta.cyr) is added when the first module lands (M1): its modules in dependency order, and no src/ file
+# includes another. [lib.parallel] (dist/raasta-parallel.cyr) follows at M8, so that only its users carry threads (D6).
+
+# Test, bench and fuzz compiles only.
+[test]
+stdlib = ["assert", "bench"]
