@@ -142,6 +142,53 @@ the maintainer.
 | a negative padding | it has a meaning for a circle only |
 | `separation` with no push left | below 2⁻²³ it is zero |
 
+## P4 — the conflict sweep, the grids (M0 part 4a, 2026-12-22)
+
+`scripts/oracle/model/` holds the port's own algorithms for `grid`, `query`, `path`, `influence`, `dstar`, `incremental`, `hpa` and
+`batch`. `scripts/oracle/sweep.py` puts their answers to the solvers of `truth/`: **214,379 cases, 0 wrong**, in ten to thirty
+seconds; four other seeds gave none either.
+
+**How a finding is confirmed.** Each repair is a named rule of the model (`model/rules.py`) that can be switched off. `sweep.py --undo`
+switches off one at a time, and answers have to go wrong, or for two of them (E8, G3's cheapest crossing) routes get worse: **18 of 18 are needed.** `--rust` switches off all of them, which is 1.1.0's
+arithmetic and rules; about 18,300 of its 212,000 answers are wrong. The cases seek out edges, so that is no rate for a real map.
+
+**The audits' findings G1 to G18 are all confirmed**, with the differences in [ADR 005](../adr/005-port-api-divergences.md) rows 23 and 25 to 36. Three
+needed more than the audit said:
+
+- **G9**: the audit's repaired cell of a position is itself wrong just below 0, where a remainder rounds up to the whole cell size. The
+  sign of the distance to the cell's edge is right everywhere. And for f32 positions the plain f64 quotient is already right up to
+  cell 2²⁸, so the check is only for cells beyond.
+- **G3**: ending an entrance at an infinite cost does not make HPA\* complete, as the audit has it. A diagonal step can pass
+  between two such cells where no entrance is left (E12).
+- **G4**: f64 moves the limit at which D\* Lite breaks, and does not remove it (E14).
+
+**New, found by no audit**: the five choices E10 to E14 (plan §3.4), and what an infinite weight or cell size means (row 37).
+
+**Measured, for the documentation the modules will carry:**
+
+| What | Measured |
+|---|---|
+| Theta\* and Lazy Theta\* on unit maps up to 12 × 12 | 0.5 % longer than the shortest any-angle path on average, 18 % at worst |
+| E8 on 81 maps of 40 × 40, a fifth of the cells closed | 1.1.0's Theta\* path is longer on 35 and shorter on 12: 0.3 % longer on average. Lazy Theta\*: 41 and 14, 0.5 % |
+| HPA\* on unit maps up to 14 × 14 | 6.7 % longer than the best on average, 3 times at worst. On weighted ground there is no bound |
+| fringe search on 60 × 60, against A\*'s expansions | 8 to 12 visits for each on unit cost, 80 to 100 on costs of ¼, ½, 1 and 3. The same in f32. 1.1.0 calls it more cache-friendly than A\*; it is far more work |
+| costs of 10³⁰ beside 1 | the path is legal, and dearest where it must be; past such a cell f64 no longer tells short from long. An infinite cost is the way to close a cell |
+
+**What it does not cover.** The bits: no row of the corpus comes from the model yet, each module's part writes them. Constructors,
+refusals, messages and JSON of these modules are in their own parts too (M2, M3).
+
+**Changed in the solvers**: the judge of a flow field returns by how much an arrow is worse; components are parted by infinite costs;
+and an any-angle path is measured over the ground it runs through. Each has a second method. `truth_check.py`: 20 checks, 78,294 cases, 62 of
+62 planted faults caught.
+
+## Planted faults, M0 part 4a
+
+28 faults were put into scratch copies of the models, beside the 18 repairs taken away: **27 are caught.** The last lets fringe search visit
+a superseded entry again, which changes no answer. The first run caught 22 of 27 and showed four gaps: costs were never raised again,
+cheap ground seldom appeared late, and neither HPA\*'s entrances nor a request's share of the budget was judged. One more fault, added then,
+showed that nothing judged which waiting request starts first. The undone repairs showed three weak sweeps before that: 18,720 lazy replans
+had missed what 3,799 now find, because their maps closed cells at random and not on the way.
+
 ## Planted faults, M0 part 3
 
 `truth_check.py --self-test` first requires every check to pass, then plants 59 faults in copies of the solvers, one at a

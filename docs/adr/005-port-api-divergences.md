@@ -49,7 +49,7 @@ Accepted 2026-12-21 (plan §3.4), where accuracy alone does not settle the quest
 | 20 | E4 | a cell is clear of colliders by its centre | when its whole square is clear and inside the boundary. Thin walls block; polygon counts change |
 | 21 | E5 | heightfield erosion and climb count whole cells and voxels | distances in world units: to the cell's square, and between exact heights |
 | 22 | E6 | walking to and from an off-mesh link is free | both walks are charged |
-| 23 | E8 | a Theta\* shortcut costs its grid length | its straight-line length |
+| 23 | E8 | a Theta\* shortcut costs its grid length | its straight-line length. On 81 open maps of 40 × 40 (P4), 1.1.0's path is longer on 35 and shorter on 12, by 0.3 % on average |
 
 ### Formats
 
@@ -61,8 +61,37 @@ Accepted 2026-12-21 (plan §3.4), where accuracy alone does not settle the quest
 
 Values and results the port repairs (D4). The candidates are the 92 findings in the
 [audits of 1.1.0](../audit/2026-12-20-accuracy-of-1.1.0/), and plan §3.3 lists the ones that matter most. **A row is added here
-when probe P4 confirms its candidate**, with what 1.1.0 does, the accurate form and the measured difference. None is confirmed
-yet.
+when probe P4 confirms its candidate**, with what 1.1.0 does, the accurate form and the measured difference. Rates are those of
+the sweep's own cases (`scripts/oracle/sweep.py --rust` and `--undo`), which seek out the edges; they are not a consumer's maps.
+
+**Grids** (P4, 2026-12-22). In every row the port's rule gave 0 wrong answers on the same cases. Measured with 1.1.0's arithmetic
+and rules, but in rows 32, 33 and 35 with only that repair undone.
+
+| # | Finding | Rust 1.1.0 | Cyrius 2.0.0 | Measured |
+|---|---|---|---|---|
+| 25 | G4, G5, G14, G16 | running costs and lengths add up in f32 | f64, rounded where a value is stored | of 24 maps with two corridors of about 1,000 steps, A\* and fringe take the longer on 6, D\* Lite and flow fields on 7, bidirectional on 8. Behind a door of cost 2·10⁷ D\* Lite finds no path. Two cells of cost 2·10³⁸ in a row: no path. A length is up to 130 units of its last place off |
+| 26 | G15 | the reachable cell nearest a far goal, by f32 distances | f64 | 805 of 1,320 goals, up to 2³¹ cells off, end at a cell that is not the nearest |
+| 27 | G9, G10, G13 | a position's cell, a cell's centre and a circle's cells, in f32 | f64, and past cell 2²⁸ the sign of the distance to the cell's edge | on and beside cell edges, 10,589 of 28,738 positions get another cell; 8 of 1,980 circles have a wrong cell |
+| 28 | G11 | a NaN position is in cell 0 | it is in no cell, and is refused | always |
+| 29 | G7, G8 | `nearest_walkable` tries corners first, and no farther than the map is wide | least straight distance over the whole map; of equals the lower index | 1,175 of 1,980 |
+| 30 | G12 | `stamp_circle` squares a negative radius | it stamps nothing, as `block_circle` | radius −0.1 on a cell's centre marks the cell |
+| 31 | G1 | the early stop of `compute_path_lazy` compares rounded keys | f64, and a margin of 10⁻⁹ | 62 of 3,799 steps after a cell on the way closed are wrong. In f64 without the margin, 34 are |
+| 32 | G17 | D\* Lite ignores a change below 1.19·10⁻⁷ | g and rhs agree when they are equal | with costs near 10⁻⁶, 4 of 2,400 paths are longer, by up to 4.6 % |
+| 33 | G2 | HPA\*'s estimate ignores cells cheaper than 1 | the grid's own heuristic | 34 of 797 routes dearer than its own graph allows, at worst 2.8 times |
+| 34 | G3 | HPA\* crosses an entrance in its middle, whatever that costs | where crossing costs least; a cell of infinite cost ends an entrance, and no route enters one | no path beside an infinite cost; past a cell of cost 1,000, a route of 1,016.9 where 17.9 is best |
+| 35 | G18 | HPA\* walks a cluster's path backwards for the other direction | on weighted ground each direction has its own | 10 of 797 routes dearer than its own graph allows, by up to 5.5 % |
+| 36 | ADR 008 | `PathBatcher` moves its last request into a gap | the active requests stay in order of priority, then of arrival | out of order after 236 of 3,223 frames |
+| 37 | P4 | `find_path_weighted` with an infinite weight multiplies it by an estimate of 0; `InfluenceMap::new` keeps an infinite cell size | the largest f32 stands for infinity in both, as `NavGrid::new`'s fallback has it | a NaN key at the goal |
+
+**Proposed to the maintainer** (plan §3.4, E10 to E14). The model has them; a row that is not accepted goes.
+
+| # | Choice | Rust 1.1.0 | Cyrius 2.0.0, as proposed | Measured |
+|---|---|---|---|---|
+| 38 | E10 | `connected_components` joins cells across an infinite cost | a cell of infinite cost is a component of its own | 268 of 1,320 maps, one kind in four with infinite costs, had an id shared by cells that cannot reach each other |
+| 39 | E11 | a Theta\* leg on weighted ground is charged for the cells of Bresenham's line | for each cell it runs through, by the length inside | 5 of 480 paths run through a cell of infinite cost. Against the ground A\*'s path crosses, routes cost 1.05 times as much on average and 3.0 at worst; the port's, 0.99 and 1.006 |
+| 40 | E12 | HPA\* answers "no path" when its graph finds none | it asks the grid's A\* first | 29 of 1,085 answers wrong on maps that changed after the build, closed cells alone being enough. The documentation allows a miss for openings only |
+| 41 | E13 | `IncrementalGridPath` gives a path over cells that closed while it ran | the path is checked when found, and the search starts again if it no longer stands | 50 of 579 |
+| 42 | E14 | D\* Lite loops, or finds a path where there is none, once a cost is so great that a step vanishes beside it | the search notices, and answers by the grid's A\* | in f64 without this, 19 of 64 walks through doors that cost from 3 to 3.4·10³⁸ never arrive |
 
 ## Consequences
 

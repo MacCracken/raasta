@@ -299,12 +299,17 @@ def grid_judges(rng):
             c = g.cell(i)
             nxt = g.first_steps(c, b) if c != b else ()
             field.append(tuple(x - y for x, y in zip(rng.choice(sorted(nxt)), c)) if nxt else (0, 0))
-        g.judge_flow(b, field)
+        assert g.judge_flow(b, field) == 0
         i = rng.randrange(g.n)
         c, wrong = g.cell(i), rng.choice([d for d in product((-1, 0, 1), repeat=2)])
         if tuple(x + y for x, y in zip(c, wrong)) not in (g.first_steps(c, b) if c != b else ()) and wrong != field[i]:
-            assert refuses(g.judge_flow, b, [*field[:i], wrong, *field[i + 1:]])
-        # Reachability by joining sets.
+            field[i] = wrong
+            assert refuses(g.judge_flow, b, field) or g.judge_flow(b, field) > 0
+            if c != b and not refuses(g.judge_flow, b, field):  # by how much it is worse, in exact costs
+                then = tuple(x + y for x, y in zip(c, wrong))
+                worse = g.least(then, b) + g.cost_of([c, then]) - g.least(c, b)
+                assert g.judge_flow(b, field) == F(worse, g.least(c, b))
+        # Reachability by joining sets, and by walks there and back.
         home = {c: c for c in steps}
 
         def top(c):
@@ -313,7 +318,10 @@ def grid_judges(rng):
             return c
         for c in steps:
             for d, _ in steps[c]:
-                home[top(c)] = top(d)
+                if g.cost[g.index(c)] is not None and g.cost[g.index(d)] is not None:
+                    home[top(c)] = top(d)
+        to, back = g.costs_from(a), g.costs_to(a)
+        assert all((top(c) == top(a)) == (g.index(c) in to and g.index(c) in back) for c in steps)
         names = {t: k for k, t in enumerate(sorted({top(c) for c in steps}))}
         ids = [names[top(g.cell(i))] if g.cell(i) in home else -1 for i in range(g.n)]
         g.judge_components(ids, -1)
@@ -368,6 +376,15 @@ def crossed(a, b):
     return out or {a}
 
 
+def ordered_shares(a, b):
+    """[(cell, share)] from a to b, by walking the segment's crossings of the grid's lines in order."""
+    cuts = {F(0), F(1)}
+    for u, v in zip(a, b):
+        cuts |= {(k - F(1, 2)) / abs(v - u) for k in range(1, abs(v - u) + 1)}
+    cuts = sorted(cuts)
+    return [(tuple(math.floor(u + F(1, 2) + (s + t) / 2 * (v - u)) for u, v in zip(a, b)), t - s) for s, t in zip(cuts, cuts[1:])] or [(a, F(1))]
+
+
 @check(4)
 def grid_sight(rng):
     """Sight against the cells a line crosses, for every pair of cells; any-angle lengths against all pairs joined through every
@@ -395,6 +412,20 @@ def grid_sight(rng):
             assert (got is None) == (far[a, b] == math.inf) and (got is None or abs(float(got) - far[a, b]) < 1e-12), (a, b)
             n += 1
         assert refuses(g.length_of, [cells[0], (9, 9)])
+    for _ in range(8):                                          # the cost of the ground under a leg, from its cuts in order
+        w, h = rng.randint(2, 7), rng.randint(2, 7)
+        g = grid.Grid((w, h), [True] * (w * h), [rng.choice((.25, 1.0, 3.0, math.inf)) for _ in range(w * h)])
+        for a, b in [(g.cell(rng.randrange(w * h)), g.cell(rng.randrange(w * h))) for _ in range(20)]:
+            shares = dict(ordered_shares(a, b))
+            costs = {c: g.cost[g.index(c)] for c in shares}
+            if any(v is None and c != a for c, v in costs.items()):
+                assert refuses(g.length_of, [a, b]), (a, b)
+            else:
+                assert abs(float(g.length_of([a, b])) - math.dist(a, b)) < 1e-12
+                if costs[a] is not None:
+                    want = math.dist(a, b) * float(sum(s * F(costs[c], g.steps.d) for c, s in shares.items()))
+                    assert abs(float(g.weight_of([a, b])) - want) < 1e-12, (a, b)
+            n += 1
     return n
 
 
@@ -1491,8 +1522,11 @@ FAULTS = (
     ("grid.py", "entered = self.cost[i if back else j]", "entered = self.cost[j]", "grid_costs"),
     ("grid.py", "for p in partial):", "for p in list(partial)[-1:]):", "grid_costs"),
     ("grid.py", "clear = min(side) > 0 or max(side) < 0", "clear = min(side) >= 0 or max(side) <= 0", "grid_sight"),
+    ("grid.py", "ends = sorted((c - u + Fraction(s, 2))", "ends = sorted((c - u + Fraction(s, 3))", "grid_sight"),
+    ("grid.py", "is None and c != tuple(path[0]):", "is None and c not in (a, b):", "grid_sight"),
     ("grid.py", "return (dy - dx) * s.one + dx * s.two if self.diagonal", "return dy * s.one if self.diagonal", "grid_judges"),
-    ("grid.py", "* self.cost[j] + to[j] != to[i]:\n                raise", "* self.cost[j] + to[j] < to[i]:\n                raise", "grid_judges"),
+    ("grid.py", "if out[j] is None and self.cost[j] is not None:", "if out[j] is None:", "grid_judges"),
+    ("grid.py", "* self.cost[j] + to[j] - to[i], to[i])", "* self.cost[j] + to[j] - to[i], 2 * to[i])", "grid_judges"),
     ("grid.py", "if tuple(path[-1]) not in ends:", "if False:", "grid_judges"),
     ("grid.py", "return tuple(floor(q(x) / q(size)) for x in position)", "return tuple(floor(q(x) / q(size) + Fraction(1, 10 ** 6)) for x in position)", "grid_places"),
     ("grid.py", "<= r * r}", "< r * r}", "grid_places"),

@@ -153,31 +153,38 @@ class Grid:
                 if j in to and self.cost[j] is not None and self.steps.unit[axes] * self.cost[j] + to[j] == to[i]}
 
     def judge_flow(self, goal, field):
-        """A flow field: each cell points to a neighbour that begins a cheapest path; (0, 0) at the goal and where there is none."""
-        to = self.costs_to(goal)
+        """A flow field: each cell points to a neighbour on a way to the goal; (0, 0) at the goal and where there is none. Returns the
+        greatest (cost by that neighbour − least)/least of a cell: exactly 0 when each begins a cheapest path."""
+        to, worst = self.costs_to(goal), 0
         for i, d in enumerate(field):
             at = self.cell(i)
             if i not in to or at == tuple(goal):
                 if tuple(d) != (0, 0):
                     raise Wrong(f"{at} points {d}, and has nowhere to go")
                 continue
-            j = self.index(tuple(a + b for a, b in zip(at, d)))
-            axes = dict(self.moves(i)).get(j)
-            if axes is None or j not in to or self.cost[j] is None:
-                raise Wrong(f"{at} points {d}, which is no move towards the goal")
-            if self.steps.unit[axes] * self.cost[j] + to[j] != to[i]:
-                raise Wrong(f"{at} points {d}, which begins no cheapest path")
+            worst = max(worst, self.judge_step(at, tuple(a + b for a, b in zip(at, d)), to))
+        return worst
+
+    def judge_step(self, at, then, to):
+        """(cost by way of the neighbour `then` − least)/least of a step from `at`; `to` is what `costs_to` the goal gave."""
+        i, j = self.index(at), self.index(then)
+        axes = dict(self.moves(i)).get(j)
+        if axes is None or j not in to or self.cost[j] is None:
+            raise Wrong(f"{at} goes to {then}, which is no move towards the goal")
+        return Fraction(self.steps.unit[axes] * self.cost[j] + to[j] - to[i], to[i])
 
     def components(self):
-        """[a number for each cell, None when closed]: equal when each can be reached from the other, whatever the costs."""
+        """[a number for each cell, None when closed]: equal when each can be reached from the other. A move is legal both ways, so
+        only a cost can part two neighbours: nothing enters a cell of infinite cost, which is therefore alone."""
         out, count = [None] * self.n, 0
         for i in range(self.n):
             if not self.open[i] or out[i] is not None:
                 continue
             out[i], todo = count, [i]
             while todo:
-                for j, _ in self.moves(todo.pop()):
-                    if out[j] is None:
+                i = todo.pop()
+                for j, _ in self.moves(i) if self.cost[i] is not None else ():
+                    if out[j] is None and self.cost[j] is not None:
                         out[j] = count
                         todo.append(j)
             count += 1
@@ -241,15 +248,43 @@ class Grid:
             self._sight[a, b] = self._sight[b, a] = clear
         return self._sight[a, b]
 
+    def shares(self, a, b):
+        """{cell: the share of the segment between two centres that lies inside it}, for the cells it runs through."""
+        out = {}
+        for cell in product(*(range(min(u, v), max(u, v) + 1) for u, v in zip(a, b))):
+            lo, hi = Fraction(0), Fraction(1)
+            for c, u, v in zip(cell, a, b):                     # the centre of u is 0; the cell's sides are c − u ± 1/2
+                if u != v:
+                    ends = sorted((c - u + Fraction(s, 2)) / (v - u) for s in (-1, 1))
+                    lo, hi = max(lo, ends[0]), min(hi, ends[1])
+            if lo < hi:
+                out[cell] = hi - lo
+        return out
+
     def length_of(self, path):
-        """The straight-line length of an any-angle path, in cells; Wrong when a leg of it is not in sight."""
+        """The straight-line length of an any-angle path, in cells; Wrong when a leg of it is not in sight, or runs through a cell
+        of infinite cost that is not the start."""
+        return self._along(path, lambda a, b: 1)
+
+    def weight_of(self, path):
+        """The cost of an any-angle path over the ground it runs through: in each cell, the length inside it times its cost. The
+        start must not have an infinite cost."""
+        d = self.steps.d
+        return self._along(path, lambda a, b: sum(s * Fraction(self.cost[self.index(c)], d) for c, s in self.shares(a, b).items()))
+
+    def _along(self, path, mean):
         if not path or not self.walkable(path[0]):
             raise Wrong("starts nowhere")
         total = ZERO
         for a, b in zip(path, path[1:]):
-            if not self.sees(tuple(a), tuple(b)):
+            a, b = tuple(a), tuple(b)
+            if not self.sees(a, b):
                 raise Wrong(f"{a} does not see {b}")
-            total = total + root(sum((x - y) ** 2 for x, y in zip(a, b)))
+            if not self.unit_costs:
+                for c in self.shares(a, b):
+                    if self.cost[self.index(c)] is None and c != tuple(path[0]):
+                        raise Wrong(f"{a} → {b} runs through {c}, whose cost is infinite")
+            total = total + root(sum((x - y) ** 2 for x, y in zip(a, b))) * mean(a, b)
         return total
 
     def shortest_any_angle(self, start, goal):

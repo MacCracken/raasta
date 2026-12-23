@@ -1,6 +1,6 @@
 # 006 — Two gates: the truth and the bits
 
-**Status**: Accepted (D3, D4). P4 fixes the bound and is recorded here.
+**Status**: Accepted (D3, D4). P4 fixes the bounds and they are recorded here: the searches' are, the closed forms' are to come.
 **Date**: 2026-12-22
 
 ## Context
@@ -25,6 +25,9 @@ Every function passes two gates.
    hisab's own contract, the f32 nearest the exact value.
 
 - **P4 fixes the bound for closed forms once**, from the whole library. It is never raised for one function.
+- **A search's bound** (P4, 2026-12-22): the exact cost of its path is at most 2⁻⁴² of the least cost above it. That is what f64 can
+  move in 2,000 steps. With costs from 2⁻²³ to 2⁵² the excess was exactly 0 in every case; with 10³⁰ and more beside 1 it reached
+  8·10⁻³⁰.
 - **A row outside is a conflict, and accuracy wins**: the model changes, then the port, and
   [ADR 005](005-port-api-divergences.md) gets a row.
 - **Ties**: the truth gate accepts any path of the least cost; the bits gate pins one ([ADR 008](008-specified-orders.md)).

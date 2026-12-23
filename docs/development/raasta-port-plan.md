@@ -210,7 +210,7 @@ bidirectional and fringe gave a least-cost path on all of 31,918 small maps. Wha
 | G4, G5, G16 | every search's running cost | adds up in f32 | past 2²⁴ a step of 1 adds nothing: A\* 36.0 where 27.2 is best, `path()` finds none. On plain unit maps of about 1,000 steps the drift picks the longer of two close routes | f64 |
 | G6 | Theta\*, Lazy Theta\* | charges a straight shortcut its grid length | longer than the straight-line form on 734 of 1,143 maps | **choice E8** |
 | G7, G8 | `nearest_walkable` | tries corners first; looks only as far as the map is wide | not the nearest for 10,771 of 19,598 points; none found from far outside | least true distance; the whole map |
-| G9–G11 | `world_to_grid` | f32 quotient; NaN is cell 0 | −0.3 at a cell size of 0.1 is cell −3, not −4; 22 % of random positions within 10⁶ are wrong. f64 does not cure every edge | the quotient checked by its remainder; NaN refused |
+| G9–G11 | `world_to_grid` | f32 quotient; NaN is cell 0 | −0.3 at a cell size of 0.1 is cell −3, not −4; 22 % of random positions within 10⁶ are wrong. f64 does not cure every edge | the quotient checked by its remainder; NaN refused. *P4: for an f32 position the f64 quotient alone is right up to cell 2²⁸; beyond, the sign of the distance to the cell's edge decides. The audit's form is wrong just below 0: it puts −1.4·10⁻⁴⁵ in cell 0* |
 | G12–G15, G17, G18 | circles, path lengths, partial paths, small costs, HPA\*'s return edges | sign, f32 sums, a fixed threshold, one direction cached | a radius of −0.1 marks a cell; 14,141.17 for 14,142.14 | as each row of the audit says |
 | — | `PathBatcher` | equal priorities have no order | ten requests start in the order 0, 2, 6, 9, 8, 5, 7, 4, 1, 3, with Rust's heap modelled from memory | first come, first served (D12) |
 | — | JSON of an infinite cost, which the documentation allows | writes `null`, and refuses to read it | by reading | the same bytes written; `null` read back as infinity |
@@ -281,6 +281,17 @@ consumer sees gets a row in ADR 005 and a line in the migration guide.
 | E7 | Behaviour that is simple but does what it says: `evade` at equal speed gives no force; `Agent` reaches one waypoint a tick; `max_force` acts as a second speed limit | **Ported as it is**, and documented. Better forms come in 2.x | change it in 2.0.0 |
 | E8 | How long is a Theta\* shortcut? The documentation says "any-angle", but the code charges the grid length | **Its straight-line length**, as the published algorithm does. Routes get shorter, and turn at other cells | the grid length, documented |
 | E9 | **Open; needed by M7.** Does `separation` push harder when a neighbour is closer? The documentation says so, but the total is always `max_force`: closeness only weighs the direction among several neighbours | *Proposed:* **as it is, with the sentence corrected**, like E7. No document gives a formula for the size, so a new one would be invented here | scale the force by nearness, by a formula the maintainer picks |
+
+**Found by P4 on the grids, 2026-12-22, and proposed.** Each changes a method or a meaning, so the maintainer decides. The model has
+the proposed form, and 1.1.0's as an option. The measured differences are rows 38 to 42 of [ADR 005](../adr/005-port-api-divergences.md).
+
+| # | Question | Proposed | Otherwise |
+|---|---|---|---|
+| E10 | `connected_components` promises that cells with one id reach each other. Does a cell of infinite cost join its neighbours? | **No: it has an id of its own**, as nothing can walk into it. A search that *starts* on such a cell can succeed though the ids differ, and the documentation says so | as now, and the promise is corrected |
+| E11 | What does a Theta\* leg cost on weighted ground? E8 settled its length, not this | **The cost of each cell it runs through, times the length inside.** A leg to the next cell then costs what a grid step does, and an infinite cost is never crossed | the mean cost along Bresenham's line, as the audit proposed |
+| E12 | HPA\*'s graph can miss a way that exists: when the one cell chosen for an entrance has closed or been cut off, or where only a diagonal step passes an infinite cost | **Ask the grid's A\* before answering "no path".** Only a search that fails costs more: as much as A\* | keep the false "no path", and document it |
+| E13 | A search spread over frames can end on a path over cells that have closed since | **Check the path when it is found, and start again if it no longer stands** | document that the map must not change |
+| E14 | D\* Lite relies on every step adding to the cost. From about 2⁵³ times a step's cost, f32::MAX among them, it adds nothing | **Notice it, and answer by the grid's A\*** | refuse such costs, or document the limit |
 
 ---
 
@@ -511,6 +522,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-22**: P4 is done for the grids: 14 rows of ADR 005 are confirmed, and five choices are put to the maintainer (E10 to E14). Part 4 of
+  M0 is taken one family at a time.
 - **2026-12-22**: the maintainer: "lets begin the porting process". M0 began. Two details differ from §5 as written: 1.1.0's README and its two
   guides are frozen in `rust-old/` too, because they hold promises the truth gate is judged by; and `[lib]` joins `cyrius.cyml` with the
   first module, as falak's did.

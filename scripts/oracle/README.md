@@ -12,7 +12,9 @@ python3 -I -B scripts/oracle/gen.py --check .          # every generated file is
 python3 -I -B scripts/oracle/gen.py --digests .        # the corpus matches digests.txt
 python3 -I -B scripts/oracle/mpfr_ref.py --check .     # every single-primitive class-C row against MPFR
 python3 -I -B scripts/oracle/truth_check.py            # every reference solver against a second method, half a minute
-python3 -I -B scripts/oracle/truth_check.py --self-test   # the same, then 59 planted faults, each of which must be caught
+python3 -I -B scripts/oracle/truth_check.py --self-test   # the same, then 62 planted faults, each of which must be caught
+python3 -I -B scripts/oracle/sweep.py                  # P4: the port's algorithms judged by the solvers, ten to thirty seconds
+python3 -I -B scripts/oracle/sweep.py --undo           # each repair of 1.1.0 taken away in turn; the solvers must object
 python3 -I -B scripts/oracle/cr_verify.py --quick      # P2: the correctly rounded functions on three targets
 python3 -I -B scripts/literals.py --check .            # every float literal in src/ is one of the spec's
 bash scripts/probes/run.sh                             # the gated probes (P1, P3)
@@ -31,13 +33,17 @@ side by side.
 | `cr_verify.py` | probe P2: ganita's functions over raasta's arguments, against MPFR |
 | `truth/` | the truth gate's reference solvers, in exact arithmetic; its `__init__.py` lists the modules |
 | `truth_check.py` | a second method for each of them, and the faults that prove the checks can fail |
-| `model/` | the port's own algorithms in Python, for the bits gate. So far `jsontext.py`, the JSON of every serialized type, and `navbytes.py`, the binary navmeshes |
+| `model/` | the port's own algorithms in Python, for the bits gate: `grid.py`, `dstar.py`, `hpa.py`, `paths.py` (results, the incremental search, the batcher, influence maps), `jsontext.py` (the JSON of every serialized type) and `navbytes.py` (the binary navmeshes). `rules.py` names each repair of 1.1.0, and can take it away |
+| `sweep.py` | probe P4: the models' answers, judged by `truth/` |
 
-To come in M0: the model of the searches and the geometry (part 4).
+To come in M0: the models of the navmeshes, of motion and of baking (parts 4b to 4d).
 
 **A solver in `truth/`** answers what a function's documentation asks, never by 1.1.0's formula. It takes `Fraction`s or f32 values,
 gives exact numbers, and raises `exact.Wrong` for an answer the documentation does not allow. A new one needs a check by a method
 that shares no code with it, and a planted fault in `FAULTS`.
+
+**An algorithm in `model/`** is what the port will do: f64, one rounding where a value is stored or returned, and every order stated. Where it
+departs from 1.1.0 it asks a rule of `rules.py`, and `UNDONE` in `sweep.py` names the sweep that shows the rule is needed.
 
 **To change a generated file**, change the generator: `--write`, read the diff, then `--record` and commit `digests.txt`.
 **To read something new from the spec**, add a `@fact` reader to `rustsrc.py`, then `spec_facts.py --freeze .`.

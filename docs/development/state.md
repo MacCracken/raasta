@@ -17,12 +17,15 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 |---|---|
 | M0 part 1: steps 0–3 (freeze, scaffold, documents, ADRs 004–009, manifest) | done 2026-12-22 |
 | M0 part 2: the oracle core (`golden`, `rustsrc`, `spec_facts`, `gen`, `literals`); P1, P2, P3 | done 2026-12-22 |
-| M0 part 3: the reference solvers of plan §3.1, each checked against a second method | done 2026-12-22, awaiting the maintainer's commit |
-| M0 part 4: the model and the conflict sweep P4, which fixes the bound; P5, P6 | next |
+| M0 part 3: the reference solvers of plan §3.1, each checked against a second method | done 2026-12-22 |
+| M0 part 4a: the model of the grid modules and their conflict sweep (P4) | done 2026-12-22, awaiting the maintainer's commit |
+| M0 part 4b: the same for the navmeshes, string pulling and corridors | next |
+| M0 part 4c, 4d: steering, ORCA and crowds; baking and carving, and the closed forms' bound | — |
+| M0 part 4e: P5 and P6 | — |
 | M0 part 5: `gates.sh`, surface parity, the test and upstream ledgers, planted faults; CI runs the gates | — |
 | M1–M9 | — |
 
-The split of M0 into parts follows falak's; the plan fixes only its steps. **P4 reports to the maintainer before any module is
+The split of M0 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
 written** (plan §5).
 
 ### M0 part 1, 2026-12-22
@@ -72,8 +75,24 @@ written** (plan §5).
 - **Seven readings** of what the documentation leaves open are listed in [`port-parity.md`](port-parity.md) for P4.
 - No Cyrius source changed.
 
+### M0 part 4a, 2026-12-22
+
+- **The model** (`scripts/oracle/model/`): the port's own algorithms for the modules of M2 and M3.
+- **The sweep** (`scripts/oracle/sweep.py`): 214,379 cases, 0 wrong under the port's rules. Each of the 18 repairs is needed: with one
+  taken away answers go wrong, or for two of them routes get worse.
+- **G1 to G18 are confirmed** (ADR 005 rows 23 and 25 to 36), and a search's bound is fixed (ADR 006). Three of the audit's repairs needed a
+  correction of their own; see [`port-parity.md`](port-parity.md).
+- **Five new conflicts** change a method or a meaning, and are put to the maintainer: E10 to E14.
+- **A note for `gates.sh` (part 5)**: two of eight PE runs of `cr_verify.py` stopped inside wine, one with "Connection reset by peer", and were
+  reported as failures. No value was wrong, and six runs with a wine prefix of their own all passed. Other work on this host shares the
+  default prefix, which would explain it but is not proven. The gates should use their own.
+- No Cyrius source changed.
+
 ## Open questions
 
+- **E10 to E14**, needed by M2 and M3 (plan §3.4), each with a proposal the model already follows: infinite costs in
+  `connected_components`; the cost of a Theta\* leg on weighted ground; HPA\*'s "no path"; a map that changes under a search spread over frames;
+  D\* Lite and vast costs.
 - **E9**, needed by M7: does `separation` push harder when a neighbour is closer? Proposed: as it is, with the sentence
   corrected (plan §3.4).
 
@@ -112,5 +131,5 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M0 part 4: the port's own algorithms as a Python model, and P4, the conflict sweep: the truth gate over every function and its
-edges. It fixes the bound for closed forms and reports to the maintainer before any module is written. Then P5 and P6.
+M0 part 4b: the model of the navmesh modules, string pulling and corridors, and their conflict sweep. It also settles the readings of
+`port-parity.md` that concern them.
