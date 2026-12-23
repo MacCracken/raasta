@@ -67,6 +67,18 @@ cyrius deps --locked
 cyrius audit                            # never pipe it: you would read the last command's exit status
 ```
 
+The reference tooling has its own checks ([scripts/oracle](scripts/oracle/README.md)). `gates.sh` will run them all from M0 part 5:
+
+```bash
+python3 -I -B scripts/oracle/spec_facts.py --check .
+python3 -I -B scripts/oracle/gen.py --check .
+python3 -I -B scripts/oracle/gen.py --digests .
+python3 -I -B scripts/oracle/mpfr_ref.py --check .
+python3 -I -B scripts/literals.py --check .
+python3 -I -B scripts/oracle/cr_verify.py --quick
+bash scripts/probes/run.sh
+```
+
 The suites run on three targets, one at a time: x86_64 ELF, x86_64 PE (`cyrius test --win`, under wine) and aarch64
 (`cyrius test --aarch64`, under qemu). Wine can lose output and still exit 0, so read the summary lines.
 

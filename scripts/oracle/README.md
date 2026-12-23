@@ -1,0 +1,42 @@
+# scripts/oracle — raasta's reference
+
+The reference is **accuracy**, by two gates ([ADR 006](../../docs/adr/006-two-gates-truth-and-bits.md)). Rust 1.1.0 says what to
+port and is read as text; nothing here compiles or runs it. Python 3's standard library, and MPFR through ctypes.
+
+```sh
+python3 -I -B scripts/oracle/mpfr_ref.py               # the MPFR binding's self-checks
+python3 -I -B scripts/oracle/golden.py                 # the row format's and the float texts' self-checks
+python3 -I -B scripts/oracle/spec_facts.py --check .   # the record equals rust-old/, and rust-old/ is unedited
+python3 -I -B scripts/oracle/gen.py --write .          # write tests/golden/ and the generated files
+python3 -I -B scripts/oracle/gen.py --check .          # every generated file is current
+python3 -I -B scripts/oracle/gen.py --digests .        # the corpus matches digests.txt
+python3 -I -B scripts/oracle/mpfr_ref.py --check .     # every single-primitive class-C row against MPFR
+python3 -I -B scripts/oracle/cr_verify.py --quick      # P2: the correctly rounded functions on three targets
+python3 -I -B scripts/literals.py --check .            # every float literal in src/ is one of the spec's
+bash scripts/probes/run.sh                             # the gated probes (P1, P3)
+```
+
+The scripts that build Cyrius (`cr_verify.py`, `run.sh`) run one at a time: each build refreshes `lib/`. The others can run
+side by side.
+
+| File | What it holds |
+|---|---|
+| `mpfr_ref.py` | `sin`, `cos` and `hypot`, which are all the transcendentals 1.1.0 calls, decimal texts and exact rationals, each rounded once; and binary32's rounding |
+| `golden.py` | the golden row format (its docstring is the specification), and Rust's `{}` and serde_json's texts of an f32 and an f64 by exact arithmetic |
+| `rustsrc.py` | the readers of `rust-old/`: a tokenizer and an item parser that raise on any form they do not know |
+| `spec_facts.py`, `spec_facts.txt` | the readers' recorded answers (D15). Every tool reads the record, so deleting `rust-old/` breaks nothing |
+| `gen.py`, `digests.txt` | the golden corpus and the generated Cyrius files; the corpus is never committed, its digests are |
+| `cr_verify.py` | probe P2: ganita's functions over raasta's arguments, against MPFR |
+| `model/` | the port's own algorithms in Python, for the bits gate. So far `jsontext.py`, the JSON of every serialized type, and `navbytes.py`, the binary navmeshes |
+
+To come in M0: `truth/`, the reference solvers (part 3), and the model of the searches and the geometry (part 4).
+
+**To change a generated file**, change the generator: `--write`, read the diff, then `--record` and commit `digests.txt`.
+**To read something new from the spec**, add a `@fact` reader to `rustsrc.py`, then `spec_facts.py --freeze .`.
+
+## The golden corpus
+
+| Module | Rows | Class | What it is |
+|---|---:|---|---|
+| `math` | 1,738 | B, C | `sin`, `cos` and `hypot` on their specials, the ends of their kernels' branches and raasta's ranges; and 393 roundings of an f64 to an f32 |
+| `text` | 2,278 | A | an f32's `{}` and serde_json text, and an f64's serde_json text |

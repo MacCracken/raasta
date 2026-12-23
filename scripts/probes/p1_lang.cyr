@@ -1,0 +1,459 @@
+# P1 (port plan §5 step 5): the language forms raasta needs, the rows of plan §1.2, on every target. A check compares
+# raw bits, so the output is the same text everywhere; scripts/probes/run.sh runs it on x86_64 ELF, aarch64 (qemu) and
+# PE (wine), and holds its `model` lines to scripts/probes/p1_model.py.
+
+include "lib/io.cyr"
+include "lib/thread.cyr"
+include "lib/float_text.cyr"
+
+var p1_checks = 0;
+var p1_failed = 0;
+
+# Counts one check; names it when it fails.
+fn p1_eq(got, want, what): i64 {
+    p1_checks = p1_checks + 1;
+    if (got == want) { return 0; }
+    p1_failed = p1_failed + 1;
+    print("FAIL ", 5);
+    print(what, strlen(what));
+    print(": got ", 6);
+    fmt_hex(got);
+    print(", want ", 7);
+    fmt_hex(want);
+    println("");
+    return 0;
+}
+
+# p1_eq on an f64's bits.
+fn p1_bits(x: f64, want, what): i64 {
+    return p1_eq(load64(&x), want, what);
+}
+
+# p1_eq on an f32's bits.
+fn p1_bits32(x: f32, want, what): i64 {
+    return p1_eq(load32(&x), want, what);
+}
+
+# A line the Python model prints too.
+fn p1_model(what, v): i64 {
+    print("model ", 6);
+    print(what, strlen(what));
+    print(" ", 1);
+    fmt_hex(v);
+    println("");
+    return 0;
+}
+
+# FNV-1a over the eight bytes of v, continued from h.
+fn p1_mix(h, v): i64 {
+    var k = 0;
+    while (k < 64) {
+        h = (h ^ ((v >> k) & 0xFF)) * 0x100000001B3;
+        k = k + 8;
+    }
+    return h;
+}
+
+# The next word of a linear congruential generator, and its high 24 bits.
+fn p1_next(seed): i64 { return seed * 6364136223846793005 + 1442695040888963407; }
+
+const P1_MIN_COST: f32 = 0.00000011920928955078125;
+const P1_SPEED = 2.5;
+var p1_global: f32 = 0.9;
+
+# Row 1: a record of f32s, one holding vectors inline, and one that mixes widths.
+struct P1Half { point: HVec2f; normal: HVec2f; }
+struct P1Agent { x: f64; y: f64; goal: HVec2f; radius: f32; id: i64; }
+# Row 4: a heap entry; its running cost stays f64 (D1).
+struct P1Entry { cost: f64; idx: i64; }
+# Row 5: a callback's context, which it also writes.
+struct P1Ctx { scale: f32; calls: i64; }
+# Row 8: one worker's share.
+struct P1Job { out: i64; next: i64; count: i64; }
+
+enum P1Kind { P1_GROUND = 0; P1_WATER = 1; P1_ROAD = 2; }
+
+# Raw addresses as records: assigning one to a *T directly warns.
+fn p1_half(p): *P1Half { return p; }
+# As a vector.
+fn p1_vec(p): *HVec2f { return p; }
+# As a heap entry.
+fn p1_entry(p): *P1Entry { return p; }
+# As a context.
+fn p1_ctx(p): *P1Ctx { return p; }
+# As a job.
+fn p1_job(p): *P1Job { return p; }
+
+# An f32 parameter and return, evaluated in f64 and rounded where it returns.
+fn p1_scaled(x: f32, k: f32): f32 {
+    var a: f64 = x;
+    var b: f64 = k;
+    return a * b + 0.1;
+}
+
+# The distance of two f32 vectors: widened, evaluated in f64, rounded once.
+fn p1_distance(a: *HVec2f, b: *HVec2f): f32 {
+    var ax: f64 = a.x;
+    var ay: f64 = a.y;
+    var bx: f64 = b.x;
+    var by: f64 = b.y;
+    var dx: f64 = bx - ax;
+    var dy: f64 = by - ay;
+    return f64_sqrt(dx * dx + dy * dy);
+}
+
+# A kind's cost; the `_` arm answers for a number that is no kind.
+fn p1_cost(kind): f32 {
+    match (kind) {
+        P1_GROUND => { return 1.0; }
+        P1_WATER => { return 4.0; }
+        P1_ROAD => { return 0.5; }
+        _ => { return P1_MIN_COST; }
+    }
+}
+
+# A walkability callback: a bitset behind the context.
+fn p1_cb_walkable(ctx, x, y): i64 {
+    var i = y * 64 + x;
+    return (load64(ctx + (i >> 6) * 8) >> (i & 63)) & 1;
+}
+
+# A cost callback: an f32 result, and a context it counts in.
+fn p1_cb_cost(ctx, x, y): f32 {
+    var c: *P1Ctx = p1_ctx(ctx);
+    c.calls = c.calls + 1;
+    var s: f64 = c.scale;
+    return s * f64_from(x) + 0.1 * f64_from(y);
+}
+
+# A callback of six parameters, the most the plan has.
+fn p1_cb_six(ctx, a, b, c, d, out): i64 {
+    store64(out, ctx + a * 2 + b * 3 + c * 5 + d * 7);
+    return 1;
+}
+
+# Rows 1 to 3: widths, records, widening, one rounding, literals.
+fn p1_floats(): i64 {
+    p1_eq(sizeof(HVec2f), 8, "a vector of two f32s is 8 bytes");
+    p1_eq(sizeof(HVec3f), 12, "a vector of three is 12");
+    p1_eq(sizeof(P1Half), 16, "a half-plane is 16");
+    p1_eq(offsetof(HVec2f, y), 4, "y is at 4");
+    p1_eq(offsetof(P1Agent, goal), 16, "an inline vector after two f64s");
+    var a: HVec2f;
+    a.x = 0.1;
+    a.y = -0.2;
+    p1_eq(load64(&a), 0xBE4CCCCD3DCCCCCD, "a vector's 8 bytes");
+    var arr = alloc(4 * sizeof(P1Half));
+    var i = 0;
+    while (i < 4) {
+        var h: *P1Half = p1_half(arr + i * sizeof(P1Half));
+        h.point = a;
+        h.normal.x = f64_from(i) + 0.1;
+        h.normal.y = 0.0;
+        i = i + 1;
+    }
+    p1_eq(load32(arr + 3 * 16 + 8), 0x40466666, "a packed record's field, rounded from f64");
+    p1_eq(load64(arr + 2 * 16), 0xBE4CCCCD3DCCCCCD, "a record's vector assigned whole");
+    var g: P1Agent;
+    g.x = 0.1;
+    g.goal = a;
+    g.radius = 0.1;
+    var gx: f64 = g.x;
+    var gr: f64 = g.radius;
+    p1_bits(gx, 0x3FB999999999999A, "an f64 field keeps its digits");
+    p1_bits(gr, 0x3FB99999A0000000, "an f32 field widens exactly");
+    p1_bits32(p1_scaled(0.1, 3.0), 0x3ECCCCCD, "f32 in, f64 evaluation, one rounding out");
+    p1_bits32(P1_MIN_COST, 0x34000000, "an f32 constant");
+    p1_bits32(p1_global, 0x3F666666, "an f32 global");
+    var sp: f64 = P1_SPEED;
+    p1_bits(sp, 0x4004000000000000, "an f64 constant");
+    # A literal rounds once from its decimal: through binary64 this one would go to 1.0.
+    p1_bits32(1.000000059604644775390625, 0x3F800000, "a literal at the midpoint goes to even");
+    p1_bits32(1.0000000596046448, 0x3F800001, "a literal just above it goes up");
+    p1_bits32(0.00001, 0x3727C5AC, "1e-5 written positionally");
+    p1_bits32(0.000000000001, 0x2B8CBCCC, "1e-12 written positionally");
+    # An f64 value stored in an f32: ties to even, overflow, a subnormal, a zero's sign.
+    var d: f64 = 1.0 + 0.000000059604644775390625;
+    var f: f32 = d;
+    p1_bits32(f, 0x3F800000, "an f64 at the midpoint goes to even");
+    d = 340282356779733661637539395458142568448.0;
+    f = d;
+    p1_bits32(f, 0x7F800000, "an f64 past the range is an infinity");
+    f = 0.0;
+    f = -f;
+    p1_bits32(f, 0x80000000, "unary minus on an f32 zero");
+    d = f;
+    p1_bits(d, 0x8000000000000000, "a negative zero widens");
+    var nan: f32 = f64_div(0.0, 0.0);
+    d = nan;
+    p1_eq(d == d, 0, "a NaN stays one, and equals nothing");
+    p1_eq(d < 1.0, 0, "a NaN is not less");
+    var b: HVec2f;
+    b.x = 3.1;
+    b.y = 3.8;
+    p1_bits32(p1_distance(&a, &b), 0x40A00000, "a distance of f32 vectors");
+    # D9's sign, for points whose determinant a plain f64 rounds to 0.
+    var tiny: f64 = 0.00000000000090949470177292823791503906250;
+    var t, s = orient2d_sign(tiny, 0.0, 1048576.0, 1048576.0, -1048576.0, -1048576.0);
+    p1_eq(t, 0, "orient2d_sign answers");
+    p1_eq(s, 1, "orient2d_sign's sign");
+    return 0;
+}
+
+# Whether entry a leaves the heap before b: the lesser cost, and on a tie the lesser index (D12). No NaN gets here.
+fn p1_before(a: *P1Entry, b: *P1Entry): i64 {
+    if (a.cost < b.cost) { return 1; }
+    if (b.cost < a.cost) { return 0; }
+    return a.idx < b.idx;
+}
+
+# Swaps entries i and j of the array at h.
+fn p1_swap(h, i, j): i64 {
+    var a: *P1Entry = p1_entry(h + i * sizeof(P1Entry));
+    var b: *P1Entry = p1_entry(h + j * sizeof(P1Entry));
+    var t: P1Entry;
+    t = *a;
+    *a = *b;
+    *b = t;
+    return 0;
+}
+
+# Pushes (cost, idx) on the heap of n entries; returns the new count.
+fn p1_push(h, n, cost: f64, idx): i64 {
+    var e: *P1Entry = p1_entry(h + n * sizeof(P1Entry));
+    e.cost = cost;
+    e.idx = idx;
+    var i = n;
+    while (i > 0) {
+        var up = (i - 1) / 2;
+        if (p1_before(p1_entry(h + i * sizeof(P1Entry)), p1_entry(h + up * sizeof(P1Entry))) == 0) { break; }
+        p1_swap(h, i, up);
+        i = up;
+    }
+    return n + 1;
+}
+
+# Pops the first entry of n into out; returns the new count.
+fn p1_pop(h, n, out: *P1Entry): i64 {
+    *out = *p1_entry(h);
+    n = n - 1;
+    *p1_entry(h) = *p1_entry(h + n * sizeof(P1Entry));
+    var i = 0;
+    while (1) {
+        var c = i * 2 + 1;
+        if (c >= n) { break; }
+        if (c + 1 < n) {
+            var right = h + (c + 1) * sizeof(P1Entry);
+            if (p1_before(p1_entry(right), p1_entry(h + c * sizeof(P1Entry))) == 1) { c = c + 1; }
+        }
+        if (p1_before(p1_entry(h + c * sizeof(P1Entry)), p1_entry(h + i * sizeof(P1Entry))) == 0) { break; }
+        p1_swap(h, i, c);
+        i = c;
+    }
+    return n;
+}
+
+# Row 4: 2,000 entries with 64 distinct costs, so most order by index; three pops for every five pushes, then the rest.
+fn p1_heap(): i64 {
+    var h = alloc(2000 * sizeof(P1Entry));
+    var out: P1Entry;
+    var n = 0;
+    var seed = 20261222;
+    var digest = 0xCBF29CE484222325;
+    var i = 0;
+    while (i < 2000) {
+        seed = p1_next(seed);
+        n = p1_push(h, n, f64_from((seed >> 40) & 63) * 0.7, i);
+        if (i % 5 > 1) {
+            n = p1_pop(h, n, &out);
+            digest = p1_mix(p1_mix(digest, load64(&out)), out.idx);
+        }
+        i = i + 1;
+    }
+    while (n > 0) {
+        n = p1_pop(h, n, &out);
+        digest = p1_mix(p1_mix(digest, load64(&out)), out.idx);
+    }
+    return p1_model("heap order", digest);
+}
+
+# Rows 5 and 6: callbacks held in a parameter, and a bitset behind one.
+fn p1_callbacks(walkable: *fn, cost: *fn, six: *fn): i64 {
+    var set: i64[64];
+    var i = 0;
+    while (i < 64) {
+        set[i] = 0;
+        i = i + 1;
+    }
+    # A 64 × 64 bitset: a bit at the top of a word, cleared and set.
+    i = 0;
+    while (i < 4096) {
+        if (i % 3 != 0) { set[i >> 6] = set[i >> 6] | (1 << (i & 63)); }
+        i = i + 1;
+    }
+    set[0] = set[0] | (1 << 63);
+    set[0] = set[0] & ~(1 << 1);
+    p1_eq(set[0] >> 63, 1, "a word's top bit shifts down alone (>> is logical)");
+    p1_eq(callptr(walkable, &set, 63, 0), 1, "a callback reads the top bit");
+    p1_eq(callptr(walkable, &set, 1, 0), 0, "a cleared bit");
+    var open = 0;
+    i = 0;
+    while (i < 4096) {
+        open = open + callptr(walkable, &set, i & 63, i >> 6);
+        i = i + 1;
+    }
+    p1_eq(open, 2730, "every cell through the callback");
+    var ctx: P1Ctx;
+    ctx.scale = 0.9;
+    ctx.calls = 0;
+    # A callback's float binds to a variable of its own type: through a pointer the callee is unknown, and an f32 result
+    # in an f64 variable would be raw bits, in silence.
+    var c: f32 = callptr(cost, &ctx, 3, 7);
+    p1_bits32(c, 0x40599999, "a callback's f32 result");
+    c = callptr(cost, &ctx, -1, 0);
+    p1_bits32(c, 0xBF666666, "and another");
+    p1_eq(ctx.calls, 2, "the callback wrote its context");
+    var out = 0;
+    p1_eq(callptr(six, 1000, 1, 2, 3, 4, &out), 1, "a callback of six parameters");
+    p1_eq(out, 1051, "its out-pointer");
+    return 0;
+}
+
+# Row 7: Rust's saturating casts.
+fn p1_casts(): i64 {
+    var x: f32 = 2147483648.0;
+    p1_eq(f32_to_i32_sat(x), 2147483647, "2^31 as i32");
+    x = -3000000000.0;
+    p1_eq(f32_to_i32_sat(x), -2147483648, "-3e9 as i32");
+    x = -0.9;
+    p1_eq(f32_to_i32_sat(x), 0, "-0.9 as i32 goes to 0");
+    x = f64_div(0.0, 0.0);
+    p1_eq(f32_to_i32_sat(x), 0, "NaN as i32");
+    p1_eq(f32_to_u64_sat(x), 0, "NaN as usize");
+    x = -5.0;
+    p1_eq(f32_to_u64_sat(x), 0, "-5 as usize");
+    x = 18446744073709551616.0;
+    p1_eq(f32_to_u64_sat(x), 0xFFFFFFFFFFFFFFFF, "2^64 as usize");
+    x = 70000.0;
+    p1_eq(f32_to_u16_sat(x), 65535, "70000 as u16");
+    x = 16777215.0;
+    p1_eq(f32_to_u32_sat(x), 16777215, "2^24 - 1 as u32");
+    var d: f64 = -0.1;
+    p1_eq(f64_to_i32_sat(f64_floor(d)), -1, "floor, then i32");
+    return 0;
+}
+
+# Row 8: a worker claims indices until none is left; each value depends on its index alone.
+fn p1_worker(arg): i64 {
+    var j: *P1Job = p1_job(arg);
+    while (1) {
+        var i = atomic_fetch_add(j.next, 1);
+        if (i >= j.count) { break; }
+        store32(j.out + i * 4, p1_cell(i));
+    }
+    return 0;
+}
+
+# Cell i's f32 bits: a sum of 32 terms in f64, rounded once.
+fn p1_cell(i): i64 {
+    var acc: f64 = 0.0;
+    var k = 0;
+    while (k < 32) {
+        acc = acc + f64_sqrt(f64_from(i + k)) * 0.1;
+        k = k + 1;
+    }
+    var r: f32 = acc;
+    return load32(&r);
+}
+
+# Four threads filling one array, and the same array filled serially.
+fn p1_threads(): i64 {
+    var count = 4096;
+    var out = alloc(count * 4);
+    var next = 0;
+    var job: P1Job;
+    job.out = out;
+    job.next = &next;
+    job.count = count;
+    p1_eq(THREADS_CONCURRENT, 1, "this target starts second threads");
+    var t: i64[4];
+    var k = 0;
+    while (k < 4) {
+        t[k] = thread_create(&p1_worker, &job);
+        p1_eq(t[k] != 0, 1, "a thread starts");
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 4) {
+        thread_join(t[k]);
+        k = k + 1;
+    }
+    var differ = 0;
+    var digest = 0xCBF29CE484222325;
+    var i = 0;
+    while (i < count) {
+        var v = load32(out + i * 4);
+        if (v != p1_cell(i)) { differ = differ + 1; }
+        digest = p1_mix(digest, v);
+        i = i + 1;
+    }
+    p1_eq(differ, 0, "four threads and one give the same bits");
+    return p1_model("threads", digest);
+}
+
+# Row 10: whether serde_json's text of x is `want`.
+fn p1_text(x: f32, want): i64 {
+    var buf[24];
+    var n = fmt_f32_serde_buf(x, &buf);
+    store8(&buf + n, 0);
+    return p1_eq(streq(&buf, want), 1, want);
+}
+
+# Row 11: Option<(x, y, cost)>: a presence flag, and the value through an out-pointer.
+fn p1_find(at, out: *P1Entry): i64 {
+    if (at < 0) { return 0; }
+    out.cost = f64_from(at) * 0.5;
+    out.idx = at;
+    return 1;
+}
+
+# Rows 10 and 11, and the enum's `_` arm.
+fn p1_rest(): i64 {
+    p1_text(0.9, "0.9");
+    p1_text(1.0, "1.0");
+    p1_text(-0.0, "-0.0");
+    p1_text(0.0000015, "0.0000015");
+    p1_text(0.00000015, "1.5e-7");
+    p1_text(1000000000000.0, "1000000000000.0");
+    p1_text(10000000000000.0, "1e+13");
+    p1_text(f64_div(1.0, 0.0), "null");
+    var e: P1Entry;
+    e.idx = -7;
+    p1_eq(p1_find(-1, &e), 0, "no answer");
+    p1_eq(e.idx, -7, "and the out-pointer untouched");
+    p1_eq(p1_find(9, &e), 1, "an answer");
+    p1_bits(e.cost, 0x4012000000000000, "its cost");
+    p1_bits32(p1_cost(P1_WATER), 0x40800000, "an enum's arm");
+    p1_bits32(p1_cost(9), 0x34000000, "a number that is no kind");
+    return 0;
+}
+
+# Runs every group and prints the tally run.sh reads.
+fn main(): i64 {
+    alloc_init();
+    p1_floats();
+    p1_heap();
+    p1_callbacks(&p1_cb_walkable, &p1_cb_cost, &p1_cb_six);
+    p1_casts();
+    p1_threads();
+    p1_rest();
+    print("p1_lang: ", 9);
+    print_num(p1_checks);
+    print(" checks, ", 9);
+    print_num(p1_failed);
+    println(" failed");
+    return p1_failed != 0;
+}
+
+var p1_status = main();
+sys_exit_group(p1_status);

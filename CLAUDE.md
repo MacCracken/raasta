@@ -61,6 +61,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the development process, the cleanlin
   `err: *RaastaError`, which may be 0, for the message. Whatever allocates is fallible (D11)
 - **A negative count or index is refused**, everywhere
 - **Names** (D5): `raasta_*` functions, `Raasta*` structs, `_raasta_*` private helpers, `RAASTA_*` constants
+- **A cast from an address to a typed pointer is `#inline`**, and so is a heap's comparison: as a call it costs up to half of a
+  hot loop (P1)
 - No `src/` file includes another; the order is `[lib] modules` in `cyrius.cyml`
 - A stdlib leaf joins the manifest with its first caller
 
@@ -69,7 +71,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the development process, the cleanlin
 - **Widen before arithmetic**: bind an f32 field to a `: f64` local first. `dx - b.x`, with an f64 and an f32, only warns, and
   computes on the raw bits
 - The **left** operand types the operator: write `2.0 * x`, never `2 * x`
-- Bind every call result to a typed local before using it in an operator or comparison
+- Bind every call result to a typed local before using it in an operator or comparison. **A callback's result binds to the
+  callback's own type**: an f32 from `callptr` bound to an f64 is raw bits, with no warning
 - **Round once**: a value becomes f32 where it is stored or returned, and nowhere before. A running cost stays in f64
 - **hisab** (D9): `HVec2f` and `HVec3f` for every stored or passed vector; `orient2d_sign` wherever a sign decides structure;
   any other hisab function only where that one call is the whole of what is stored or returned

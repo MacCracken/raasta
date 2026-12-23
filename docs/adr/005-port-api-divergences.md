@@ -51,6 +51,12 @@ Accepted 2026-12-21 (plan §3.4), where accuracy alone does not settle the quest
 | 22 | E6 | walking to and from an off-mesh link is free | both walks are charged |
 | 23 | E8 | a Theta\* shortcut costs its grid length | its straight-line length |
 
+### Formats
+
+| # | What | Rust 1.1.0 | Cyrius 2.0.0 |
+|---|---|---|---|
+| 24 | the JSON of an infinite cost, which `NavGrid::set_cost` documents and `NavVolume::set_cost` accepts | written as `null`, and refused when read | the same bytes written; `null` in `costs` is read as infinity (P3) |
+
 ### Accuracy
 
 Values and results the port repairs (D4). The candidates are the 92 findings in the

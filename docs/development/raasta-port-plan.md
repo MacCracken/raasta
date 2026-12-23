@@ -99,14 +99,14 @@ last places of each range, since four of its faults came in with its own accurac
 
 ### 1.2 Language review: Cyrius 6.7.24 against raasta's Rust surface
 
-Rows marked † ran on 2026-12-20 on x86_64 ELF, aarch64 (qemu) and PE (wine): 28 lines of raw bits, equal to a binary32
-model on all three. It was a scratch program; M0 writes it again as P1, a gated probe.
+Rows marked † ran on 2026-12-20 on x86_64 ELF, aarch64 (qemu) and PE (wine), in a scratch program. P1 is the gated probe:
+66 checks since 2026-12-22, all pass on the three ([port-parity.md](port-parity.md)).
 
 | # | raasta needs | Cyrius | Handling |
 |---|---|---|---|
 | 1 | f32 fields, parameters, returns, constants | typed throughout since 6.7.23; a record of two f32 is 8 bytes † | — |
 | 2 | f32 in, f64 evaluation, one rounding out | an f32 stored in an f64 widens exactly; an f64 stored in an f32 rounds once † | D1. Every float warning is an error in the gates |
-| 3 | 340 float literals, 11 with an exponent | no exponent form | written positionally, held to the spec by `literals.py` |
+| 3 | 351 float literals, 11 with an exponent | no exponent form | written positionally, held to the spec by `literals.py` |
 | 4 | heap entries with their own `Ord` | packed records in an owned array, and a comparison function † | one heap for each entry shape; D12 |
 | 5 | closures: walkability, cost and algorithm choice | `callptr` with a context † | D10 |
 | 6 | bitset walkability | `u64` operations; `>>` is logical † | — |

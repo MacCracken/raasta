@@ -15,9 +15,9 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 
 | Part | Status |
 |---|---|
-| M0 part 1: steps 0–3 (freeze, scaffold, documents, ADRs 004–009, manifest) | done 2026-12-22, awaiting the maintainer's commit |
-| M0 part 2: the oracle core (`golden`, `rustsrc`, `spec_facts`, `gen`, `literals`); P1, P2, P3 | next |
-| M0 part 3: the reference solvers of plan §3.1, checked against each other | — |
+| M0 part 1: steps 0–3 (freeze, scaffold, documents, ADRs 004–009, manifest) | done 2026-12-22 |
+| M0 part 2: the oracle core (`golden`, `rustsrc`, `spec_facts`, `gen`, `literals`); P1, P2, P3 | done 2026-12-22, awaiting the maintainer's commit |
+| M0 part 3: the reference solvers of plan §3.1, checked against each other | next |
 | M0 part 4: the model and the conflict sweep P4, which fixes the bound; P5, P6 | — |
 | M0 part 5: `gates.sh`, surface parity, the test and upstream ledgers, planted faults; CI runs the gates | — |
 | M1–M9 | — |
@@ -54,6 +54,16 @@ written** (plan §5).
   ELF, `test` on aarch64 (qemu) and PE (wine), `bench`, `fuzz --poison`, `fmt --check`, `lint`, `doc --check`, `vet` and
   `audit` pass with no warning. Three planted faults were caught: a wrong sign, a wrong distance, and an edited file in `lib/`.
 
+### M0 part 2, 2026-12-22
+
+- **The readers of the spec** (`rustsrc.py`, from falak 2.0.1) understand all 36 files: 477 facts are recorded. Their counts agree with the
+  plan's where it has them (316 public functions, 68 structs, 9 enums, 68 serialized public types, 144 spans, 742 tests, 55 benches) and with plain
+  searches of the text. One number of the plan was wrong: there are 351 float literals, not 340.
+- **The corpus**: 4,016 rows in two modules, `math` and `text`. Generated, not committed; `digests.txt` is.
+- **P1, P2 and P3 pass on three targets.** Results, costs, decisions and planted faults are in [`port-parity.md`](port-parity.md).
+- **What changed for the modules**: casts to typed pointers are `#inline`; a callback's result binds to the callback's own type; an f32 in JSON is read from
+  its text; a bitset word is read as unsigned; `null` in a grid's costs is infinity (ADR 005 row 24).
+
 ## Open questions
 
 - **E9**, needed by M7: does `separation` push harder when a neighbour is closer? Proposed: as it is, with the sentence
@@ -67,7 +77,7 @@ written** (plan §5).
 ## Toolchain
 
 - **Cyrius pin**: 6.7.24 (`cyrius.cyml` `[package].cyrius`)
-- **Reference tooling** (from M0 part 2): Python 3.14, MPFR through ctypes, and gcc. No Rust.
+- **Reference tooling**: Python 3.14 and MPFR 4.2.2 through ctypes; gcc from part 4 if the model needs it. No Rust.
 
 ## Source
 
@@ -94,5 +104,5 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M0 part 2: the oracle core, then P1 (the language forms of plan §1.2 as a gated suite), P2 (ganita's `_cr` tier over raasta's
-arguments) and P3 (1.x documents, JSON and binary).
+M0 part 3: the reference solvers of plan §3.1, each checked against another method: Dijkstra and visibility graphs over exact
+coordinates, the funnel's shortest path, a triangulation checker, and ORCA's linear program by exact vertices.

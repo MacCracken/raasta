@@ -1,0 +1,714 @@
+# P1's cost half: what records, helper calls and a callback cost against raw loads and locals, in raasta's two hottest
+# shapes: A* on a 64 × 64 grid with a heap of (cost, index) entries, and the line loop of ORCA's linear program. Run by
+# scripts/probes/run.sh --timing, alone on one pinned core. Every form of a shape must give the same bits.
+
+include "lib/io.cyr"
+include "lib/chrono.cyr"
+
+struct P1Half { point: HVec2f; normal: HVec2f; }
+struct P1Entry { cost: f64; idx: i64; }
+
+const SIDE = 64;
+const CELLS = 4096;
+const LINES = 16;
+const FORMS = 8;
+const ROUNDS = 150;
+const DIAGONAL = 1.4142135623730951;
+
+# The buffers: walkable bits, cell costs (f32), g (f64), parents, closed flags, the heap, and the half-planes.
+var G_open = 0;
+var G_costs = 0;
+var G_g = 0;
+var G_parent = 0;
+var G_closed = 0;
+var G_heap = 0;
+var G_lines = 0;
+
+# A raw address as a heap entry.
+fn as_entry(p): *P1Entry { return p; }
+# As a half-plane.
+fn as_half(p): *P1Half { return p; }
+# The two again, inlined.
+#inline
+fn in_entry(p): *P1Entry { return p; }
+#inline
+fn in_half(p): *P1Half { return p; }
+
+# ── the heap, through raw loads ──
+
+# Pushes (cost, idx) on a heap of n entries; returns the new count.
+fn raw_push(h, n, cost: f64, idx): i64 {
+    var i = n;
+    while (i > 0) {
+        var up = (i - 1) / 2;
+        var p = h + up * 16;
+        var c: f64 = load64(p);
+        if (c < cost) { break; }
+        if (c == cost && load64(p + 8) < idx) { break; }
+        store64(h + i * 16, load64(p));
+        store64(h + i * 16 + 8, load64(p + 8));
+        i = up;
+    }
+    store64(h + i * 16, load64(&cost));
+    store64(h + i * 16 + 8, idx);
+    return n + 1;
+}
+
+# Pops the first of n entries; returns its index.
+fn raw_pop(h, n): i64 {
+    var top = load64(h + 8);
+    n = n - 1;
+    var last: f64 = load64(h + n * 16);
+    var last_idx = load64(h + n * 16 + 8);
+    var i = 0;
+    while (1) {
+        var c = i * 2 + 1;
+        if (c >= n) { break; }
+        var p = h + c * 16;
+        var a: f64 = load64(p);
+        if (c + 1 < n) {
+            var b: f64 = load64(p + 16);
+            if (b < a || (b == a && load64(p + 24) < load64(p + 8))) {
+                c = c + 1;
+                p = p + 16;
+                a = b;
+            }
+        }
+        if (last < a || (last == a && last_idx < load64(p + 8))) { break; }
+        store64(h + i * 16, load64(p));
+        store64(h + i * 16 + 8, load64(p + 8));
+        i = c;
+    }
+    store64(h + i * 16, load64(&last));
+    store64(h + i * 16 + 8, last_idx);
+    return top;
+}
+
+# ── the heap, through records and a comparison function ──
+
+# Whether entry a leaves before b.
+fn before(a: *P1Entry, b: *P1Entry): i64 {
+    if (a.cost < b.cost) { return 1; }
+    if (b.cost < a.cost) { return 0; }
+    return a.idx < b.idx;
+}
+
+# Pushes (cost, idx) on a heap of n entries; returns the new count.
+fn rec_push(h, n, cost: f64, idx): i64 {
+    var e: P1Entry;
+    e.cost = cost;
+    e.idx = idx;
+    var i = n;
+    while (i > 0) {
+        var up = (i - 1) / 2;
+        if (before(&e, as_entry(h + up * sizeof(P1Entry))) == 0) { break; }
+        *as_entry(h + i * sizeof(P1Entry)) = *as_entry(h + up * sizeof(P1Entry));
+        i = up;
+    }
+    *as_entry(h + i * sizeof(P1Entry)) = e;
+    return n + 1;
+}
+
+# Pops the first of n entries; returns its index.
+fn rec_pop(h, n): i64 {
+    var first: *P1Entry = as_entry(h);
+    var top = first.idx;
+    n = n - 1;
+    var last: P1Entry;
+    last = *as_entry(h + n * sizeof(P1Entry));
+    var i = 0;
+    while (1) {
+        var c = i * 2 + 1;
+        if (c >= n) { break; }
+        if (c + 1 < n) {
+            var right = h + (c + 1) * sizeof(P1Entry);
+            if (before(as_entry(right), as_entry(h + c * sizeof(P1Entry))) == 1) { c = c + 1; }
+        }
+        if (before(&last, as_entry(h + c * sizeof(P1Entry))) == 1) { break; }
+        *as_entry(h + i * sizeof(P1Entry)) = *as_entry(h + c * sizeof(P1Entry));
+        i = c;
+    }
+    *as_entry(h + i * sizeof(P1Entry)) = last;
+    return top;
+}
+
+# Whether entry a leaves before b.
+#inline
+fn in_before(a: *P1Entry, b: *P1Entry): i64 {
+    if (a.cost < b.cost) { return 1; }
+    if (b.cost < a.cost) { return 0; }
+    return a.idx < b.idx;
+}
+
+# Pushes (cost, idx) on a heap of n entries; returns the new count.
+fn in_push(h, n, cost: f64, idx): i64 {
+    var e: P1Entry;
+    e.cost = cost;
+    e.idx = idx;
+    var i = n;
+    while (i > 0) {
+        var up = (i - 1) / 2;
+        if (in_before(&e, in_entry(h + up * sizeof(P1Entry))) == 0) { break; }
+        *in_entry(h + i * sizeof(P1Entry)) = *in_entry(h + up * sizeof(P1Entry));
+        i = up;
+    }
+    *in_entry(h + i * sizeof(P1Entry)) = e;
+    return n + 1;
+}
+
+# Pops the first of n entries; returns its index.
+fn in_pop(h, n): i64 {
+    var first: *P1Entry = in_entry(h);
+    var top = first.idx;
+    n = n - 1;
+    var last: P1Entry;
+    last = *in_entry(h + n * sizeof(P1Entry));
+    var i = 0;
+    while (1) {
+        var c = i * 2 + 1;
+        if (c >= n) { break; }
+        if (c + 1 < n) {
+            var right = h + (c + 1) * sizeof(P1Entry);
+            if (in_before(in_entry(right), in_entry(h + c * sizeof(P1Entry))) == 1) { c = c + 1; }
+        }
+        if (in_before(&last, in_entry(h + c * sizeof(P1Entry))) == 1) { break; }
+        *in_entry(h + i * sizeof(P1Entry)) = *in_entry(h + c * sizeof(P1Entry));
+        i = c;
+    }
+    *in_entry(h + i * sizeof(P1Entry)) = last;
+    return top;
+}
+
+# ── A* ──
+
+# The octile distance from cell i to the last cell.
+fn octile(i): f64 {
+    var dx = SIDE - 1 - (i & 63);
+    var dy = SIDE - 1 - (i >> 6);
+    var hi: f64 = f64_from(dx);
+    var lo: f64 = f64_from(dy);
+    if (dx < dy) {
+        hi = f64_from(dy);
+        lo = f64_from(dx);
+    }
+    return hi - lo + DIAGONAL * lo;
+}
+
+# Whether a cell of the grid is walkable.
+fn open_at(ctx, x, y): i64 {
+    var i = y * SIDE + x;
+    return (load64(ctx + (i >> 6) * 8) >> (i & 63)) & 1;
+}
+
+# Clears the search's buffers.
+fn clear(): i64 {
+    var i = 0;
+    while (i < CELLS) {
+        store64(G_g + i * 8, 0x7FF0000000000000);
+        store8(G_closed + i, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A* from the first cell to the last: form 0 with the raw heap, 1 with the record heap, 2 raw with walkability through a
+# callback. Returns (cells expanded, a digest of the order they left the heap in).
+fn astar_raw(): (i64, i64) {
+    clear();
+    var h = G_heap;
+    store64(G_g, 0);
+    var n = raw_push(h, 0, octile(0), 0);
+    var expanded = 0;
+    var digest = 0;
+    while (n > 0) {
+        var at = raw_pop(h, n);
+        n = n - 1;
+        if (load8(G_closed + at) == 1) { continue; }
+        store8(G_closed + at, 1);
+        expanded = expanded + 1;
+        digest = digest * 31 + at;
+        if (at == CELLS - 1) { break; }
+        var g: f64 = load64(G_g + at * 8);
+        var x = at & 63;
+        var y = at >> 6;
+        var d = 0;
+        while (d < 9) {
+            var nx = x + d % 3 - 1;
+            var ny = y + d / 3 - 1;
+            if (d != 4 && nx >= 0 && ny >= 0 && nx < SIDE && ny < SIDE) {
+                var j = ny * SIDE + nx;
+                if (((load64(G_open + (j >> 6) * 8) >> (j & 63)) & 1) == 1 && load8(G_closed + j) == 0) {
+                    var cost: f32 = load32(G_costs + j * 4);
+                    var c: f64 = cost;
+                    var step: f64 = 1.0;
+                    if (nx != x && ny != y) { step = DIAGONAL; }
+                    var t: f64 = g + step * c;
+                    var old: f64 = load64(G_g + j * 8);
+                    if (t < old) {
+                        store64(G_g + j * 8, load64(&t));
+                        store64(G_parent + j * 8, at);
+                        n = raw_push(h, n, t + octile(j), j);
+                    }
+                }
+            }
+            d = d + 1;
+        }
+    }
+    return (expanded, digest ^ load64(G_g + (CELLS - 1) * 8));
+}
+
+# A* with the record heap and its comparison function.
+fn astar_record(): (i64, i64) {
+    clear();
+    var h = G_heap;
+    store64(G_g, 0);
+    var n = rec_push(h, 0, octile(0), 0);
+    var expanded = 0;
+    var digest = 0;
+    while (n > 0) {
+        var at = rec_pop(h, n);
+        n = n - 1;
+        if (load8(G_closed + at) == 1) { continue; }
+        store8(G_closed + at, 1);
+        expanded = expanded + 1;
+        digest = digest * 31 + at;
+        if (at == CELLS - 1) { break; }
+        var g: f64 = load64(G_g + at * 8);
+        var x = at & 63;
+        var y = at >> 6;
+        var d = 0;
+        while (d < 9) {
+            var nx = x + d % 3 - 1;
+            var ny = y + d / 3 - 1;
+            if (d != 4 && nx >= 0 && ny >= 0 && nx < SIDE && ny < SIDE) {
+                var j = ny * SIDE + nx;
+                if (((load64(G_open + (j >> 6) * 8) >> (j & 63)) & 1) == 1 && load8(G_closed + j) == 0) {
+                    var cost: f32 = load32(G_costs + j * 4);
+                    var c: f64 = cost;
+                    var step: f64 = 1.0;
+                    if (nx != x && ny != y) { step = DIAGONAL; }
+                    var t: f64 = g + step * c;
+                    var old: f64 = load64(G_g + j * 8);
+                    if (t < old) {
+                        store64(G_g + j * 8, load64(&t));
+                        store64(G_parent + j * 8, at);
+                        n = rec_push(h, n, t + octile(j), j);
+                    }
+                }
+            }
+            d = d + 1;
+        }
+    }
+    return (expanded, digest ^ load64(G_g + (CELLS - 1) * 8));
+}
+
+# A* with the record heap, its casts and its comparison inlined.
+fn astar_inline(): (i64, i64) {
+    clear();
+    var h = G_heap;
+    store64(G_g, 0);
+    var n = in_push(h, 0, octile(0), 0);
+    var expanded = 0;
+    var digest = 0;
+    while (n > 0) {
+        var at = in_pop(h, n);
+        n = n - 1;
+        if (load8(G_closed + at) == 1) { continue; }
+        store8(G_closed + at, 1);
+        expanded = expanded + 1;
+        digest = digest * 31 + at;
+        if (at == CELLS - 1) { break; }
+        var g: f64 = load64(G_g + at * 8);
+        var x = at & 63;
+        var y = at >> 6;
+        var d = 0;
+        while (d < 9) {
+            var nx = x + d % 3 - 1;
+            var ny = y + d / 3 - 1;
+            if (d != 4 && nx >= 0 && ny >= 0 && nx < SIDE && ny < SIDE) {
+                var j = ny * SIDE + nx;
+                if (((load64(G_open + (j >> 6) * 8) >> (j & 63)) & 1) == 1 && load8(G_closed + j) == 0) {
+                    var cost: f32 = load32(G_costs + j * 4);
+                    var c: f64 = cost;
+                    var step: f64 = 1.0;
+                    if (nx != x && ny != y) { step = DIAGONAL; }
+                    var t: f64 = g + step * c;
+                    var old: f64 = load64(G_g + j * 8);
+                    if (t < old) {
+                        store64(G_g + j * 8, load64(&t));
+                        store64(G_parent + j * 8, at);
+                        n = in_push(h, n, t + octile(j), j);
+                    }
+                }
+            }
+            d = d + 1;
+        }
+    }
+    return (expanded, digest ^ load64(G_g + (CELLS - 1) * 8));
+}
+
+# A* with the raw heap, asking a callback whether a cell is walkable.
+fn astar_callback(cb: *fn, ctx): (i64, i64) {
+    clear();
+    var h = G_heap;
+    store64(G_g, 0);
+    var n = raw_push(h, 0, octile(0), 0);
+    var expanded = 0;
+    var digest = 0;
+    while (n > 0) {
+        var at = raw_pop(h, n);
+        n = n - 1;
+        if (load8(G_closed + at) == 1) { continue; }
+        store8(G_closed + at, 1);
+        expanded = expanded + 1;
+        digest = digest * 31 + at;
+        if (at == CELLS - 1) { break; }
+        var g: f64 = load64(G_g + at * 8);
+        var x = at & 63;
+        var y = at >> 6;
+        var d = 0;
+        while (d < 9) {
+            var nx = x + d % 3 - 1;
+            var ny = y + d / 3 - 1;
+            if (d != 4 && nx >= 0 && ny >= 0 && nx < SIDE && ny < SIDE) {
+                var j = ny * SIDE + nx;
+                if (callptr(cb, ctx, nx, ny) == 1 && load8(G_closed + j) == 0) {
+                    var cost: f32 = load32(G_costs + j * 4);
+                    var c: f64 = cost;
+                    var step: f64 = 1.0;
+                    if (nx != x && ny != y) { step = DIAGONAL; }
+                    var t: f64 = g + step * c;
+                    var old: f64 = load64(G_g + j * 8);
+                    if (t < old) {
+                        store64(G_g + j * 8, load64(&t));
+                        store64(G_parent + j * 8, at);
+                        n = raw_push(h, n, t + octile(j), j);
+                    }
+                }
+            }
+            d = d + 1;
+        }
+    }
+    return (expanded, digest ^ load64(G_g + (CELLS - 1) * 8));
+}
+
+# ── ORCA's line loop: line i against the lines before it, for every i ──
+
+# Through raw loads into f64 locals. Returns a digest of each line's interval.
+fn orca_raw(): i64 {
+    var digest = 0;
+    var i = 1;
+    while (i < LINES) {
+        var li = G_lines + i * 16;
+        var f: f32 = load32(li);
+        var px: f64 = f;
+        f = load32(li + 4);
+        var py: f64 = f;
+        f = load32(li + 8);
+        var dy: f64 = f;
+        f = load32(li + 12);
+        var dx: f64 = -f;
+        var lo: f64 = -100.0;
+        var hi: f64 = 100.0;
+        var j = 0;
+        while (j < i) {
+            var lj = G_lines + j * 16;
+            f = load32(lj);
+            var qx: f64 = f;
+            f = load32(lj + 4);
+            var qy: f64 = f;
+            f = load32(lj + 8);
+            var ey: f64 = f;
+            f = load32(lj + 12);
+            var ex: f64 = -f;
+            var den: f64 = dx * ey - dy * ex;
+            var num: f64 = ex * (py - qy) - ey * (px - qx);
+            if (f64_abs(den) > 0.00001) {
+                var t: f64 = num / den;
+                if (den >= 0.0) {
+                    if (t < hi) { hi = t; }
+                } else {
+                    if (t > lo) { lo = t; }
+                }
+            }
+            j = j + 1;
+        }
+        digest = digest * 31 + (load64(&lo) ^ load64(&hi));
+        i = i + 1;
+    }
+    return digest;
+}
+
+# Through half-plane records, their fields widened into f64 locals.
+fn orca_record(): i64 {
+    var digest = 0;
+    var i = 1;
+    while (i < LINES) {
+        var a: *P1Half = as_half(G_lines + i * sizeof(P1Half));
+        var px: f64 = a.point.x;
+        var py: f64 = a.point.y;
+        var dy: f64 = a.normal.x;
+        var ny: f64 = a.normal.y;
+        var dx: f64 = -ny;
+        var lo: f64 = -100.0;
+        var hi: f64 = 100.0;
+        var j = 0;
+        while (j < i) {
+            var b: *P1Half = as_half(G_lines + j * sizeof(P1Half));
+            var qx: f64 = b.point.x;
+            var qy: f64 = b.point.y;
+            var ey: f64 = b.normal.x;
+            var my: f64 = b.normal.y;
+            var ex: f64 = -my;
+            var den: f64 = dx * ey - dy * ex;
+            var num: f64 = ex * (py - qy) - ey * (px - qx);
+            if (f64_abs(den) > 0.00001) {
+                var t: f64 = num / den;
+                if (den >= 0.0) {
+                    if (t < hi) { hi = t; }
+                } else {
+                    if (t > lo) { lo = t; }
+                }
+            }
+            j = j + 1;
+        }
+        digest = digest * 31 + (load64(&lo) ^ load64(&hi));
+        i = i + 1;
+    }
+    return digest;
+}
+
+# The same with the cast inlined.
+fn orca_inline(): i64 {
+    var digest = 0;
+    var i = 1;
+    while (i < LINES) {
+        var a: *P1Half = in_half(G_lines + i * sizeof(P1Half));
+        var px: f64 = a.point.x;
+        var py: f64 = a.point.y;
+        var dy: f64 = a.normal.x;
+        var ny: f64 = a.normal.y;
+        var dx: f64 = -ny;
+        var lo: f64 = -100.0;
+        var hi: f64 = 100.0;
+        var j = 0;
+        while (j < i) {
+            var b: *P1Half = in_half(G_lines + j * sizeof(P1Half));
+            var qx: f64 = b.point.x;
+            var qy: f64 = b.point.y;
+            var ey: f64 = b.normal.x;
+            var my: f64 = b.normal.y;
+            var ex: f64 = -my;
+            var den: f64 = dx * ey - dy * ex;
+            var num: f64 = ex * (py - qy) - ey * (px - qx);
+            if (f64_abs(den) > 0.00001) {
+                var t: f64 = num / den;
+                if (den >= 0.0) {
+                    if (t < hi) { hi = t; }
+                } else {
+                    if (t > lo) { lo = t; }
+                }
+            }
+            j = j + 1;
+        }
+        digest = digest * 31 + (load64(&lo) ^ load64(&hi));
+        i = i + 1;
+    }
+    return digest;
+}
+
+# The perp-dot of two lines' directions.
+fn cross_dir(a: *P1Half, b: *P1Half): f64 {
+    var ax: f64 = a.normal.x;
+    var ay: f64 = a.normal.y;
+    var bx: f64 = b.normal.x;
+    var by: f64 = b.normal.y;
+    return -ay * bx - ax * -by;
+}
+
+# The perp-dot of line b's direction with the step from its point to a's.
+fn cross_step(a: *P1Half, b: *P1Half): f64 {
+    var px: f64 = a.point.x;
+    var py: f64 = a.point.y;
+    var qx: f64 = b.point.x;
+    var qy: f64 = b.point.y;
+    var ey: f64 = b.normal.x;
+    var by: f64 = b.normal.y;
+    return -by * (py - qy) - ey * (px - qx);
+}
+
+# Through records and the two helpers.
+fn orca_helper(): i64 {
+    var digest = 0;
+    var i = 1;
+    while (i < LINES) {
+        var a: *P1Half = as_half(G_lines + i * sizeof(P1Half));
+        var lo: f64 = -100.0;
+        var hi: f64 = 100.0;
+        var j = 0;
+        while (j < i) {
+            var b: *P1Half = as_half(G_lines + j * sizeof(P1Half));
+            var den: f64 = cross_dir(a, b);
+            var num: f64 = cross_step(a, b);
+            if (f64_abs(den) > 0.00001) {
+                var t: f64 = num / den;
+                if (den >= 0.0) {
+                    if (t < hi) { hi = t; }
+                } else {
+                    if (t > lo) { lo = t; }
+                }
+            }
+            j = j + 1;
+        }
+        digest = digest * 31 + (load64(&lo) ^ load64(&hi));
+        i = i + 1;
+    }
+    return digest;
+}
+
+# One round of a form: (nanoseconds, digest, operations): a cell expanded, or a pair of lines.
+fn round_of(form): (i64, i64, i64) {
+    var ops = 0;
+    var digest = 0;
+    var t0 = clock_now_ns();
+    var k = 0;
+    if (form < 4) {
+        while (k < 1) {
+            var n = 0;
+            var d = 0;
+            if (form == 0) { n, d = astar_raw(); }
+            if (form == 1) { n, d = astar_record(); }
+            if (form == 2) { n, d = astar_inline(); }
+            if (form == 3) { n, d = astar_callback(&open_at, G_open); }
+            ops = ops + n;
+            digest = digest ^ (d + k);
+            k = k + 1;
+        }
+    } else {
+        while (k < 100) {
+            if (form == 4) { digest = digest ^ (orca_raw() + k); }
+            if (form == 5) { digest = digest ^ (orca_record() + k); }
+            if (form == 6) { digest = digest ^ (orca_inline() + k); }
+            if (form == 7) { digest = digest ^ (orca_helper() + k); }
+            k = k + 1;
+        }
+        ops = 100 * (LINES * (LINES - 1) / 2);
+    }
+    return (clock_now_ns() - t0, digest, ops);
+}
+
+# The form's name.
+fn form_name(form): i64 {
+    if (form == 0) { return "astar_raw"; }
+    if (form == 1) { return "astar_record"; }
+    if (form == 2) { return "astar_inline"; }
+    if (form == 3) { return "astar_callback"; }
+    if (form == 4) { return "orca_raw"; }
+    if (form == 5) { return "orca_record"; }
+    if (form == 6) { return "orca_inline"; }
+    return "orca_helper";
+}
+
+# The middle of the n values at p, which it sorts.
+fn median(p, n): i64 {
+    var i = 1;
+    while (i < n) {
+        var v = load64(p + i * 8);
+        var j = i;
+        while (j > 0 && load64(p + (j - 1) * 8) > v) {
+            store64(p + j * 8, load64(p + (j - 1) * 8));
+            j = j - 1;
+        }
+        store64(p + j * 8, v);
+        i = i + 1;
+    }
+    return load64(p + n / 2 * 8);
+}
+
+# Fills the grid and the lines, runs the rounds, and prints for each form its least time in picoseconds an operation and
+# the median over the rounds of its time against the raw form's of the same round, in thousandths: the two run within
+# milliseconds of each other, so what else the host does weighs on both.
+fn main(): i64 {
+    alloc_init();
+    G_open = alloc(CELLS / 8);
+    G_costs = alloc(CELLS * 4);
+    G_g = alloc(CELLS * 8);
+    G_parent = alloc(CELLS * 8);
+    G_closed = alloc(CELLS);
+    G_heap = alloc(CELLS * 8 * 16);
+    G_lines = alloc(LINES * sizeof(P1Half));
+    var i = 0;
+    while (i < CELLS / 64) {
+        store64(G_open + i * 8, -1);
+        i = i + 1;
+    }
+    i = 0;
+    var seed = 7;
+    while (i < CELLS) {
+        # Walls on a quarter of the cells away from both corners, and three kinds of ground.
+        seed = seed * 6364136223846793005 + 1442695040888963407;
+        if ((seed >> 40) % 4 == 0 && i > 200 && i < CELLS - 200) {
+            store64(G_open + (i >> 6) * 8, load64(G_open + (i >> 6) * 8) & ~(1 << (i & 63)));
+        }
+        var c: f32 = 1.0 + f64_from((seed >> 50) % 3) * 0.7;
+        store32(G_costs + i * 4, load32(&c));
+        i = i + 1;
+    }
+    # Half-planes around a circle, their points moved off it, so that no line is parallel to another.
+    i = 0;
+    while (i < LINES) {
+        var h: *P1Half = as_half(G_lines + i * sizeof(P1Half));
+        var a: f64 = 0.4 * f64_from(i);
+        var s: f64 = ganita_f64_sin_cr(a);
+        var q: f64 = ganita_f64_cos_cr(a);
+        h.normal.x = q;
+        h.normal.y = s;
+        h.point.x = -2.0 * q + 0.03 * f64_from(i);
+        h.point.y = -2.0 * s;
+        i = i + 1;
+    }
+    var ratio = alloc(FORMS * ROUNDS * 8);
+    var least: i64[8];
+    var seen: i64[8];
+    var f = 0;
+    while (f < FORMS) {
+        least[f] = 0x7FFFFFFFFFFFFFFF;
+        f = f + 1;
+    }
+    var base = 1;
+    var n = 0;
+    while (n < ROUNDS) {
+        f = 0;
+        while (f < FORMS) {
+            var ns, d, ops = round_of(f);
+            var ps = ns * 1000 / ops;
+            if (ps < least[f]) { least[f] = ps; }
+            if (f == 0 || f == 4) { base = ps; }
+            store64(ratio + (f * ROUNDS + n) * 8, ps * 1000 / base);
+            seen[f] = d;
+            f = f + 1;
+        }
+        n = n + 1;
+    }
+    f = 0;
+    while (f < FORMS) {
+        var s = form_name(f);
+        print(s, strlen(s));
+        print(" min_ps ", 8);
+        print_num(least[f]);
+        print(" of_raw ", 8);
+        print_num(median(ratio + f * ROUNDS * 8, ROUNDS));
+        println("");
+        f = f + 1;
+    }
+    var same = seen[0] == seen[1] && seen[0] == seen[2] && seen[0] == seen[3];
+    if (same == 0 || seen[4] != seen[5] || seen[4] != seen[6] || seen[4] != seen[7]) {
+        println("the forms of a shape differ");
+        return 1;
+    }
+    println("every form of a shape gives the same bits");
+    return 0;
+}
+
+var layout_status = main();
+sys_exit_group(layout_status);

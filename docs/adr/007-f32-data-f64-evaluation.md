@@ -39,6 +39,8 @@ or returned.** A running cost stays in f64 for as long as it runs.
   - A conversion for each operand read and each result stored. P6 measures it.
   - Cyrius only warns where an f32 meets an f64 in one expression, and computes on the raw bits. The gates take every float
     warning as an error.
+  - **One mix does not warn** (P1): an f32 returned through a function pointer and bound to an f64. A callback's result is
+    bound to a variable of the callback's own type.
   - hisab's bundle adds 1.8 MB to an aarch64 or PE program, until cyrius drops dead code there. An application can name six of
     its modules instead (plan §10, L3).
 - **Neutral** — plain f64 is not exact either: (2⁻⁴⁰, 0), (2²⁰, 2²⁰), (−2²⁰, −2²⁰) turn left, and f64 calls them collinear. The

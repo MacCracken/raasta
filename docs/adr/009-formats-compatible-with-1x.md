@@ -1,6 +1,6 @@
 # 009 — JSON and binary formats compatible with 1.x
 
-**Status**: Accepted (D7). P3 verifies the forms before M1; its result is appended here.
+**Status**: Accepted (D7). P3 verified the forms on 2026-12-22; its result is at the end.
 **Date**: 2026-12-22
 
 ## Context
@@ -40,8 +40,18 @@ read. Every count is checked against the bytes that remain before anything is al
 - **Positive** — 1.x's maps read unchanged, and a soorat consumer sees the same bytes.
 - **Negative** — 68 codecs to write and test by hand. Each needs a byte round-trip test and a fuzzed reader.
 - **Neutral** — by reading, 1.1.0 writes a cell of infinite cost, which its documentation allows, as `null`, and then refuses to
-  read it. P3 settles it, and the port's answer gets an ADR 005 row.
+  read it. The port writes the same `null` and reads it as infinity ([ADR 005](005-port-api-divergences.md) row 24).
 
 ## Alternatives considered
 
 - **`#derive` JSON.** Rejected for the behaviour above.
+
+## Verified by P3 (2026-12-22)
+
+Documents of all 69 types that 1.1.0 serializes, and files in the three binary forms, read back and write the same bytes on the
+three targets ([port-parity.md](../development/port-parity.md)). Three rules for the codecs came out of it:
+
+- an f32 is parsed from its text, over the span bayan keeps of each number. Through bayan's f64 it rounds twice;
+- a `u64` or `usize` is read with `bayan_json_v_uint`: a bitset word of an open grid is past an i64;
+- a count in a binary file is checked before memory is taken for it, and the test has to measure that, because the answers do
+  not show it.
