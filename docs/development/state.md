@@ -21,7 +21,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M0 part 4a: the model of the grid modules and their conflict sweep (P4) | done 2026-12-22 |
 | M0 part 4b: the same for the navmeshes, string pulling and corridors, without a radius | done 2026-12-22 |
 | M0 part 4c: what an agent's radius does: erosion, and string pulling round corners (E3) | done 2026-12-23; E20 to E23 are open |
-| M0 part 4d: 3D, tiled and layered navmeshes | — |
+| M0 part 4d: 3D, tiled and layered navmeshes | done 2026-12-24; E24 is open |
 | M0 part 4e: steering, ORCA and crowds | — |
 | M0 part 4f: baking and carving, and the closed forms' bound | — |
 | M0 part 4g: P5 and P6 | — |
@@ -111,8 +111,20 @@ written** (plan §5).
   that no fault could show, each in one string or two among some 36,000 checks. They are repaired, and each has a fixed case.
 - No Cyrius source changed.
 
+### M0 part 4d, 2026-12-24
+
+- **The model** of `mesh3d`, `tiled` and `multilayer`: `model/mesh3d.py`, `tiled.py`, `multilayer.py`. They share the flat mesh's search.
+- **The sweep** (`sweeps/families.py`): 78,294 new cases, 0 wrong; 347,306 in all. Each of the 6 new repairs is needed: 49 with the others.
+- **M10, M14, M15 and M19 are confirmed** (ADR 005 rows 68 to 71), and two more conflicts are found (rows 72 and 73). All 29 findings of the
+  audit's `mesh.md` are settled now.
+- **One choice is put to the maintainer**: E24 (plan §3.4).
+- **146 of 151 planted faults are caught**; the other five change no answer.
+- `sweep.py --undo` takes part of a rule's name, so that the rules can be tried side by side.
+- No Cyrius source changed.
+
 ## Open questions
 
+- **E24**, needed by M5 (plan §3.4): a point straight above or below a polygon in space is on it too, not only one whose foot it has.
 - **E20 to E23**, needed by M4 (plan §3.4): an eroded polygon can become several; "too narrow" is reported as the clearance that is kept;
   `smooth_path` uses the mesh's real walls; arcs in steps of 22.5°.
 - **E9**, needed by M7: does `separation` push harder when a neighbour is closer? Proposed: as it is, with the sentence
@@ -153,4 +165,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M0 part 4d: 3D, tiled and layered navmeshes: their models and their sweep. The audit's M10, M14, M15 and M19 belong to it.
+M0 part 4e: steering, ORCA and crowds: their models and their sweep. The audit's S1 to S21 belong to it.

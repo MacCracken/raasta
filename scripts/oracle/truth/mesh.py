@@ -2,7 +2,8 @@
 
 - **Searches**: Dijkstra over the documented graph, with lengths kept as exact sums of roots. An edge costs the distance of
   the two centroids (choice E1) times the cost of the polygon entered. The six searches of `NavMesh`, the 3D, tiled and layered
-  ones differ only in the graph.
+  ones differ only in the graph. A tiled or layered mesh is first searched in the tile or layer that has both points, and as a whole
+  only when that has no path, as its documentation says.
 - **String pulling**: the shortest path that crosses the portals in order, among all paths by way of portal ends. That is
   enough: a portal parts the sleeve in two, so a shortest path never bends in the middle of one.
 - **With a radius** (choice E3): the shortest path that also keeps the radius from every portal end. It is made of tangents and
@@ -19,8 +20,9 @@ import math
 from collections import namedtuple
 from fractions import Fraction
 from itertools import count
+from math import floor
 
-from . import real as R
+from . import real as R, space
 from .exact import ZERO, Wrong, distance, q
 from .plane import border, ccw, centroid, contains, edges, gap2, nearest_on_segment, on_segment, orient, place, point_gap2, polygon_gap2
 
@@ -88,14 +90,15 @@ class Graph:
         return float(over) / float(best) if over.terms and best.terms else (math.inf if over.terms else 0.0)
 
 
-def mesh_graph(polys, multiplier=None, allowed=None, links=()):
+def mesh_graph(polys, multiplier=None, allowed=None, links=(), middle=centroid):
     """The graph of one navmesh. `polys[i]` has the id i. `multiplier(i)` is the agent's own factor, `allowed(i)` the filter, the
     carver or the layers. A link costs its own cost and the walk to its start and from its end (choice E6), each at the cost of
-    the polygon walked in. A polygon of infinite cost can be left, but not entered nor walked in."""
+    the polygon walked in. A polygon of infinite cost can be left, but not entered nor walked in. `middle` gives a polygon's
+    centroid, in the plane or in space."""
     g, at = Graph(), {}
     for i, p in enumerate(polys):
         if allowed is None or allowed(i):
-            at[i] = centroid(p.verts)
+            at[i] = middle(p.verts)
             g.node(i)
     factor = {i: max(q(polys[i].cost), 0) * (max(q(multiplier(i)), 0) if multiplier else 1) for i in at if polys[i].cost != math.inf}
     for i in at:
@@ -145,6 +148,10 @@ def judge_between(path, polys, start, goal, **how):
     by itself."""
     g, first, last = between(polys, start, goal, **how)
     both = set(first) & set(last)
+    return _judged(path, g, first, last, both)
+
+
+def _judged(path, g, first, last, both):
     if both:
         if path is None or len(path) != 1 or path[0] not in both:
             raise Wrong(f"{path}, where {sorted(both)} holds both points")
@@ -173,8 +180,51 @@ def judge_partial(path, polys, start, goal):
     return float(over) / float(best) if over.terms and best.terms else (math.inf if over.terms else 0.0)
 
 
+def _walked(g, start, goal, first, last, at, cost):
+    """The graph with the nodes "start" and "goal", joined to the polygons that a path may begin or end in by what the walk to their
+    middles costs."""
+    for name, p, own in (("start", start, first), ("goal", goal, last)):
+        g.node(name)
+        for i in own:
+            walk = ZERO if cost(i) == math.inf else distance(p, at(i)) * max(q(cost(i)), 0)
+            g.edge(*((name, i) if name == "start" else (i, name)), walk)
+    return g
+
+
+def _finite(ends, cost):
+    return [i for i in ends if cost(i) != math.inf] or ends
+
+
+def judge_in_space(path, polys, start, goal):
+    """`judge_between` for a mesh in space, whose polygons a point is on as `space.level_with` has it."""
+    def cost(i):
+        return polys[i].cost
+    first, last = (_finite(space.level_with([p.verts for p in polys], p), cost) for p in (start, goal))
+    g = _walked(mesh_graph(polys, middle=space.centroid), start, goal, first, last, lambda i: space.centroid(polys[i].verts), cost)
+    return _judged(path, g, first, last, set(first) & set(last))
+
+
+def _judge_near_first(path, near, whole, start, goal, first, last, at, cost):
+    """A path where one place, a tile or a layer, is searched before the whole. `near` holds the graphs of the places that have both
+    points, `first` and `last` the ends anywhere. A path in one of these places is the answer, though the whole may have a cheaper."""
+    both = set(first) & set(last)
+    if near and not both:
+        g = Graph()
+        for part in near:
+            for u, out in part.out.items():
+                g.node(u)
+                for v, c in out.items():
+                    g.edge(u, v, c)
+        here = [[i for i in own if i in g.out] for own in (first, last)]
+        _walked(g, start, goal, *here, at, cost)
+        if "goal" in g.costs_from("start"):
+            return _judged(path, g, *here, both)
+    return _judged(path, _walked(whole, start, goal, first, last, at, cost), first, last, both)
+
+
 def layered_graph(layers, connections):
-    """`layers`: {layer: polys}. A connection ((layer, poly), (layer, poly), cost, both) costs its own cost."""
+    """`layers`: {layer: polys}. A connection ((layer, poly), (layer, poly), cost, both) costs its own cost. It does not lead into a
+    polygon of infinite cost."""
     g = Graph()
     for name, polys in layers.items():
         for u, out in mesh_graph(polys).out.items():
@@ -182,11 +232,23 @@ def layered_graph(layers, connections):
             for v, c in out.items():
                 g.edge((name, u), (name, v), c)
     for a, b, cost, both in connections:
-        if a in g.out and b in g.out:
-            g.edge(a, b, ZERO + max(q(cost), 0))
-            if both:
-                g.edge(b, a, ZERO + max(q(cost), 0))
+        if a in g.out and b in g.out and cost != math.inf:
+            for u, v in ((a, b), (b, a))[:1 + both]:
+                if layers[v[0]][v[1]].cost != math.inf:
+                    g.edge(u, v, ZERO + max(q(cost), 0))
     return g
+
+
+def judge_layered(path, layers, connections, start_layer, start, goal_layer, goal):
+    """(cost − least)/least of a path of (layer, polygon) between points of two layers. One layer is searched by itself first."""
+    def cost(u):
+        return layers[u[0]][u[1]].cost
+
+    def at(u):
+        return centroid(layers[u[0]][u[1]].verts)
+    first, last = ([(k, i) for i in holding(layers.get(k, ()), p)] for k, p in ((start_layer, start), (goal_layer, goal)))
+    near = [layered_graph({start_layer: layers[start_layer]}, ())] if start_layer == goal_layer and start_layer in layers else []
+    return _judge_near_first(path, near, layered_graph(layers, connections), start, goal, first, last, at, cost)
 
 
 def tile_borders(tiles, size):
@@ -209,7 +271,42 @@ def _along_border(verts, axis, line, near):
             if abs(a[axis] - line) <= near and abs(b[axis] - line) <= near]
 
 
-def tiled_graph(tiles, size):
+def in_tile(p, tile, size):
+    """A position of the world, in a tile's own coordinates."""
+    return tuple(c - k * q(size) for c, k in zip(p, tile))
+
+
+def tiles_holding(tiles, size, p):
+    """[(tile, polygon)] that hold a position: those of its own tile up to one that holds it inside; when none does, those of every
+    other tile too. So a point on the border of two tiles, or where the ground of one reaches over the border, is in either."""
+    own = tuple(floor(c / q(size)) for c in p)
+    out = []
+    for tile in [own, *sorted(t for t in tiles if t != own)]:
+        here = in_tile(p, tile, size)
+        for i, r in enumerate(tiles.get(tile, ())):
+            if contains(r.verts, here):
+                out.append((tile, i))
+                if place(r.verts, here) > 0:
+                    if tile == own:
+                        return _finite(out, lambda u: tiles[u[0]][u[1]].cost)
+                    break
+    return _finite(out, lambda u: tiles[u[0]][u[1]].cost)
+
+
+def judge_tiled(path, tiles, size, start, goal, joins=None):
+    """(cost − least)/least of a path of (tile, polygon) between two positions. A tile that has both is searched by itself first.
+    `joins` are the pairs of polygons that are joined across borders; without it, those that `tile_borders` finds."""
+    def cost(u):
+        return tiles[u[0]][u[1]].cost
+
+    def at(u):
+        return tuple(c + k * q(size) for c, k in zip(centroid(tiles[u[0]][u[1]].verts), u[0]))
+    first, last = (tiles_holding(tiles, size, p) for p in (start, goal))
+    near = [tiled_graph({t: tiles[t]}, size) for t in {t for t, _ in first} & {t for t, _ in last}]
+    return _judge_near_first(path, near, tiled_graph(tiles, size, joins), start, goal, first, last, at, cost)
+
+
+def tiled_graph(tiles, size, joins=None):
     """`tiles`: {(x, y): polys in the tile's own coordinates}."""
     g, at = Graph(), {}
     for tile, polys in tiles.items():
@@ -219,10 +316,11 @@ def tiled_graph(tiles, size):
             at[tile, u] = tuple(a + t * q(size) for a, t in zip(c, tile))
             for v, cost in out.items():
                 g.edge((tile, u), (tile, v), cost)
-    for a, b in tile_borders(tiles, size):
+    for a, b in tile_borders(tiles, size) if joins is None else joins:
         if a in at and b in at:
             for u, v in ((a, b), (b, a)):
-                g.edge(u, v, distance(at[u], at[v]) * q(tiles[v[0]][v[1]].cost))
+                if tiles[v[0]][v[1]].cost != math.inf:
+                    g.edge(u, v, distance(at[u], at[v]) * max(q(tiles[v[0]][v[1]].cost), 0))
     return g
 
 

@@ -828,7 +828,7 @@ def mesh_costs(rng):
         assert shut not in g.out and g.costs_from(shut) == {}
     for _ in range(4):
         w, h, size = 6, 4, 2
-        cost = {c: F(rng.choice((1, 1, 2, 5))) for c in product(range(w), range(h)) if rng.random() < .85}
+        cost = {c: rng.choice((F(1), F(1), F(2), F(5), math.inf)) for c in product(range(w), range(h)) if rng.random() < .85}
         ids = {c: k for k, c in enumerate(sorted(cost))}
 
         def build(cells, at=(0, 0)):
@@ -842,8 +842,9 @@ def mesh_costs(rng):
         tiles = mesh.tiled_graph({t: m[0] for t, m in made.items()}, size)
         half = [[c for c in cost if (c[0] < 3) == left] for left in (True, False)]
         parts = [build(cells) for cells in half]
-        joins = [((0, parts[0][1][2, y]), (1, parts[1][1][3, y]), cost[3, y], False) for y in range(h) if (2, y) in cost and (3, y) in cost]
-        joins += [(b, a, cost[2, y], False) for (a, b, _, _), y in zip(joins, [y for y in range(h) if (2, y) in cost and (3, y) in cost])]
+        across = [y for y in range(h) if (2, y) in cost and (3, y) in cost]
+        joins = [((0, parts[0][1][2, y]), (1, parts[1][1][3, y]), min(cost[3, y], F(7)), False) for y in across]
+        joins += [(b, a, min(cost[2, y], F(7)), False) for (a, b, _, _), y in zip(joins, across)]      # closed squares stay closed
         layers = mesh.layered_graph({0: parts[0][0], 1: parts[1][0]}, joins)
         a = rng.choice(sorted(cost))
         want = {c: one.costs_from(ids[a]).get(ids[c]) for c in cost}
@@ -944,6 +945,81 @@ def mesh_ends(rng):
                         assert all(refuses(mesh.judge_partial, [ids[c] for c in w], polys, a, b) for w, _ in ways[:30] if away(w[-1]) != near)
             n += 1
     return n
+
+
+@check(6)
+def near_first(rng):
+    """Paths over tiles and over layers, against every simple path over the same squares: where one tile or layer has both points, the
+    cheapest that stays in it, if there is one, and otherwise the cheapest of all."""
+    n = 0
+    for _ in range(12):
+        cells = [c for c in product(range(4), range(3)) if rng.random() < .9]
+        cost = {c: rng.choice((F(1), F(1), F(1, 4), F(3), math.inf)) for c in cells}
+        beside = {(x, y): [d for d in ((x + 1, y), (x, y + 1), (x - 1, y), (x, y - 1)) if d in cost] for x, y in cells}
+        for layered in (False, True):
+            def part(c):
+                return int(c[0] > 1) if layered else (c[0] // 2, c[1] // 2)
+            shut = {frozenset((c, d)) for c in cells for d in beside[c] if part(c) == part(d) and rng.random() < .25}
+            ways_of = {c: [d for d in beside[c] if frozenset((c, d)) not in shut] for c in cells}
+            groups = {k: sorted(c for c in cells if part(c) == k) for k in {part(c) for c in cells}}
+            number = {c: (k, i) for k, own in groups.items() for i, c in enumerate(own)}
+            polys = {k: [mesh.Poly([exact.point((x + a - (0 if layered else 2 * k[0]), y + b - (0 if layered else 2 * k[1])))
+                                    for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))], [number[d][1] for d in ways_of[x, y] if part(d) == k], cost[x, y])
+                         for x, y in own] for k, own in groups.items()}
+            joins = [(number[c], number[d], min(cost[d], F(7)), False) for c in cells for d in ways_of[c] if part(c) != part(d)]
+            a, b = ((F(rng.randint(-1, 17), 4), F(rng.randint(-1, 13), 4)) for _ in range(2))
+            if rng.random() < .4:
+                b = tuple(min(max(c + F(rng.randint(-4, 4), 4), 0), 4) for c in a)
+            where = [rng.choice((0, 1, int(p[0] > 2))) for p in (a, b)]
+
+            def judged(way):
+                path = way and [number[c] for c in way]
+                return mesh.judge_layered(path, polys, joins, where[0], a, where[1], b) if layered else mesh.judge_tiled(path, polys, 2, a, b)
+
+            def of(p, k):
+                own = [c for c in cells if all(c[m] <= p[m] <= c[m] + 1 for m in (0, 1)) and (not layered or part(c) == k)]
+                return [c for c in own if cost[c] != math.inf] or own
+
+            def walk(p, c):
+                return R.Real(0) if cost[c] == math.inf else R.hypot(p[0] - c[0] - F(1, 2), p[1] - c[1] - F(1, 2)) * cost[c]
+            first, last = of(a, where[0]), of(b, where[1])
+            with R.wide_range():
+                ways = []
+
+                def go(way, paid):
+                    if way[-1] in last:
+                        ways.append((way, paid + walk(b, way[-1])))
+                    for d in ways_of[way[-1]]:
+                        if d not in way and cost[d] != math.inf:
+                            go([*way, d], paid + R.Real(cost[d]))
+                for c in first:
+                    go([c], walk(a, c))
+                shared = {part(c) for c in first} & {part(c) for c in last}
+                here = [w for w in ways if len({part(c) for c in w[0]}) == 1 and part(w[0][0]) in shared]
+                right, both = here or ways, set(first) & set(last)
+                if both:
+                    right = [([c], R.Real(0)) for c in both]
+                if not right:
+                    assert judged(None) == 0
+                    assert not cells or refuses(judged, cells[:1])
+                    n += 1
+                    continue
+                least = min(paid for _, paid in right)
+                for way, paid in [min(right, key=lambda w: w[1]), *rng.sample(right, min(5, len(right)))]:
+                    assert math.isclose(judged(way), float((paid - least) / least) if least > 0 else 0.0, abs_tol=1e-12, rel_tol=1e-9), way
+                assert refuses(judged, None)
+                assert all(refuses(judged, way) for way, _ in ways[:40] if way not in [w for w, _ in right]), (a, b)
+            n += 1
+    # Ground that reaches over the border of its tile, or stops short of it.
+    def box(x0, x1):
+        return mesh.Poly([exact.point(v) for v in ((x0, 0), (x1, 0), (x1, 2), (x0, 2))], [])
+    for left, right, want in ((F(21, 10), 0, [((1, 0), 0)]), (F(21, 10), F(1, 10), [((0, 0), 0)]), (2, 0, [((1, 0), 0)]), (F(19, 10), F(1, 10), [])):
+        tiles = {(0, 0): [box(0, left)], (1, 0): [box(right, 2)]}
+        assert mesh.tiles_holding(tiles, 2, (F(41, 20), F(1))) == want, (left, right)
+    assert mesh.tiles_holding({(0, 0): [box(0, 2)], (1, 0): [box(0, 2)]}, 2, (F(2), F(1))) == [((1, 0), 0), ((0, 0), 0)]
+    corner = {(0, 1): [box(0, F(21, 10))], (1, 0): [mesh.Poly([exact.point(v) for v in ((0, 0), (2, 0), (2, F(21, 10)), (0, F(21, 10)))], [])], (1, 1): []}
+    assert mesh.tiles_holding(corner, 2, (F(41, 20), F(41, 20))) == [((0, 1), 0), ((1, 0), 0)]
+    return n + 6
 
 
 def sleeve(rng, n, reach, apart=False):
@@ -1491,6 +1567,12 @@ def pi_wide():
         return R.pi()
 
 
+def place_by_turns(outline, p):
+    """Whether a point is in a convex outline or on it: a line turns about it from corner to corner in one sense, or it is on a side."""
+    turns = [cross2(p, a, b) for a, b in zip(outline, [*outline[1:], outline[0]])]
+    return all(s >= 0 for s in turns) or all(s <= 0 for s in turns)
+
+
 @check(2)
 def surfaces(rng):
     """Polygons in space: the foot is on the plane and straight below; inside by the signs of triple products, without any
@@ -1522,6 +1604,49 @@ def surfaces(rng):
             assert space.dot(space.minus(on, poly[0]), k) == 0
             signs = [(d[2] - c[2]) * (p[0] - c[0]) - (d[0] - c[0]) * (p[2] - c[2]) for c, d in zip(poly, [*poly[1:], poly[0]])]
             assert all(s >= 0 for s in signs) or all(s <= 0 for s in signs)
+        # The centroid by cutting ears off its outline on the ground; the nearest point by the angle to every corner, which is what
+        # makes a point of a convex set the nearest; and what p is over by the outline's turns.
+        level = [(v[0], v[2]) for v in poly]
+        seen = [i for i, v in enumerate(poly) if cross2(level[i - 1], level[i], level[(i + 1) % len(poly)])]
+        flat_ = len({space.dot(space.minus(v, poly[0]), k) for v in poly}) == 1
+        if flat_ and shoelace(level):
+            parts = [(shoelace(tri), [next(v for v in poly if (v[0], v[2]) == c) for c in tri]) for tri in ears(level if shoelace(level) > 0 else level[::-1])]
+            want = tuple(sum(w * sum(v[m] for v in tri) for w, tri in parts) / (3 * sum(w for w, _ in parts)) for m in range(3))
+            assert space.centroid(poly) == want and len(seen) > 2, (space.centroid(poly), want)
+        if flat_:
+            s = space.nearest(poly, p)
+            assert space.holds(poly, s) and all(space.dot(space.minus(p, s), space.minus(v, s)) <= 0 for v in poly)
+            assert space.over(poly, p) == (bool(shoelace(level)) and place_by_turns(level, (p[0], p[2])))
+        n += 1
+    # Two slopes that meet in a ridge, their corners rounded or not: a point on it is on both, one on a side on that side alone, one
+    # above it on both although its foot is on neither. One above a valley has a foot on both, and the steeper is nearer.
+    for up, size in product((1, -1), (F(1), F(3, 7), F(1000, 3), F(1, 10 ** 6))):
+        def put(x, y, z):
+            return tuple(F(M.f32(float(c * size))) for c in (x, y * up, z))
+        slopes = [[put(-4, -2, 0), put(-4, -2, 4), put(0, 0, 4), put(0, 0, 0)], [put(0, 0, 0), put(0, 0, 4), put(4, -1, 4), put(4, -1, 0)],
+                  [put(-4, -9, 0), put(-4, -9, 4), put(4, -9, 4), put(4, -9, 0)]]
+        for x, y, want in ((0, 0, [0, 1]), (F(-1, 100), F(-1, 200), [0]), (F(1, 100), F(-1, 400), [1]), (0, up, [0, 1] if up > 0 else [0]), (3, F(-3, 4) - up, [1]),
+                           (1, -9, [2]), (0, F(-89, 10), [2])):
+            assert space.level_with(slopes, put(x, y, 1)) == want, (up, size, x, y, space.level_with(slopes, put(x, y, 1)))
+            n += 1
+        assert space.level_with(slopes, put(5, 0, 1)) == [] and space.standing_on(slopes, put(0, 0, 5)) == {}
+        assert (space.holds(slopes[0], put(0, up, 1)), space.holds(slopes[1], put(0, up, 1))) == (up < 0,) * 2
+    # A crease whose points an f32 cannot hold. Rounded, one is still over the crease when that runs along an axis, and then it is on
+    # both slopes, though not in their planes. Otherwise it is on those that it is over. A little way up a slope it is on that alone.
+    for _ in range(60):
+        size = rng.choice((F(1, 1000), F(1), F(10 ** 5)))
+
+        def put(*v):
+            return tuple(F(M.f32(float(c * size))) for c in v)
+        u, v, a, b = ([F(rng.randint(-99, 99), 70) + x for x in w] for w in ((0, 0, 0), (0, 0, 9), (-9, 9, 5), (9, 9, 5)))
+        along = rng.random() < .5
+        v[0], v[1] = u[0] if along else v[0], v[1] + F(rng.randint(-30, 30), 7)
+        slopes, w = [[put(*u), put(*v), put(*a)], [put(*u), put(*b), put(*v)]], F(rng.randint(5, 95), 100)
+        on = [x + w * (y - x) for x, y in zip(u, v)]
+        got = space.level_with(slopes, put(*on))
+        assert got == [0, 1] if along else got and {i for i in (0, 1) if space.over(slopes[i], put(*on))} <= set(got), (slopes, on)
+        for i, top in enumerate((a, b)):
+            assert space.level_with(slopes, put(*(x + (y - x) * F(1, 2000) for x, y in zip(on, top)))) == [i], (slopes, on)
         n += 1
     low, high = ([(F(x), F(y), F(z)) for x, z in ((0, 0), (4, 0), (4, 4), (0, 4))] for y in (0, 5))
     for y, want in ((1, 0), (4, 5), (F(5, 2), None)):
@@ -1805,6 +1930,13 @@ FAULTS = (
     ("mesh.py", "more.append((w, 1 if side > 0 else -1))", "more.append((w, 1))", "among"),
     ("mesh.py", "free = {p for p in ends if not any(on_segment(p, *w) for w in walls)}", "free = ()", "among"),
     ("mesh.py", "        if not near:\n            break", "        break", "among"),
+    ("mesh.py", "                if layers[v[0]][v[1]].cost != math.inf:\n", "                if True:\n", "mesh_costs"),
+    ("mesh.py", "    if near and not both:", "    if False:", "near_first"),
+    ("mesh.py", "            return _judged(path, g, *here, both)\n", "            pass\n", "near_first"),
+    ("mesh.py", "for tile in [own, *sorted(t for t in tiles if t != own)]:", "for tile in [own]:", "near_first"),
+    ("mesh.py", "                    if tile == own:\n", "                    if True:\n", "near_first"),
+    ("mesh.py", "tuple(c - k * q(size) for c, k in zip(p, tile))", "tuple(c - k * q(size) + (k > 0) for c, k in zip(p, tile))", "near_first"),
+    ("mesh.py", "distance(p, at(i)) * max(q(cost(i)), 0)", "distance(p, at(i))", "near_first"),
     ("orca.py", "if _dot(x, c) <= leg2:", "if True:", "orca_planes"),
     ("orca.py", "foot = t if s < 1 else _scaled(t, s)", "foot = _scaled(t, s)", "orca_planes"),
     ("orca.py", "+ b / 2 for a, b in zip(va, u)", "+ b for a, b in zip(va, u)", "orca_planes"),
@@ -1824,6 +1956,11 @@ FAULTS = (
     ("motion.py", "if t < 0 or _len2(out) > t * t:", "if t < 0 or _len2(out) < t * t:", "closed_forms"),
     ("space.py", "drop = max(range(3), key=lambda k: abs(n[k]))", "drop = min(range(3), key=lambda k: abs(n[k]))", "surfaces"),
     ("space.py", "for k, c in enumerate(foot(poly, v)) if k != drop)", "for k, c in enumerate(v) if k != drop)", "surfaces"),
+    ("space.py", "w = dot(cross(minus(a, o), minus(b, o)), n)", "w = dot(cross(minus(a, o), minus(b, o)), n) ** 2", "surfaces"),
+    ("space.py", "t = min(max(Fraction(dot(u, w), dot(u, u)), 0), 1)", "t = max(Fraction(dot(u, w), dot(u, u)), 0)", "surfaces"),
+    ("space.py", "(holds(poly, p) or over(poly, p))", "holds(poly, p)", "surfaces"),
+    ("space.py", "found[first] + LEVEL * max(size[i], size[first])", "found[first]", "surfaces"),
+    ("space.py", "LEVEL = Fraction(1, 2 ** 21)", "LEVEL = Fraction(1, 2 ** 9)", "surfaces"),
     ("bake.py", "w = Fraction(s) / (s - t)", "w = Fraction(s) / (s + abs(t) + 1)", "columns"),
     ("bake.py", "    if n[1] <= 0:\n        return False\n", "", "columns"),
     ("bake.py", "max(abs(x - y) - 1, 0) ** 2", "abs(x - y) ** 2", "columns"),

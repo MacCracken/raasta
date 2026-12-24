@@ -140,6 +140,25 @@ the same cases.
 | 66 | E22 | `smooth_path` and `funnel_portals` know the same | `smooth_path` keeps away from the mesh's real walls. `funnel_portals` is given no mesh, and takes the lines between the ends of its portals for walls | see row 62 |
 | 67 | E23 | no arcs | an arc becomes segments of at most 22.5°, outside the circle by at most 1.96 % of the radius | with 45° it is 8.2 %, and 2,448 polygons instead of 3,520. Ground is lost by .7 % more on average, and by 25 % in the worst mesh |
 
+**Meshes in space, in tiles and in layers** (P4, 2026-12-24). In every row the port's rule gave 0 wrong answers on the same cases. Rows 17, 43
+to 45, 47, 50, 51, 53 and 54 hold for these modules too. Measured with only that repair undone, but in rows 69 and 73 with 1.1.0's
+arithmetic and rules.
+
+| # | Finding | Rust 1.1.0 | Cyrius 2.0.0 | Measured |
+|---|---|---|---|---|
+| 68 | M10 | `contains_point_projected` leaves out one axis of the point as it stands, so a point off the plane moves sideways | its foot on the plane is taken first, at right angles | 1,266 of 23,720 answers. A point three above a ramp of 45° is not found over it |
+| 69 | M14, M19 | the origins of tiles, positions in them and distances between them are world coordinates in f32 | a tile's own coordinates in f64, and whole tiles counted between. A position is in the tile k with k·size ≤ x < (k + 1)·size | on and beside borders, out to tile 2³¹, 2,183 of 5,600 positions get another tile. 727 of 836 connections store another cost |
+| 70 | M15 | a tile leaves out its right and top border, its polygons do not, and only the tile of the position is searched | when none of its polygons has the position inside, the eight tiles about it are searched too, and row 53 (E15) decides | 151 of 1,260 paths are not found, or are up to 26 % dearer |
+| 71 | E15, in space | a search starts in the nearest polygon, of equals the first | in any that is as near, but for the rounding of corners to f32, and row 53 decides | 265 of 1,600 paths |
+| 72 | P4 | a connection between layers leads into ground of infinite cost | it does not. It still leads out of such ground | 32 of 2,880 paths |
+| 73 | ADR 008 | `rebuild_tile_connections` puts a tile's connections last, so their order, and the JSON, tell what was loaded when | the order that `rebuild_connections` gives, always | 58 of 252 worlds |
+
+**A choice the sweep of meshes in space raised**, open until the maintainer takes it (plan §3.4, E24). The model has the proposed form:
+
+| # | Choice | Rust 1.1.0 | Cyrius 2.0.0, as proposed | Measured |
+|---|---|---|---|---|
+| 74 | E24 | `find_poly_at` and `find_path` in space know the polygons that have a point's foot, at right angles to their planes | also those that the point is straight above or below; the nearest wins. `contains_point_projected` stays the foot alone | with the foot alone, 533 of 18,401 middles of sides find no polygon after `snap_to_surface`. Of the paths that exist, 158 of 5,618 between points on the ground are lost, and 1,290 of 5,757 where the points may be above it |
+
 ## Consequences
 
 - **Positive** — a consumer reads one register to migrate.

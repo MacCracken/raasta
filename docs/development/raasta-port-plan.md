@@ -3,7 +3,7 @@
 > **ACCEPTED, 2026-12-21**: the maintainer took D1–D21 (§0.2) and E1–E8 (§3.4) as proposed. Drafted 2026-12-20, and reviewed
 > 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). **M0 began on 2026-12-22**; [`state.md`](state.md) says how far it is.
 > Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it. E10–E14 were accepted on 2026-12-22, and E15–E19 on 2026-12-23. E20–E23
-> were found on 2026-12-23 and are open; M4 needs them.
+> were found on 2026-12-23 and are open; M4 needs them. E24 was found on 2026-12-24 and is open; M5 needs it.
 >
 > **The goal**, in the maintainer's words (2026-12-20): "Rust is taken as functionality and features - accuracy is the
 > oracle. Moving away from Rust do not make oracles in that language. Bridges can be held until after primary port
@@ -315,6 +315,13 @@ out. The model has the proposed form. The measured differences are rows 58 to 67
 | E22 | `funnel_portals` is given portals and no mesh, `smooth_path` has the mesh. Do both treat the sides of the corridor as walls? | **`smooth_path` uses the mesh's real walls**; `funnel_portals` takes the sides for walls, as it cannot know better | both by the portals: one algorithm and less code, but 16 of 244 corridors then seem to have room and do not, and 40 have room and are called too narrow |
 | E23 | How finely are arcs divided? More segments keep more ground and make more polygons | **At most 22.5° each**: 1.96 % of the radius is given away at most, so a door closes for good between 2 and 2.04 radii | 45°: 3 polygons in 10 fewer, 8.2 % given away, and doors close between 2 and 2.16 radii |
 
+**Found by P4 on the meshes in space, 2026-12-24: OPEN, the maintainer's to accept.** The audit left it open too (M10, "Decision"). The model
+has the proposed form. The measured differences are rows 68 to 74 of [ADR 005](../adr/005-port-api-divergences.md).
+
+| # | Question | Proposed | Otherwise |
+|---|---|---|---|
+| E24 | Which polygon of a mesh in space is a point on? `find_poly_at` promises those whose plane the point projects onto, at right angles. `sample_height` and `snap_to_surface` go straight down. Above a ridge no slope has the point's foot, so an agent there is on no polygon and has no path, even one that `snap_to_surface` has just put on the ground and that rounding to f32 left a hair above it | **Either way counts**: a polygon that has the point's foot, or one that the point is straight above or below. Of these the one nearest to the point wins. Whatever `snap_to_surface` returns is then on the mesh. `contains_point_projected` stays the foot alone, as it is documented | the foot alone, as documented, and say that a point above a ridge is on no polygon |
+
 ---
 
 ## 4. Scope
@@ -544,6 +551,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-24**: P4 is done for the meshes in space, in tiles and in layers: M10, M14, M15 and M19 are confirmed, two more conflicts are
+  found, and one choice is put to the maintainer (E24).
 - **2026-12-23**: P4 is done for the radius (E3): M1, M2, M4, M5 and the erosion half of M24 are confirmed, two more conflicts are found, and
   four choices are put to the maintainer (E20 to E23).
 - **2026-12-23**: the maintainer: "Accept all", to E15–E19 as proposed.

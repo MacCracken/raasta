@@ -1,7 +1,8 @@
 """The port's navmesh: triangulation and merging, the mesh, its searches, off-mesh links, carving, nearest points and rays.
 
-The searches are one: `_search`, with what may be entered, a factor on each cost, and links. A heap entry is (f, index), the lower
-first (ADR 008). Neighbours come as the polygon lists them, a cost replaces another only when it is less. Erosion is not here yet."""
+The searches are one: `cheapest`, which `mesh3d`, `tiled` and `multilayer` share, and here `_search`, with what may be entered, a factor
+on each cost, and links. A heap entry is (f, index), the lower first (ADR 008). A cost replaces another only when it is less. What an
+agent's radius does is in `erode` and `pull`."""
 from heapq import heappop, heappush
 from math import inf, isnan
 
@@ -130,6 +131,47 @@ def _is_convex(verts, poly, rules):
         if s == 0 and rules.no_spikes and (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) < 0.0:
             return False
     return True
+
+
+# ── the search ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def cheapest(first, out, ways, h, last, e):
+    """The cheapest path from one of `first` to one of `out`, both {node: what the walk to it or from it costs}; None when there is none.
+    `ways(i)` gives (node, cost) of what can be entered from i, and h(i) is no more than the rest of the way costs. `last` stands for the
+    goal itself in the heap, and is greater than every node."""
+    g, back, done, heap = {}, {}, set(), []
+    for i, w in first.items():
+        g[i] = w
+        heappush(heap, (e(w + h(i)), i))
+    best = inf
+    while heap:
+        f, i = heappop(heap)
+        if i == last:
+            return path_to(back, back[last])
+        if i in out:
+            total = e(g[i] + out[i])
+            if total <= f:
+                return path_to(back, i)
+            if total < best:                                    # another end may still be cheaper: this one waits its turn
+                best, back[last] = total, i
+                heappush(heap, (total, last))
+        if i in done:
+            continue
+        done.add(i)
+        for j, cost in ways(i):
+            total = e(g[i] + cost)
+            if j not in done and total < g.get(j, inf):
+                g[j], back[j] = total, i
+                heappush(heap, (e(total + h(j)), j))
+    return None
+
+
+def path_to(back, i):
+    path = [i]
+    while i in back:
+        i = back[i]
+        path.append(i)
+    return path[::-1]
 
 
 # ── the mesh ────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -335,28 +377,40 @@ class NavMesh:
             return inf if isnan(cost) else max(cost, 0.0)
         return max(0.0, cost) if factor else cost               # Rust's max takes a NaN for 0
 
-    def _ends(self, p, allowed, factor):
-        """The polygons a search may start or end in: those that hold p, up to the first that holds it inside. Those of infinite cost
-        only when there are no others."""
+    def holding(self, p, allowed=None):
+        """[(polygon, 2 inside it or 1 on its border)] of those that hold p, up to the first that holds it inside."""
         out = []
         for i, poly in enumerate(self.polys):
             if allowed is None or allowed(poly):
                 where = holds(poly.vertices, p, self.rules)
-                if where:
-                    if not self.rules.every_border:
-                        return [i]
-                    if poly.id == i:
-                        out.append(i)
-                    if where == 2:
-                        break
-        return [i for i in out if self._weight(i, factor) < inf] or out
+                if where and (poly.id == i or not self.rules.every_border):
+                    out.append((i, where))
+                if where == 2 or where and not self.rules.every_border:
+                    break
+        return out
+
+    def _ends(self, p, allowed, factor):
+        """The polygons a search may start or end in: those that hold p. Those of infinite cost only when there are no others."""
+        out = [i for i, _ in self.holding(p, allowed)]
+        return [i for i in out if self._weight(i, factor) < inf] or out if self.rules.every_border else out
+
+    # A mesh in space has these three of its own.
+    def _middle(self, i):
+        return middle(self.polys[i].vertices, self.rules)
+
+    def _between(self, a, b):
+        return between(a, b, self.rules.e)
+
+    @staticmethod
+    def _as_middle(p):
+        return as_middle(p)
 
     def _walks(self, ends, p, at, factor=None):
         """{end: what the walk between p and its middle costs}. It decides between several, so that a single one needs none."""
         e, out = self.rules.e, {}
         for i in ends:
             w = self._weight(i, factor)
-            out[i] = e(between(as_middle(p), at(i), e) * w) if len(ends) > 1 and w < inf else 0.0
+            out[i] = e(self._between(self._as_middle(p), at(i)) * w) if len(ends) > 1 and w < inf else 0.0
         return out
 
     def scale(self):
@@ -388,62 +442,31 @@ class NavMesh:
 
         def at(i):
             if i not in middles:
-                middles[i] = middle(self.polys[i].vertices, rules)
+                middles[i] = self._middle(i)
             return middles[i]
 
         scale = e(self.scale() * least)
         for link in links.links if links else ():
             if link.enabled and self.get(link.start_poly) and self.get(link.end_poly):
                 a, b = at(link.start_poly), at(link.end_poly)
-                far = between(a, b, e)
+                far = self._between(a, b)
                 if far > (0.0 if rules.zero_tests else EPSILON):
                     cost = self._link_cost(link, a, b, factor)
                     scale = min(scale, e(cost / far)) if cost == cost else scale
         scale, out = max(scale, 0.0), self._walks(last, goal, at, factor)
 
         def h(i):
-            return min(e(e(between(at(i), at(k), e) * scale) + w) for k, w in out.items())
-        g, back, done, heap = {}, {}, set(), []
-        for i, w in self._walks(first, start, at, factor).items():
-            g[i] = w
-            heappush(heap, (e(w + h(i)), i))
-        best = inf
-        while heap:
-            f, i = heappop(heap)
-            if i == n:
-                return self._path(back, back[n])
-            if i in out:
-                total = e(g[i] + out[i])
-                if total <= f:
-                    return self._path(back, i)
-                if total < best:                                # another end may still be cheaper: this one waits its turn
-                    best, back[n] = total, i
-                    heappush(heap, (total, n))
-            if i in done:
-                continue
-            done.add(i)
+            return min(e(e(self._between(at(i), at(k)) * scale) + w) for k, w in out.items())
 
-            def reach(j, cost):
-                total = e(g[i] + cost)
-                if total < g.get(j, inf):
-                    g[j], back[j] = total, i
-                    heappush(heap, (e(total + h(j)), j))
+        def ways(i):
             for j in self.polys[i].neighbors:
-                if self.get(j) and j not in done and (allowed is None or allowed(self.polys[j])):
-                    reach(j, e(between(at(i), at(j), e) * self._weight(j, factor)))
+                if self.get(j) and (allowed is None or allowed(self.polys[j])):
+                    yield j, e(self._between(at(i), at(j)) * self._weight(j, factor))
             for link in links.of_poly(i) if links else ():
                 j = link.end_poly if link.start_poly == i else link.start_poly
-                if self.get(j) and j not in done:
-                    reach(j, self._link_cost(link, at(link.start_poly), at(link.end_poly), factor))
-        return None
-
-    @staticmethod
-    def _path(back, i):
-        path = [i]
-        while i in back:
-            i = back[i]
-            path.append(i)
-        return path[::-1]
+                if self.get(j):
+                    yield j, self._link_cost(link, at(link.start_poly), at(link.end_poly), factor)
+        return cheapest(self._walks(first, start, at, factor), out, ways, h, n, e)
 
     def find_path(self, start, goal):
         return self._search(start, goal)
@@ -503,7 +526,7 @@ class NavMesh:
                     if e(g[i] + cost) < g.get(j, inf):
                         g[j], back[j] = e(g[i] + cost), i
                         heappush(heap, (e(g[j] + h(j)), j))
-        return self._path(back, end)
+        return path_to(back, end)
 
 
 def _pick(sizes, target, e):

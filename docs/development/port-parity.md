@@ -269,6 +269,81 @@ with corners that miss each other by a hair.
 sleeve can be asked for; an eroded mesh is judged with doors that are shut and with an allowance for loose corners. `truth_check.py`:
 24 checks, 81,582 cases, 81 of 81 planted faults caught.
 
+## P4 — the conflict sweep, meshes in space, in tiles and in layers (M0 part 4d, 2026-12-24)
+
+`model/mesh3d.py`, `tiled.py` and `multilayer.py` hold the port's own algorithms for `mesh3d`, `tiled` and `multilayer`. The search is the
+flat mesh's: `model/mesh.py` was split so that all four share it, and gives the same answers as before on all its cases.
+`sweeps/families.py` judges them: **78,294 cases, 0 wrong**, and none at 16 other seeds. With the others it is 347,306 cases. As 1.1.0
+computes, 23,186 of 77,498 answers are wrong; the cases seek out creases, borders and far places, so that is no rate for a real map. **Each of
+the 6 new repairs is needed** (`--undo`): 49 with the others. So are 11 of the older ones, by these modules alone.
+
+**How it works.**
+
+- **In space** everything of a polygon is taken from its first vertex, in f64. Two tests say whether a point is on it: straight above or below,
+  by exact signs on the ground plan; and its foot, at right angles to the plane. No exact sign of hisab's decides the second, so a number that
+  f64 cannot tell from 0 counts as 0 there. What f64 may be off by is stated for each side, from the two factors and the products each is made
+  of, and the sweep holds it to the exact value on corners of any scale.
+- **In tiles** nothing is moved to world coordinates before it is returned. A position goes into a tile's coordinates by one rounding, which may
+  not take it across the border. The distance of two centroids is taken from the farther one's side, with whole tiles between.
+- **In layers** a connection costs what it says. The bound of the search takes in connections that are cheaper than the ground they pass over.
+
+**The audit's findings.** M10, M14, M15 and M19 are confirmed ([ADR 005](../adr/005-port-api-divergences.md) rows 68 to 71). Two needed more
+than the audit said:
+
+- **M14**: it proposed to correct the quotient by the tiles' stored origins. Those are rounded themselves. The sign of x − k·size decides, as
+  for grids (row 27).
+- **M15**: trying the neighbour when a position is on the border is not enough. A tile's ground may reach over its border, so the tiles about it
+  are asked whenever its own tile has no polygon with the position inside.
+
+**New, found by no audit**: a connection between layers leads into closed ground (row 72), and the order of the connections between tiles tells
+what was loaded when (row 73). One choice is the maintainer's, E24 (plan §3.4, row 74).
+
+**Measured, for the documentation the modules will carry:**
+
+| What | Measured |
+|---|---|
+| the tile that has both points is searched by itself first, as documented, against the cheapest path over all tiles | dearer for 137 of 8,430 at cost 1 everywhere, half of them by 19 % or more, and 3.6 times as dear at worst. With costs near 0 beside it there is no bound |
+
+**For M5**, limits that the port has to document, and notes for the modules:
+
+- A side within 5 % of a tile of the border counts as on it, as 1.1.0 documents. So ground thinner than that along a border is passed over by
+  the polygon behind it, **even where its cost is infinite**: in 350 of 11,775 random worlds, which have such strips on purpose.
+- Ground that reaches over its tile's border by more than a whole tile is not found from there.
+- In space a point that is outside a polygon by no more than f64's noise counts as on its side: 10⁻¹¹ at coordinates of 5·10⁴. On the ground plan
+  the signs are exact.
+- A random point at the tip of a needle may be on no polygon, where none of the f32 points about it is. It is within an f32 step of the ground.
+- A failed bake in `rebake_tile` should leave the tile as it was (as E18 and E19 have it). A tile size that is not positive and finite is refused.
+- A connection's f32 cost stays in the JSON, but the search takes the f64 distance. Layers are written in the order of their ids. `null` for a
+  polygon's infinite cost is read as for grids (row 24).
+- A polygon whose id is not its index can be neither entered nor left, as in a flat mesh; that holds across tiles and layers too.
+
+**Changed in the solvers**: the centroid of a polygon in space, the polygons a point is on, and paths over ground in space, over tiles and over
+layers have judges of their own, with the near tile or layer first; and nothing leads into ground of infinite cost. Each has a second method.
+`truth_check.py`: 25 checks, 81,986 cases, 93 of 93 planted faults caught.
+
+## Planted faults, M0 part 4d
+
+151 faults were put into scratch copies of the three models, beside the 6 repairs taken away: **146 are caught.** The other five change no
+answer: three only do work twice, and two leave out parts of the order of connections that a stable sort keeps anyway.
+
+The first run caught 110 of 148. Most of the rest showed gaps in the sweep: no foot exactly on a slanted side, no needle in space without an f32
+point in it, no tiles more than one apart, no two closed rooms with a start between them, no polygon in the middle of a way whose id is not its
+index. Some showed that code was not needed, and it was taken out: a threshold in the normal, a second look at ids, a filter before the search of
+the near tile.
+
+**Two mistakes that no fault could show**, in the model itself:
+
+- a position 10⁻⁴⁵ to the right of a border was on the border, as seen from the tile to its left;
+- a point 7 units beyond the tip of a needle was on it, and one 6·10⁻⁸ beside another. The noise that f64 was allowed was the product of all
+  that the two factors are made of, which for a needle is some 10⁷ times too much. Two new seeds found one path of 1,600 each. The sweep's own
+  allowance had hidden it, being as generous. Both are tight now, and there are needles in every run.
+
+**Five complaints were the sweep's own fault.** Twice it measured in space where the plane of a polygon counts. It allowed nothing for points
+that rounding takes across a cut, where an f32 step is a sixteenth of the ground. It took a path from 1.4·10⁻¹¹ beside a polygon as wrong, at
+coordinates of 5·10⁴, though it allowed as much for `find_poly_at`. And it wanted a random point at a needle's tip on the ground, where none of
+the 27 f32 points about it is; the flat mesh's sweep had that rule already. **One planting was void**: a new case had a wrong expectation,
+so every fault seemed caught. The faults were planted again, and the script now asks first that the sweep passes.
+
 ## Planted faults, M0 part 4c
 
 86 faults were put into scratch copies of `erode.py`, `pull.py` and what they use, beside the 5 repairs taken away: **82 are caught**, two

@@ -29,14 +29,15 @@ Every function passes two gates.
   move in 2,000 steps. With costs from 2⁻²³ to 2⁵² the excess was exactly 0 in every case; with 10³⁰ and more beside 1 it reached
   8·10⁻³⁰. A navmesh keeps the bound only when lengths do not depend on where it lies: with centroids as plain f64 points, 3 of 360 near ties
   at 10⁶ and 8·10⁶ went past it, by 80 times at worst. So a centroid is kept as the polygon's first vertex and an offset from there
-  (P4, 2026-12-22), and the excess is again exactly 0.
+  (P4, 2026-12-22), and the excess is again exactly 0. In a tiled mesh that vertex stays in its tile's own coordinates, and whole tiles are
+  counted between (P4, 2026-12-24).
 - **A row outside is a conflict, and accuracy wins**: the model changes, then the port, and
   [ADR 005](005-port-api-divergences.md) gets a row.
 - **Ties**: the truth gate accepts any path of the least cost; the bits gate pins one ([ADR 008](008-specified-orders.md)).
 
 Who wins, in order: what the function's documentation and its published algorithm promise; the exact mathematics; then Rust
 1.1.0, for everything else (signatures, guards, defaults, messages, and the choice of method). A choice none of them settles is
-the maintainer's (E1–E23).
+the maintainer's (E1–E24).
 
 ## Consequences
 

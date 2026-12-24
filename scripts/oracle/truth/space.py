@@ -1,12 +1,15 @@
-"""The truth of polygons in space, in rationals: the plane of a polygon, the point's foot on it, and heights over the ground.
+"""The truth of polygons in space, in rationals: the plane of a polygon, the point's foot on it, its centroid, the polygons a point is
+on, and heights over the ground.
 
 The normal is Newell's: the sum of the cross products of successive vertices, seen from the first. The vertices of an f32
 polygon seldom lie in one plane exactly, so the plane is the one with that normal through the first vertex, as 1.1.0 has it.
 """
 from fractions import Fraction
 
-from .exact import q
+from .exact import q, root
 from .plane import contains
+
+LEVEL = Fraction(1, 2 ** 21)        # of the largest coordinate: how far apart two polygons may be that meet, their corners being f32
 
 
 def points(poly):
@@ -33,6 +36,19 @@ def normal(poly):
     return out
 
 
+def centroid(poly):
+    """The centroid of the area (choice E1): of the triangles from the first vertex, each by its area as seen along the normal, for a
+    polygon that is not quite flat; of the vertices, when there is no area."""
+    n = normal(poly) if len(poly) > 2 else (0, 0, 0)
+    if not any(n):
+        return tuple(Fraction(sum(c), len(poly)) for c in zip(*poly))
+    o, out = poly[0], (Fraction(0),) * 3
+    for a, b in zip(poly[1:], poly[2:]):
+        w = dot(cross(minus(a, o), minus(b, o)), n)
+        out = tuple(s + w * (x + y + z) for s, x, y, z in zip(out, o, a, b))
+    return tuple(Fraction(c) / (3 * dot(n, n)) for c in out)
+
+
 def foot(poly, p):
     """The foot of p on the polygon's plane."""
     n = normal(poly)
@@ -57,6 +73,44 @@ def plane_gap2(poly, p):
     """The square of the distance from p to the polygon's plane."""
     n = normal(poly)
     return dot(minus(p, poly[0]), n) ** 2 / Fraction(dot(n, n))
+
+
+def over(poly, p):
+    """Whether p is straight above or below a polygon, or in it. Nothing is over one that stands upright."""
+    return len(poly) > 2 and contains([(v[0], v[2]) for v in poly], (p[0], p[2]))
+
+
+def nearest(poly, p):
+    """The point of a flat convex polygon nearest to p: its foot, where the polygon holds it, or else a point of a side."""
+    if holds(poly, p):
+        return foot(poly, p)
+    found = []
+    for a, b in zip(poly, [*poly[1:], *poly[:1]]):
+        u, w = minus(b, a), minus(p, a)
+        t = min(max(Fraction(dot(u, w), dot(u, u)), 0), 1) if any(u) else 0
+        found.append(tuple(x + t * y for x, y in zip(a, u)))
+    return min(found, key=lambda s: dot(minus(p, s), minus(p, s)))
+
+
+def standing_on(polys, p):
+    """{polygon: distance} of those that hold the foot of p or that p is over, as `find_poly_at` weighs them (choice E24)."""
+    out = {}
+    for i, poly in enumerate(polys):
+        if len(poly) > 2 and any(normal(poly)) and (holds(poly, p) or over(poly, p)):
+            gap = minus(p, nearest(poly, p))
+            out[i] = root(dot(gap, gap))
+    return out
+
+
+def level_with(polys, p):
+    """The polygons a path may begin or end on: of those `standing_on` gives the nearest, and all that are as near but for the
+    rounding of corners to f32. So a point on the border of two slopes is on both."""
+    found = standing_on(polys, p)
+    if not found:
+        return []
+    size = {i: max(abs(c) for v in (*polys[i], p) for c in v) for i in found}
+    first = min(found, key=lambda i: (found[i], i))
+    return [i for i in found if found[i] <= found[first] + LEVEL * max(size[i], size[first])]
 
 
 def polygons_at(polys, p):

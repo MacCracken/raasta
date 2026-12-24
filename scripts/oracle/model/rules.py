@@ -55,6 +55,13 @@ class Rules:
     once: bool = True               # M13: no waypoint twice in a row
     loops_cut: bool = True          # a corridor mended by a local search visits no polygon twice (P4)
     goal_kept: bool = True          # a new goal that cannot be reached leaves the corridor as it was (P4)
+    # ── meshes in space, in tiles and in layers ──
+    foot_on_plane: bool = True      # M10: a point is projected onto a polygon's plane at right angles, and only then seen along an axis
+    stands_over: bool = True        # a point straight above or below a polygon is on it too, wherever its foot falls (P4)
+    tile_frames: bool = True        # M14, M19: positions and centroids stay in their tile's own coordinates; tiles are whole sizes apart
+    tile_borders: bool = True       # M15: ground at the border of a tile is looked for from both sides
+    joins_in_order: bool = True     # ADR 008: the pairs joined across borders are in order, whatever was loaded or built when
+    closed_landing: bool = True     # a connection does not lead into a polygon of infinite cost (P4)
     # ── an agent's radius ──
     wall_parts: bool = True         # M1: erosion cuts the wall parts of an edge, and only those
     across_portals: bool = True     # M2 (E3): a wall takes ground from every polygon within the radius, not only from its own
