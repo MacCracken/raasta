@@ -1,0 +1,275 @@
+# foundation.tcyr — owned memory, a search's heap and the errors: what they do when memory runs out, and what they leave
+# behind. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+
+# A buffer grows, keeps its contents, clones apart, and gives every block back.
+fn buffers() {
+    test_group("owned buffers");
+    var live = fl_live_count();
+    var b: RaastaBuf;
+    raasta_buf_init(&b, 0);
+    assert_eq(raasta_buf_drop(&b), RAASTA_ERR_NONE, "dropping an empty buffer does nothing");
+    var bad = 0;
+    for (var i = 0; i < 1000; i += 1) {
+        var rec: i64[3];
+        rec[0] = i;
+        rec[1] = i * i;
+        rec[2] = 0 - i;
+        if (_raasta_buf_append(&b, &rec, 1, 24) != RAASTA_ERR_NONE) { bad = bad + 1; }
+    }
+    for (var i = 0; i < 1000; i += 1) {
+        var p = b.ptr + i * 24;
+        if (load64(p) != i || load64(p + 8) != i * i || load64(p + 16) != 0 - i) { bad = bad + 1; }
+    }
+    assert_eq(bad, 0, "1,000 records of 24 bytes appended and read back");
+    assert_eq(b.len, 1000, "the length counts records");
+    assert_eq(fl_live_count(), live + 1, "growing frees each outgrown block");
+
+    var c: RaastaBuf;
+    assert_eq(_raasta_buf_clone(&c, &b, 24), RAASTA_ERR_NONE, "a clone");
+    store64(c.ptr, 77);
+    assert_eq(load64(b.ptr), 0, "a write to the clone leaves the original");
+    assert_eq(c.cap, 24000, "a clone has room for its length alone");
+    raasta_buf_drop(&b);
+    assert_eq(load64(c.ptr + 24 * 999), 999, "the clone outlives the original");
+    raasta_buf_drop(&c);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(b.ptr + b.len + b.cap, 0, "a dropped buffer is empty");
+
+    assert_eq(_raasta_buf_append(&b, 0, 0, 1), RAASTA_ERR_NONE, "appending nothing");
+    assert_eq(b.ptr, 0, "... allocates nothing");
+    assert_eq(_raasta_buf_clone(&c, &b, 1), RAASTA_ERR_NONE, "cloning an empty buffer");
+    assert_eq(_raasta_buf_append(&b, "x", 0 - 1, 1), RAASTA_ERR_INVALID_PARAMETER, "a negative count is refused");
+    assert_eq(_raasta_buf_reserve(&b, 0 - 1, 1), RAASTA_ERR_INVALID_PARAMETER, "... also of room");
+    var huge = 0x7FFFFFFFFFFFFFFF;
+    assert_eq(_raasta_buf_reserve(&b, huge, 24), RAASTA_ERR_OUT_OF_MEMORY, "a size past the limit is refused");
+    assert_eq(_raasta_buf_append(&b, "x", huge, 1), RAASTA_ERR_OUT_OF_MEMORY, "... and so is an append of it");
+    huge = (1 << 61) + 1;
+    assert_eq(_raasta_buf_reserve(&b, huge, 8), RAASTA_ERR_OUT_OF_MEMORY, "one whose bytes wrap round to 8 too");
+    assert_eq(b.ptr + b.cap, 0, "... and nothing was allocated");
+
+    # A length of short elements says nothing about the room for long ones, nor how much there is to keep.
+    assert_eq(_raasta_buf_cstr(&b, "thirty bytes, in a block of 32"), RAASTA_ERR_NONE, "a text");
+    assert_eq(_raasta_buf_reserve(&b, 30, 8), RAASTA_ERR_NONE, "room for as many words");
+    assert(b.cap >= 240, "... is more than the text had");
+    assert_eq(memeq(b.ptr, "thirty bytes, in a block of 32", 30), 1, "... and the text is still there");
+    bad = 0;
+    for (var i = 32; i < 240; i += 1) {
+        if (load8(b.ptr + i) != fl_poison_byte()) { bad = bad + 1; }
+    }
+    assert_eq(bad, 0, "... and nothing from past the old block");
+    huge = 0x7FFFFFFFFFFFFFFF;
+    assert_eq(_raasta_buf_append(&b, "x", huge, 1), RAASTA_ERR_OUT_OF_MEMORY, "a count that wraps with the length");
+    raasta_buf_drop(&b);
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return 0;
+}
+
+# A refused allocation is an error code, and leaves what was there.
+fn refusals() {
+    test_group("refused allocations");
+    var b: RaastaBuf;
+    raasta_buf_init(&b, fail_after_n_allocs(1));
+    assert_eq(_raasta_buf_cstr(&b, "thirty-two bytes fit the first.."), RAASTA_ERR_NONE, "the first block is granted");
+    var p = b.ptr;
+    assert_eq(_raasta_buf_cstr(&b, "!"), RAASTA_ERR_OUT_OF_MEMORY, "the second is refused");
+    assert(b.ptr == p && b.len == 32 && b.cap == 32, "the buffer is as it was");
+    var c: RaastaBuf;
+    assert_eq(_raasta_buf_clone(&c, &b, 1), RAASTA_ERR_OUT_OF_MEMORY, "a refused clone");
+    assert(c.ptr + c.len == 0 && c.owner == b.owner, "... is empty, with the same owner");
+
+    var h: RaastaBuf;
+    raasta_buf_init(&h, fail_after_n_allocs(1));
+    var pushed = 0;
+    while (pushed < 100 && _raasta_heap_push(&h, 1.0, pushed) == RAASTA_ERR_NONE) { pushed = pushed + 1; }
+    assert_eq(pushed, 4, "a heap's first block has room for four entries");
+    assert_eq(_raasta_heap_push(&h, 0.0, 9), RAASTA_ERR_OUT_OF_MEMORY, "the push that needs a second is refused");
+    var first: RaastaOpen;
+    assert_eq(_raasta_heap_pop(&h, &first), 1, "... and the heap still gives");
+    assert(first.idx == 0 && h.len == 3, "... what it held");
+
+    var err: RaastaError;
+    raasta_error_init(&err, fail_after_n_allocs(0));
+    var e = _raasta_fail(&err, RAASTA_ERR_DESERIALIZE, "width: missing");
+    assert(e == RAASTA_ERR_DESERIALIZE && err.code == e, "a code stands without its text");
+    assert_eq(err.msg.len, 0, "... and the message is empty");
+    var out: RaastaBuf;
+    raasta_buf_init(&out, fail_after_n_allocs(1));
+    assert_eq(_raasta_buf_cstr(&out, "before "), RAASTA_ERR_NONE, "a text already begun");
+    raasta_error_init(&err, 0);
+    _raasta_grid_overflow(&err, 10, 20);
+    assert_eq(raasta_error_display(&err, &out), RAASTA_ERR_OUT_OF_MEMORY, "an error's text that fits in part");
+    assert_eq(out.len, 7, "... leaves what was there and no more");
+    _raasta_fail(&err, RAASTA_ERR_INVALID_PARAMETER, "a count below 0");
+    var twin: RaastaError;
+    twin.code = 77;                            # a new record holds anything
+    err.msg.owner = fail_after_n_allocs(0);
+    assert_eq(raasta_error_clone(&twin, &err), RAASTA_ERR_OUT_OF_MEMORY, "a clone of an error, refused");
+    assert(twin.code == RAASTA_ERR_NONE && twin.msg.ptr == 0, "... is no error");
+    err.msg.owner = 0;
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# The next word of a pseudo-random sequence (Knuth's MMIX constants).
+fn next_word(s): i64 { return s * 6364136223846793005 + 1442695040888963407; }
+
+# What goes into a heap comes out of it, lowest cost first and of equal ones lowest index, whatever is pushed between.
+fn heaps() {
+    test_group("a search's heap");
+    var live = fl_live_count();
+    var h: RaastaBuf;
+    raasta_buf_init(&h, 0);
+    var first: RaastaOpen;
+    first.idx = 77;
+    assert_eq(_raasta_heap_pop(&h, &first), 0, "an empty heap gives nothing");
+    assert_eq(first.idx, 77, "... and leaves the record");
+    var zero: f64 = 0.0;
+    var nan: f64 = zero / zero;
+    assert_eq(_raasta_heap_push(&h, nan, 1), RAASTA_ERR_INVALID_PARAMETER, "a NaN cost is refused");
+    assert_eq(h.len, 0, "... and nothing is in the heap");
+
+    # 20,000 entries of 50 costs, 2 pushes to a pop; then emptied. Every index is its own, so each must come out once.
+    var seen = alloc(20000);
+    memset(seen, 0, 20000);
+    var s = 20261224;
+    var bad = 0;
+    var out = 0;
+    var held = 0;
+    for (var i = 0; i < 20000; i += 1) {
+        s = next_word(s);
+        var cost: f64 = f64_from((s >> 33) % 50);
+        if (_raasta_heap_push(&h, cost, i) != RAASTA_ERR_NONE) { bad = bad + 1; }
+        if (i % 2 == 1) {
+            if (_raasta_heap_pop(&h, &first) == 0) { bad = bad + 1; }
+            if (load8(seen + first.idx) != 0) { bad = bad + 1; }
+            store8(seen + first.idx, 1);
+            out = out + 1;
+        }
+    }
+    held = h.len;
+    var before: RaastaOpen;
+    before.cost = -1.0;
+    before.idx = 0 - 1;
+    while (_raasta_heap_pop(&h, &first) == 1) {
+        if (first.cost < before.cost || (first.cost == before.cost && first.idx <= before.idx)) { bad = bad + 1; }
+        if (load8(seen + first.idx) != 0) { bad = bad + 1; }
+        store8(seen + first.idx, 1);
+        before.cost = first.cost;
+        before.idx = first.idx;
+        out = out + 1;
+    }
+    assert_eq(held, 10000, "half of 20,000 entries are left");
+    assert_eq(out, 20000, "all come out");
+    assert_eq(bad, 0, "... each once, and in order");
+    raasta_buf_drop(&h);
+    assert_eq(fl_live_count(), live, "the heap gave its memory back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return 0;
+}
+
+# The error's text as a C string, in memory that stays.
+fn shown(err: *RaastaError): i64 {
+    var b: RaastaBuf;
+    raasta_buf_init(&b, bump_allocator());
+    if (raasta_error_display(err, &b) != RAASTA_ERR_NONE) { return "refused"; }
+    if (_raasta_buf_append(&b, "\0", 1, 1) != RAASTA_ERR_NONE) { return "refused"; }
+    return b.ptr;
+}
+
+# An error record is reused, replaced, copied and dropped; a caller that wants no text passes 0.
+fn errors() {
+    test_group("errors");
+    var live = fl_live_count();
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    assert_streq(shown(&err), "no error", "a new record is no error");
+    # rust src/error.rs: display_grid_overflow
+    assert_eq(_raasta_grid_overflow(&err, 10, 20), RAASTA_ERR_GRID_OVERFLOW, "a grid too large");
+    assert_streq(shown(&err), "grid dimensions overflow: 10 x 20", "... says how large");
+    # rust src/error.rs: display_empty_mesh
+    assert_eq(_raasta_fail(&err, RAASTA_ERR_EMPTY_MESH, ""), RAASTA_ERR_EMPTY_MESH, "an empty mesh");
+    assert_streq(shown(&err), "operation requires a non-empty mesh", "... says so");
+    assert_eq(err.width + err.height, 0, "... and nothing of the error before it");
+    # rust src/error.rs: display_invalid_cell_size
+    assert_eq(_raasta_invalid_cell_size(&err, -1.0), RAASTA_ERR_INVALID_CELL_SIZE, "a cell size below 0");
+    assert_streq(shown(&err), "invalid cell size: -1 (must be positive)", "... says which");
+
+    var twin: RaastaError;
+    raasta_error_init(&twin, 0);
+    assert_eq(raasta_error_eq(&err, &twin), 0, "an error is not no error");
+    assert_eq(raasta_error_clone(&twin, &err), RAASTA_ERR_NONE, "a clone");
+    assert_eq(raasta_error_eq(&err, &twin), 1, "... equals its original");
+    twin.value = -2.0;
+    assert_eq(raasta_error_eq(&err, &twin), 0, "... until its value is another");
+    var zero: f32 = 0.0;
+    err.value = zero / zero;
+    assert_eq(raasta_error_eq(&err, &err), 0, "a NaN value equals nothing, as in Rust");
+    _raasta_grid_overflow(&err, 10, 20);
+    assert_eq(raasta_error_clone(&twin, &err), RAASTA_ERR_NONE, "a clone of an error with a size");
+    assert_eq(raasta_error_eq(&err, &twin), 1, "... has the size");
+    _raasta_grid_overflow(&twin, 10, 21);
+    assert_eq(raasta_error_eq(&err, &twin), 0, "another height is another error");
+    _raasta_grid_overflow(&twin, 11, 20);
+    assert_eq(raasta_error_eq(&err, &twin), 0, "... and so is another width");
+
+    _raasta_fail(&err, RAASTA_ERR_OUT_OF_MEMORY, "");
+    assert_streq(shown(&err), "out of memory", "a code of the port's own, without a message");
+    _raasta_fail(&err, RAASTA_ERR_DESERIALIZE, "width: missing");
+    assert_streq(shown(&err), "deserialize error: width: missing", "... and with one");
+    assert_eq(raasta_error_clone(&twin, &err), RAASTA_ERR_NONE, "a clone of an error with a message");
+    assert(raasta_error_eq(&err, &twin) == 1 && twin.msg.ptr != err.msg.ptr, "a clone has a message of its own");
+    _raasta_fail(&twin, RAASTA_ERR_DESERIALIZE, "width: messing");
+    assert_eq(raasta_error_eq(&err, &twin), 0, "another message is another error");
+    _raasta_fail(&twin, RAASTA_ERR_DESERIALIZE, "width");
+    assert_eq(raasta_error_eq(&err, &twin), 0, "... and so is a shorter one");
+    assert_eq(raasta_error_eq(&twin, &err), 0, "... from either side");
+    _raasta_fail(&err, RAASTA_ERR_INVALID_PARAMETER, "a count below 0");
+    assert_streq(shown(&err), "invalid parameter: a count below 0", "a shorter message replaces a longer one");
+    _raasta_fail(&err, 99, "from a newer raasta");
+    assert_streq(shown(&err), "unknown error: from a newer raasta", "a code this build does not know");
+    assert_streq(raasta_error_name(99), "Unknown", "... and its name");
+    assert_streq(raasta_error_name(RAASTA_ERR_NONE), "None", "the name of no error");
+    assert_streq(raasta_error_name(RAASTA_ERR_OUT_OF_MEMORY), "OutOfMemory", "the names of the port's own");
+    assert_streq(raasta_error_name(RAASTA_ERR_DESERIALIZE), "Deserialize", "...");
+    assert_streq(raasta_error_name(RAASTA_ERR_INVALID_PARAMETER), "InvalidParameter", "...");
+    assert_eq(_raasta_fail(0, RAASTA_ERR_DESERIALIZE, "unheard"), RAASTA_ERR_DESERIALIZE, "a code without a record");
+    assert_eq(_raasta_grid_overflow(0, 1, 2), RAASTA_ERR_GRID_OVERFLOW, "... for a size");
+    assert_eq(_raasta_invalid_cell_size(0, 1.0), RAASTA_ERR_INVALID_CELL_SIZE, "... and for a value");
+    raasta_error_drop(&twin);
+    raasta_error_drop(&err);
+    assert_eq(err.code, RAASTA_ERR_NONE, "a dropped record is no error");
+    assert_eq(fl_live_count(), live, "every message was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return 0;
+}
+
+# The codes' numbers are what programs keep: append-only, never renumbered.
+fn codes() {
+    test_group("codes");
+    assert(RAASTA_ERR_NONE == 0 && RAASTA_ERR_GRID_OVERFLOW == 1 && RAASTA_ERR_EMPTY_MESH == 2, "0 to 2");
+    assert(RAASTA_ERR_INVALID_CELL_SIZE == 3 && RAASTA_ERR_OUT_OF_MEMORY == 4, "3 and 4");
+    assert(RAASTA_ERR_DESERIALIZE == 5 && RAASTA_ERR_INVALID_PARAMETER == 6, "5 and 6");
+    return 0;
+}
+
+# Runs the groups with poisoned memory, which is what counts live blocks and finds stray writes.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    buffers();
+    refusals();
+    heaps();
+    errors();
+    codes();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

@@ -36,6 +36,7 @@ nor a row fails the surface gate. `docs/guides/migration-2.0.md` (M9) is written
 | 15 | `Agent` and `RvoAgent` keep their position in f32 | f64, because small steps vanish in an f32 sum (D1, plan §3.2). Their JSON carries f64 digits, which 1.x still reads | class T |
 | 16 | the `bridge` module | held until 2.1.0 (D19) | the ledger's 14 rows marked *held* |
 | 105 | a struct around one `u32`: `NavPolyId`, `CarvedObstacleId`, `OffMeshLinkId`, `LayerId`, `AbstractNodeId`, `PathRequestId`, `RequestPriority` | the number itself, with no record and no constructor (E27). Its JSON is the bare number, as serde writes it, and row 10 holds its range | class A |
+| 106 | a `NavError` always has its text | 1.1.0's three have theirs, word for word. The port's own codes (memory refused, a malformed document, an argument outside its range) carry a message, and where memory for that is refused too, the code stands and the message is empty | code and text, class A |
 
 ### Choices of the maintainer
 

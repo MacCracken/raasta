@@ -1,0 +1,116 @@
+# owned.cyr — owned, growable memory: what stands in for Rust's `Vec` and `String` fields (D11, ADR 005 row 6).
+# own: 1.1.0 has Rust's own
+#
+# A RaastaBuf holds bytes or records; the code that owns it knows the element size and passes it. It records the
+# Allocator its block came from, so growing, dropping and cloning go back to the same one. With no Allocator named,
+# that is the freelist (lib/freelist.cyr), whose blocks are freed one by one. A refused allocation is
+# RAASTA_ERR_OUT_OF_MEMORY with the buffer as it was, where Rust aborts the process.
+
+# `ptr` is 0 while nothing is allocated; `len` counts elements, and `cap` the bytes of the block, since a buffer may be
+# used for one kind of element after another; `owner` is an Allocator, or 0 for the freelist. Call raasta_buf_init on a
+# new record before anything else: a struct local starts with whatever the stack held.
+struct RaastaBuf { ptr; len; cap; owner; }
+
+# The most bytes one buffer may hold: past any map, and small enough that no size computed here overflows.
+const _RAASTA_BUF_MAX = 1099511627776;
+
+# The longest text of an f32, which is Rust's `{}` of the negative smallest subnormal: 48 bytes.
+const _RAASTA_F32_TEXT = 48;
+
+# Makes `b` empty, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing: use it on a new
+# record, and raasta_buf_drop on one that holds memory. Returns RAASTA_ERR_NONE.
+fn raasta_buf_init(b: *RaastaBuf, owner): i64 {
+    b.ptr = 0;
+    b.len = 0;
+    b.cap = 0;
+    b.owner = owner;
+    return RAASTA_ERR_NONE;
+}
+
+# Frees what `b` holds and leaves it empty, with the same owner. Dropping an empty buffer does nothing.
+fn raasta_buf_drop(b: *RaastaBuf): i64 {
+    if (b.ptr != 0) { free_via(_raasta_buf_owner(b), b.ptr); }
+    return raasta_buf_init(b, b.owner);
+}
+
+# The Allocator `b` draws from.
+#must_use
+fn _raasta_buf_owner(b: *RaastaBuf): i64 {
+    if (b.owner != 0) { return b.owner; }
+    return fl_allocator();
+}
+
+# Makes room for `need` elements of `esize` bytes: at least twice the capacity, so appending one at a time costs a
+# constant number of copies an element. The contents and the length stay. RAASTA_ERR_INVALID_PARAMETER for a negative
+# `need`, and RAASTA_ERR_OUT_OF_MEMORY, leave `b` as it was.
+#must_use
+fn _raasta_buf_reserve(b: *RaastaBuf, need, esize): i64 {
+    if (need < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    # A count past the capacity needs no product, which could wrap round.
+    if (need <= b.cap && need * esize <= b.cap) { return RAASTA_ERR_NONE; }
+    if (need > _RAASTA_BUF_MAX / esize) { return RAASTA_ERR_OUT_OF_MEMORY; }
+    var cap = 2 * b.cap;
+    if (cap < 4 * esize) { cap = 4 * esize; }
+    if (cap < 32) { cap = 32; }
+    if (cap > _RAASTA_BUF_MAX) { cap = _RAASTA_BUF_MAX; }
+    if (cap < need * esize) { cap = need * esize; }
+    var a = _raasta_buf_owner(b);
+    var p = alloc_via(a, cap);
+    if (p == 0) { return RAASTA_ERR_OUT_OF_MEMORY; }
+    var held = b.len * esize;                  # the length may count shorter elements: no more than the block has
+    if (held > b.cap) { held = b.cap; }
+    if (held > 0) { memcpy(p, b.ptr, held); }
+    if (b.ptr != 0) { free_via(a, b.ptr); }
+    b.ptr = p;
+    b.cap = cap;
+    return RAASTA_ERR_NONE;
+}
+
+# Appends the `n` elements of `esize` bytes at `src`, which must not lie in `b` itself: growing frees the old block.
+# RAASTA_ERR_INVALID_PARAMETER for a negative `n`, and RAASTA_ERR_OUT_OF_MEMORY, leave `b` as it was.
+#must_use
+fn _raasta_buf_append(b: *RaastaBuf, src, n, esize): i64 {
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    if (n == 0) { return RAASTA_ERR_NONE; }
+    if (n > _RAASTA_BUF_MAX) { return RAASTA_ERR_OUT_OF_MEMORY; }
+    var e = _raasta_buf_reserve(b, b.len + n, esize);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    memcpy(b.ptr + b.len * esize, src, n * esize);
+    b.len = b.len + n;
+    return RAASTA_ERR_NONE;
+}
+
+# Appends the C string `s`, without its NUL.
+#must_use
+fn _raasta_buf_cstr(b: *RaastaBuf, s: cstring): i64 {
+    return _raasta_buf_append(b, s, strlen(s), 1);
+}
+
+# Appends the integer n, a minus sign before a negative one.
+#must_use
+fn _raasta_buf_int(b: *RaastaBuf, n): i64 {
+    var text[24];
+    return _raasta_buf_append(b, &text, fmt_int_buf(n, &text), 1);
+}
+
+# Appends x as Rust's `{}` writes an f32: positional, never an exponent.
+#must_use
+fn _raasta_buf_display(b: *RaastaBuf, x: f32): i64 {
+    var text[_RAASTA_F32_TEXT];
+    return _raasta_buf_append(b, &text, fmt_f32_display_buf(load32(&x), &text), 1);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner, no more than its length needs.
+# RAASTA_ERR_OUT_OF_MEMORY leaves `dst` empty.
+#must_use
+fn _raasta_buf_clone(dst: *RaastaBuf, src: *RaastaBuf, esize): i64 {
+    raasta_buf_init(dst, src.owner);
+    if (src.len == 0) { return RAASTA_ERR_NONE; }
+    var p = alloc_via(_raasta_buf_owner(src), src.len * esize);
+    if (p == 0) { return RAASTA_ERR_OUT_OF_MEMORY; }
+    memcpy(p, src.ptr, src.len * esize);
+    dst.ptr = p;
+    dst.len = src.len;
+    dst.cap = src.len * esize;
+    return RAASTA_ERR_NONE;
+}

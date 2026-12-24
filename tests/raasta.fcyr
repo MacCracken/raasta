@@ -1,15 +1,159 @@
-# raasta fuzz harness
+# raasta.fcyr — raasta's private parts on random bits and refused memory, under `cyrius fuzz --poison=ab --bounds`.
+#
+# A heap gives what a plain list gives, for every f64 there is; an f32's text stays inside its room; and whatever is
+# refused leaves things as they were, and no block behind. Values are parity.tcyr's and cr_verify.py's.
 
-# Fuzz target: checks the `len` bytes at `data`; returns 0 when they are handled.
-fn fuzz_main(data, len) {
-    if (len == 0) { return 0; }
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+
+const HEAPS = 6000;                # each of up to 60 pushes and pops
+const NUMBERS = 200000;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+
+# The next 64 pseudo-random bits (xorshift64*).
+fn roll(): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return state * 0x2545F4914F6CDD1D;
+}
+
+# An f64 of random bits, or one of the few that make ties.
+#must_use
+fn any(): f64 {
+    var bits = roll();
+    var k = (roll() >> 20) & 7;
+    if (k < 4) { return f64_from(k); }
+    if (k == 4) { return -0.0; }
+    return load64(&bits);
+}
+
+# Counts a property that does not hold, and names it and the bits it failed on.
+fn want(ok, what: cstring, bits): i64 {
+    if (ok == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 20) {
+        print(what, strlen(what));
+        print(" at ", 4);
+        fmt_hex(bits);
+        println("");
+    }
     return 0;
 }
 
-# Runs fuzz_main once on a fixed input and reports it.
-fn main() {
+# One heap beside a plain list of the same entries. With `refuse` its memory runs out after a block or two.
+fn one_heap(refuse): i64 {
+    var cost: f64[64];
+    var idx: i64[64];
+    var n = 0;
+    var h: RaastaBuf;
+    raasta_buf_init(&h, 0);
+    if (refuse == 1) { fl_fail_after((roll() >> 30) & 3); }
+    var steps = (roll() >> 40) % 60;
+    while (steps > 0 || n > 0) {
+        var pop = steps <= 0 || (roll() >> 50) % 3 == 0;
+        steps = steps - 1;
+        if (pop == 0) {
+            var c: f64 = any();
+            var i = (roll() >> 44) & 15;
+            var e = _raasta_heap_push(&h, c, i);
+            if (c != c) { want(e == RAASTA_ERR_INVALID_PARAMETER, "a NaN cost is refused", load64(&c)); }
+            if (e == RAASTA_ERR_NONE) {
+                cost[n] = c;
+                idx[n] = i;
+                n = n + 1;
+            }
+            want(e != RAASTA_ERR_OUT_OF_MEMORY || refuse == 1, "memory is refused only when it is", e);
+        } else {
+            var first: RaastaOpen;
+            var had = _raasta_heap_pop(&h, &first);
+            want(had == (n > 0), "a heap gives while it has", n);
+            var best = 0;
+            for (var k = 1; k < n; k += 1) {
+                if (cost[k] < cost[best] || (cost[k] == cost[best] && idx[k] < idx[best])) { best = k; }
+            }
+            if (n > 0) {
+                want(first.cost == cost[best] && first.idx == idx[best], "the first is the least", first.idx);
+                n = n - 1;
+                cost[best] = cost[n];
+                idx[best] = idx[n];
+            }
+        }
+        want(h.len == n, "a heap counts its entries", h.len);
+    }
+    fl_fail_after(0 - 1);
+    raasta_buf_drop(&h);
+    return 0;
+}
+
+# The limits, the angles and the texts of random numbers.
+fn one_number(): i64 {
+    var a: f64 = any();
+    var b: f64 = any();
+    var up: f64 = _raasta_max(a, b);
+    var low: f64 = _raasta_min(a, b);
+    want((up != up) == (a != a && b != b), "max is a NaN only for two", load64(&a));
+    want((low != low) == (a != a && b != b), "min is a NaN only for two", load64(&a));
+    if (a == a && b == b) {
+        want(up >= a && up >= b && low <= a && low <= b, "max and min bound both", load64(&a));
+    }
+    var c: f64 = _raasta_clamp(a, -1.0, 1.0);
+    want((c >= -1.0 && c <= 1.0) || a != a, "a clamp holds", load64(&a));
+    var s, k = _raasta_sin_cos(a);
+    var both = f64_abs(s) <= 1.0 && f64_abs(k) <= 1.0;
+    want(both == f64_is_finite(a), "a sine and a cosine in [-1, 1]", load64(&a));
+    var x: f32 = 0.0;
+    store32(&x, roll());
+    var t: RaastaBuf;
+    raasta_buf_init(&t, 0);
+    want(_raasta_buf_display(&t, x) == RAASTA_ERR_NONE, "a text", load32(&x));
+    want(t.len > 0 && t.len <= _RAASTA_F32_TEXT, "a text in its room", load32(&x));
+    raasta_buf_drop(&t);
+    return 0;
+}
+
+# An error's life with memory that runs out at some point of it.
+fn one_error(): i64 {
+    var err: RaastaError;
+    var twin: RaastaError;
+    var out: RaastaBuf;
+    raasta_error_init(&err, 0);
+    raasta_error_init(&twin, 0);
+    raasta_buf_init(&out, 0);
+    fl_fail_after((roll() >> 30) & 7);
+    var code = 1 + (roll() >> 33) % 6;
+    _raasta_fail(&err, code, "a message longer than the first block of a buffer");
+    if (code == RAASTA_ERR_GRID_OVERFLOW) { _raasta_grid_overflow(&err, roll(), roll()); }
+    want(err.code == code, "the code stands", code);
+    var e = raasta_error_display(&err, &out);
+    want(e == RAASTA_ERR_NONE || out.len == 0, "a refused text is none", code);
+    e = raasta_error_clone(&twin, &err);
+    want(raasta_error_eq(&twin, &err) == (e == RAASTA_ERR_NONE), "a clone is equal, or refused", code);
+    fl_fail_after(0 - 1);
+    raasta_error_drop(&err);
+    raasta_error_drop(&twin);
+    raasta_buf_drop(&out);
+    return 0;
+}
+
+# Runs the rounds; 1 when a property failed.
+fn main(): i64 {
     alloc_init();
-    fuzz_main("test", 4);
+    fl_poison_enable();
+    var live = fl_live_count();
+    for (var i = 0; i < HEAPS; i += 1) {
+        one_heap(i & 1);
+        one_error();
+    }
+    for (var i = 0; i < NUMBERS; i += 1) { one_number(); }
+    want(fl_live_count() == live, "every block is given back", fl_live_count());
+    want(fl_poison_violations() == 0, "no write outside a block or after its free", fl_poison_violations());
+    if (bad > 0) { return 1; }
     println("fuzz: ok");
     return 0;
 }

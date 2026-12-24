@@ -1,0 +1,161 @@
+# parity.tcyr — replays the golden corpus (tests/golden/*.tsv) against the port, every class at 0 ulp.
+#
+# The corpus is generated, never committed: run `python3 -I -B scripts/oracle/gen.py --write .` first. Its values are
+# the reference's (ADR 006). The reader and the comparison are tests/parity_core.cyr; tests/parity_const.cyr, generated,
+# reads the constants back; this file holds the other dispatchers, and replays every module that modules.txt lists.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "tests/parity_const.cyr"
+include "tests/parity_core.cyr"
+
+# Records an f64 output.
+fn _par_got_f(x: f64): i64 {
+    return _par_got(102, load64(&x));
+}
+
+# constants: `<where>::<NAME>`.
+fn _par_constants(fp, n): i64 {
+    var ok, v = _par_const(fp, n);
+    if (ok == 0) { return 0; }
+    return 1 + _par_got(102, v);
+}
+
+# math: the functions of src/mathx.cyr, by their Rust names, and D1's rounding.
+fn _par_math(fp, n): i64 {
+    var x: f64 = load64(&_par_in_val);
+    var y: f64 = load64(&_par_in_val + 8);
+    var z: f64 = load64(&_par_in_val + 16);
+    if (_par_eq(fp, n, "f64::sin") == 1) {
+        var s, c = _raasta_sin_cos(x);
+        return 1 + _par_got_f(s);
+    }
+    if (_par_eq(fp, n, "f64::cos") == 1) {
+        var s2, c2 = _raasta_sin_cos(x);
+        var alone: f64 = _raasta_cos(x);
+        if (load64(&c2) != load64(&alone)) { return 1 + _par_got_f(c2) + _par_got_f(alone); }
+        return 1 + _par_got_f(alone);
+    }
+    if (_par_eq(fp, n, "f64::hypot") == 1) { return 1 + _par_got_f(_raasta_hypot(x, y)); }
+    if (_par_eq(fp, n, "f64::max") == 1) { return 1 + _par_got_f(_raasta_max(x, y)); }
+    if (_par_eq(fp, n, "f64::min") == 1) { return 1 + _par_got_f(_raasta_min(x, y)); }
+    if (_par_eq(fp, n, "f64::clamp") == 1) { return 1 + _par_got_f(_raasta_clamp(x, y, z)); }
+    if (_par_eq(fp, n, "f64::as_f32") == 1) {
+        var once: f32 = x;
+        return 1 + _par_got(104, load32(&once));
+    }
+    return 0;
+}
+
+# text: a float's texts, each in a fresh buffer.
+fn _par_text(fp, n): i64 {
+    var bits = load64(&_par_in_val);
+    if (_par_eq(fp, n, "f32::{}") == 1) {
+        var x: f32 = load32(&_par_in_val);
+        var b: RaastaBuf;
+        raasta_buf_init(&b, bump_allocator());
+        if (_raasta_buf_display(&b, x) != RAASTA_ERR_NONE) { return 1; }
+        return 1 + _par_got_bytes(115, b.ptr, b.len);
+    }
+    var out = alloc(_RAASTA_F32_TEXT);
+    if (_par_eq(fp, n, "f32::serde") == 1) { return 1 + _par_got_bytes(115, out, fmt_f32_serde_buf(bits, out)); }
+    if (_par_eq(fp, n, "f64::serde") == 1) { return 1 + _par_got_bytes(115, out, fmt_float_serde_buf(bits, out)); }
+    return 0;
+}
+
+# Takes the first entry out of the heap and records its index, or -1 from an empty one.
+fn _par_pop(h: *RaastaBuf): i64 {
+    var first: RaastaOpen;
+    first.idx = 0 - 1;
+    var had = _raasta_heap_pop(h, &first);
+    _par_got(105, first.idx);
+    return had;
+}
+
+# heap: a push for each cost and index, a pop for each None, and then all that is left.
+fn _par_heap(fp, n): i64 {
+    if (_par_eq(fp, n, "heap") == 0) { return 0; }
+    var h: RaastaBuf;
+    raasta_buf_init(&h, 0);
+    var k = 0;
+    while (k < _par_in_n) {
+        if (load64(&_par_in_kind + 8 * k) == 110) {
+            _par_pop(&h);
+            k = k + 1;
+        } else {
+            var cost: f64 = load64(&_par_in_val + 8 * k);
+            if (_raasta_heap_push(&h, cost, load64(&_par_in_val + 8 * k + 8)) != RAASTA_ERR_NONE) { return 1; }
+            k = k + 2;
+        }
+    }
+    while (h.len > 0) { _par_pop(&h); }
+    raasta_buf_drop(&h);
+    return 1;
+}
+
+# error: the text of 1.1.0's variant that the first token names.
+fn _par_error(fp, n): i64 {
+    if (_par_eq(fp, n, "NavError::fmt") == 0) { return 0; }
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    var name = load64(&_par_in_val);
+    var len = load64(&_par_in_len);
+    if (_par_eq(name, len, raasta_error_name(RAASTA_ERR_GRID_OVERFLOW)) == 1) {
+        _raasta_grid_overflow(&err, load64(&_par_in_val + 8), load64(&_par_in_val + 16));
+    } elif (_par_eq(name, len, raasta_error_name(RAASTA_ERR_EMPTY_MESH)) == 1) {
+        _raasta_fail(&err, RAASTA_ERR_EMPTY_MESH, "");
+    } elif (_par_eq(name, len, raasta_error_name(RAASTA_ERR_INVALID_CELL_SIZE)) == 1) {
+        var size: f32 = load32(&_par_in_val + 8);
+        _raasta_invalid_cell_size(&err, size);
+    }
+    var b: RaastaBuf;
+    raasta_buf_init(&b, bump_allocator());
+    if (raasta_error_display(&err, &b) != RAASTA_ERR_NONE) { return 1; }
+    return 1 + _par_got_bytes(115, b.ptr, b.len);
+}
+
+# Runs one row's function: 1, or 0 for a function this suite does not know.
+fn _par_dispatch(fp, n): i64 {
+    if (_par_constants(fp, n) == 1 || _par_math(fp, n) == 1) { return 1; }
+    if (_par_heap(fp, n) == 1 || _par_error(fp, n) == 1) { return 1; }
+    return _par_text(fp, n);
+}
+
+# Replays tests/golden/<name>.tsv, the name being the `n` bytes at `p`; a missing or empty file fails.
+fn _par_replay(p, n): i64 {
+    var path[128];
+    if (n > 100) { n = 100; }
+    memcpy(&path, "tests/golden/", 13);
+    memcpy(&path + 13, p, n);
+    memcpy(&path + 13 + n, ".tsv", 5);
+    assert_eq(_par_file(&path) > 0, 1, &path);
+    return 0;
+}
+
+# Replays every module that modules.txt lists.
+fn main(): i64 {
+    alloc_init();
+    test_group("golden corpus (python3 -I -B scripts/oracle/gen.py --write . writes it)");
+    var size = 0;
+    var list = file_read_whole("tests/golden/modules.txt", &size);
+    var modules = 0;
+    var at = 0;
+    while (list > 0 && at < size) {
+        var end = _par_field(list + at, list + size, 10) - list;
+        _par_replay(list + at, end - at);
+        modules = modules + 1;
+        at = end + 1;
+    }
+    assert(modules >= 5, "modules.txt lists the golden modules");
+    _par_summary();
+    assert_eq(_par_failed, 0, "every golden row is bit-identical");
+    assert_eq(_par_ok, _par_rows, "every golden row was judged");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

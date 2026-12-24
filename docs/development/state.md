@@ -26,9 +26,12 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M0 part 4f: baking and carving, and the closed forms' bound | done 2026-12-24 |
 | M0 part 4g: P5 and P6 | done 2026-12-24 |
 | M0 part 5: `gates.sh`, surface parity, the test and upstream ledgers, planted faults; CI runs the gates | done 2026-12-24 |
-| M1–M9 | — |
+| M1 part 1: `constants`, `mathx`, `owned`, `heap`, `error`; the bundle; the replay of the corpus | done 2026-12-24 |
+| M1 part 2: `json`, the error's JSON, `path` | — |
+| M1 part 3: `logging` and spans, and the close of M1 | — |
+| M2–M9 | — |
 
-The split of M0 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
+The split of M0 and of M1 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
 written** (plan §5).
 
 ### M0 part 1, 2026-12-22
@@ -174,6 +177,22 @@ written** (plan §5).
 - **One choice** of how a type around one number is carried, and the maintainer accepted the proposal: it is that number, E27 (plan §3.4).
 - **M0 is complete.** No Cyrius source in `src/` changed.
 
+### M1 part 1, 2026-12-24
+
+- **The first five modules**, 432 lines with their comments, and `dist/raasta.cyr`:
+  - `constants`, generated: four of Rust's, each rounded once to f64. 1.1.0's own join with the modules that use them.
+  - `mathx`: ganita's correctly rounded `sin`, `cos` and `hypot`, and Rust's `max`, `min` and `clamp`.
+  - `owned`: a growable buffer from any Allocator, the freelist's by default. Growing, copying and dropping go back to the same one, and a refusal
+    leaves the buffer as it was.
+  - `heap`: the lowest cost first, then the lowest index (ADR 008). A NaN cost is refused. D\* Lite's and the batcher's entries come with M3.
+  - `error`: seven codes, 1.1.0's three with Rust's text word for word. A message whose memory is refused is left empty (ADR 005 row 106).
+- **The corpus** has 5,665 rows in five modules, and `tests/parity.tcyr` replays all of them at 0 ulp on three targets.
+  **It must be written before `cyrius test`** (`gen.py --write .`), since it is never committed.
+- `error.rs` is not in `LANDED` yet: its JSON comes with part 2. Three of its tests are ported.
+- **The gates** now build the bundle and a consumer of it, and ask for coverage, all of which M0 had to skip. The suites and the last group write the
+  corpus themselves.
+- **Planted faults**: 50 of 52 in the modules; the other two change nothing. See [`port-parity.md`](port-parity.md).
+
 ## Open questions
 
 - **E20 to E23**, needed by M4 (plan §3.4): an eroded polygon can become several; "too narrow" is reported as the clearance that is kept;
@@ -194,17 +213,19 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: the scaffold only (`src/main.cyr` and the test, bench and fuzz stubs).
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap` and `error`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-The scaffold's suite has 13 assertions. The Rust test ledger stands at 0 of 744 (732 unit, 10 integration, 2 doc); 14 of the
-unit tests are the bridge's, which is held (D19).
+Three suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (5,665 golden rows) and `foundation.tcyr` (memory, the
+heap and errors, 91). `raasta.fcyr` fuzzes the foundation with memory that runs out, and `raasta.bcyr` times the heap and a buffer.
+
+The Rust test ledger stands at 3 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19).
 
 ## Dependencies
 
 - **hisab** 3.6.0, the whole bundle
-- stdlib: string, fmt, alloc, vec, str, syscalls, fnptr, result, math, ganita; for tests, assert and bench
+- stdlib: string, fmt, alloc, vec, str, syscalls, fnptr, result, math, ganita, float_text, freelist; for tests, assert, bench and io
 
 A program that links hisab and calls none of it is 25,088 bytes on x86_64, 2,228,728 on aarch64 and 2,266,112 on PE: cyrius drops dead
 code only from an x86_64 ELF file so far.
@@ -216,4 +237,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M1: the modules `constants` (generated), `mathx`, `owned`, `heap`, `error`, `json`, `logging` and `path` (plan §4.1), on the maintainer's word.
+M1 part 2: `json`, the error's JSON and `path` (plan §4.1), on the maintainer's word.

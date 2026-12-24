@@ -10,6 +10,7 @@ git clone https://github.com/MacCracken/raasta.git
 cd raasta
 cyrius deps                             # vendors the pinned stdlib and hisab into lib/
 cyrius build src/main.cyr build/raasta
+python3 -I -B scripts/oracle/gen.py --write .   # the corpus that the suites replay; it is never committed
 cyrius test
 ```
 

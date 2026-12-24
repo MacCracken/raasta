@@ -5,11 +5,11 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**0 of 744 tests, 0 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**3 of 744 tests, 0 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
-| M1 | 0 of 14 |  |  |
+| M1 | 3 of 14 |  |  |
 | M2 | 0 of 156 | 0 of 22 |  |
 | M3 | 0 of 77 | 0 of 4 |  |
 | M4 | 0 of 160 | 0 of 15 |  |
@@ -149,9 +149,9 @@
 | `src/dstar.rs` | `dstar_cheap_cells_keep_lazy_search_optimal` | M3 | — |
 | `src/dstar.rs` | `dstar_cost_drop_after_init_rescales_heuristic` | M3 | — |
 | `src/dstar.rs` | `dstar_matches_astar_after_random_updates` | M3 | — |
-| `src/error.rs` | `display_grid_overflow` | M1 | — |
-| `src/error.rs` | `display_empty_mesh` | M1 | — |
-| `src/error.rs` | `display_invalid_cell_size` | M1 | — |
+| `src/error.rs` | `display_grid_overflow` | M1 | `tests/foundation.tcyr:192` |
+| `src/error.rs` | `display_empty_mesh` | M1 | `tests/foundation.tcyr:195` |
+| `src/error.rs` | `display_invalid_cell_size` | M1 | `tests/foundation.tcyr:199` |
 | `src/error.rs` | `serde_roundtrip` | M1 | — |
 | `src/follow.rs` | `empty_path` | M7 | — |
 | `src/follow.rs` | `single_waypoint_arrive` | M7 | — |

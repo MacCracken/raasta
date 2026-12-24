@@ -1,0 +1,243 @@
+# parity_core.cyr — the golden corpus's reader and comparison (falak 2.1.1's, with an f32's token `h:`).
+#
+# The row format is scripts/oracle/golden.py's. A suite gives `_par_dispatch(fp, fn_len)`, which reads the inputs with
+# `_par_in*`, calls the port, pushes results with `_par_got`, and returns 1, or 0 for a function it does not know.
+# Every class but F is compared at 0 ulp: bit for bit, any NaN matching any NaN.
+
+const PAR_MAX = 128;             # tokens a side
+const PAR_FILE_MAX = 67108864;   # bytes a golden file may have
+
+var _par_in_kind: i64[PAR_MAX];
+var _par_in_val: i64[PAR_MAX];
+var _par_in_len: i64[PAR_MAX];
+var _par_in_n = 0;
+var _par_want_kind: i64[PAR_MAX];
+var _par_want_val: i64[PAR_MAX];
+var _par_want_len: i64[PAR_MAX];
+var _par_want_n = 0;
+var _par_got_kind: i64[PAR_MAX];
+var _par_got_val: i64[PAR_MAX];
+var _par_got_len: i64[PAR_MAX];
+var _par_got_n = 0;
+
+var _par_rows = 0;
+var _par_ok = 0;
+var _par_failed = 0;
+
+# 1 if [p, p + n) is the C string s.
+#must_use
+fn _par_eq(p, n, s): i64 {
+    if (strlen(s) != n) { return 0; }
+    return memeq(p, s, n);
+}
+
+# Records one output of the port: `kind` is the token's letter ('f', 'h', 'i'), `v` its 64 bits.
+fn _par_got(kind, v): i64 {
+    return _par_got_bytes(kind, v, 0);
+}
+
+# Records one output that is bytes: 's' a text, 'E' an error's variant name, 'e' an enum's.
+fn _par_got_bytes(kind, p, n): i64 {
+    if (_par_got_n < PAR_MAX) {
+        store64(&_par_got_kind + _par_got_n * 8, kind);
+        store64(&_par_got_val + _par_got_n * 8, p);
+        store64(&_par_got_len + _par_got_n * 8, n);
+    }
+    _par_got_n = _par_got_n + 1;
+    return 0;
+}
+
+# The end of the field starting at p: the next `sep` byte, a newline, or `end`.
+#must_use
+fn _par_field(p, end, sep): i64 {
+    while (p < end && load8(p) != sep && load8(p) != 10) { p = p + 1; }
+    return p;
+}
+
+# The byte the percent-encoded text at p + k spells, and how many characters it took; (-1, 0) at a malformed escape.
+#must_use
+fn _par_pct(p, n, k): (i64, i64) {
+    var c = load8(p + k);
+    if (c != 37) { return (c, 1); }
+    if (k + 2 >= n) { return (0 - 1, 0); }
+    var v = 0;
+    var i = 1;
+    while (i < 3) {
+        var d = load8(p + k + i);
+        if (d >= 48 && d <= 57) { d = d - 48; } elif (d >= 65 && d <= 70) { d = d - 55; } else { return (0 - 1, 0); }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return (v, 3);
+}
+
+# 1 if the golden text token at `w` (percent-encoded, wn characters) spells the gn bytes at g.
+#must_use
+fn _par_text_is(w, wn, g, gn): i64 {
+    var i = 0;
+    var m = 0;
+    while (i < wn) {
+        var c, used = _par_pct(w, wn, i);
+        if (c < 0 || m >= gn) { return 0; }
+        if (load8(g + m) != c) { return 0; }
+        m = m + 1;
+        i = i + used;
+    }
+    return m == gn;
+}
+
+# One token's value: 16 hex digits of an f64 or 8 of an f32, a decimal integer, the address of a text, enum or error
+# token's body, whose length is n - 2, or 0 for None. Returns (1, value), or (0, 0) if malformed.
+#must_use
+fn _par_token(p, n): (i64, i64) {
+    if (n < 2 || load8(p + 1) != 58) { return (0, 0); }
+    var kind = load8(p);
+    if (kind == 115 || kind == 101 || kind == 69) { return (1, p + 2); }
+    if (kind == 110 && n == 2) { return (1, 0); }
+    if (n < 3) { return (0, 0); }
+    var v = 0;
+    var k = 2;
+    if (kind == 102 || kind == 104) {
+        if (n != 18 - 4 * (kind - 102)) { return (0, 0); }
+        while (k < n) {
+            var c = load8(p + k);
+            var d = 0 - 1;
+            if (c >= 48 && c <= 57) { d = c - 48; }
+            if (c >= 97 && c <= 102) { d = c - 87; }
+            if (d < 0) { return (0, 0); }
+            v = (v << 4) | d;
+            k = k + 1;
+        }
+        return (1, v);
+    }
+    if (kind == 105) {
+        var neg = 0;
+        if (load8(p + 2) == 45) {
+            neg = 1;
+            k = 3;
+        }
+        if (k == n) { return (0, 0); }
+        while (k < n) {
+            var e = load8(p + k);
+            if (e < 48 || e > 57) { return (0, 0); }
+            v = v * 10 + (e - 48);
+            k = k + 1;
+        }
+        if (neg == 1) { v = 0 - v; }
+        return (1, v);
+    }
+    return (0, 0);
+}
+
+# A column's tokens into the kind and value arrays; returns their count, or -1 if one is malformed or there are too
+# many.
+fn _par_tokens(p, end, kinds, vals, lens): i64 {
+    if (end - p == 1 && load8(p) == 45) { return 0; }
+    var n = 0;
+    while (p < end) {
+        var q = _par_field(p, end, 32);
+        var ok, v = _par_token(p, q - p);
+        if (ok == 0 || n >= PAR_MAX) { return 0 - 1; }
+        store64(kinds + n * 8, load8(p));
+        store64(vals + n * 8, v);
+        store64(lens + n * 8, q - p - 2);
+        n = n + 1;
+        p = q + 1;
+    }
+    return n;
+}
+
+# 1 if the port's outputs are the row's: the same count, kinds and bits (any NaN matching any NaN).
+#must_use
+fn _par_same(): i64 {
+    if (_par_got_n != _par_want_n) { return 0; }
+    var k = 0;
+    while (k < _par_got_n) {
+        var kind = load64(&_par_want_kind + k * 8);
+        var w = load64(&_par_want_val + k * 8);
+        var g = load64(&_par_got_val + k * 8);
+        if (load64(&_par_got_kind + k * 8) != kind) { return 0; }
+        if (kind == 115 || kind == 69 || kind == 101) {
+            var wn = load64(&_par_want_len + k * 8);
+            if (_par_text_is(w, wn, g, load64(&_par_got_len + k * 8)) == 0) { return 0; }
+        } elif (w != g) {
+            if (kind == 104 && (w & 0x7FFFFFFF) > 0x7F800000 && (g & 0x7FFFFFFF) > 0x7F800000) {
+                k = k + 1;
+                continue;
+            }
+            if (kind != 102) { return 0; }
+            if ((w & 0x7FFFFFFFFFFFFFFF) <= 0x7FF0000000000000) { return 0; }
+            if ((g & 0x7FFFFFFFFFFFFFFF) <= 0x7FF0000000000000) { return 0; }
+        }
+        k = k + 1;
+    }
+    return 1;
+}
+
+# Prints a failed row: what was wrong, then the row itself.
+fn _par_fail(why, p, end): i64 {
+    _par_failed = _par_failed + 1;
+    if (_par_failed > 20) { return 0; }
+    print(why, strlen(why));
+    print(p, end - p);
+    println("");
+    var k = 0;
+    while (k < _par_got_n && k < PAR_MAX) {
+        print("    got ", 8);
+        var kind = load64(&_par_got_kind + k * 8);
+        if (kind == 115 || kind == 69 || kind == 101) {
+            print(load64(&_par_got_val + k * 8), load64(&_par_got_len + k * 8));
+        } else {
+            fmt_hex(load64(&_par_got_val + k * 8));
+        }
+        println("");
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Replays one row, [p, end) without its newline.
+fn _par_row(p, end): i64 {
+    _par_rows = _par_rows + 1;
+    _par_got_n = 0;
+    var f1 = _par_field(p, end, 9);
+    var f2 = _par_field(f1 + 1, end, 9);
+    var f3 = _par_field(f2 + 1, end, 9);
+    var f4 = _par_field(f3 + 1, end, 9);
+    if (f4 >= end) { return _par_fail("MALFORMED ", p, end); }
+    _par_in_n = _par_tokens(f2 + 1, f3, &_par_in_kind, &_par_in_val, &_par_in_len);
+    _par_want_n = _par_tokens(f3 + 1, f4, &_par_want_kind, &_par_want_val, &_par_want_len);
+    if (_par_in_n < 0 || _par_want_n < 1) { return _par_fail("MALFORMED ", p, end); }
+    if (_par_dispatch(p, f1 - p) == 0) { return _par_fail("UNKNOWN ", p, end); }
+    if (_par_same() == 0) { return _par_fail("DIFFERS ", p, end); }
+    _par_ok = _par_ok + 1;
+    return 0;
+}
+
+# Replays tests/golden/<name>.tsv; returns its row count, or -1 if the file cannot be read.
+fn _par_file(path): i64 {
+    var size = 0;
+    var buf = file_read_whole_max(path, PAR_FILE_MAX, &size);
+    if (buf <= 0 || size <= 0) { return 0 - 1; }
+    var before = _par_rows;
+    var p = buf;
+    var end = buf + size;
+    while (p < end) {
+        var q = _par_field(p, end, 10);
+        if (q > p && load8(p) != 35) { _par_row(p, q); }
+        p = q + 1;
+    }
+    return _par_rows - before;
+}
+
+# The summary every gate reads: identical on every target.
+fn _par_summary(): i64 {
+    print("parity summary: ", 16);
+    print_num(_par_rows);
+    print(" rows, ", 7);
+    print_num(_par_ok);
+    print(" ok, ", 5);
+    print_num(_par_failed);
+    println(" failing");
+    return 0;
+}

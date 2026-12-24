@@ -81,6 +81,7 @@ The features below are 1.1.0's, which is the port's functional spec. Where 1.1.0
 ```sh
 cyrius deps                              # vendors the pinned stdlib and hisab into lib/
 cyrius build src/main.cyr build/raasta   # compile
+python3 -I -B scripts/oracle/gen.py --write .   # write the corpus that the suites replay
 cyrius test                              # run the suites
 ```
 

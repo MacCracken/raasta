@@ -1,0 +1,79 @@
+# heap.cyr — the open list of a search: Rust's `BinaryHeap` with one order for all that push a cost and an index (D12).
+# own: 1.1.0 has Rust's own
+#
+# The heap is a RaastaBuf of RaastaOpen records; set its `len` to 0 to empty it and keep its memory. The entry with the
+# lowest cost leaves first, and of equal ones the lowest index (ADR 008), so equally short paths are the same path on
+# every target. 1.1.0 compares by cost alone, and leaves ties to the heap's layout.
+
+# An entry: its cost, and the cell or polygon it stands for.
+struct RaastaOpen { cost: f64; idx: i64; }
+
+# The entry at address p.
+#must_use
+#inline
+fn _raasta_open_at(p): *RaastaOpen { return p; }
+
+# Whether entry a leaves the heap before b.
+#must_use
+#inline
+fn _raasta_open_before(a: *RaastaOpen, b: *RaastaOpen): i64 {
+    if (a.cost < b.cost) { return 1; }
+    if (b.cost < a.cost) { return 0; }
+    return a.idx < b.idx;
+}
+
+# Adds (cost, idx). A NaN cost has no place in the order and is RAASTA_ERR_INVALID_PARAMETER; that and
+# RAASTA_ERR_OUT_OF_MEMORY leave the heap as it was.
+#must_use
+fn _raasta_heap_push(h: *RaastaBuf, cost: f64, idx): i64 {
+    if (cost != cost) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var i = h.len;
+    if ((i + 1) * sizeof(RaastaOpen) > h.cap) {
+        var e = _raasta_buf_reserve(h, i + 1, sizeof(RaastaOpen));
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    h.len = i + 1;
+    var own: RaastaOpen;
+    own.cost = cost;
+    own.idx = idx;
+    var base = h.ptr;
+    while (i > 0) {
+        var up = (i - 1) >> 1;
+        var above: *RaastaOpen = _raasta_open_at(base + up * sizeof(RaastaOpen));
+        if (_raasta_open_before(&own, above) == 0) { break; }
+        *_raasta_open_at(base + i * sizeof(RaastaOpen)) = *above;
+        i = up;
+    }
+    *_raasta_open_at(base + i * sizeof(RaastaOpen)) = own;
+    return RAASTA_ERR_NONE;
+}
+
+# Takes the first entry out and puts it at `out`: 1, or 0 with `out` as it was when the heap is empty.
+#must_use
+fn _raasta_heap_pop(h: *RaastaBuf, out: *RaastaOpen): i64 {
+    var n = h.len - 1;
+    if (n < 0) { return 0; }
+    h.len = n;
+    var base = h.ptr;
+    *out = *_raasta_open_at(base);
+    var last: RaastaOpen;
+    last = *_raasta_open_at(base + n * sizeof(RaastaOpen));
+    var i = 0;
+    while (1) {
+        var c = 2 * i + 1;
+        if (c >= n) { break; }
+        var down: *RaastaOpen = _raasta_open_at(base + c * sizeof(RaastaOpen));
+        if (c + 1 < n) {
+            var right: *RaastaOpen = _raasta_open_at(base + (c + 1) * sizeof(RaastaOpen));
+            if (_raasta_open_before(right, down) == 1) {
+                c = c + 1;
+                down = right;
+            }
+        }
+        if (_raasta_open_before(&last, down) == 1) { break; }
+        *_raasta_open_at(base + i * sizeof(RaastaOpen)) = *down;
+        i = c;
+    }
+    *_raasta_open_at(base + i * sizeof(RaastaOpen)) = last;
+    return 1;
+}

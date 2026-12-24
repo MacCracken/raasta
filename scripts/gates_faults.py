@@ -21,9 +21,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = "# spec: mesh.rs\n\n# The area of a square.\nfn raasta_square_area(side: f64): f64 {\n    return side * side;\n}\n"
-CALLS = ('# The one module\'s.\nfn test_module() {\n    test_group("module");\n    var a: f64 = raasta_square_area(3.0);\n'
+CALLS = ('# The new module\'s.\nfn test_module() {\n    test_group("module");\n    var a: f64 = raasta_square_area(3.0);\n'
          '    assert_eq(f64_eq(a, 9.0), 1, "a square of side 3");\n    return 0;\n}\n\n# Runs the suite;')
-LIB = '# [lib] (dist/raasta.cyr) is added'
+LIB = '    "src/error.cyr",\n'
 FEW = [("scripts/gates.sh", "truth_check.py --self-test", "truth_check.py --self-test --only orca"),
        ("scripts/gates.sh", "sweep.py --jobs", "sweep.py --only clusters --jobs"),
        ("scripts/gates.sh", "sweep.py --undo --first", "sweep.py --undo hpa_walls --first")]
@@ -31,9 +31,9 @@ LAST_SUITE = "    test_hisab_orientation();\n"
 
 
 def module(text=MODULE):
-    """The edits that make a copy hold one module, in its bundle and with a test."""
-    return [("src/square.cyr", None, text), ("cyrius.cyml", LIB, '[lib]\nmodules = ["src/square.cyr"]\n\n' + LIB),
-            ("tests/raasta.tcyr", "# Runs the suite;", CALLS), ("tests/raasta.tcyr", "# Stdlib leaves", '# Stdlib leaves'),
+    """The edits that make a copy hold one module more, in its bundle and with a test."""
+    return [("src/square.cyr", None, text), ("cyrius.cyml", LIB, LIB + '    "src/square.cyr",\n'),
+            ("tests/raasta.tcyr", "# Runs the suite;", CALLS),
             ("tests/raasta.tcyr", "\n# The stdlib links.", '\ninclude "src/square.cyr"\n\n# The stdlib links.'),
             ("tests/raasta.tcyr", LAST_SUITE, LAST_SUITE + "    test_module();\n")]
 
@@ -52,22 +52,20 @@ FAULTS = [
     ("hygiene", "nothing", [], None),
     ("last", "nothing", [], None),
     ("truth", "nothing", FEW, None),
-    ("build", "nothing but a first module", [*module(), ("$", None, "cyrius distlib")], None),
-    ("suites", "nothing but a first module", module(), None),
-    ("last", "nothing but a first module", module(), None),
+    ("build", "nothing but a new module", [*module(), ("$", None, "cyrius distlib")], None),
 
     ("hygiene", "a vendored file that was edited", [("lib/string.cyr", END, "# edited\n")], "deps-locked"),
-    ("reference", "a golden digest that is not the corpus's", [("scripts/oracle/digests.txt", "173a7b43", "173a7b44")], "gen-digests"),
+    ("reference", "a golden digest that is not the corpus's", [("scripts/oracle/digests.txt", "  tests/golden/math.tsv", "0  tests/golden/math.tsv")], "gen-digests"),
     ("reference", "a generator that rounds otherwise", [("scripts/oracle/golden.py", "def h(x): return f\"h:{M.bits32(float(x)):08x}\"",
                                                          "def h(x): return f\"h:{M.bits32(float(x)) ^ 1:08x}\"")], "gen-digests"),
     ("reference", "a recorded fact that is not the spec's", [("scripts/oracle/spec_facts.txt", "'grid_astar_10x10': '1098.9000'",
                                                                "'grid_astar_10x10': '1098.8000'")], "spec-facts"),
     ("reference", "an edit to the frozen spec", [("rust-old/src/grid.rs", END, "// edited\n")], "spec-facts"),
     ("reference", "a literal with a zero dropped", module(MODULE.replace("side * side", "side * side * 0.001")), "literals "),
-    ("reference", "a module said to have landed", [("scripts/oracle/milestones.py", "LANDED = []", 'LANDED = ["error.rs"]')], "surface-parity"),
-    ("reference", "its tests, which nothing ports", [("scripts/oracle/milestones.py", "LANDED = []", 'LANDED = ["error.rs"]')], "test-ledger "),
+    ("reference", "a module said to have landed", [("scripts/oracle/milestones.py", "LANDED = [", 'LANDED = ["dstar.rs", ')], "surface-parity"),
+    ("reference", "its tests, which nothing ports", [("scripts/oracle/milestones.py", "LANDED = [", 'LANDED = ["dstar.rs", "grid.rs", ')], "test-ledger "),
     ("reference", "a test that ports nothing of the spec", [("tests/raasta.tcyr", "# The stdlib links.", "# rust src/grid.rs: no_such_test")], "test-ledger "),
-    ("reference", "a ledger that is not current", [("docs/development/rust-test-ledger.md", "0 of 744", "1 of 744")], "test-ledger "),
+    ("reference", "a ledger that is not current", [("docs/development/rust-test-ledger.md", "of 744 tests", "of 745 tests")], "test-ledger "),
     ("reference", "a Rust time that was not recorded", [("docs/benchmarks-rust-v-cyrius.md", "| 5,652 |", "| 5,562 |")], "test-ledger "),
     ("reference", "a stand-in whose gap is closed", [("src/main.cyr", "# Entry point", "# UPSTREAM(L1)\n# Entry point")], "upstream-ledger"),
     ("reference", "an open request that is called closed", [("docs/development/raasta-port-plan.md", "marked `UPSTREAM(L4)` | **open,",
@@ -85,8 +83,10 @@ FAULTS = [
     ("build", "a bundle that uses what nothing defines", [*module(MODULE.replace("return side", "_raasta_gone();\n    return side")), ("$", None, "cyrius distlib")],
      "distlib-check"),
 
+    ("reference", "a constant that is not the generator's", [("src/constants.cyr", "6.283185307179586", "6.283185307179587")], "gen-committed"),
+    ("suites", "an answer that is not the reference's", [("src/heap.cyr", "return a.idx < b.idx;", "return a.idx > b.idx;")], "test-elf "),
     ("suites", "an assertion that does not hold", [("tests/raasta.tcyr", "assert_eq(vec_len(v), 1", "assert_eq(vec_len(v), 2")], "test-elf "),
-    ("suites", "a suite that asserts nothing", [("tests/empty.tcyr", None, "alloc_init();\nsys_exit_group(0);\n")], "test-elf (1 of 2 suites"),
+    ("suites", "a suite that asserts nothing", [("tests/empty.tcyr", None, "alloc_init();\nsys_exit_group(0);\n")], "test-elf (3 of 4 suites"),
     ("suites", "a warning in a suite", [in_suite("    var a: f32 = 1.5;\n    var b: f64 = 2.5;\n    var c: f64 = b * a;\n    assert_eq(f64_eq(c, c), 1, \"it is itself\");\n")],
      "test-elf ("),
     ("suites", "an answer that is another on PE", [in_suite("    #ifdef CYRIUS_TARGET_WIN\n    println(\"another\");\n    #endif\n")],
@@ -105,9 +105,10 @@ FAULTS = [
     ("hygiene", "a step that stages", [("$", None, "git init -q ."), ("scripts/hygiene.sh", "set -u\n", "set -u\ngit add README.md\n")], "the run changed what is staged"),
 
     ("probes", "a triple whose sign is another", [("scripts/probes/p5_model.py", "tuple(x * 2.0 ** -13 for x in r)", "tuple(x * 2.0 ** -12 for x in r)")], "probes"),
-    ("last", "a bench that fails", [("tests/raasta.bcyr", "    return 0;\n}\n\nvar r", "    return 1;\n}\n\nvar r")], "bench"),
-    ("last", "a fuzzer that finds something", [("tests/raasta.fcyr", "    println(\"fuzz: ok\");\n    return 0;", "    return 1;")], "fuzz"),
-    ("last", "a module that no test runs", [*module(), ("tests/raasta.tcyr", "    test_module();\n", "")], "coverage"),
+    ("last", "a bench that fails", [("tests/raasta.bcyr", "    return bad > 0;", "    return 1;")], "bench"),
+    ("last", "a fuzzer that finds something", [("src/heap.cyr", "return a.idx < b.idx;", "return a.idx > b.idx;")], "fuzz"),
+    ("last", "public functions that no test runs",
+     [("tests/foundation.tcyr", "    errors();\n", ""), ("tests/foundation.tcyr", "    refusals();\n", "")], "coverage"),
 
     ("truth", "a solver that is wrong", [*FEW, ("scripts/oracle/truth/orca.py", "import ", "import nothing_of_the_kind, ")], "truth-check"),
     ("truth", "a model without one of its repairs", [*FEW, ("scripts/oracle/model/rules.py", "PORT = Rules()", "PORT = Rules(hpa_scaled=False)")], "sweep "),

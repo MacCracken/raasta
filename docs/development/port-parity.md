@@ -580,6 +580,26 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Planted faults, M1 part 1
+
+**The modules: 50 of 52 are caught**, each planted alone in a scratch copy, by the suites, or by the fuzzer where they see nothing.
+
+| Module | Faults | Caught |
+|---|---:|---|
+| `mathx` | 8 | 8, by the golden rows |
+| `owned` | 14 | 14; a text's room of 40 bytes in place of 48 by the fuzzer alone |
+| `heap` | 13 | 11 |
+| `error` | 17 | 17 |
+
+The two that are left look one entry past a heap's end, where the entry that is being moved down still lies. It is compared with itself, so nothing
+changes. The first run caught 45. The other five showed gaps, each closed by an assertion: growth copying what lies past the old block, a
+count that wraps round with the length, the owner of a refused clone, a refused clone of an error in a record that held something, and a
+message that is the beginning of another.
+
+**The gate: 43 of 43 are refused**, and the seven copies with no fault pass, one of them with a made-up module more. New among them are a constant
+that is not the generator's, and a heap that breaks ties the other way, which the replay and the fuzzer each refuse. The first run showed that the
+suites' and the last group's copies had no corpus to replay; `gates.sh` writes it for them now.
+
 ## Planted faults, M0 part 5
 
 `scripts/gates_faults.py` puts one fault at a time into a copy of the tree and runs the group of `gates.sh` that should refuse it. **41 of 41 are

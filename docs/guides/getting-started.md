@@ -1,15 +1,18 @@
 # Getting started with raasta
 
-Raasta is mid-port from Rust to Cyrius. Until modules land there is no library to call: this guide covers building the tree
-and adding a module to it. The Rust crate's guides are in [`rust-old/docs/guides/`](../../rust-old/docs/guides/).
+Raasta is mid-port from Rust to Cyrius. What has landed so far is the foundation the navigation modules stand on, with nothing
+to navigate by yet: this guide covers building the tree and adding a module to it. The Rust crate's guides are in [`rust-old/docs/guides/`](../../rust-old/docs/guides/).
 
 ## Build
 
 ```sh
 cyrius deps                              # vendors the pinned stdlib and hisab into lib/
 cyrius build src/main.cyr build/raasta   # compile
+python3 -I -B scripts/oracle/gen.py --write .   # write the corpus that the suites replay
 cyrius test                              # run tests/*.tcyr
 ```
+
+The corpus is generated and never committed, so a fresh checkout has none, and `tests/parity.tcyr` fails until it is written.
 
 ## Layout
 

@@ -1,24 +1,57 @@
-# raasta benchmarks
-# Stdlib auto-included via cyrius.cyml
-#
-# Pattern: bench_new -> bench_batch_start -> tight loop -> bench_batch_stop -> bench_report.
-# For sub-1us ops use batch_size >= 1000 to amortize clock_gettime overhead
-# (~240 ns per start/stop pair on x86_64 Linux). See lib/bench.cyr header for
-# the full overhead-vs-batching guidance.
+# raasta.bcyr — what the foundation costs: the open list of a search, and a buffer that grows. None of 1.1.0's benches
+# has these alone; the twins of those come with their modules.
 
-# The measured operation: a no-op baseline to replace with real work.
-fn bench_noop(): i64 { return 0; }
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
 
-# Times 1,000,000 calls of bench_noop in one batch and reports the per-call cost.
+const ENTRIES = 1000;
+const ROUNDS = 400;
+
+# Costs in a pseudo-random order, one an entry.
+var costs: f64[ENTRIES];
+
+# Pushes every entry on the heap and pops them all; returns how many operations failed.
+fn fill_and_drain(h: *RaastaBuf): i64 {
+    var bad = 0;
+    for (var i = 0; i < ENTRIES; i += 1) { bad = bad + _raasta_heap_push(h, costs[i], i); }
+    var first: RaastaOpen;
+    while (_raasta_heap_pop(h, &first) == 1) { }
+    return bad;
+}
+
+# Times the heap and the buffer, each an operation at a time.
 fn main(): i64 {
     alloc_init();
-    var b = bench_new("noop");
+    var s = 20261224;
+    for (var i = 0; i < ENTRIES; i += 1) {
+        s = s * 6364136223846793005 + 1442695040888963407;
+        costs[i] = f64_from((s >> 33) % 100000);
+    }
+    var bad = 0;
+    var h: RaastaBuf;
+    raasta_buf_init(&h, 0);
+    var b = bench_new("heap_push_pop_1000");
     bench_batch_start(b);
-    var i = 0;
-    while (i < 1000000) { bench_noop(); i = i + 1; }
-    bench_batch_stop(b, 1000000);
+    for (var r = 0; r < ROUNDS; r += 1) { bad = bad + fill_and_drain(&h); }
+    bench_batch_stop(b, ROUNDS * ENTRIES);
     bench_report(b);
-    return 0;
+
+    b = bench_new("buf_append_16_bytes");
+    var rec: RaastaOpen;
+    rec.cost = 1.0;
+    rec.idx = 2;
+    bench_batch_start(b);
+    for (var r = 0; r < ROUNDS * ENTRIES; r += 1) {
+        if (r % ENTRIES == 0) { raasta_buf_drop(&h); }
+        bad = bad + _raasta_buf_append(&h, &rec, 1, sizeof(RaastaOpen));
+    }
+    bench_batch_stop(b, ROUNDS * ENTRIES);
+    bench_report(b);
+    raasta_buf_drop(&h);
+    return bad > 0;
 }
 
 var r = main();

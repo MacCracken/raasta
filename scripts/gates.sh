@@ -159,10 +159,12 @@ if group truth; then
 fi
 
 # ── reference: the spec's record, the corpus, and what is accounted for ─────────────────────────────────────────────
-if group reference; then
+if group reference || group suites || group last; then # tests/parity.tcyr replays the corpus, which is never committed
     run gen-committed '^gen --committed: .* 0 not current$' $PY scripts/oracle/gen.py --committed .
     stop_if_failed "a committed generated file is stale, and writing the corpus would repair it"
     run gen-write '^gen --write: [1-9][0-9]* files, [1-9][0-9]* golden rows$' $PY scripts/oracle/gen.py --write .
+fi
+if group reference; then
     beside gen-check '^gen --check: .* 0 not current$' $PY scripts/oracle/gen.py --check .
     beside gen-digests 'every digest as recorded$' $PY scripts/oracle/gen.py --digests .
     beside mpfr-self '^mpfr_ref: self-checks pass' $PY scripts/oracle/mpfr_ref.py

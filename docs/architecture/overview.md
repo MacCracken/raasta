@@ -13,7 +13,7 @@ One bundle, `dist/raasta.cyr`, and `dist/raasta-parallel.cyr` for `parallel` alo
 | Module | Milestone | Content |
 |---|---|---|
 | `constants` | M1 | generated from the spec record |
-| `mathx` | M1 | Rust's float rules and casts; formulas in f64, rounded once ([ADR 007](../adr/007-f32-data-f64-evaluation.md)) |
+| `mathx` | M1 | correctly rounded sine, cosine and hypotenuse, and Rust's `max`, `min` and `clamp`, all in f64 ([ADR 007](../adr/007-f32-data-f64-evaluation.md)) |
 | `owned`, `heap` | M1 | owned record arrays with fallible growth; one heap with a total order ([ADR 008](../adr/008-specified-orders.md)) |
 | `error`, `json`, `logging` | M1 | `RAASTA_ERR_*` and `RaastaError`; the JSON parts ([ADR 009](../adr/009-formats-compatible-with-1x.md)); spans under `-D RAASTA_LOGGING` |
 | `path` | M1 | path requests, results and status |

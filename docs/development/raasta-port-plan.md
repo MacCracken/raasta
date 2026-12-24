@@ -571,6 +571,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-24**: M1 is taken in three parts, as falak took it: memory, the heap and errors; JSON and `path`; logging and the milestone's close. The first is
+  done, and brought up no choice.
 - **2026-12-24**: the maintainer: "Accept E27", as proposed.
 - **2026-12-24**: M0 is done. `gates.sh` is green and refuses 41 planted faults, each by the step that is there for it, and CI runs it. The surface
   gate brought up one choice, put to the maintainer (E27).

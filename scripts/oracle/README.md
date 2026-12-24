@@ -54,5 +54,11 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 
 | Module | Rows | Class | What it is |
 |---|---:|---|---|
-| `math` | 1,738 | B, C | `sin`, `cos` and `hypot` on their specials, the ends of their kernels' branches and raasta's ranges; and 393 roundings of an f64 to an f32 |
+| `constants` | 4 | B | `src/constants.cyr`, read back |
+| `math` | 3,212 | B, C | `sin`, `cos` and `hypot` on their specials, the ends of their kernels' branches and raasta's ranges; `max`, `min` and `clamp`, with NaNs, zeros of both signs and ties; and 393 roundings of an f64 to an f32 |
 | `text` | 2,278 | A | an f32's `{}` and serde_json text, and an f64's serde_json text |
+| `heap` | 144 | S | the order in which entries leave a search's heap, many of them tied, with pushes and pops mixed |
+| `error` | 27 | A | the text of 1.1.0's three errors |
+
+`tests/parity.tcyr` replays every module that `modules.txt` lists, and fails on a row it does not know. `gen.py` also writes two files that are
+committed: `src/constants.cyr` and `tests/parity_const.cyr`.

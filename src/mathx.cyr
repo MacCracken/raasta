@@ -1,0 +1,51 @@
+# mathx.cyr — the primitives that formulas share: correctly rounded transcendentals (D13), and Rust's limits for floats.
+# own: Rust's std has them, not 1.1.0's text
+#
+# raasta calls these and never the compiler's sin and cos builtins, which are neither correctly rounded nor the same on
+# every target. `f64_sqrt`, `f64_floor`, `f64_ceil` and `f64_abs` are called as they are: the hardware's are exact or
+# rounded once.
+
+# cos x, correctly rounded: Rust's `x.cos()`.
+#must_use
+fn _raasta_cos(x: f64): f64 {
+    return ganita_f64_cos_cr(x);
+}
+
+# (sin x, cos x), each correctly rounded: Rust's `x.sin()` and `x.cos()`.
+#must_use
+fn _raasta_sin_cos(x: f64): (f64, f64) {
+    return ganita_f64_sincos_cr(x);
+}
+
+# √(x² + y²), correctly rounded, with nothing lost to overflow on the way: Rust's `x.hypot(y)`.
+#must_use
+fn _raasta_hypot(x: f64, y: f64): f64 {
+    return ganita_f64_hypot_cr(x, y);
+}
+
+# The larger of a and b, and the other one where one is a NaN: Rust's `a.max(b)`. Of two equal ones, which may be zeros
+# of either sign, Rust leaves open which it returns; here it is a.
+#must_use
+#pure
+fn _raasta_max(a: f64, b: f64): f64 {
+    if (b > a || a != a) { return b; }
+    return a;
+}
+
+# The smaller of a and b, by the same rules: Rust's `a.min(b)`.
+#must_use
+#pure
+fn _raasta_min(a: f64, b: f64): f64 {
+    if (b < a || a != a) { return b; }
+    return a;
+}
+
+# x held to [lo, hi]: Rust's `x.clamp(lo, hi)`. A NaN x passes through, and a zero keeps its sign. Rust panics when lo
+# > hi or a bound is a NaN, so a caller makes sure of its bounds.
+#must_use
+#pure
+fn _raasta_clamp(x: f64, lo: f64, hi: f64): f64 {
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
