@@ -27,7 +27,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M0 part 4g: P5 and P6 | done 2026-12-24 |
 | M0 part 5: `gates.sh`, surface parity, the test and upstream ledgers, planted faults; CI runs the gates | done 2026-12-24 |
 | M1 part 1: `constants`, `mathx`, `owned`, `heap`, `error`; the bundle; the replay of the corpus | done 2026-12-24 |
-| M1 part 2: `json`, the error's JSON, `path` | — |
+| M1 part 2: `json`, the error's JSON, `path` | done 2026-12-24 |
 | M1 part 3: `logging` and spans, and the close of M1 | — |
 | M2–M9 | — |
 
@@ -193,6 +193,21 @@ written** (plan §5).
   corpus themselves.
 - **Planted faults**: 50 of 52 in the modules; the other two change nothing. See [`port-parity.md`](port-parity.md).
 
+### M1 part 2, 2026-12-24
+
+- **Two more modules**, and a region in `owned`: memory that is given back whole, which is what bayan builds its tree in.
+  - `json`: the parts that codecs are made of, by serde's rules, and `RaastaError`'s codec. It holds what has a caller now; the parts for booleans,
+    f64, `Option`, strings and bitset words join with the first type that needs each.
+  - `path`: requests, results and statuses. A result owns its waypoints, and its length is summed in f64.
+- **The reader is modelled first** (`scripts/oracle/model/jsonread.py`), transcribed from serde_json, serde_derive and glam at the versions
+  1.1.0 pins. It gives 2,167 rows of whole and damaged documents, and `path` 192 more: 8,024 in seven modules, all at 0 ulp on three targets.
+- **Three differences** from 1.1.0's JSON (ADR 005 rows 107 to 109): an f32 is rounded once, where 1.1.0 reads at least one f32 of its own back as its
+  neighbour; three kinds of document that 1.x never writes are refused; and the port's own error codes have no JSON.
+- **`error.rs`, `path.rs` and `lib.rs` are in `LANDED`**: their whole surface and all 14 of their tests are ported. Of M1's surface the four
+  items of `logging.rs` are left.
+- **Planted faults**: 76 of 80 in the modules; the other four change no outcome. In the gate 43 of 43, one of them rewritten since the library
+  had outgrown it. See [`port-parity.md`](port-parity.md).
+
 ## Open questions
 
 - **E20 to E23**, needed by M4 (plan §3.4): an eroded polygon can become several; "too narrow" is reported as the clearance that is kept;
@@ -213,19 +228,20 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap` and `error`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json` and `path`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Three suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (5,665 golden rows) and `foundation.tcyr` (memory, the
-heap and errors, 91). `raasta.fcyr` fuzzes the foundation with memory that runs out, and `raasta.bcyr` times the heap and a buffer.
+Five suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (8,024 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115) and `path.tcyr` (65). `raasta.fcyr` fuzzes the foundation with memory that
+runs out, `json.fcyr` damages 60,000 documents, and `raasta.bcyr` times the heap and a buffer.
 
-The Rust test ledger stands at 3 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19).
+The Rust test ledger stands at 14 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19).
 
 ## Dependencies
 
 - **hisab** 3.6.0, the whole bundle
-- stdlib: string, fmt, alloc, vec, str, syscalls, fnptr, result, math, ganita, float_text, freelist; for tests, assert, bench and io
+- stdlib: string, fmt, alloc, vec, str, syscalls, fnptr, result, math, ganita, float_text, freelist, bayan; for tests, assert, bench and io
 
 A program that links hisab and calls none of it is 25,088 bytes on x86_64, 2,228,728 on aarch64 and 2,266,112 on PE: cyrius drops dead
 code only from an x86_64 ELF file so far.
@@ -237,4 +253,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M1 part 2: `json`, the error's JSON and `path` (plan §4.1), on the maintainer's word.
+M1 part 3: `logging` with its spans, and the close of M1 (plan §4.1), on the maintainer's word.

@@ -1,0 +1,319 @@
+"""How 1.1.0 reads JSON: serde_json 1.0.157's `from_str` into the serde types, by their recorded Rust declarations (ADR 009).
+
+Transcribed from serde_json's src/de.rs and src/read.rs, serde_derive 1.0.230's visitors and glam 0.29.3's, the versions 1.1.0's Cargo.lock
+pins. Values are jsontext.py's: `text(ty, read(ty, doc)[0])` is the document 1.1.0 would write back. The one difference is meant
+(ADR 005 row 107): an f32 is the correctly rounded value of its text, where 1.1.0 rounds it to an f64 first, and that not always
+correctly, since serde_json is built without `float_roundtrip`. (falak 2.1.1's scripts/oracle/emit/jsonread.py, given f32s, vectors,
+tuple structs and variants with fields. Maps, and the checks some types make on loading, join with the modules that have them.)
+"""
+import math
+import re
+
+import mpfr_ref as M
+
+from . import jsontext as J
+
+DEPTH = 128             # the open containers the port's parser allows (bayan's limit)
+ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+DIGITS = tuple("-0123456789")
+
+
+class Refused(Exception):
+    """serde_json returns an error."""
+
+
+class Reader:
+    """`mapped` collects what serde_json reads and the port refuses (ADR 005 row 108)."""
+
+    def __init__(self, doc):
+        self.s, self.i, self.depth, self.mapped = doc, 0, 0, set()
+
+    def peek(self):
+        return self.s[self.i] if self.i < len(self.s) else ""
+
+    def next(self):
+        c = self.peek()
+        self.i += 1
+        return c
+
+    def blank(self):
+        """parse_whitespace: skips blanks and peeks."""
+        while self.peek() and self.peek() in " \n\t\r":
+            self.i += 1
+        return self.peek()
+
+    def expect(self, c):
+        if self.next() != c:
+            raise Refused(f"expected {c!r} at {self.i - 1}")
+
+    def word(self, w):
+        for c in w:
+            self.expect(c)
+
+    # ── scalars ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+    def number(self):
+        """(kind, value, text): parse_integer and what follows it; kind is U64, I64 or F64."""
+        start = self.i
+        if self.peek() == "-":
+            self.i += 1
+        m = re.compile(r"(?:0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?", re.ASCII).match(self.s, self.i)
+        if not m or (m[0] == "0" and self.s[m.end():m.end() + 1].isascii() and self.s[m.end():m.end() + 1].isdigit()):
+            raise Refused(f"invalid number at {start}")
+        self.i = m.end()
+        if self.peek() in (".", "e", "E") and not m[2]:
+            raise Refused(f"invalid number at {start}")
+        t = self.s[start:self.i]
+        if not m[1] and not m[2]:
+            n = int(t)
+            if t[0] != "-" and n < 2 ** 64:
+                return "U64", n, t
+            if t[0] == "-" and -2 ** 63 <= n < 0:
+                return "I64", n, t
+        return "F64", None, t                                # `-0` too: an integer that keeps its sign is none
+
+    def f32(self):
+        if self.blank() not in DIGITS:
+            raise Refused("not a number")
+        _, _, t = self.number()
+        if math.isinf(M.from_decimal(t)):                    # what no f64 holds; a number past the f32s alone is an infinity
+            raise Refused("number out of range")
+        return M.from_decimal32(t)
+
+    def integer(self, ty):
+        lo, hi = J.INTS[ty]
+        if self.blank() not in DIGITS:
+            raise Refused("not a number")
+        kind, n, _ = self.number()
+        if kind == "F64" or not lo <= n <= hi:
+            raise Refused(f"not a {ty}")
+        if n >= 2 ** 63:
+            self.mapped.add("a count past an i64")
+        return n
+
+    def bool(self):
+        c = self.blank()
+        if c not in ("t", "f"):
+            raise Refused("not a bool")
+        self.word("true" if c == "t" else "false")
+        return c == "t"
+
+    def hex4(self):
+        h = self.s[self.i:self.i + 4]
+        if not re.fullmatch(r"[0-9a-fA-F]{4}", h, re.ASCII):
+            raise Refused("invalid escape")
+        self.i += 4
+        return int(h, 16)
+
+    def string(self, read=True):
+        """parse_str, or with `read` off ignore_str, which takes any four hex digits."""
+        self.expect('"')
+        out = []
+        while True:
+            c = self.next()
+            if c == '"':
+                return "".join(out)
+            if c == "" or c < " ":
+                raise Refused("end of text or a control character in a string")
+            if c != "\\":
+                out.append(c)
+                continue
+            c = self.next()
+            if c != "u":
+                if c not in ESCAPES:
+                    raise Refused("invalid escape")
+                out.append(ESCAPES[c])
+                continue
+            n = self.hex4()
+            if 0xD800 <= n <= 0xDBFF and self.s[self.i:self.i + 2] == "\\u":
+                back = self.i
+                self.i += 2
+                low = self.hex4()
+                if 0xDC00 <= low <= 0xDFFF:
+                    out.append(chr(0x10000 + (n - 0xD800 << 10) + low - 0xDC00))
+                    continue
+                self.i = back
+            if 0xD800 <= n <= 0xDFFF:
+                if read:
+                    raise Refused("lone surrogate")
+                self.mapped.add("a lone surrogate escape")
+                continue
+            out.append(chr(n))
+
+    def key(self):
+        if self.blank() != '"':
+            raise Refused("a key must be a string")
+        name = self.string()
+        self.colon()
+        return name
+
+    def ignore(self):
+        """ignore_value: any JSON value, its strings unread and its nesting unlimited."""
+        c = self.blank()
+        if c == '"':
+            self.string(read=False)
+        elif c in ("n", "t", "f"):
+            self.word({"n": "null", "t": "true", "f": "false"}[c])
+        elif c and c in DIGITS:
+            self.number()
+        elif c in ("[", "{"):
+            self.open(c)
+            first = True
+            while self.more("]" if c == "[" else "}", first):
+                first = False
+                if c == "{":
+                    if self.blank() != '"':
+                        raise Refused("a key must be a string")
+                    self.string(read=False)
+                    self.colon()
+                self.ignore()
+            self.depth -= 1
+        else:
+            raise Refused("expected a value")
+
+    # ── containers ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+    def open(self, c):
+        self.expect(c)
+        self.depth += 1
+        if self.depth > DEPTH:
+            self.mapped.add(f"nesting past {DEPTH} levels")
+
+    def colon(self):
+        self.blank()
+        self.expect(":")
+
+    def more(self, close, first):
+        """Whether another element or key follows; consumes the comma, or the closing bracket."""
+        c = self.blank()
+        if c == close:
+            self.i += 1
+            return False
+        if not first:
+            self.expect(",")
+            if self.blank() == close:
+                raise Refused("trailing comma")
+        return True
+
+    def seq(self, types, ty=None):
+        """An array: of exactly `types`, or of any number of `ty`."""
+        if self.blank() != "[":
+            raise Refused("not an array")
+        self.open("[")
+        out = []
+        while self.more("]", not out):
+            if ty is None and len(out) == len(types):
+                raise Refused("too many elements")
+            out.append(self.read(ty or types[len(out)]))
+        self.depth -= 1
+        if ty is None and len(out) != len(types):
+            raise Refused("too few elements")
+        return out
+
+    def struct(self, pairs):
+        """serde_derive's visitor of the fields `pairs`: an object by name, or an array by position."""
+        c = self.blank()
+        if c == "[":
+            return self.seq([t for _, t in pairs])
+        if c != "{":
+            raise Refused("neither an object nor an array")
+        self.open(c)
+        types, got, first = dict(pairs), {}, True
+        while self.more("}", first):
+            first = False
+            name = self.key()
+            if name in got:
+                raise Refused(f"duplicate field {name}")
+            if name in types:
+                got[name] = self.read(types[name])
+            else:
+                self.ignore()
+        self.depth -= 1
+        for name, t in pairs:
+            if name not in got:
+                if not t.startswith("Option<"):
+                    raise Refused(f"missing field {name}")
+                got[name] = None
+        return [got[name] for name, _ in pairs]
+
+    def enum(self, ty):
+        """A name, or an object of one name and its payload: null for a unit variant, a struct's fields for the others."""
+        c = self.blank()
+        if c not in ('"', "{"):
+            raise Refused("not an enum")
+        bare = c == '"'
+        if bare:
+            name = self.string()
+        else:
+            self.open("{")
+            name = self.key()
+        if name not in J.ENUMS[ty]:
+            raise Refused("unknown variant")
+        payload = J.ENUMS[ty][name]
+        if payload is not None and bare:
+            raise Refused("a unit variant, expected one with fields")
+        value = name if payload is None else (name, self.struct(payload))
+        if bare:
+            return value
+        if payload is None:
+            self.blank()
+            self.word("null")
+        self.blank()
+        self.expect("}")
+        self.depth -= 1
+        return value
+
+    def read(self, ty):
+        if ty in ("f32", "bool"):
+            return getattr(self, ty)()
+        if ty in J.INTS:
+            return self.integer(ty)
+        if ty in J.NEWTYPES:
+            return self.read(J.NEWTYPES[ty])
+        if ty in J.STRUCTS:
+            return self.struct(J.STRUCTS[ty])
+        if ty in J.ENUMS:
+            return self.enum(ty)
+        if m := re.fullmatch(r"Option<(.+)>", ty):
+            if self.blank() != "n":
+                return self.read(m[1])
+            self.word("null")
+            return None
+        if m := re.fullmatch(r"Vec<(.+)>", ty):
+            return self.seq((), m[1])
+        return self.seq(J.items(ty, None))                   # a vector, an array or a tuple; a ValueError for a type without a reader
+
+
+def read(ty, doc):
+    """(value, what the port refuses in it): the bytes `doc` as a Rust `ty`. Raises Refused as serde_json returns an error."""
+    try:
+        r = Reader(doc.decode())
+    except UnicodeDecodeError:
+        raise Refused("not UTF-8: no &str") from None
+    v = r.read(ty)
+    if r.blank():
+        raise Refused("trailing characters")
+    return v, r.mapped
+
+
+def self_checks():
+    for ty, doc, want in (("f32", b" -0 ", "-0.0"), ("f32", b"1E5", "100000.0"), ("f32", b"1e39", "null"), ("f32", b"7.038531e-26", "7.038531e-26"),
+                          ("f32", b"3.4028235677973366e38", "3.4028235e+38"), ("u32", b"4294967295", "4294967295"), ("bool", b" true", "true"),
+                          ("PathStatus", b'{"Partial":null}', '"Partial"'), ("NavError", b' {"EmptyMesh" : null } ', '"EmptyMesh"'),
+                          ("NavError", b'{"GridOverflow":[5,10]}', '{"GridOverflow":{"width":5,"height":10}}'),
+                          ("NavError", b'{"InvalidCellSize":{"x":[1],"value":2}}', '{"InvalidCellSize":{"value":2.0}}'),
+                          ("PathRequest", b"[[1,2],[3,4]]", '{"start":[1.0,2.0],"goal":[3.0,4.0]}'),
+                          ("PathResult", b'{"length":0,"waypoints":[],"status":"Found"}', '{"status":"Found","waypoints":[],"length":0.0}')):
+        v, _ = read(ty, doc)
+        assert J.text(ty, v)[0] == want, (ty, doc, v)
+    for ty, doc in (("f32", b"01"), ("f32", b"1."), ("f32", b"1e400"), ("f32", b"null"), ("u32", b"-0"), ("u32", b"1.0"), ("u32", b"4294967296"),
+                    ("usize", b"18446744073709551616"), ("bool", b"1"), ("PathStatus", b'"found"'), ("PathStatus", b'{"Found":1}'),
+                    ("NavError", b'"GridOverflow"'), ("NavError", b'{"GridOverflow":null}'), ("NavError", b'{"GridOverflow":[5]}'),
+                    ("NavError", b'{"GridOverflow":[5,6,7]}'), ("NavError", b'{"EmptyMesh":{}}'), ("NavError", b'{"EmptyMesh":null,"EmptyMesh":null}'),
+                    ("Vec2", b"[1]"), ("Vec2", b"[1,2,3]"), ("Vec2", b'{"x":1,"y":2}'), ("Vec2", b"[1,2,]"), ("PathRequest", b"{}"), ("PathRequest", b"[[1,2]]"),
+                    ("f32", b"1 2"), ("f32", b"")):
+        try:
+            got = read(ty, doc)
+        except Refused:
+            continue
+        raise AssertionError((ty, doc, got))

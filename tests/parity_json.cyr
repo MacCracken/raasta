@@ -1,0 +1,171 @@
+# parity_json.cyr — the replay of the golden modules `json` and `path`, for tests/parity.tcyr.
+#
+# A document is read by the type's codec and written again: the row holds the text, or `E:Deserialize`. What is written
+# starts behind one byte, since a codec that puts a key looks at the byte before it.
+
+# Records the outcome of a read and a write: the text of `out` behind its first byte, or the error's name.
+fn _par_document(e, out: *RaastaBuf): i64 {
+    if (e != RAASTA_ERR_NONE) {
+        var name = raasta_error_name(e);
+        _par_got_bytes(69, name, strlen(name));
+    } else {
+        _par_got_bytes(115, out.ptr + 1, out.len - 1);
+    }
+    return 1;
+}
+
+# Reads the `n` bytes at `p` as the type that the row's function ends with, and writes the value to `out`. Returns the
+# code, or -1 for a type this suite does not know.
+fn _par_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
+    if (_par_eq(fp, fn_len, "serde_json::from_str<NavError>") == 1) {
+        var err: RaastaError;
+        raasta_error_init(&err, 0);
+        var e = raasta_error_from_json(&err, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_error_to_json(&err, out); }
+        raasta_error_drop(&err);
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<PathStatus>") == 1) {
+        var status = 0 - 1;
+        var e2 = raasta_path_status_from_json(&status, p, n, 0);
+        if (e2 != RAASTA_ERR_NONE) { return e2; }
+        return raasta_path_status_to_json(status, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<PathRequest>") == 1) {
+        var q: RaastaPathRequest;
+        var e3 = raasta_path_request_from_json(&q, p, n, 0);
+        if (e3 != RAASTA_ERR_NONE) { return e3; }
+        return raasta_path_request_to_json(&q, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<PathResult>") == 1) {
+        var r: RaastaPathResult;
+        raasta_path_result_init(&r, 0);
+        var e4 = raasta_path_result_from_json(&r, p, n, 0);
+        if (e4 == RAASTA_ERR_NONE) { e4 = raasta_path_result_to_json(&r, out); }
+        raasta_path_result_drop(&r);
+        return e4;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<Vec<Vec2>>") == 1) {
+        var j: RaastaJson;
+        var b: RaastaBuf;
+        raasta_buf_init(&b, 0);
+        _raasta_json_vectors(&j, _raasta_json_open(&j, p, n, 0), 2, &b);
+        var e5 = _raasta_json_close(&j);
+        if (e5 == RAASTA_ERR_NONE) { e5 = _raasta_json_put_vectors(out, b.ptr, b.len, 2); }
+        raasta_buf_drop(&b);
+        return e5;
+    }
+    return 0 - 1;
+}
+
+# The bytes that an input text token spells, in memory that stays.
+fn _par_bytes(k, out: *RaastaBuf): i64 {
+    var p = load64(&_par_in_val + 8 * k);
+    var n = load64(&_par_in_len + 8 * k);
+    raasta_buf_init(out, bump_allocator());
+    if (_raasta_buf_reserve(out, n + 1, 1) != RAASTA_ERR_NONE) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var c, used = _par_pct(p, n, i);
+        if (used == 0) { return 0; }
+        store8(out.ptr + out.len, c);
+        out.len = out.len + 1;
+        i = i + used;
+    }
+    return 1;
+}
+
+# json: documents read, and values written.
+fn _par_json(fp, n): i64 {
+    if (n < 12 || memeq(fp, "serde_json::", 12) == 0) { return 0; }
+    var out: RaastaBuf;
+    raasta_buf_init(&out, bump_allocator());
+    if (_raasta_buf_cstr(&out, ":") != RAASTA_ERR_NONE) { return 1; }
+    if (_par_eq(fp, n, "serde_json::to_string<NavError>") == 1) {
+        var err: RaastaError;
+        raasta_error_init(&err, 0);
+        _par_make_error(&err);
+        return _par_document(raasta_error_to_json(&err, &out), &out);
+    }
+    if (_par_eq(fp, n, "serde_json::to_string<PathResult>") == 1) {
+        var r: RaastaPathResult;
+        raasta_path_result_init(&r, 0);
+        _par_make_result(&r);
+        _par_document(raasta_path_result_to_json(&r, &out), &out);
+        raasta_path_result_drop(&r);
+        return 1;
+    }
+    var doc: RaastaBuf;
+    if (_par_bytes(0, &doc) == 0) { return 0; }
+    var j: RaastaJson;
+    if (_par_eq(fp, n, "serde_json::from_str<f32>") == 1) {
+        var x: f32 = _raasta_json_f32(&j, _raasta_json_open(&j, doc.ptr, doc.len, 0));
+        var e = _raasta_json_close(&j);
+        if (e != RAASTA_ERR_NONE) { return _par_document(e, &out); }
+        return 1 + _par_got(104, load32(&x));
+    }
+    if (_par_eq(fp, n, "serde_json::from_str<usize>") == 1) {
+        var count = _raasta_json_count(&j, _raasta_json_open(&j, doc.ptr, doc.len, 0));
+        var e2 = _raasta_json_close(&j);
+        if (e2 != RAASTA_ERR_NONE) { return _par_document(e2, &out); }
+        return 1 + _par_got(105, count);
+    }
+    var code = _par_through(fp, n, doc.ptr, doc.len, &out);
+    if (code < 0) { return 0; }
+    return _par_document(code, &out);
+}
+
+# Gives `r` the status that the first input names, the length that is the second, and the points that follow.
+fn _par_make_result(r: *RaastaPathResult): i64 {
+    var points = _par_points(2);
+    if (raasta_path_result_found(r, points, (_par_in_n - 2) / 2, 0) != RAASTA_ERR_NONE) { return 0; }
+    var name = load64(&_par_in_val);
+    var len = load64(&_par_in_len);
+    r.status = 0 - 1;
+    for (var k = 0; k < _RAASTA_PATH_STATUS_COUNT; k += 1) {
+        var w = raasta_path_status_name(k);
+        if (len == strlen(w) + 11 && memeq(name + 11, w, len - 11) == 1) { r.status = k; }
+    }
+    var length: f32 = load32(&_par_in_val + 8);
+    r.length = length;
+    return 1;
+}
+
+# The f32 inputs from the k-th on, side by side, as HVec2f records.
+fn _par_points(k): i64 {
+    var p = alloc(4 * PAR_MAX);
+    for (var i = k; i < _par_in_n; i += 1) { store32(p + 4 * (i - k), load64(&_par_in_val + 8 * i)); }
+    return p;
+}
+
+# path: the four constructors of a result.
+fn _par_path(fp, n): i64 {
+    if (n < 12 || memeq(fp, "PathResult::", 12) == 0) { return 0; }
+    var r: RaastaPathResult;
+    raasta_path_result_init(&r, 0);
+    r.length = 7.0;                            # which each of them sets
+    var e = RAASTA_ERR_NONE;
+    if (_par_eq(fp, n, "PathResult::found") == 1) {
+        e = raasta_path_result_found(&r, _par_points(0), _par_in_n / 2, 0);
+    } elif (_par_eq(fp, n, "PathResult::partial") == 1) {
+        e = raasta_path_result_partial(&r, _par_points(0), _par_in_n / 2, 0);
+    } elif (_par_eq(fp, n, "PathResult::not_found") == 1) {
+        raasta_path_result_not_found(&r);
+    } elif (_par_eq(fp, n, "PathResult::invalid") == 1) {
+        raasta_path_result_invalid(&r);
+    } else {
+        return 0;
+    }
+    if (e != RAASTA_ERR_NONE) { return 1; }
+    var status: RaastaBuf;
+    raasta_buf_init(&status, bump_allocator());
+    e = _raasta_buf_cstr(&status, "PathStatus.") | _raasta_buf_cstr(&status, raasta_path_status_name(r.status));
+    if (e != RAASTA_ERR_NONE) { return 1; }
+    _par_got_bytes(101, status.ptr, status.len);
+    var length: f32 = r.length;
+    _par_got(104, load32(&length));
+    _par_got(118, r.waypoints.len);
+    for (var i = 0; i < 2 * r.waypoints.len; i += 1) { _par_got(104, load32(r.waypoints.ptr + 4 * i)); }
+    raasta_path_result_drop(&r);
+    return 1;
+}

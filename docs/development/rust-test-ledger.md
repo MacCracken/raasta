@@ -5,11 +5,11 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**3 of 744 tests, 0 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**14 of 744 tests, 0 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
-| M1 | 3 of 14 |  |  |
+| M1 | 14 of 14 |  |  |
 | M2 | 0 of 156 | 0 of 22 |  |
 | M3 | 0 of 77 | 0 of 4 |  |
 | M4 | 0 of 160 | 0 of 15 |  |
@@ -152,7 +152,7 @@
 | `src/error.rs` | `display_grid_overflow` | M1 | `tests/foundation.tcyr:192` |
 | `src/error.rs` | `display_empty_mesh` | M1 | `tests/foundation.tcyr:195` |
 | `src/error.rs` | `display_invalid_cell_size` | M1 | `tests/foundation.tcyr:199` |
-| `src/error.rs` | `serde_roundtrip` | M1 | — |
+| `src/error.rs` | `serde_roundtrip` | M1 | `tests/json.tcyr:40` |
 | `src/follow.rs` | `empty_path` | M7 | — |
 | `src/follow.rs` | `single_waypoint_arrive` | M7 | — |
 | `src/follow.rs` | `advances_waypoints` | M7 | — |
@@ -564,16 +564,16 @@
 | `src/parallel.rs` | `parallel_empty_requests` | M8 | — |
 | `src/parallel.rs` | `parallel_custom_algorithm` | M8 | — |
 | `src/parallel.rs` | `parallel_many_requests` | M8 | — |
-| `src/path.rs` | `path_result_found` | M1 | — |
-| `src/path.rs` | `path_result_partial` | M1 | — |
-| `src/path.rs` | `path_result_not_found` | M1 | — |
-| `src/path.rs` | `path_result_invalid` | M1 | — |
-| `src/path.rs` | `path_request_new` | M1 | — |
-| `src/path.rs` | `path_result_zero_length` | M1 | — |
-| `src/path.rs` | `path_result_serde_roundtrip` | M1 | — |
-| `src/path.rs` | `path_result_multi_segment_length` | M1 | — |
-| `src/path.rs` | `path_result_empty_waypoints` | M1 | — |
-| `src/path.rs` | `path_status_serde_roundtrip` | M1 | — |
+| `src/path.rs` | `path_result_found` | M1 | `tests/path.tcyr:36` |
+| `src/path.rs` | `path_result_partial` | M1 | `tests/path.tcyr:41` |
+| `src/path.rs` | `path_result_not_found` | M1 | `tests/path.tcyr:46` |
+| `src/path.rs` | `path_result_invalid` | M1 | `tests/path.tcyr:50` |
+| `src/path.rs` | `path_request_new` | M1 | `tests/path.tcyr:54` |
+| `src/path.rs` | `path_result_zero_length` | M1 | `tests/path.tcyr:63` |
+| `src/path.rs` | `path_result_serde_roundtrip` | M1 | `tests/path.tcyr:67` |
+| `src/path.rs` | `path_result_multi_segment_length` | M1 | `tests/path.tcyr:78` |
+| `src/path.rs` | `path_result_empty_waypoints` | M1 | `tests/path.tcyr:82` |
+| `src/path.rs` | `path_status_serde_roundtrip` | M1 | `tests/path.tcyr:86` |
 | `src/query.rs` | `query_finds_path` | M2 | — |
 | `src/query.rs` | `query_reusable` | M2 | — |
 | `src/query.rs` | `query_matches_regular` | M2 | — |

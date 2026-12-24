@@ -24,6 +24,7 @@ import pathlib
 import re
 import struct
 import sys
+from decimal import Decimal
 from fractions import Fraction
 
 _m = ctypes.CDLL(ctypes.util.find_library("mpfr") or "libmpfr.so.6")
@@ -177,7 +178,11 @@ def from_decimal(text):
 def from_decimal32(text):
     if not _DECIMAL.fullmatch(text):
         raise ValueError(f"from_decimal32: {text!r} is not a decimal text")
-    x = round_exact32(Fraction(text))
+    d = Decimal(text)
+    if d and not -60 < d.adjusted() < 60:                    # far past the f32s: `1e2147483647` is not to be written out
+        x = math.inf if d.adjusted() > 0 else 0.0
+        return -x if text.startswith("-") else x
+    x = round_exact32(Fraction(d))
     return -0.0 if x == 0 and text.startswith("-") else x
 
 
@@ -229,6 +234,9 @@ def self_checks():
     assert from_decimal32(twice) == 1.0 + 2.0 ** -23 and f32(from_decimal(twice)) == 1.0
     assert bits32(from_decimal32("0.9")) == 0x3F666666 and bits32(from_decimal32("1e-5")) == 0x3727C5AC
     assert bits32(from_decimal32("-0.0")) == 1 << 31 and from_decimal32("3.5e38") == inf
+    for text, want in (("1e2147483647", inf), ("-1e99999999999", -inf), ("-1e-99999999999", -0.0), ("0e99999999999", 0.0), ("0.0000001e45", 1e38),
+                       ("7006492321624085e-61", 0.0), ("7006492321624086e-61", 2.0 ** -149)):
+        assert same(from_decimal32(text), f32(want)), text
     assert from_bits32(1) == 2.0 ** -149 and bits32(-inf) == 0xFF800000
     # A binary64 text rounds once: just above and below the midpoint 5·2^-1075.
     assert from_decimal("1.2351641146031164e-323") == 3 * 5e-324

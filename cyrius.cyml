@@ -17,12 +17,12 @@ dce = true
 #   ganita      src/mathx.cyr: the correctly rounded sine, cosine and hypotenuse (D13)
 #   float_text  src/owned.cyr: Rust `{}`'s text of an f32 (D8)
 #   freelist    src/owned.cyr: blocks that are freed one by one (D11)
+#   bayan       src/json.cyr: the JSON tree (D7)
 # Planned (port plan §5 step 3):
-#   bayan       src/json.cyr: the JSON tree (D7; M1)
 #   sakshi      src/logging.cyr, under -D RAASTA_LOGGING (D14; M1)
 #   thread      src/parallel.cyr alone, in the parallel bundle (D6; M8)
 [deps]
-stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "fnptr", "result", "math", "ganita", "float_text", "freelist"]
+stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "fnptr", "result", "math", "ganita", "float_text", "freelist", "bayan"]
 
 # The f32 vector records and the exact orientation sign (D9, ADR 007). A production dependency: a consumer's own `cyrius
 # deps` brings it. The whole bundle and not single modules, because one program resolves hisab once: a library that named a
@@ -42,6 +42,8 @@ modules = [
     "src/owned.cyr",
     "src/heap.cyr",
     "src/error.cyr",
+    "src/json.cyr",
+    "src/path.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

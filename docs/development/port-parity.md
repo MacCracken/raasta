@@ -580,6 +580,32 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Planted faults, M1 part 2
+
+**The modules: 76 of 80 are caught**, each planted alone in a scratch copy, by the suites, or by the fuzzers where they see nothing.
+
+| What | Faults | Caught |
+|---|---:|---|
+| the region in `owned` | 10 | 10 |
+| `json`: writing | 5 | 5 |
+| `json`: reading | 35 | 33 |
+| the error's codec | 7 | 7 |
+| `path` | 23 | 21; a refused request that is written all the same, by the fuzzer alone |
+
+The four that are left change no outcome:
+
+- a tree that is kept although memory was refused while it was made: bayan gives none then;
+- a field that is looked up after the read has failed: the first failure stands;
+- `memcpy` for `memmove` where a path is filled from its own last points: they only move down, and a copy that runs upwards is right there;
+- a status that is written after memory ran out: the code is the refusal's either way, unless the status is none too.
+
+The first run caught 68. The other eight showed gaps, each closed by an assertion: a size that wraps round when it is rounded up, a region of
+several blocks, what a negative length and a negative count say, the reason for refused memory, which names no place in the document, a reason
+that has no room, one whose place has none, and the owner of a result that is read into.
+
+**The gate: 43 of 43 are refused**, and the seven copies with no fault pass. One was missed at first: the fault that leaves public functions
+untested took two groups out of a suite, and part 2's suites run the same functions. It now plants as many untested functions as `src/` has.
+
 ## Planted faults, M1 part 1
 
 **The modules: 50 of 52 are caught**, each planted alone in a scratch copy, by the suites, or by the fuzzer where they see nothing.

@@ -2,15 +2,19 @@
 #
 # The corpus is generated, never committed: run `python3 -I -B scripts/oracle/gen.py --write .` first. Its values are
 # the reference's (ADR 006). The reader and the comparison are tests/parity_core.cyr; tests/parity_const.cyr, generated,
-# reads the constants back; this file holds the other dispatchers, and replays every module that modules.txt lists.
+# reads the constants back; tests/parity_json.cyr has the dispatchers of `json` and `path`, and this file the others. It
+# replays every module that modules.txt lists.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
 include "src/owned.cyr"
 include "src/heap.cyr"
 include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
 include "tests/parity_const.cyr"
 include "tests/parity_core.cyr"
+include "tests/parity_json.cyr"
 
 # Records an f64 output.
 fn _par_got_f(x: f64): i64 {
@@ -96,21 +100,27 @@ fn _par_heap(fp, n): i64 {
     return 1;
 }
 
-# error: the text of 1.1.0's variant that the first token names.
+# Makes `err` 1.1.0's variant that the first token names, of the numbers after it.
+fn _par_make_error(err: *RaastaError): i64 {
+    var name = load64(&_par_in_val);
+    var len = load64(&_par_in_len);
+    if (_par_eq(name, len, raasta_error_name(RAASTA_ERR_GRID_OVERFLOW)) == 1) {
+        return _raasta_grid_overflow(err, load64(&_par_in_val + 8), load64(&_par_in_val + 16));
+    }
+    if (_par_eq(name, len, raasta_error_name(RAASTA_ERR_EMPTY_MESH)) == 1) {
+        return _raasta_fail(err, RAASTA_ERR_EMPTY_MESH, "");
+    }
+    if (_par_eq(name, len, raasta_error_name(RAASTA_ERR_INVALID_CELL_SIZE)) == 0) { return RAASTA_ERR_NONE; }
+    var size: f32 = load32(&_par_in_val + 8);
+    return _raasta_invalid_cell_size(err, size);
+}
+
+# error: its text.
 fn _par_error(fp, n): i64 {
     if (_par_eq(fp, n, "NavError::fmt") == 0) { return 0; }
     var err: RaastaError;
     raasta_error_init(&err, 0);
-    var name = load64(&_par_in_val);
-    var len = load64(&_par_in_len);
-    if (_par_eq(name, len, raasta_error_name(RAASTA_ERR_GRID_OVERFLOW)) == 1) {
-        _raasta_grid_overflow(&err, load64(&_par_in_val + 8), load64(&_par_in_val + 16));
-    } elif (_par_eq(name, len, raasta_error_name(RAASTA_ERR_EMPTY_MESH)) == 1) {
-        _raasta_fail(&err, RAASTA_ERR_EMPTY_MESH, "");
-    } elif (_par_eq(name, len, raasta_error_name(RAASTA_ERR_INVALID_CELL_SIZE)) == 1) {
-        var size: f32 = load32(&_par_in_val + 8);
-        _raasta_invalid_cell_size(&err, size);
-    }
+    _par_make_error(&err);
     var b: RaastaBuf;
     raasta_buf_init(&b, bump_allocator());
     if (raasta_error_display(&err, &b) != RAASTA_ERR_NONE) { return 1; }
@@ -121,6 +131,7 @@ fn _par_error(fp, n): i64 {
 fn _par_dispatch(fp, n): i64 {
     if (_par_constants(fp, n) == 1 || _par_math(fp, n) == 1) { return 1; }
     if (_par_heap(fp, n) == 1 || _par_error(fp, n) == 1) { return 1; }
+    if (_par_json(fp, n) == 1 || _par_path(fp, n) == 1) { return 1; }
     return _par_text(fp, n);
 }
 
@@ -149,7 +160,7 @@ fn main(): i64 {
         modules = modules + 1;
         at = end + 1;
     }
-    assert(modules >= 5, "modules.txt lists the golden modules");
+    assert(modules >= 7, "modules.txt lists the golden modules");
     _par_summary();
     assert_eq(_par_failed, 0, "every golden row is bit-identical");
     assert_eq(_par_ok, _par_rows, "every golden row was judged");

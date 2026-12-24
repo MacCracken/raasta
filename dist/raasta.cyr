@@ -4,6 +4,7 @@
 # Do not edit -- rebuild with: cyrius distlib
 
 # Requires (compile-verified; the leaves of dist/raasta.deps):
+include "lib/bayan.cyr"
 include "lib/freelist.cyr"
 include "lib/float_text.cyr"
 
@@ -197,6 +198,84 @@ fn _raasta_buf_clone(dst: *RaastaBuf, src: *RaastaBuf, esize): i64 {
     dst.len = src.len;
     dst.cap = src.len * esize;
     return RAASTA_ERR_NONE;
+}
+
+# ── regions ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+# An Allocator whose pieces are given back together: what a parser builds its tree in. Its first five words are the
+# stdlib's Allocator, so its address is one.
+
+# `block` is the newest block, `at` its first free byte and `end` its end; `refused` is 1 once an allocation was
+# refused.
+struct RaastaRegion { alloc_fn; realloc_fn; free_fn; reset_fn; state; block; at; end; refused; }
+
+# The first block's bytes: the freelist's largest class. Each later one is at least twice the last.
+const _RAASTA_REGION_BLOCK = 4096;
+
+# Makes `r` an empty region. It allocates nothing.
+fn _raasta_region_init(r: *RaastaRegion): i64 {
+    r.alloc_fn = &_raasta_region_alloc;
+    r.realloc_fn = &_raasta_region_realloc;
+    r.free_fn = &_raasta_region_free;
+    r.reset_fn = &_raasta_region_drop;
+    r.state = r;
+    r.block = 0;
+    r.at = 0;
+    r.end = 0;
+    r.refused = 0;
+    return 0;
+}
+
+# `size` bytes of `r`, 8-aligned, or 0 when the freelist refuses another block. Each block starts with the address of
+# the one before it.
+fn _raasta_region_alloc(r: *RaastaRegion, size): i64 {
+    if (size <= 0) { return 0; }
+    if (size > _RAASTA_BUF_MAX) {
+        r.refused = 1;
+        return 0;
+    }
+    var n = (size + 7) & (0 - 8);
+    if (n > r.end - r.at) {
+        var want = 2 * (r.end - r.block);
+        if (want < _RAASTA_REGION_BLOCK) { want = _RAASTA_REGION_BLOCK; }
+        if (want < n + 8) { want = n + 8; }
+        var p = fl_alloc(want);
+        if (p == 0) {
+            r.refused = 1;
+            return 0;
+        }
+        store64(p, r.block);
+        r.block = p;
+        r.at = p + 8;
+        r.end = p + want;
+    }
+    var out = r.at;
+    r.at = out + n;
+    return out;
+}
+
+# A piece of `size` bytes that starts with what `old` held; `old` stays until the region is dropped.
+fn _raasta_region_realloc(r: *RaastaRegion, old, old_size, size): i64 {
+    var p = _raasta_region_alloc(r, size);
+    var n = old_size;
+    if (size < n) { n = size; }
+    if (p != 0 && old != 0 && n > 0) { memcpy(p, old, n); }
+    return p;
+}
+
+# Nothing: a piece is given back with its region.
+fn _raasta_region_free(r: *RaastaRegion, p): i64 {
+    return 0;
+}
+
+# Frees every block of `r` and leaves it empty.
+fn _raasta_region_drop(r: *RaastaRegion): i64 {
+    var p = r.block;
+    while (p != 0) {
+        var before = load64(p);
+        fl_free(p);
+        p = before;
+    }
+    return _raasta_region_init(r);
 }
 
 # --- heap.cyr ---
@@ -451,5 +530,575 @@ fn raasta_error_display(err: *RaastaError, out: *RaastaBuf): i64 {
         }
     }
     if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# --- json.cyr ---
+
+# json.cyr — the parts the JSON codecs are made of (D7, ADR 009), and the codec of RaastaError.
+# spec: error.rs
+#
+# A `_to_json` function appends what serde_json writes for the same value of 1.1.0's type, byte for byte. A `_from_json`
+# function reads what serde_json reads. Both return RAASTA_ERR_NONE or the code of what went wrong, and change their
+# output only when they succeed. A part joins with its first caller.
+
+# ── writing ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+# Each appends to `out` and returns RAASTA_ERR_NONE or RAASTA_ERR_OUT_OF_MEMORY, so a codec ORs the results. On a
+# failure it puts `out.len` back.
+
+# Appends `"name"`: a field's name or a variant's, which need no escapes.
+#must_use
+fn _raasta_json_put_name(out: *RaastaBuf, name: cstring): i64 {
+    return _raasta_buf_cstr(out, "\"") | _raasta_buf_cstr(out, name) | _raasta_buf_cstr(out, "\"");
+}
+
+# Appends `"name":`, with a comma before it unless it is the object's first.
+#must_use
+fn _raasta_json_put_key(out: *RaastaBuf, name: cstring): i64 {
+    var e = RAASTA_ERR_NONE;
+    if (out.len > 0 && load8(out.ptr + out.len - 1) != 123) { e = _raasta_buf_cstr(out, ","); }
+    return e | _raasta_json_put_name(out, name) | _raasta_buf_cstr(out, ":");
+}
+
+# Appends x in its shortest form that reads back, `null` for a NaN or an infinity.
+#must_use
+fn _raasta_json_put_f32(out: *RaastaBuf, x: f32): i64 {
+    var text[_RAASTA_F32_TEXT];
+    return _raasta_buf_append(out, &text, fmt_f32_serde_buf(load32(&x), &text), 1);
+}
+
+# Appends the `n` f32s at `p` as an array: a vector, or a list of numbers.
+#must_use
+fn _raasta_json_put_f32s(out: *RaastaBuf, p, n): i64 {
+    var e = _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < n; k += 1) {
+        if (k > 0) { e = e | _raasta_buf_cstr(out, ","); }
+        var x: f32 = load32(p + 4 * k);
+        e = e | _raasta_json_put_f32(out, x);
+    }
+    return e | _raasta_buf_cstr(out, "]");
+}
+
+# Appends the `n` vectors at `p`, of `width` f32s each, as an array of arrays.
+#must_use
+fn _raasta_json_put_vectors(out: *RaastaBuf, p, n, width): i64 {
+    var e = _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < n && e == RAASTA_ERR_NONE; k += 1) {
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | _raasta_json_put_f32s(out, p + 4 * width * k, width);
+    }
+    return e | _raasta_buf_cstr(out, "]");
+}
+
+# ── reading ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+# bayan parses the document into a tree, and these read the tree by serde's rules. The first thing wrong is kept, and
+# every read after it does nothing, so a codec reads its fields in a row and looks at the outcome once:
+#
+#     var r: RaastaJson;
+#     var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+#     var width = _raasta_json_count(&r, _raasta_json_field(&r, v, 0, "width"));
+#     var cost: f32 = _raasta_json_f32(&r, _raasta_json_field(&r, v, 1, "cost"));
+#     if (_raasta_json_close(&r) == RAASTA_ERR_NONE) { … fill the output … }
+
+# A document being read: the memory of its tree, its bytes, the first failure's code, the caller's record for the
+# message (or 0), and the field last looked up.
+struct RaastaJson { mem: RaastaRegion; doc; code; err; name; }
+
+# The longest document that is read: bayan keeps the place of a number in 32 bits, and an f32 is read from there.
+const _RAASTA_JSON_MAX = 4294967295;
+
+# The region inside `r`, which holds the tree.
+#must_use
+#inline
+fn _raasta_json_mem(r: *RaastaJson): *RaastaRegion {
+    var p = r;
+    return p + offsetof(RaastaJson, mem);
+}
+
+# Parses the `n` bytes at `p`, one JSON value with blanks around it, for `r`. Returns the tree's root, or 0 when the
+# bytes are not that or memory ran out. Pair it with _raasta_json_close, whatever it returns.
+fn _raasta_json_open(r: *RaastaJson, p, n, err: *RaastaError): i64 {
+    _raasta_region_init(_raasta_json_mem(r));
+    r.doc = p;
+    r.code = RAASTA_ERR_NONE;
+    r.err = err;
+    r.name = "";
+    if (p == 0 || n < 0) { return _raasta_json_refuse(r, "no document"); }
+    if (n > _RAASTA_JSON_MAX) { return _raasta_json_refuse(r, "longer than 4 GiB"); }
+    var ps[_JP_STATE_SIZE];
+    var keep = JSON_OPT_KEEP_DUPLICATES | JSON_OPT_KEEP_OUT_OF_RANGE;        # serde minds them only in fields it reads
+    var v = bayan_json_v_parse_opts_a(_raasta_json_mem(r), &ps, p, n, keep, 0);
+    if (v != 0 && r.mem.refused == 0) { return v; }
+    _raasta_json_refuse(r, bayan_json_state_error(&ps));
+    if (err == 0 || r.code != RAASTA_ERR_DESERIALIZE) { return 0; }
+    var m: *RaastaBuf = _raasta_error_msg(err);
+    if (m.len == 0) { return 0; }          # no memory for the reason, so none is asked for the place
+    var e = _raasta_buf_cstr(m, " at byte ") | _raasta_buf_int(m, bayan_json_state_error_pos(&ps));
+    if (e != RAASTA_ERR_NONE) { m.len = 0; }
+    return 0;
+}
+
+# Frees the tree. Returns the read's outcome: RAASTA_ERR_NONE, RAASTA_ERR_DESERIALIZE or RAASTA_ERR_OUT_OF_MEMORY.
+#must_use
+fn _raasta_json_close(r: *RaastaJson): i64 {
+    _raasta_region_drop(_raasta_json_mem(r));
+    return r.code;
+}
+
+# Fails the read, unless it has failed already: "<field>: <why>" goes to the caller's record. Returns 0.
+fn _raasta_json_refuse(r: *RaastaJson, why: cstring): i64 {
+    if (r.code != RAASTA_ERR_NONE) { return 0; }
+    r.code = RAASTA_ERR_DESERIALIZE;
+    if (r.mem.refused == 1) { r.code = RAASTA_ERR_OUT_OF_MEMORY; }
+    raasta_error_set(r.err, r.code, r.name, strlen(r.name));
+    if (r.err == 0) { return 0; }
+    var m: *RaastaBuf = _raasta_error_msg(r.err);
+    var e = RAASTA_ERR_NONE;
+    if (m.len > 0) { e = _raasta_buf_cstr(m, ": "); }
+    e = e | _raasta_buf_cstr(m, why);
+    if (e != RAASTA_ERR_NONE) { m.len = 0; }
+    return 0;
+}
+
+# Refuses the node `v` as not `what`, or as missing. Returns 0.
+fn _raasta_json_not(r: *RaastaJson, v, what: cstring): i64 {
+    if (v == 0) { return _raasta_json_refuse(r, "missing"); }
+    return _raasta_json_refuse(r, what);
+}
+
+# Fails the read for want of memory. Returns 0.
+fn _raasta_json_no_room(r: *RaastaJson): i64 {
+    r.mem.refused = 1;
+    return _raasta_json_refuse(r, "no room for it");
+}
+
+# The node `v` as a struct of `n` fields, which serde reads from an object by name or an array by position: v, or 0 when
+# it is neither.
+fn _raasta_json_struct(r: *RaastaJson, v, n): i64 {
+    if (bayan_json_v_is_obj(v)) { return v; }
+    if (bayan_json_v_is_arr(v) && bayan_json_v_arr_len(v) <= n) { return v; }
+    return _raasta_json_not(r, v, "expected an object with the type's fields");
+}
+
+# Field `i`, named `name`, of the struct node `v`: its node, or 0 when it is absent or the read has failed. An object
+# that names it twice is refused; names the type does not have are passed over.
+fn _raasta_json_field(r: *RaastaJson, v, i, name: cstring): i64 {
+    if (r.code != RAASTA_ERR_NONE) { return 0; }
+    r.name = name;
+    if (bayan_json_v_is_arr(v)) { return bayan_json_v_arr_get(v, i); }
+    if (bayan_json_v_obj_count_by_cstr(v, name) > 1) { return _raasta_json_refuse(r, "given twice"); }
+    return bayan_json_v_obj_get_by_cstr(v, name);
+}
+
+# The node `v` as an f32, rounded once from its text: through an f64 it would be rounded twice (P3). As in 1.1.0, a
+# number past the f32s is an infinity, and one past the f64s is refused.
+fn _raasta_json_f32(r: *RaastaJson, v): f32 {
+    var at = bayan_json_v_num_pos(v);          # -1 for anything but a number
+    var x: f32 = 0.0;                          # lit: no number
+    if (at < 0) {
+        _raasta_json_not(r, v, "expected a number");
+        return x;
+    }
+    var wide: f64 = bayan_json_v_float(v);
+    if (f64_is_finite(wide) == 0) { _raasta_json_refuse(r, "the number is out of range"); }
+    x = f32_parse_n(r.doc + at, bayan_json_v_num_len(v));
+    return x;
+}
+
+# Puts the vector of `n` f32s that the node `v` is at `out`: an array of exactly so many.
+fn _raasta_json_f32s(r: *RaastaJson, v, out, n): i64 {
+    if (bayan_json_v_is_arr(v) == 0 || bayan_json_v_arr_len(v) != n) {
+        return _raasta_json_not(r, v, "expected an array of its length");
+    }
+    for (var k = 0; k < n; k += 1) {
+        var x: f32 = _raasta_json_f32(r, bayan_json_v_arr_get(v, k));
+        store32(out + 4 * k, load32(&x));
+    }
+    return 0;
+}
+
+# Appends the vectors of the array node `v`, of `width` f32s each, to `b`, whose elements they are.
+fn _raasta_json_vectors(r: *RaastaJson, v, width, b: *RaastaBuf): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    if (_raasta_buf_reserve(b, b.len + n, 4 * width) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
+        _raasta_json_f32s(r, bayan_json_v_arr_get(v, k), b.ptr + 4 * width * b.len, width);
+        b.len = b.len + 1;
+    }
+    return 0;
+}
+
+# The node `v` as a count: Rust's usize up to the largest i64. A number with a point or an exponent is none, whatever
+# its value, and neither is -0.
+fn _raasta_json_count(r: *RaastaJson, v): i64 {
+    if (bayan_json_v_is_int(v) && bayan_json_v_int(v) >= 0) { return bayan_json_v_int(v); }
+    return _raasta_json_not(r, v, "expected a count");
+}
+
+# The node `v` as an enum's variant, `"Name"` or `{"Name":payload}`: the k in `low` to `high` whose name, `name(k)`, it
+# is, and the payload's node, 0 for the first form.
+fn _raasta_json_variant(r: *RaastaJson, v, name, low, high): (i64, i64) {
+    var s = bayan_json_v_str(v);               # 0 for anything but a string
+    var payload = 0;
+    if (bayan_json_v_obj_len(v) == 1) {
+        s = bayan_json_v_obj_key(v, 0);
+        payload = bayan_json_v_obj_val(v, 0);
+    }
+    if (s == 0) { return (_raasta_json_not(r, v, "expected a variant's name"), 0); }
+    for (var k = low; k <= high; k += 1) {
+        var w: cstring = fncall1(name, k);
+        if (strlen(w) == str_len(s) && memeq(w, str_data(s), str_len(s)) == 1) { return (k, payload); }
+    }
+    return (_raasta_json_refuse(r, "no variant has that name"), 0);
+}
+
+# Refuses the payload of a variant without fields, unless it is `null` or there is none.
+fn _raasta_json_unit(r: *RaastaJson, payload): i64 {
+    if (payload == 0 || bayan_json_v_is_null(payload)) { return 0; }
+    return _raasta_json_refuse(r, "the variant has no fields");
+}
+
+# ── enums without fields ────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the variant `k` of an enum of `count`, named by the function `name`. RAASTA_ERR_INVALID_PARAMETER, with
+# nothing written, for a k the enum has not.
+#must_use
+fn _raasta_json_write_variant(k, name, count, out: *RaastaBuf): i64 {
+    if (k < 0 || k >= count) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var e = _raasta_json_put_name(out, fncall1(name, k));
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as a variant of an enum of `count` into the word at `out`, as a `_from_json` does.
+#must_use
+fn _raasta_json_read_variant(out, p, n, err: *RaastaError, name, count): i64 {
+    var r: RaastaJson;
+    var k, payload = _raasta_json_variant(&r, _raasta_json_open(&r, p, n, err), name, 0, count - 1);
+    _raasta_json_unit(&r, payload);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { store64(out, k); }
+    return e;
+}
+
+# ── RaastaError ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the error as serde writes `NavError`. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a code that
+# 1.1.0 has not (ADR 005 row 109), or a size below 0. A cell size that is not finite is `null`, which does not read
+# back.
+#must_use
+fn raasta_error_to_json(err: *RaastaError, out: *RaastaBuf): i64 {
+    if (err.code < RAASTA_ERR_GRID_OVERFLOW || err.code > RAASTA_ERR_INVALID_CELL_SIZE) {
+        return RAASTA_ERR_INVALID_PARAMETER;
+    }
+    if (err.width < 0 || err.height < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var name: cstring = raasta_error_name(err.code);
+    var e = RAASTA_ERR_NONE;
+    if (err.code == RAASTA_ERR_EMPTY_MESH) {
+        e = _raasta_json_put_name(out, name);
+    } else {
+        e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, name) | _raasta_buf_cstr(out, "{");
+        if (err.code == RAASTA_ERR_GRID_OVERFLOW) {
+            e = e | _raasta_json_put_key(out, "width") | _raasta_buf_int(out, err.width);
+            e = e | _raasta_json_put_key(out, "height") | _raasta_buf_int(out, err.height);
+        } else {
+            e = e | _raasta_json_put_key(out, "value") | _raasta_json_put_f32(out, err.value);
+        }
+        e = e | _raasta_buf_cstr(out, "}}");
+    }
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `NavError`, into the record at `out`, which must not be `err`.
+#must_use
+fn raasta_error_from_json(out: *RaastaError, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var root = _raasta_json_open(&r, p, n, err);
+    var low = RAASTA_ERR_GRID_OVERFLOW;
+    var code, payload = _raasta_json_variant(&r, root, &raasta_error_name, low, RAASTA_ERR_INVALID_CELL_SIZE);
+    var width = 0;
+    var height = 0;
+    var value: f32 = 0.0;                                         # lit: no value
+    if (code == RAASTA_ERR_GRID_OVERFLOW) {
+        payload = _raasta_json_struct(&r, payload, 2);
+        width = _raasta_json_count(&r, _raasta_json_field(&r, payload, 0, "width"));
+        height = _raasta_json_count(&r, _raasta_json_field(&r, payload, 1, "height"));
+    } elif (code == RAASTA_ERR_INVALID_CELL_SIZE) {
+        payload = _raasta_json_struct(&r, payload, 1);
+        value = _raasta_json_f32(&r, _raasta_json_field(&r, payload, 0, "value"));
+    } else {
+        _raasta_json_unit(&r, payload);
+    }
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    raasta_error_set(out, code, "", 0);
+    out.width = width;
+    out.height = height;
+    out.value = value;
+    return e;
+}
+
+# --- path.cyr ---
+
+# path.cyr — what a search is asked and what it answers: Rust's `PathRequest`, `PathResult` and `PathStatus`.
+# spec: path.rs
+
+# How a search ended. Append-only, never renumbered.
+enum RaastaPathStatus {
+    # A path was found.
+    RAASTA_PATH_STATUS_FOUND = 0;
+    # The goal could not be reached; the path leads to the closest point that could.
+    RAASTA_PATH_STATUS_PARTIAL = 1;
+    # There is no path between start and goal.
+    RAASTA_PATH_STATUS_NOT_FOUND = 2;
+    # The start or the goal lies outside the navigable area.
+    RAASTA_PATH_STATUS_INVALID = 3;
+    # The search has not ended yet.
+    RAASTA_PATH_STATUS_PENDING = 4;
+}
+
+const _RAASTA_PATH_STATUS_COUNT = 5;
+
+# The name of a status: Rust's variant name.
+#must_use
+#pure
+fn raasta_path_status_name(status): cstring {
+    match status {
+        RAASTA_PATH_STATUS_FOUND => { return "Found"; }
+        RAASTA_PATH_STATUS_PARTIAL => { return "Partial"; }
+        RAASTA_PATH_STATUS_NOT_FOUND => { return "NotFound"; }
+        RAASTA_PATH_STATUS_INVALID => { return "Invalid"; }
+        RAASTA_PATH_STATUS_PENDING => { return "Pending"; }
+        _ => { return "Unknown"; }
+    }
+    return "Unknown";
+}
+
+# 1 when the two are the same status: Rust's `==`.
+#must_use
+#pure
+fn raasta_path_status_eq(a, b): i64 {
+    return a == b;
+}
+
+# Appends the status as serde writes it. RAASTA_ERR_INVALID_PARAMETER for a number that is none.
+#must_use
+fn raasta_path_status_to_json(status, out: *RaastaBuf): i64 {
+    return _raasta_json_write_variant(status, &raasta_path_status_name, _RAASTA_PATH_STATUS_COUNT, out);
+}
+
+# Reads the `n` bytes at `p` as serde reads a `PathStatus`, into the word at `out`.
+#must_use
+fn raasta_path_status_from_json(out, p, n, err: *RaastaError): i64 {
+    return _raasta_json_read_variant(out, p, n, err, &raasta_path_status_name, _RAASTA_PATH_STATUS_COUNT);
+}
+
+# ── the request ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Where a path starts and where it should lead, in the world.
+struct RaastaPathRequest { start: HVec2f; goal: HVec2f; }
+
+# Writes the request from `start` to `goal` to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_path_request_new(out: *RaastaPathRequest, start: *HVec2f, goal: *HVec2f): i64 {
+    var from: HVec2f = *start;                 # both read before either is written: they may lie in `out`
+    var to: HVec2f = *goal;
+    out.start = from;
+    out.goal = to;
+    return RAASTA_ERR_NONE;
+}
+
+# Appends the request as serde writes it. A coordinate that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_path_request_to_json(q: *RaastaPathRequest, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var at = q;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "start");
+    e = e | _raasta_json_put_f32s(out, at + offsetof(RaastaPathRequest, start), 2);
+    e = e | _raasta_json_put_key(out, "goal");
+    e = e | _raasta_json_put_f32s(out, at + offsetof(RaastaPathRequest, goal), 2) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `PathRequest`.
+#must_use
+fn raasta_path_request_from_json(out: *RaastaPathRequest, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var q: RaastaPathRequest;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 0, "start"), &q + offsetof(RaastaPathRequest, start), 2);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 1, "goal"), &q + offsetof(RaastaPathRequest, goal), 2);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = q; }
+    return e;
+}
+
+# ── the result ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A path: its status, its waypoints from start to goal, which are HVec2f records, and its length. Call
+# raasta_path_result_init on a new record before anything else, and raasta_path_result_drop when done with it.
+struct RaastaPathResult { status; waypoints: RaastaBuf; length: f32; }
+
+# The waypoints' buffer inside `r`.
+#must_use
+#inline
+fn _raasta_path_points(r: *RaastaPathResult): *RaastaBuf {
+    var p = r;
+    return p + offsetof(RaastaPathResult, waypoints);
+}
+
+# The waypoint at address p.
+#must_use
+#inline
+fn _raasta_vec2_at(p): *HVec2f { return p; }
+
+# Makes `r` a result without waypoints, RAASTA_PATH_STATUS_NOT_FOUND, its memory to come from the Allocator `owner` (0:
+# the freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_path_result_init(r: *RaastaPathResult, owner): i64 {
+    raasta_buf_init(_raasta_path_points(r), owner);
+    return _raasta_path_empty(r, RAASTA_PATH_STATUS_NOT_FOUND);
+}
+
+# Frees the waypoints and leaves `r` as raasta_path_result_init does, with the same owner.
+fn raasta_path_result_drop(r: *RaastaPathResult): i64 {
+    raasta_buf_drop(_raasta_path_points(r));
+    return _raasta_path_empty(r, RAASTA_PATH_STATUS_NOT_FOUND);
+}
+
+# Makes `dst`, a new record, a copy of `src` with waypoints of its own. RAASTA_ERR_OUT_OF_MEMORY leaves `dst` as
+# raasta_path_result_init does.
+#must_use
+fn raasta_path_result_clone(dst: *RaastaPathResult, src: *RaastaPathResult): i64 {
+    raasta_path_result_init(dst, src.waypoints.owner);
+    var e = _raasta_buf_clone(_raasta_path_points(dst), _raasta_path_points(src), sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    dst.status = src.status;
+    dst.length = src.length;
+    return e;
+}
+
+# Gives `r` the status and no waypoints, whose memory it keeps.
+fn _raasta_path_empty(r: *RaastaPathResult, status): i64 {
+    r.status = status;
+    r.waypoints.len = 0;
+    r.length = 0.0;
+    return RAASTA_ERR_NONE;
+}
+
+# The length of the line through the `n` HVec2f records at `p`. The segments add up in f64 (ADR 007).
+#must_use
+fn _raasta_path_length(p, n): f32 {
+    var total: f64 = 0.0;
+    for (var k = 1; k < n; k += 1) {
+        var a: *HVec2f = _raasta_vec2_at(p + (k - 1) * sizeof(HVec2f));
+        var b: *HVec2f = _raasta_vec2_at(p + k * sizeof(HVec2f));
+        var ax: f64 = a.x;
+        var ay: f64 = a.y;
+        var bx: f64 = b.x;
+        var by: f64 = b.y;
+        var dx: f64 = bx - ax;
+        var dy: f64 = by - ay;
+        var step: f64 = f64_sqrt(dx * dx + dy * dy);
+        total = total + step;
+    }
+    var once: f32 = total;
+    return once;
+}
+
+# Gives `r` the status and a copy of the `n` HVec2f records at `points`, and measures them. The points may lie among its
+# own: then there is room for them already, and nothing moves away.
+#must_use
+fn _raasta_path_set(r: *RaastaPathResult, status, points, n, err: *RaastaError): i64 {
+    var b: *RaastaBuf = _raasta_path_points(r);
+    if (n < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a count of waypoints below 0"); }
+    if (points == 0 && n > 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "no waypoints"); }
+    var e = _raasta_buf_reserve(b, n, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a path's waypoints"); }
+    if (n > 0) { memmove(b.ptr, points, n * sizeof(HVec2f)); }
+    b.len = n;
+    r.status = status;
+    r.length = _raasta_path_length(b.ptr, n);
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `r` the path through the `n` HVec2f records at `points`, in place of what it held: RAASTA_PATH_STATUS_FOUND,
+# with its length. RAASTA_ERR_INVALID_PARAMETER for a negative `n`, and RAASTA_ERR_OUT_OF_MEMORY, leave `r` as it was.
+#must_use
+fn raasta_path_result_found(r: *RaastaPathResult, points, n, err: *RaastaError): i64 {
+    return _raasta_path_set(r, RAASTA_PATH_STATUS_FOUND, points, n, err);
+}
+
+# The same for a path to the closest point that could be reached: RAASTA_PATH_STATUS_PARTIAL.
+#must_use
+fn raasta_path_result_partial(r: *RaastaPathResult, points, n, err: *RaastaError): i64 {
+    return _raasta_path_set(r, RAASTA_PATH_STATUS_PARTIAL, points, n, err);
+}
+
+# Makes `r` RAASTA_PATH_STATUS_NOT_FOUND, without waypoints. Returns RAASTA_ERR_NONE.
+fn raasta_path_result_not_found(r: *RaastaPathResult): i64 {
+    return _raasta_path_empty(r, RAASTA_PATH_STATUS_NOT_FOUND);
+}
+
+# Makes `r` RAASTA_PATH_STATUS_INVALID, without waypoints. Returns RAASTA_ERR_NONE.
+fn raasta_path_result_invalid(r: *RaastaPathResult): i64 {
+    return _raasta_path_empty(r, RAASTA_PATH_STATUS_INVALID);
+}
+
+# 1 when a path to the goal was found.
+#must_use
+fn raasta_path_result_is_found(r: *RaastaPathResult): i64 {
+    return r.status == RAASTA_PATH_STATUS_FOUND;
+}
+
+# 1 when the path leads to the closest point that could be reached.
+#must_use
+fn raasta_path_result_is_partial(r: *RaastaPathResult): i64 {
+    return r.status == RAASTA_PATH_STATUS_PARTIAL;
+}
+
+# Appends the result as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a status that is none.
+# A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_path_result_to_json(r: *RaastaPathResult, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "status");
+    if (e == RAASTA_ERR_NONE) { e = raasta_path_status_to_json(r.status, out); }
+    if (e == RAASTA_ERR_NONE) {
+        e = _raasta_json_put_key(out, "waypoints");
+        e = e | _raasta_json_put_vectors(out, r.waypoints.ptr, r.waypoints.len, 2);
+        e = e | _raasta_json_put_key(out, "length") | _raasta_json_put_f32(out, r.length);
+        e = e | _raasta_buf_cstr(out, "}");
+    }
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `PathResult`, into the record at `out`. The length is the document's, as
+# in 1.1.0, whatever the waypoints are.
+#must_use
+fn raasta_path_result_from_json(out: *RaastaPathResult, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var points: RaastaBuf;
+    raasta_buf_init(&points, out.waypoints.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    var node = _raasta_json_field(&r, v, 0, "status");
+    var last = _RAASTA_PATH_STATUS_COUNT - 1;
+    var status, payload = _raasta_json_variant(&r, node, &raasta_path_status_name, 0, last);
+    _raasta_json_unit(&r, payload);
+    _raasta_json_vectors(&r, _raasta_json_field(&r, v, 1, "waypoints"), 2, &points);
+    var length: f32 = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "length"));
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&points);
+        return e;
+    }
+    raasta_buf_drop(_raasta_path_points(out));
+    out.waypoints = points;
+    out.status = status;
+    out.length = length;
     return e;
 }

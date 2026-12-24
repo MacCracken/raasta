@@ -114,3 +114,81 @@ fn _raasta_buf_clone(dst: *RaastaBuf, src: *RaastaBuf, esize): i64 {
     dst.cap = src.len * esize;
     return RAASTA_ERR_NONE;
 }
+
+# ── regions ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+# An Allocator whose pieces are given back together: what a parser builds its tree in. Its first five words are the
+# stdlib's Allocator, so its address is one.
+
+# `block` is the newest block, `at` its first free byte and `end` its end; `refused` is 1 once an allocation was
+# refused.
+struct RaastaRegion { alloc_fn; realloc_fn; free_fn; reset_fn; state; block; at; end; refused; }
+
+# The first block's bytes: the freelist's largest class. Each later one is at least twice the last.
+const _RAASTA_REGION_BLOCK = 4096;
+
+# Makes `r` an empty region. It allocates nothing.
+fn _raasta_region_init(r: *RaastaRegion): i64 {
+    r.alloc_fn = &_raasta_region_alloc;
+    r.realloc_fn = &_raasta_region_realloc;
+    r.free_fn = &_raasta_region_free;
+    r.reset_fn = &_raasta_region_drop;
+    r.state = r;
+    r.block = 0;
+    r.at = 0;
+    r.end = 0;
+    r.refused = 0;
+    return 0;
+}
+
+# `size` bytes of `r`, 8-aligned, or 0 when the freelist refuses another block. Each block starts with the address of
+# the one before it.
+fn _raasta_region_alloc(r: *RaastaRegion, size): i64 {
+    if (size <= 0) { return 0; }
+    if (size > _RAASTA_BUF_MAX) {
+        r.refused = 1;
+        return 0;
+    }
+    var n = (size + 7) & (0 - 8);
+    if (n > r.end - r.at) {
+        var want = 2 * (r.end - r.block);
+        if (want < _RAASTA_REGION_BLOCK) { want = _RAASTA_REGION_BLOCK; }
+        if (want < n + 8) { want = n + 8; }
+        var p = fl_alloc(want);
+        if (p == 0) {
+            r.refused = 1;
+            return 0;
+        }
+        store64(p, r.block);
+        r.block = p;
+        r.at = p + 8;
+        r.end = p + want;
+    }
+    var out = r.at;
+    r.at = out + n;
+    return out;
+}
+
+# A piece of `size` bytes that starts with what `old` held; `old` stays until the region is dropped.
+fn _raasta_region_realloc(r: *RaastaRegion, old, old_size, size): i64 {
+    var p = _raasta_region_alloc(r, size);
+    var n = old_size;
+    if (size < n) { n = size; }
+    if (p != 0 && old != 0 && n > 0) { memcpy(p, old, n); }
+    return p;
+}
+
+# Nothing: a piece is given back with its region.
+fn _raasta_region_free(r: *RaastaRegion, p): i64 {
+    return 0;
+}
+
+# Frees every block of `r` and leaves it empty.
+fn _raasta_region_drop(r: *RaastaRegion): i64 {
+    var p = r.block;
+    while (p != 0) {
+        var before = load64(p);
+        fl_free(p);
+        p = before;
+    }
+    return _raasta_region_init(r);
+}

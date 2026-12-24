@@ -31,7 +31,7 @@ fn _par_eq(p, n, s): i64 {
     return memeq(p, s, n);
 }
 
-# Records one output of the port: `kind` is the token's letter ('f', 'h', 'i'), `v` its 64 bits.
+# Records one output of the port: `kind` is the token's letter ('f', 'h', 'i', 'v'), `v` its 64 bits.
 fn _par_got(kind, v): i64 {
     return _par_got_bytes(kind, v, 0);
 }
@@ -110,7 +110,7 @@ fn _par_token(p, n): (i64, i64) {
         }
         return (1, v);
     }
-    if (kind == 105) {
+    if (kind == 105 || kind == 118) {
         var neg = 0;
         if (load8(p + 2) == 45) {
             neg = 1;

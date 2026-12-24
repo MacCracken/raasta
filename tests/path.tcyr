@@ -1,0 +1,205 @@
+# path.tcyr — path requests and results: the ten tests of 1.1.0's path.rs, and what the port adds, which is memory that
+# is owned, can run out, and is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+
+# Three points: a leg of 3 and one of 4, whose ends are 5 apart.
+var points: f32[6];
+
+# Makes `r` a new result, found through the first `n` points.
+fn found(r: *RaastaPathResult, n): i64 {
+    raasta_path_result_init(r, 0);
+    return raasta_path_result_found(r, &points, n, 0);
+}
+
+# 1 when the length is `want` to within the hundredth that Rust's tests allow.
+fn near(r: *RaastaPathResult, want: f64): i64 {
+    var length: f64 = r.length;
+    return f64_abs(length - want) < 0.01;
+}
+
+# The tests of path.rs, by their names.
+fn ported() {
+    test_group("1.1.0's tests");
+    var r: RaastaPathResult;
+    var straight: f32[4];
+    straight[0] = 0.0;
+    straight[1] = 0.0;
+    straight[2] = 3.0;
+    straight[3] = 4.0;
+    # rust src/path.rs: path_result_found
+    raasta_path_result_init(&r, 0);
+    assert_eq(raasta_path_result_found(&r, &straight, 2, 0), RAASTA_ERR_NONE, "a path of one segment");
+    assert_eq(raasta_path_result_is_found(&r), 1, "... is found");
+    assert_eq(near(&r, 5.0), 1, "... and 5 long");
+    # rust src/path.rs: path_result_partial
+    assert_eq(raasta_path_result_partial(&r, &straight, 2, 0), RAASTA_ERR_NONE, "a partial path");
+    assert_eq(raasta_path_result_is_partial(&r), 1, "... is partial");
+    assert_eq(raasta_path_result_is_found(&r), 0, "... and not found");
+    assert_eq(near(&r, 5.0), 1, "... and 5 long");
+    # rust src/path.rs: path_result_not_found
+    raasta_path_result_not_found(&r);
+    assert_eq(raasta_path_result_is_found(&r) + raasta_path_result_is_partial(&r), 0, "no path is neither");
+    assert_eq(r.waypoints.len, 0, "... and has no waypoints");
+    # rust src/path.rs: path_result_invalid
+    raasta_path_result_invalid(&r);
+    assert_eq(raasta_path_status_eq(r.status, RAASTA_PATH_STATUS_INVALID), 1, "an invalid request's status");
+    raasta_path_result_drop(&r);
+    # rust src/path.rs: path_request_new
+    var from: HVec2f;
+    var to: HVec2f;
+    hvec2f_set(&from, 1.0, 2.0);
+    hvec2f_set(&to, 3.0, 4.0);
+    var q: RaastaPathRequest;
+    raasta_path_request_new(&q, &from, &to);
+    assert_eq(memeq(&q, &from, 8), 1, "a request's start");
+    assert_eq(memeq(&q + 8, &to, 8), 1, "... and its goal");
+    # rust src/path.rs: path_result_zero_length
+    assert_eq(found(&r, 1), RAASTA_ERR_NONE, "a path of one point");
+    assert(r.length == 0.0, "... is 0 long");
+    raasta_path_result_drop(&r);
+    # rust src/path.rs: path_result_serde_roundtrip
+    var text: RaastaBuf;
+    raasta_buf_init(&text, 0);
+    assert_eq(found(&r, 2), RAASTA_ERR_NONE, "a path of two points");
+    assert_eq(raasta_path_result_to_json(&r, &text), RAASTA_ERR_NONE, "... is written");
+    var back: RaastaPathResult;
+    raasta_path_result_init(&back, 0);
+    assert_eq(raasta_path_result_from_json(&back, text.ptr, text.len, 0), RAASTA_ERR_NONE, "... and read");
+    assert(back.status == RAASTA_PATH_STATUS_FOUND && back.waypoints.len == 2, "... as it was");
+    raasta_path_result_drop(&back);
+    raasta_path_result_drop(&r);
+    # rust src/path.rs: path_result_multi_segment_length
+    assert_eq(found(&r, 3), RAASTA_ERR_NONE, "a path of two segments");
+    assert_eq(near(&r, 7.0), 1, "... is as long as both");
+    raasta_path_result_drop(&r);
+    # rust src/path.rs: path_result_empty_waypoints
+    assert_eq(found(&r, 0), RAASTA_ERR_NONE, "a path of no points");
+    assert(raasta_path_result_is_found(&r) == 1 && r.length == 0.0, "... is found, and 0 long");
+    raasta_path_result_drop(&r);
+    # rust src/path.rs: path_status_serde_roundtrip
+    text.len = 0;
+    assert_eq(raasta_path_status_to_json(RAASTA_PATH_STATUS_PENDING, &text), RAASTA_ERR_NONE, "a status is written");
+    var status = 0;
+    assert_eq(raasta_path_status_from_json(&status, text.ptr, text.len, 0), RAASTA_ERR_NONE, "... and read");
+    assert_eq(status, RAASTA_PATH_STATUS_PENDING, "... as it was");
+    raasta_buf_drop(&text);
+    return 0;
+}
+
+# A result owns its waypoints, can be filled again and again, and gives everything back.
+fn owned() {
+    test_group("a result's memory");
+    var r: RaastaPathResult;
+    var twin: RaastaPathResult;
+    assert_eq(found(&r, 2), RAASTA_ERR_NONE, "a path");
+    assert_eq(raasta_path_result_clone(&twin, &r), RAASTA_ERR_NONE, "a clone");
+    assert_neq(twin.waypoints.ptr, r.waypoints.ptr, "... has points of its own");
+    assert_eq(memeq(twin.waypoints.ptr, &points, 16), 1, "... which are the same");
+    assert(twin.length == r.length && twin.status == r.status, "... and so is the rest");
+    raasta_path_result_drop(&twin);
+    assert_eq(raasta_path_result_found(&r, &points, 3, 0), RAASTA_ERR_NONE, "another path in its place");
+    # The last two of its own three points move up, over what lay there.
+    var p = r.waypoints.ptr;
+    assert_eq(raasta_path_result_partial(&r, p + 8, 2, 0), RAASTA_ERR_NONE, "one through its own last points");
+    assert(r.waypoints.len == 2 && memeq(r.waypoints.ptr, &points + 8, 16) == 1, "... has those");
+    assert(r.length == 4.0, "... and their length");
+    assert_eq(raasta_path_result_found(&r, r.waypoints.ptr, 2, 0), RAASTA_ERR_NONE, "one through all its own");
+    assert(r.waypoints.ptr == p && r.length == 4.0, "... stays where it is");
+
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    var e = raasta_path_result_partial(&r, &points, 0 - 1, &err);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && err.code == e, "a negative count");
+    assert_eq(memeq(err.msg.ptr, "a count of waypoints below 0", err.msg.len), 1, "... says so");
+    raasta_error_drop(&err);
+    assert_eq(raasta_path_result_partial(&r, 0, 1, 0), RAASTA_ERR_INVALID_PARAMETER, "a count without points");
+    e = raasta_path_result_partial(&r, &points, 0x7FFFFFFFFFFFFFFF, &err);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && err.code == e, "more points than memory holds");
+    assert(r.status == RAASTA_PATH_STATUS_FOUND && r.waypoints.len == 2 && r.length == 4.0, "the path stands");
+    fl_fail_after(0);
+    e = raasta_path_result_partial(&r, &points, 3, 0);
+    var copied = raasta_path_result_clone(&twin, &r);
+    fl_fail_after(0 - 1);
+    assert_eq(e, RAASTA_ERR_NONE, "three points have room where three were");
+    assert_eq(copied, RAASTA_ERR_OUT_OF_MEMORY, "a refused clone");
+    assert_eq(twin.status, RAASTA_PATH_STATUS_NOT_FOUND, "... is no path");
+    assert(twin.waypoints.len == 0 && twin.length == 0.0, "... and empty");
+    raasta_path_result_drop(&r);
+    assert_eq(r.status, RAASTA_PATH_STATUS_NOT_FOUND, "a dropped result is no path");
+    assert(r.waypoints.ptr == 0 && r.length == 0.0, "... and empty");
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# A result keeps the Allocator it was given, whatever is read into it.
+fn owner() {
+    test_group("a result's Allocator");
+    var a = fail_after_n_allocs(1);
+    var r: RaastaPathResult;
+    raasta_path_result_init(&r, a);
+    var doc = "[\"Found\",[[1,2]],0]";
+    assert_eq(raasta_path_result_from_json(&r, doc, strlen(doc), 0), RAASTA_ERR_NONE, "a path is read");
+    assert(r.waypoints.owner == a && test_allocator_alloc_count(a) == 1, "... into that Allocator's memory");
+    assert_eq(raasta_path_result_from_json(&r, doc, strlen(doc), 0), RAASTA_ERR_OUT_OF_MEMORY, "which has no more");
+    assert_eq(r.waypoints.len, 1, "... and the first path stands");
+    raasta_path_result_drop(&r);
+    assert_eq(r.waypoints.owner, a, "a dropped result has it still");
+    return 0;
+}
+
+# A request whose points lie in the record it is written to, and numbers that are no status.
+fn records() {
+    test_group("requests and statuses");
+    var q: RaastaPathRequest;
+    raasta_path_request_new(&q, &points + 8, &points + 16);
+    raasta_path_request_new(&q, &q + 8, &q + 0);
+    assert_eq(memeq(&q, &points + 16, 8), 1, "a request turned round in its place");
+    assert_eq(memeq(&q + 8, &points + 8, 8), 1, "... both ways");
+    var text: RaastaBuf;
+    raasta_buf_init(&text, 0);
+    assert_eq(raasta_path_status_to_json(5, &text), RAASTA_ERR_INVALID_PARAMETER, "a number past the last status");
+    assert_eq(raasta_path_status_to_json(0 - 1, &text), RAASTA_ERR_INVALID_PARAMETER, "... and before the first");
+    var r: RaastaPathResult;
+    raasta_path_result_init(&r, 0);
+    r.status = 5;
+    assert_eq(raasta_path_result_to_json(&r, &text), RAASTA_ERR_INVALID_PARAMETER, "a result of such a status");
+    assert_eq(text.len, 0, "... writes nothing");
+    raasta_buf_drop(&text);
+    assert_streq(raasta_path_status_name(5), "Unknown", "... and its name");
+    assert_eq(raasta_path_status_eq(RAASTA_PATH_STATUS_FOUND, RAASTA_PATH_STATUS_PARTIAL), 0, "two statuses");
+    assert(RAASTA_PATH_STATUS_FOUND == 0 && RAASTA_PATH_STATUS_PARTIAL == 1, "their numbers: 0 and 1");
+    assert(RAASTA_PATH_STATUS_NOT_FOUND == 2 && RAASTA_PATH_STATUS_INVALID == 3, "2 and 3");
+    assert_eq(RAASTA_PATH_STATUS_PENDING, 4, "4");
+    return 0;
+}
+
+# Runs the groups with poisoned memory, which is what counts live blocks and finds stray writes.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    points[0] = 0.0;
+    points[1] = 0.0;
+    points[2] = 3.0;
+    points[3] = 0.0;
+    points[4] = 3.0;
+    points[5] = 4.0;
+    var live = fl_live_count();
+    ported();
+    owned();
+    owner();
+    records();
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

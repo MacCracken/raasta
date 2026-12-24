@@ -1,0 +1,205 @@
+# json.fcyr — damaged JSON through the codecs of 1.1.0's types, under `cyrius fuzz --poison=ab --bounds`.
+#
+# Each input is a document with a few bytes changed, cut short, or random bytes. A document that is read is written back
+# and read again to the same bytes, unless it holds a number past the f32s, which is written as `null`; a refused one
+# gives a reason and leaves the output as it was; and neither leaves a block behind. One input in four is read with
+# memory that runs out. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+
+const ROUNDS = 60000;
+const ROOM = 400;
+const FORMS = 4;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var read = 0;
+var short_of = 0;
+var endless = 0;
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# The documents of each form to start from, three each.
+fn seed(k): cstring {
+    match k {
+        0 => { return "{\"GridOverflow\":{\"width\":5,\"height\":9223372036854775807}}"; }
+        1 => { return " {\"InvalidCellSize\" : [ -1.5e-3 ] } "; }
+        2 => { return "\"EmptyMesh\""; }
+        3 => { return "\"NotFound\""; }
+        4 => { return " {\"Pending\" : null} "; }
+        5 => { return "\"Found\""; }
+        6 => { return "{\"start\":[1.5,-2.25],\"x\":[{\"a\":[]},{\"\":1,\"\":2},1e999],\"goal\":[1e-45,3e38]}"; }
+        7 => { return "[[1,2],[3,4]]"; }
+        8 => { return "{\"start\":[0,-0],\"goal\":[0.1,16777217]}"; }
+        9 => { return "{\"status\":\"Found\",\"waypoints\":[[0.0,0.0],[1.0,1.0]],\"length\":1.4142135}"; }
+        10 => { return "[\"Partial\",[[1,2],[3,4],[5,6]],5.656854]"; }
+        _ => { return "{\"status\":{\"Invalid\":null},\"waypoints\":[],\"length\":0.0}"; }
+    }
+    return "";
+}
+
+# Fills `buf`, of `cap` bytes, with an input for `form`: one of its seeds under up to four edits, or one time in eight
+# random bytes. Returns its length.
+fn input(buf, cap, form): i64 {
+    var n = 0;
+    if (below(8) == 0) {
+        n = below(40);
+        for (var i = 0; i < n; i += 1) { store8(buf + i, below(256)); }
+        return n;
+    }
+    var s = seed(3 * form + below(3));
+    n = strlen(s);
+    memcpy(buf, s, n);
+    for (var edits = below(5); edits > 0; edits -= 1) {
+        var at = below(n + 1);
+        var what = below(4);
+        var c = below(256);
+        if (below(4) > 0) { c = load8("{}[]:,\"\\0123456789.eE+-ntua= \t" + below(31)); }
+        if (what == 0 && at < n) { store8(buf + at, c); }
+        if (what == 1 && at < n) {
+            memmove(buf + at, buf + at + 1, n - at - 1);
+            n = n - 1;
+        }
+        if (what == 2 && n < cap) {
+            memmove(buf + at + 1, buf + at, n - at);
+            store8(buf + at, c);
+            n = n + 1;
+        }
+        if (what == 3 && below(4) == 0) { n = at; }
+    }
+    return n;
+}
+
+# 1 when none of the `n` f32s at `p` is an infinity.
+fn finite(p, n): i64 {
+    for (var i = 0; i < n; i += 1) {
+        if ((load32(p + 4 * i) & 0x7FFFFFFF) == 0x7F800000) { return 0; }
+    }
+    return 1;
+}
+
+# Reads the `n` bytes at `p` as `form` and, when they are read, writes the value to `out`. Returns the code, or -1 for a
+# value with an infinity.
+fn through(form, p, n, err: *RaastaError, out: *RaastaBuf): i64 {
+    var e = RAASTA_ERR_NONE;
+    var whole = 1;
+    if (form == 0) {
+        var x: RaastaError;
+        raasta_error_init(&x, 0);
+        e = raasta_error_from_json(&x, p, n, err);
+        expect(e == RAASTA_ERR_NONE || x.code == RAASTA_ERR_NONE, "a refused error is as it was");
+        var value: f32 = x.value;
+        whole = finite(&value, 1);
+        if (e == RAASTA_ERR_NONE) { e = raasta_error_to_json(&x, out); }
+        raasta_error_drop(&x);
+    } elif (form == 1) {
+        var k = 77;
+        e = raasta_path_status_from_json(&k, p, n, err);
+        expect(e == RAASTA_ERR_NONE || k == 77, "a refused status leaves the word");
+        if (e == RAASTA_ERR_NONE) { e = raasta_path_status_to_json(k, out); }
+    } elif (form == 2) {
+        var q: RaastaPathRequest;
+        memset(&q, 7, sizeof(RaastaPathRequest));
+        e = raasta_path_request_from_json(&q, p, n, err);
+        expect(e == RAASTA_ERR_NONE || load64(&q) == 0x0707070707070707, "a refused request is as it was");
+        whole = finite(&q, 4);
+        if (e == RAASTA_ERR_NONE) { e = raasta_path_request_to_json(&q, out); }
+    } else {
+        var r: RaastaPathResult;
+        raasta_path_result_init(&r, 0);
+        e = raasta_path_result_from_json(&r, p, n, err);
+        expect(e == RAASTA_ERR_NONE || r.waypoints.ptr == 0, "a refused result is as it was");
+        var length: f32 = r.length;
+        whole = finite(&length, 1) & finite(r.waypoints.ptr, 2 * r.waypoints.len);
+        if (e == RAASTA_ERR_NONE) { e = raasta_path_result_to_json(&r, out); }
+        raasta_path_result_drop(&r);
+    }
+    if (e == RAASTA_ERR_NONE && whole == 0) { return 0 - 1; }
+    return e;
+}
+
+# One input: read, written, read again and written again.
+fn round(form, p, n, starve): i64 {
+    var err: RaastaError;
+    var first: RaastaBuf;
+    var second: RaastaBuf;
+    var live = fl_live_count();
+    raasta_error_init(&err, 0);
+    raasta_buf_init(&first, 0);
+    raasta_buf_init(&second, 0);
+    if (starve >= 0) { fl_fail_after(starve); }
+    var e = through(form, p, n, &err, &first);
+    fl_fail_after(0 - 1);
+    if (e == 0 - 1) {
+        endless = endless + 1;
+        e = through(form, first.ptr, first.len, 0, &second);
+        expect(e == RAASTA_ERR_DESERIALIZE, "an infinity is written as what no number is");
+    } elif (e == RAASTA_ERR_NONE) {
+        read = read + 1;
+        expect(err.code == RAASTA_ERR_NONE, "a document that is read gives no reason");
+        expect(through(form, first.ptr, first.len, 0, &second) == RAASTA_ERR_NONE, "what is written is read");
+        expect(first.len == second.len && memeq(first.ptr, second.ptr, first.len) == 1, "... to the same bytes");
+    } elif (starve >= 0 && e == RAASTA_ERR_OUT_OF_MEMORY) {
+        short_of = short_of + 1;
+        expect(first.len == 0, "a refused write wrote nothing");
+    } else {
+        expect(e == RAASTA_ERR_DESERIALIZE && err.code == e, "a refusal is one of the document");
+        expect(starve >= 0 || err.msg.len > 0, "... and gives its reason");
+    }
+    raasta_error_drop(&err);
+    raasta_buf_drop(&first);
+    raasta_buf_drop(&second);
+    expect(fl_live_count() == live, "no block is left behind");
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var buf[ROOM];
+    for (var k = 0; k < ROUNDS; k += 1) {
+        var form = k % FORMS;
+        var n = input(&buf, ROOM, form);
+        var starve = 0 - 1;
+        if (below(4) == 0) { starve = below(12); }
+        round(form, &buf, n, starve);
+    }
+    expect(read > ROUNDS / 10 && short_of > ROUNDS / 100 && endless > 10, "every way through was taken");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    print("fuzz: ", 6);
+    print_num(ROUNDS);
+    print(" documents, ", 12);
+    print_num(read);
+    print(" read, ", 7);
+    print_num(endless);
+    print(" with an infinity, ", 19);
+    print_num(short_of);
+    print(" out of memory, ", 16);
+    print_num(bad);
+    println(" promises broken");
+    return bad > 0;
+}
+
+var r = main();
+sys_exit_group(r);

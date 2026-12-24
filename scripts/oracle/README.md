@@ -34,10 +34,11 @@ side by side.
 | `spec_facts.py`, `spec_facts.txt` | the readers' recorded answers (D15). Every tool reads the record, so deleting `rust-old/` breaks nothing |
 | `milestones.py` | which milestone each spec file, test, bench and example belongs to, and `LANDED`, the modules that have landed |
 | `gen.py`, `digests.txt` | the golden corpus and the generated Cyrius files; the corpus is never committed, its digests are |
+| `emit/` | the golden modules that need more than a table of arguments, a file for each |
 | `cr_verify.py` | probe P2: ganita's functions over raasta's arguments, against MPFR |
 | `truth/` | the truth gate's reference solvers, in exact arithmetic; its `__init__.py` lists the modules |
 | `truth_check.py` | a second method for each of them, and the faults that prove the checks can fail |
-| `model/` | the port's own algorithms in Python, for the bits gate: `grid.py`, `dstar.py`, `hpa.py`, `paths.py` (results, the incremental search, the batcher, influence maps), `plane.py` (signs, areas, borders), `mesh.py` (triangulation, the mesh, its searches, links, carving), `smooth.py` (portals, the funnel, corridors), `erode.py` and `pull.py` (what an agent's radius does to a mesh and to a string), `mesh3d.py`, `tiled.py` and `multilayer.py` (meshes in space, in tiles and in layers), `steer.py`, `agent.py` and `rvo.py` (steering and blending; followers, agents and formations; ORCA and crowds), `bake.py` and `voxel.py` (heightfields, meshes round colliders and the mesh made of cells; voxel volumes), `jsontext.py` (the JSON of every serialized type) and `navbytes.py` (the binary navmeshes). `rules.py` names each repair of 1.1.0, and can take it away |
+| `model/` | the port's own algorithms in Python, for the bits gate: `grid.py`, `dstar.py`, `hpa.py`, `paths.py` (results, the incremental search, the batcher, influence maps), `plane.py` (signs, areas, borders), `mesh.py` (triangulation, the mesh, its searches, links, carving), `smooth.py` (portals, the funnel, corridors), `erode.py` and `pull.py` (what an agent's radius does to a mesh and to a string), `mesh3d.py`, `tiled.py` and `multilayer.py` (meshes in space, in tiles and in layers), `steer.py`, `agent.py` and `rvo.py` (steering and blending; followers, agents and formations; ORCA and crowds), `bake.py` and `voxel.py` (heightfields, meshes round colliders and the mesh made of cells; voxel volumes), `jsontext.py` (the JSON of every serialized type), `jsonread.py` (how serde reads it) and `navbytes.py` (the binary navmeshes). `rules.py` names each repair of 1.1.0, and can take it away |
 | `sweep.py`, `sweeps/` | probe P4: the models' answers, judged by `truth/`. `sweeps/` has a file for each family, and names the sweep that needs each repair |
 
 **A solver in `truth/`** answers what a function's documentation asks, never by 1.1.0's formula. It takes `Fraction`s or f32 values,
@@ -59,6 +60,8 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 | `text` | 2,278 | A | an f32's `{}` and serde_json text, and an f64's serde_json text |
 | `heap` | 144 | S | the order in which entries leave a search's heap, many of them tied, with pushes and pops mixed |
 | `error` | 27 | A | the text of 1.1.0's three errors |
+| `json` | 2,167 | A | documents of an f32, a count, a list of vectors, `NavError` and the three types of `path.rs`, whole and damaged: the text written back, or the refusal; and values written, some of which no reader takes back |
+| `path` | 192 | B, S | a path's four constructors, with its length |
 
 `tests/parity.tcyr` replays every module that `modules.txt` lists, and fails on a row it does not know. `gen.py` also writes two files that are
 committed: `src/constants.cyr` and `tests/parity_const.cyr`.

@@ -1,0 +1,258 @@
+# path.cyr — what a search is asked and what it answers: Rust's `PathRequest`, `PathResult` and `PathStatus`.
+# spec: path.rs
+
+# How a search ended. Append-only, never renumbered.
+enum RaastaPathStatus {
+    # A path was found.
+    RAASTA_PATH_STATUS_FOUND = 0;
+    # The goal could not be reached; the path leads to the closest point that could.
+    RAASTA_PATH_STATUS_PARTIAL = 1;
+    # There is no path between start and goal.
+    RAASTA_PATH_STATUS_NOT_FOUND = 2;
+    # The start or the goal lies outside the navigable area.
+    RAASTA_PATH_STATUS_INVALID = 3;
+    # The search has not ended yet.
+    RAASTA_PATH_STATUS_PENDING = 4;
+}
+
+const _RAASTA_PATH_STATUS_COUNT = 5;
+
+# The name of a status: Rust's variant name.
+#must_use
+#pure
+fn raasta_path_status_name(status): cstring {
+    match status {
+        RAASTA_PATH_STATUS_FOUND => { return "Found"; }
+        RAASTA_PATH_STATUS_PARTIAL => { return "Partial"; }
+        RAASTA_PATH_STATUS_NOT_FOUND => { return "NotFound"; }
+        RAASTA_PATH_STATUS_INVALID => { return "Invalid"; }
+        RAASTA_PATH_STATUS_PENDING => { return "Pending"; }
+        _ => { return "Unknown"; }
+    }
+    return "Unknown";
+}
+
+# 1 when the two are the same status: Rust's `==`.
+#must_use
+#pure
+fn raasta_path_status_eq(a, b): i64 {
+    return a == b;
+}
+
+# Appends the status as serde writes it. RAASTA_ERR_INVALID_PARAMETER for a number that is none.
+#must_use
+fn raasta_path_status_to_json(status, out: *RaastaBuf): i64 {
+    return _raasta_json_write_variant(status, &raasta_path_status_name, _RAASTA_PATH_STATUS_COUNT, out);
+}
+
+# Reads the `n` bytes at `p` as serde reads a `PathStatus`, into the word at `out`.
+#must_use
+fn raasta_path_status_from_json(out, p, n, err: *RaastaError): i64 {
+    return _raasta_json_read_variant(out, p, n, err, &raasta_path_status_name, _RAASTA_PATH_STATUS_COUNT);
+}
+
+# ── the request ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Where a path starts and where it should lead, in the world.
+struct RaastaPathRequest { start: HVec2f; goal: HVec2f; }
+
+# Writes the request from `start` to `goal` to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_path_request_new(out: *RaastaPathRequest, start: *HVec2f, goal: *HVec2f): i64 {
+    var from: HVec2f = *start;                 # both read before either is written: they may lie in `out`
+    var to: HVec2f = *goal;
+    out.start = from;
+    out.goal = to;
+    return RAASTA_ERR_NONE;
+}
+
+# Appends the request as serde writes it. A coordinate that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_path_request_to_json(q: *RaastaPathRequest, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var at = q;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "start");
+    e = e | _raasta_json_put_f32s(out, at + offsetof(RaastaPathRequest, start), 2);
+    e = e | _raasta_json_put_key(out, "goal");
+    e = e | _raasta_json_put_f32s(out, at + offsetof(RaastaPathRequest, goal), 2) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `PathRequest`.
+#must_use
+fn raasta_path_request_from_json(out: *RaastaPathRequest, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var q: RaastaPathRequest;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 0, "start"), &q + offsetof(RaastaPathRequest, start), 2);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 1, "goal"), &q + offsetof(RaastaPathRequest, goal), 2);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = q; }
+    return e;
+}
+
+# ── the result ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A path: its status, its waypoints from start to goal, which are HVec2f records, and its length. Call
+# raasta_path_result_init on a new record before anything else, and raasta_path_result_drop when done with it.
+struct RaastaPathResult { status; waypoints: RaastaBuf; length: f32; }
+
+# The waypoints' buffer inside `r`.
+#must_use
+#inline
+fn _raasta_path_points(r: *RaastaPathResult): *RaastaBuf {
+    var p = r;
+    return p + offsetof(RaastaPathResult, waypoints);
+}
+
+# The waypoint at address p.
+#must_use
+#inline
+fn _raasta_vec2_at(p): *HVec2f { return p; }
+
+# Makes `r` a result without waypoints, RAASTA_PATH_STATUS_NOT_FOUND, its memory to come from the Allocator `owner` (0:
+# the freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_path_result_init(r: *RaastaPathResult, owner): i64 {
+    raasta_buf_init(_raasta_path_points(r), owner);
+    return _raasta_path_empty(r, RAASTA_PATH_STATUS_NOT_FOUND);
+}
+
+# Frees the waypoints and leaves `r` as raasta_path_result_init does, with the same owner.
+fn raasta_path_result_drop(r: *RaastaPathResult): i64 {
+    raasta_buf_drop(_raasta_path_points(r));
+    return _raasta_path_empty(r, RAASTA_PATH_STATUS_NOT_FOUND);
+}
+
+# Makes `dst`, a new record, a copy of `src` with waypoints of its own. RAASTA_ERR_OUT_OF_MEMORY leaves `dst` as
+# raasta_path_result_init does.
+#must_use
+fn raasta_path_result_clone(dst: *RaastaPathResult, src: *RaastaPathResult): i64 {
+    raasta_path_result_init(dst, src.waypoints.owner);
+    var e = _raasta_buf_clone(_raasta_path_points(dst), _raasta_path_points(src), sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    dst.status = src.status;
+    dst.length = src.length;
+    return e;
+}
+
+# Gives `r` the status and no waypoints, whose memory it keeps.
+fn _raasta_path_empty(r: *RaastaPathResult, status): i64 {
+    r.status = status;
+    r.waypoints.len = 0;
+    r.length = 0.0;
+    return RAASTA_ERR_NONE;
+}
+
+# The length of the line through the `n` HVec2f records at `p`. The segments add up in f64 (ADR 007).
+#must_use
+fn _raasta_path_length(p, n): f32 {
+    var total: f64 = 0.0;
+    for (var k = 1; k < n; k += 1) {
+        var a: *HVec2f = _raasta_vec2_at(p + (k - 1) * sizeof(HVec2f));
+        var b: *HVec2f = _raasta_vec2_at(p + k * sizeof(HVec2f));
+        var ax: f64 = a.x;
+        var ay: f64 = a.y;
+        var bx: f64 = b.x;
+        var by: f64 = b.y;
+        var dx: f64 = bx - ax;
+        var dy: f64 = by - ay;
+        var step: f64 = f64_sqrt(dx * dx + dy * dy);
+        total = total + step;
+    }
+    var once: f32 = total;
+    return once;
+}
+
+# Gives `r` the status and a copy of the `n` HVec2f records at `points`, and measures them. The points may lie among its
+# own: then there is room for them already, and nothing moves away.
+#must_use
+fn _raasta_path_set(r: *RaastaPathResult, status, points, n, err: *RaastaError): i64 {
+    var b: *RaastaBuf = _raasta_path_points(r);
+    if (n < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a count of waypoints below 0"); }
+    if (points == 0 && n > 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "no waypoints"); }
+    var e = _raasta_buf_reserve(b, n, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a path's waypoints"); }
+    if (n > 0) { memmove(b.ptr, points, n * sizeof(HVec2f)); }
+    b.len = n;
+    r.status = status;
+    r.length = _raasta_path_length(b.ptr, n);
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `r` the path through the `n` HVec2f records at `points`, in place of what it held: RAASTA_PATH_STATUS_FOUND,
+# with its length. RAASTA_ERR_INVALID_PARAMETER for a negative `n`, and RAASTA_ERR_OUT_OF_MEMORY, leave `r` as it was.
+#must_use
+fn raasta_path_result_found(r: *RaastaPathResult, points, n, err: *RaastaError): i64 {
+    return _raasta_path_set(r, RAASTA_PATH_STATUS_FOUND, points, n, err);
+}
+
+# The same for a path to the closest point that could be reached: RAASTA_PATH_STATUS_PARTIAL.
+#must_use
+fn raasta_path_result_partial(r: *RaastaPathResult, points, n, err: *RaastaError): i64 {
+    return _raasta_path_set(r, RAASTA_PATH_STATUS_PARTIAL, points, n, err);
+}
+
+# Makes `r` RAASTA_PATH_STATUS_NOT_FOUND, without waypoints. Returns RAASTA_ERR_NONE.
+fn raasta_path_result_not_found(r: *RaastaPathResult): i64 {
+    return _raasta_path_empty(r, RAASTA_PATH_STATUS_NOT_FOUND);
+}
+
+# Makes `r` RAASTA_PATH_STATUS_INVALID, without waypoints. Returns RAASTA_ERR_NONE.
+fn raasta_path_result_invalid(r: *RaastaPathResult): i64 {
+    return _raasta_path_empty(r, RAASTA_PATH_STATUS_INVALID);
+}
+
+# 1 when a path to the goal was found.
+#must_use
+fn raasta_path_result_is_found(r: *RaastaPathResult): i64 {
+    return r.status == RAASTA_PATH_STATUS_FOUND;
+}
+
+# 1 when the path leads to the closest point that could be reached.
+#must_use
+fn raasta_path_result_is_partial(r: *RaastaPathResult): i64 {
+    return r.status == RAASTA_PATH_STATUS_PARTIAL;
+}
+
+# Appends the result as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a status that is none.
+# A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_path_result_to_json(r: *RaastaPathResult, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "status");
+    if (e == RAASTA_ERR_NONE) { e = raasta_path_status_to_json(r.status, out); }
+    if (e == RAASTA_ERR_NONE) {
+        e = _raasta_json_put_key(out, "waypoints");
+        e = e | _raasta_json_put_vectors(out, r.waypoints.ptr, r.waypoints.len, 2);
+        e = e | _raasta_json_put_key(out, "length") | _raasta_json_put_f32(out, r.length);
+        e = e | _raasta_buf_cstr(out, "}");
+    }
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `PathResult`, into the record at `out`. The length is the document's, as
+# in 1.1.0, whatever the waypoints are.
+#must_use
+fn raasta_path_result_from_json(out: *RaastaPathResult, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var points: RaastaBuf;
+    raasta_buf_init(&points, out.waypoints.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    var node = _raasta_json_field(&r, v, 0, "status");
+    var last = _RAASTA_PATH_STATUS_COUNT - 1;
+    var status, payload = _raasta_json_variant(&r, node, &raasta_path_status_name, 0, last);
+    _raasta_json_unit(&r, payload);
+    _raasta_json_vectors(&r, _raasta_json_field(&r, v, 1, "waypoints"), 2, &points);
+    var length: f32 = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "length"));
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&points);
+        return e;
+    }
+    raasta_buf_drop(_raasta_path_points(out));
+    out.waypoints = points;
+    out.status = status;
+    out.length = length;
+    return e;
+}

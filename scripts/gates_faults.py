@@ -28,6 +28,10 @@ FEW = [("scripts/gates.sh", "truth_check.py --self-test", "truth_check.py --self
        ("scripts/gates.sh", "sweep.py --jobs", "sweep.py --only clusters --jobs"),
        ("scripts/gates.sh", "sweep.py --undo --first", "sweep.py --undo hpa_walls --first")]
 LAST_SUITE = "    test_hisab_orientation();\n"
+# As many functions as src/ has, which halves the coverage however large the library grows.
+IDLE = "# idle.cyr — functions that nothing calls.\n" + "".join(
+    f"\n# The number {k}.\n#must_use\n#pure\nfn raasta_idle_{k}(): i64 {{\n    return {k};\n}}\n"
+    for k in range(sum(p.read_text(encoding="utf-8").count("\nfn raasta_") for p in (ROOT / "src").glob("*.cyr"))))
 
 
 def module(text=MODULE):
@@ -86,7 +90,7 @@ FAULTS = [
     ("reference", "a constant that is not the generator's", [("src/constants.cyr", "6.283185307179586", "6.283185307179587")], "gen-committed"),
     ("suites", "an answer that is not the reference's", [("src/heap.cyr", "return a.idx < b.idx;", "return a.idx > b.idx;")], "test-elf "),
     ("suites", "an assertion that does not hold", [("tests/raasta.tcyr", "assert_eq(vec_len(v), 1", "assert_eq(vec_len(v), 2")], "test-elf "),
-    ("suites", "a suite that asserts nothing", [("tests/empty.tcyr", None, "alloc_init();\nsys_exit_group(0);\n")], "test-elf (3 of 4 suites"),
+    ("suites", "a suite that asserts nothing", [("tests/empty.tcyr", None, "alloc_init();\nsys_exit_group(0);\n")], "test-elf (5 of 6 suites"),
     ("suites", "a warning in a suite", [in_suite("    var a: f32 = 1.5;\n    var b: f64 = 2.5;\n    var c: f64 = b * a;\n    assert_eq(f64_eq(c, c), 1, \"it is itself\");\n")],
      "test-elf ("),
     ("suites", "an answer that is another on PE", [in_suite("    #ifdef CYRIUS_TARGET_WIN\n    println(\"another\");\n    #endif\n")],
@@ -107,8 +111,7 @@ FAULTS = [
     ("probes", "a triple whose sign is another", [("scripts/probes/p5_model.py", "tuple(x * 2.0 ** -13 for x in r)", "tuple(x * 2.0 ** -12 for x in r)")], "probes"),
     ("last", "a bench that fails", [("tests/raasta.bcyr", "    return bad > 0;", "    return 1;")], "bench"),
     ("last", "a fuzzer that finds something", [("src/heap.cyr", "return a.idx < b.idx;", "return a.idx > b.idx;")], "fuzz"),
-    ("last", "public functions that no test runs",
-     [("tests/foundation.tcyr", "    errors();\n", ""), ("tests/foundation.tcyr", "    refusals();\n", "")], "coverage"),
+    ("last", "public functions that no test runs", [("src/idle.cyr", None, IDLE)], "coverage"),
 
     ("truth", "a solver that is wrong", [*FEW, ("scripts/oracle/truth/orca.py", "import ", "import nothing_of_the_kind, ")], "truth-check"),
     ("truth", "a model without one of its repairs", [*FEW, ("scripts/oracle/model/rules.py", "PORT = Rules()", "PORT = Rules(hpa_scaled=False)")], "sweep "),

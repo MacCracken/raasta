@@ -17,7 +17,8 @@ The golden modules, one tests/golden/<name>.tsv each, replayed by tests/parity.t
   `max`, `min` and `clamp`;
 - `text`: Rust's `{}` of an f32, and serde_json's text of an f32 and an f64, from the exact value;
 - `heap`: the order in which a search's open entries leave, each found as the least of a plain list;
-- `error`: the texts of 1.1.0's errors, from the spec's own format strings.
+- `error`: the texts of 1.1.0's errors, from the spec's own format strings;
+- `json` and `path`, and every module after them: emit/<name>.py.
 """
 import hashlib
 import math
@@ -30,6 +31,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from emit import json as emit_json, path as emit_path  # noqa: E402
 from model import num as N  # noqa: E402
 
 import golden as G  # noqa: E402
@@ -197,7 +199,7 @@ def text_rows():
 
 # Every committed generated file: path → its text's maker. literals.py reads this table.
 COMMITTED = {"src/constants.cyr": constants_file, "tests/parity_const.cyr": parity_const}
-MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows)
+MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit)
 
 
 def committed():

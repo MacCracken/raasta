@@ -58,6 +58,9 @@ Accepted 2026-12-21 (plan §3.4), where accuracy alone does not settle the quest
 | # | What | Rust 1.1.0 | Cyrius 2.0.0 |
 |---|---|---|---|
 | 24 | the JSON of an infinite cost, which `NavGrid::set_cost` documents and `NavVolume::set_cost` accepts | written as `null`, and refused when read | the same bytes written; `null` in `costs` is read as infinity (P3) |
+| 107 | an f32 in a document | rounded to an f64 first, and not always correctly there, since serde_json is built without `float_roundtrip`; then to an f32 | the text's nearest f32, rounded once, so every f32 that is written reads back as itself. 1.1.0 reads its own `7.038531e-26` as the next f32; of 236,355 random ones, through a correctly rounded f64, none changed |
+| 108 | documents that serde_json reads and nothing of 1.x writes | read: a count of 2⁶³ or more; and, in a field the type does not have, a lone surrogate escape (`"\ud800"`) or more than 128 levels of nesting | `RAASTA_ERR_DESERIALIZE`. So is a document past 4 GiB, where bayan keeps no place for a number |
+| 109 | the JSON of a `NavError` | each of its three variants has one | the port's own codes have none: writing one is `RAASTA_ERR_INVALID_PARAMETER`, and nothing is written |
 
 ### Accuracy
 
