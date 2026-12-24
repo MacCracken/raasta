@@ -42,7 +42,7 @@ Every form of a shape gave the same bits. The inlined ORCA form is not steady: i
 median ratio was 1.27 to 1.38, while its least time stayed within 1.05 to 1.13 of the raw one. The cause was not looked for.
 
 **Decisions.** Typed records everywhere, with `#inline` on the casts to them and on a heap's comparison. Helper functions stay out of the innermost
-loops, or are `#inline`. Raw loads are kept for a loop that P6 shows needs them. D10's callbacks stand: one costs about a
+loops, or are `#inline`. Raw loads were to be kept for a loop that P6 shows needs them, and P6 kept none. D10's callbacks stand: one costs about a
 tenth of an A\* expansion.
 
 ## P2 — the correctly rounded functions (2026-12-22, ganita in cyrius 6.7.24, MPFR 4.2.2)
@@ -388,8 +388,8 @@ ones, by these modules alone. Carving (E2) was already modelled and judged in pa
   of 0.1 are not 10 in f32, and a wall drawn along a side would close the cells on both sides of it.
 - **The mesh of cells** is 1.1.0's, step for step. Which cells belong together is decided by whole numbers, so only its corners are rounded.
 
-**The audit's findings.** All 24 are confirmed ([ADR 005](../adr/005-port-api-divergences.md) rows 20, 21 and 87 to 101). H1 and H3 leave a
-choice each, E25 and E26 (plan §3.4).
+**The audit's findings.** All 24 are confirmed ([ADR 005](../adr/005-port-api-divergences.md) rows 20, 21 and 87 to 101). H1 and H3 left a
+choice each, E25 and E26 (plan §3.4), since accepted.
 
 **New, found by no audit**: a slope limit below 0 or past π is read through its cosine (row 89); the lowest floor of a scene counts one voxel too
 high (row 88); a NaN collider, and a box whose corners are the wrong way round, can block cells (row 104).
@@ -408,6 +408,8 @@ has a test of its own, `erode_walkable_matches_the_radius_window_rule`. M6 ports
 **For M6**, limits that the port has to document, and notes for the modules:
 
 - A curb or a thin wall that is no higher than `max_climb` is stepped over, wherever it stands (E25).
+- The JSON of a span gets the key `top` (E26). `model/jsontext.py` knows 1.x's keys only, so M6 adds it there first, and tests three documents: one of
+  1.x, one with the key, and one whose tops are all voxel edges, which must have 1.x's bytes.
 - One surface a cell: the lowest walkable one. A floor below another hides it, as in 1.1.0.
 - What a triangle reaches over the side of a cell by less than 10⁻⁴ of it may count or not. A wall that stands on a side is in both cells.
 - Cells smaller than the step between two f32s where the map lies have corners that fall together, and their polygons have no area.
@@ -431,6 +433,165 @@ f32 would hide what f64 did. `sweep.py` prints the share of the bound that each 
 **Changed in the solvers**: squares larger or smaller than a cell, negative radii, what a triangle fills in voxels, which tops can be stood on,
 erosion with a climb, and meshes whose cells are not all linked. Each has a second method. `truth_check.py`: 27 checks, 83,873 cases,
 118 of 118 planted faults caught.
+
+## P5 — the exact orientation sign (M0 part 4g, 2026-12-24, hisab 3.6.0)
+
+**Does it hold from several threads?** Yes. `scripts/probes/p5_orient.cyr` takes the sign of 16,384 triples alone, and then four times more
+with eight threads at once: 81,920 signs on each of the three targets, **0 differ** from `p5_model.py`, which decides the same triples in
+fractions. NaN and ±∞ are refused in each of the six places. The control gives the threads one scratch in common, and wrong signs appear at once:
+128 to 154 of 65,536 on x86_64 ELF, 2,868 to 3,136 on aarch64 (qemu) and 120 to 159 on PE (wine), three runs of each.
+
+The triples are of eight kinds, 2,048 of each, so that every tier of the function decides more than 1,000:
+
+| Triples | Filter | Certificate | Expansion | Integers | A plain f64 is wrong for |
+|---|---:|---:|---:|---:|---:|
+| within ±1024 | 2,048 | | | | 0 |
+| corners of cells | | 2,048 | | | 0 |
+| put on a line, f32 | 2,048 | | | | 0 |
+| scales far apart, f32 | 2 | | 2,046 | | 2,039 |
+| a far map | 1,351 | 697 | | | 0 |
+| beyond f32 | | | | 2,048 | 2,048 |
+| put on a line, f64 | 394 | | 1,654 | | 616 |
+| products below f64 | | | | 2,048 | 2,016 |
+| **ns a call** | **22.0** | **93.0** | **374.3** | **3,171.8** | |
+
+**What does it cost in the loops?** A call for each sign makes a containment test 3.5 to 6.5 times as long, and a whole mesh search 1.5 times. The
+form below brings that to 1.2 to 1.7, and to 1.06 for the search. ns for the loop, and how many times the plain f64 form, which can be
+wrong:
+
+| Loop | Signs | Left by the filter | Plain f64 | The form chosen | The filter alone | A call for each |
+|---|---:|---:|---:|---:|---:|---:|
+| containment, a round polygon | 1,070 | 0 | 7,089 | 8,346 (1.18) | 8,263 (1.17) | 24,645 (3.48) |
+| containment, polygons on cells | 224 | 68 | 1,688 | 2,791 (1.65) | 8,967 (5.31) | 11,014 (6.53) |
+| triangulation, a round polygon | 477 | 0 | 3,493 | 4,927 (1.41) | 5,060 (1.45) | 11,970 (3.43) |
+| triangulation, a polygon on cells | 481 | 41 | 3,558 | 5,438 (1.53) | 9,065 (2.55) | 15,027 (4.22) |
+| string pulling, round | 145 | 50 | 1,443 | 2,246 (1.56) | 6,562 (4.55) | 7,622 (5.28) |
+| string pulling, on cells | 129 | 38 | 1,190 | 1,829 (1.54) | 5,120 (4.30) | 6,154 (5.17) |
+| mesh search, 10 polygons | 35 | 0 | 1,118 | 1,181 (1.06) | 1,194 (1.07) | 1,759 (1.57) |
+| mesh search, 100 | 305 | 0 | 10,718 | 11,334 (1.06) | 11,410 (1.06) | 15,758 (1.47) |
+| mesh search, 500 | 1,505 | 0 | 52,720 | 55,706 (1.06) | 55,857 (1.06) | 77,248 (1.47) |
+| mesh search, 1,000 | 3,005 | 0 | 104,913 | 110,974 (1.06) | 111,114 (1.06) | 153,828 (1.47) |
+
+**Decision: the form for every sign in a loop** (`scripts/probes/p5_sign.cyr`, the default form):
+
+1. The two products and their difference in f64, `#inline`. Where the difference is more than 2⁻⁵⁰ of the sum of the products' sizes, plus the
+   least normal number, its sign is right. The least normal covers products that lose their digits below f64's range.
+2. What is left is first asked for the zeros that need no arithmetic: three points on one upright or level line, or two that are equal. Meshes
+   made of cells are full of these, and without this step they cost the call: 5.3 times instead of 1.7 for containment.
+3. The rest goes to `orient2d_sign`.
+
+It gives the exact sign on all 16,384 triples on three targets. In the benches' scenes no sign gets as far as the call.
+
+## P6 — what the port will cost (M0 part 4g, 2026-12-24, cyrius 6.7.24)
+
+`scripts/probes/p6_loops.cyr` holds the inner loops of the 55 benches on the benches' own scenes: the port's algorithms, with every repair, as
+the model has them. Each of its 61 loops gives the same digest as the model on x86_64 ELF, aarch64 (qemu) and PE (wine), so what is timed is the
+real work.
+
+**How it was timed** (`run.sh --timing`): fifteen processes of each program in turn, on one pinned core of a Ryzen 7 5800H; a figure is the least of
+the fifteen, less the floor of 2.9 ns a call. One thread of other work ran on the host. The median process is 1.06 times the least at
+the median loop and 1.08 at the worst, and P1's A\* loop took 250.4 ns where 250.7 is on record. Two earlier runs, on a busier host, are not used.
+
+**The forecast.** Of the 34 benches that are run whole and have a usable Rust time, the port takes **0.2 to 7.5 times Rust's, and 2.4 at the
+median**. The benches that search a grid take 1.5 to 3.3. How to read it:
+
+- *run* is the bench's whole work in one loop. *Counted* is a price for each step, measured in another loop, times the steps the model counts.
+  Held to loops that are run, those prices give 0.76 to 1.00 of the real time, so a counted row is likely to be low.
+- *part* leaves out what the row names, so its figure is a lower limit and no forecast. `steer_seek` is the exception: it is timed by `arrive`,
+  which does more.
+- No row has the checks of arguments, nor the building of the result. The Rust column is criterion's estimate from another day,
+  and the forecast is a least time, which also makes it look a little better than it is.
+- ¹ and ² are the unusable baselines of [the benchmark record](../benchmarks-rust-v-cyrius.md).
+
+| Bench | Rust 1.1.0 | Forecast | Times Rust | How |
+|---|---:|---:|---:|---|
+| `grid_astar_10x10` | 1,099 | 2,030 | 1.8 | run |
+| `grid_astar_50x50` | 5,652 | 13,754 | 2.4 | run |
+| `grid_astar_100x100` | 12,782 | 31,358 | 2.5 | run |
+| `grid_astar_50x50_obstacles` | 35,027 | 84,943 | 2.4 | run |
+| `jps_50x50` | 13,673 | 43,883 | 3.2 | run |
+| `jps_100x100` | 52,261 | 172,003 | 3.3 | run |
+| `jps_50x50_obstacles` | 10,278 | 22,421 | 2.2 | run |
+| `theta_50x50` | 44,595 | 81,206 | 1.8 | run |
+| `theta_50x50_obstacles` | 121,440 | 212,393 | 1.7 | run |
+| `flow_field_20x20` | 21,078 | 38,292 | 1.8 | run |
+| `flow_field_50x50` | 168,580 | 314,703 | 1.9 | run |
+| `navmesh_path_10_polys` | 424 | 1,181 | 2.8 | run |
+| `navmesh_path_100_polys` | 2,537 | 11,334 | 4.5 | run |
+| `navmesh_path_500_polys` | 13,131 | 55,706 | 4.2 | run |
+| `navmesh_path_1000_polys` | 29,097 | 110,974 | 3.8 | run |
+| `navmesh_bake_square` | 1,426 | 134 | 0.1 | part: the table of edges is left out |
+| `navmesh_bake_l_shape` | 2,486 | 591 | 0.2 | part: the table of edges is left out |
+| `triangulate_20gon` | 661 | 4,927 | 7.5 | run |
+| `funnel_smooth_20_points` | 69.0 | 283 | 4.1 | run |
+| `steer_seek` | folded | 23.1 | — | part: `arrive`, which does more |
+| `steer_arrive` | folded | 23.1 | — | run |
+| `avoid_obstacles_10` | 22.6 | 132 | 5.8 | run |
+| `agent_tick` | 33.1 | 41.5 | 1.3 | run |
+| `rvo_step_20_agents` | 8,732 | 16,289 | 1.9 | run |
+| `crowd_step_20_agents` | 9,612 | 16,289 | 1.7 | part: the density cells are left out |
+| `grid_astar_batch_100` | 821,090 | 1,878,240 | 2.3 | run |
+| `hpa_200x200_batch20` | 1,526,000 | 3,194,799 | 2.1 | counted: cells, steps checked, nodes |
+| `hpa_build_200x200` | 5,192,500 | 7,655,355 | 1.5 | counted: cells |
+| `astar_200x200_batch20` | 58,492,000 | 133,080,509 | 2.3 | run |
+| `lazy_theta_50x50` | 11,622 | 23,852 | 2.1 | counted: cells, sights |
+| `bidirectional_50x50` | 6,892 | 14,709 | 2.1 | counted: cells |
+| `fringe_50x50` | 7,709 | 13,754 | 1.8 | counted: cells |
+| `weighted_astar_50x50_w2` | 7,391 | 15,277 | 2.1 | run |
+| `connected_components_50x50` | 146,590 | 111,926 | 0.8 | run |
+| `query_object_50x50` | 7,628 | 13,754 | 1.8 | run |
+| `dstar_compute_50x50` | 2,512,400 | 3,819,568 | 1.5 | run |
+| `dstar_replan_50x50` ¹ | 2,233,000 | 3,787,825 | 1.7 | run |
+| `navmesh_path_costs_100` | 2,682 | 11,334 | 4.2 | run |
+| `navmesh_path_filtered_100` | 3,477 | 11,334 | 3.3 | run |
+| `navmesh_path_carved_100` | 2,871 | 11,334 | 3.9 | run |
+| `navmesh_to_bytes_100` | 1,648 | 2,054 | 1.2 | run |
+| `navmesh_from_bytes_100` | 10,930 | 2,513 | 0.2 | run |
+| `navmesh_random_point` | 18.1 | 131 | 7.2 | part: three passes over four corners |
+| `erode_navmesh_20` | 3,621 | 69,405 | 19.2 | part: signs and cuts of another method |
+| `rvo_step_100_agents` | 126,070 | 457,612 | 3.6 | run |
+| `blend_weighted_8` | 8.2 | 52.3 | 6.4 | run |
+| `formation_slots_20` | 143 | 344 | 2.4 | run |
+| `influence_stamp_circle` ² | 610 | 1,905 | 3.1 | run |
+| `influence_decay_100x100` ² | 733 | 1,877 | 2.6 | run |
+| `collider_nav_20x20` | 28,682 | 135,415 | 4.7 | part: the polygons are left out |
+| `heightfield_bake_20x20` | 139,810 | 162,073 | 1.2 | part: spans and polygons are left out |
+| `heightfield_bake_obstacles` | 278,960 | 607,365 | 2.2 | part: spans, erosion and polygons are left out |
+| `tiled_path_8x8_tiles_long` | 323,770 | 114,074 | 0.4 | part: polygons and signs; finding a tile is left out |
+| `tiled_path_32x32_tiles_short` | 3,532 | 9,156 | 2.6 | part: the same |
+| `partial_path_50x50_blocked` | 274,800 | 733,448 | 2.7 | counted: every cell twice |
+
+**What it decides**, all of it in how the port is written, and none of it in what it answers:
+
+- **D1 stands** (f32 data, f64 evaluation). A\* that runs in f64 is no slower than the same in f32: 0.83 times on the open grid and 0.88 in the maze. The
+  cause was not looked for. ORCA's pair loop takes 1.24 times as long when its planes are kept in f32, and 1.04 when they are kept in f64,
+  as the port keeps them.
+- **Records with `#inline` casts stay everywhere**, as P1 has them. No loop is kept in raw loads.
+- **Search buffers are filled in vector lanes** from 256 words up: 15,277 ns for the costs and the marks
+  of a 200 × 200 grid, against 46,438 a word at a time.
+- **Influence maps decay in vector lanes** (`f32v_mul`): 1,877 ns for 10,000 cells against 17,737. The product of two f32s is exact in f64, so this is the
+  same single rounding, and the digests are equal.
+- **A collider's border asks whether an edge touches a cell**, not how far away it is: 98,500 ns against 511,398. The distance is needed only for
+  an agent with a radius.
+
+**The watch list for the modules**: `triangulate` (7.5), `blend_weighted` (6.4), `avoid_obstacles` (5.8), paths on a mesh (2.8 to 4.5), `rvo_step`
+with 100 agents (3.6), and erosion, whose method is another one: 19 times already for its signs and cuts.
+
+**A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
+by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
+
+## Planted faults, M0 part 4g
+
+**P5: 5 of 5 are caught**: no least normal in the filter, no bound at all, an upright edge taken for a zero, a level edge taken for one, and the call's
+answer dropped. The first was missed until some triples lay so low that the *differences* round, 2 of 2,048 of them.
+
+**P6: 8 of 12 are caught**, each planted alone in a scratch copy: ties by the higher index, a short √2, a lane fill that stops early, a funnel that
+does not narrow on a line, an agent that makes the whole of the change, a decay and a stamp off by a hair, and no snap to a cell. The funnel never ends, so
+`run.sh` gives each program a minute.
+
+The other four change no digest: sight past a corner, an ear on a straight corner, no side for a tie, and an edge that only touches a
+cell. The benches' scenes hold no case that shows them. **So P6's digests say that the timed loops do the benches' work; they do not say that a
+function is right on its edges.** That is for the golden rows and the truth gate of each module. P4's sweeps judge the model on such edges.
 
 ## Planted faults, M0 part 4f
 

@@ -1,0 +1,762 @@
+# P6 and P5's timed half (port plan §5 step 5): the inner loops of the 55 benches on the benches' own scenes, each
+# alone, with nothing allocated inside. As it is, this program runs each loop once and prints `model <loop> <digest>`
+# lines, which scripts/probes/p6_model.py computes from the oracle's model: what is timed is what the port will
+# compute. With -D P6_TIME it times them: `<loop> ps <least per call> count <cells, pairs or columns> digest <the
+# same>`. -D SIGN_PLAIN, SIGN_CALL and SIGN_FILTER are P5's other forms of the exact sign (p5_sign.cyr); they run the
+# loops that ask for one, and no others.
+
+include "lib/io.cyr"
+include "lib/chrono.cyr"
+
+# A loop's answer: words, and how many.
+var G_out = 0;
+var G_outn = 0;
+var G_mids = 0;
+var G_tris = 0;
+var G_corners = 0;
+
+# Adds a word to the answer.
+#inline
+fn put(v): i64 {
+    store64(G_out + G_outn * 8, v);
+    G_outn = G_outn + 1;
+    return 0;
+}
+
+include "p6_grid.cyr"
+include "p5_sign.cyr"
+include "p6_plane.cyr"
+include "p6_crowd.cyr"
+include "p6_bake.cyr"
+
+# Append only: p6_report.py and p6_model.py go by the names.
+enum Loop {
+    L_FLOOR;
+    L_SIGN_FILTER; L_SIGN_CERTIFICATE; L_SIGN_EXPANSION; L_SIGN_INTEGERS;
+    L_HOLDS_ROUND; L_HOLDS_CELLS; L_EARS_ROUND; L_EARS_CELLS; L_FUNNEL_ROUND; L_FUNNEL_CELLS;
+    L_MESH_10; L_MESH_100; L_MESH_500; L_MESH_1000;
+    L_LAST_SIGN;
+    L_ASTAR_10; L_ASTAR_50; L_ASTAR_100; L_ASTAR_MAZE; L_ASTAR_W2; L_ASTAR_BATCH; L_ASTAR_200; L_ASTAR_HALF;
+    L_ASTAR32_50; L_ASTAR32_MAZE; L_FILL_200; L_FILL_LANES;
+    L_THETA_50; L_THETA_MAZE; L_JPS_50; L_JPS_100; L_JPS_MAZE;
+    L_FLOW_20; L_FLOW_50; L_COMPONENTS; L_DSTAR; L_DSTAR_WALL;
+    L_SMOOTH; L_TO_BYTES; L_FROM_BYTES; L_EARS_SQUARE; L_EARS_L;
+    L_ARRIVE; L_AVOID; L_TICK; L_BLEND; L_SLOTS; L_STAMP; L_DECAY; L_DECAY_LANES;
+    L_RVO_20; L_RVO_100; L_CLIP64; L_CLIP_WIDENED; L_CLIP32;
+    L_CLEAR_CELLS; L_CLEAR_NEAR; L_REGIONS; L_RECTANGLES; L_RASTER_FLOOR; L_RASTER_SCENE;
+    L_COUNT;
+}
+
+# The loop's name.
+fn name_of(k): i64 {
+    switch (k) {
+        case L_FLOOR: return "floor";
+        case L_SIGN_FILTER: return "sign_filter";
+        case L_SIGN_CERTIFICATE: return "sign_certificate";
+        case L_SIGN_EXPANSION: return "sign_expansion";
+        case L_SIGN_INTEGERS: return "sign_integers";
+        case L_HOLDS_ROUND: return "holds_round";
+        case L_HOLDS_CELLS: return "holds_cells";
+        case L_EARS_ROUND: return "ears_round";
+        case L_EARS_CELLS: return "ears_cells";
+        case L_FUNNEL_ROUND: return "funnel_round";
+        case L_FUNNEL_CELLS: return "funnel_cells";
+        case L_MESH_10: return "mesh_10";
+        case L_MESH_100: return "mesh_100";
+        case L_MESH_500: return "mesh_500";
+        case L_MESH_1000: return "mesh_1000";
+        case L_ASTAR_10: return "astar_10";
+        case L_ASTAR_50: return "astar_50";
+        case L_ASTAR_100: return "astar_100";
+        case L_ASTAR_MAZE: return "astar_maze";
+        case L_ASTAR_W2: return "astar_w2";
+        case L_ASTAR_BATCH: return "astar_batch";
+        case L_ASTAR_200: return "astar_200";
+        case L_ASTAR_HALF: return "astar_half";
+        case L_ASTAR32_50: return "astar32_50";
+        case L_ASTAR32_MAZE: return "astar32_maze";
+        case L_FILL_200: return "fill_200";
+        case L_FILL_LANES: return "fill_lanes";
+        case L_THETA_50: return "theta_50";
+        case L_THETA_MAZE: return "theta_maze";
+        case L_JPS_50: return "jps_50";
+        case L_JPS_100: return "jps_100";
+        case L_JPS_MAZE: return "jps_maze";
+        case L_FLOW_20: return "flow_20";
+        case L_FLOW_50: return "flow_50";
+        case L_COMPONENTS: return "components";
+        case L_DSTAR: return "dstar";
+        case L_DSTAR_WALL: return "dstar_wall";
+        case L_SMOOTH: return "smooth";
+        case L_TO_BYTES: return "to_bytes";
+        case L_FROM_BYTES: return "from_bytes";
+        case L_EARS_SQUARE: return "ears_square";
+        case L_EARS_L: return "ears_l";
+        case L_ARRIVE: return "arrive";
+        case L_AVOID: return "avoid";
+        case L_TICK: return "tick";
+        case L_BLEND: return "blend";
+        case L_SLOTS: return "slots";
+        case L_STAMP: return "stamp";
+        case L_DECAY: return "decay";
+        case L_DECAY_LANES: return "decay_lanes";
+        case L_RVO_20: return "rvo_20";
+        case L_RVO_100: return "rvo_100";
+        case L_CLIP64: return "clip64";
+        case L_CLIP_WIDENED: return "clip_widened";
+        case L_CLIP32: return "clip32";
+        case L_CLEAR_CELLS: return "clear_cells";
+        case L_CLEAR_NEAR: return "clear_near";
+        case L_REGIONS: return "regions";
+        case L_RECTANGLES: return "rectangles";
+        case L_RASTER_FLOOR: return "raster_floor";
+        case L_RASTER_SCENE: return "raster_scene";
+        default: return 0;
+    }
+}
+
+# ── the scenes ──
+
+var S_open10 = 0;
+var S_open20 = 0;
+var S_open50 = 0;
+var S_open100 = 0;
+var S_maze50 = 0;
+var S_maze200 = 0;
+var S_half50 = 0;
+var S_wall50 = 0;
+var S_signs = 0;                                                # 4 × 64 triples of six f64s
+var S_gon = 0;
+var S_gon_points = 0;
+var S_cells = 0;
+var S_cell_points = 0;
+var S_notched = 0;
+var S_portals = 0;
+var S_steps = 0;
+var S_mesh10 = 0;
+var S_mesh100 = 0;
+var S_mesh500 = 0;
+var S_mesh1000 = 0;
+var S_zigzag = 0;
+var S_bytes = 0;
+var S_size = 0;
+var S_square = 0;
+var S_l = 0;
+var S_circles = 0;
+var S_way = 0;
+var S_inputs = 0;
+var S_values = 0;
+var S_rvo20 = 0;
+var S_rvo100 = 0;
+var S_lines = 0;
+var S_lines32 = 0;
+var S_open = 0;
+var S_ids = 0;
+var S_rects = 0;
+var S_fence = 0;
+var S_floor = 0;
+var S_scene = 0;
+var S_scene_n = 0;
+
+const SIGNS = 64;
+const POINTS = 64;
+const PORTALS = 33;
+const LINES = 32;
+
+fn next_word(s): i64 { return s * 6364136223846793005 + 1442695040888963407; }
+
+# 24 bits of a word as −1 to 1.
+fn part_of(s): f64 { return f64_from(((s >> 40) & 0xFFFFFF) - 8388608) * 0.00000011920928955078125; }
+
+# A point of a regular 20-gon, in f32 arithmetic from a correctly rounded sine and cosine.
+fn gon_point(p, i, radius: f64): i64 {
+    var a: f64 = 0.31415926535897932 * f64_from(i);
+    var c: f64 = ganita_f64_cos_cr(a);
+    var s: f64 = ganita_f64_sin_cr(a);
+    return set_vec(p, c * radius, s * radius);
+}
+
+# An agent of radius 0.5 whose speed is at most 2.
+fn set_rvo(p, x: f64, y: f64, wx: f64, wy: f64): i64 {
+    var a: *Rvo = as_rvo(p);
+    a.x = x;
+    a.y = y;
+    a.vx = 0.0;
+    a.vy = 0.0;
+    a.wx = wx;
+    a.wy = wy;
+    a.radius = 0.5;
+    a.limit = 2.0;
+    return 0;
+}
+
+# Stores three f32s.
+fn set_three(p, x: f64, y: f64, z: f64): i64 {
+    var v: *HVec3f = as_vec3(p);
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    return 0;
+}
+
+# The triples of the four tiers: anywhere, the corners of cells on one line, scales far apart, and beyond f32.
+fn sign_triples(p): i64 {
+    var s = 20261224;
+    var i = 0;
+    while (i < 4 * SIGNS) {
+        var v: i64[6];
+        var k = 0;
+        while (k < 6) {
+            s = next_word(s);
+            var x: f64 = part_of(s) * 1024.0;
+            store64(&v + k * 8, load64(&x));
+            k = k + 1;
+        }
+        var o: *Pair = as_pair(p + i * 48);
+        var a: *Pair = as_pair(&v);
+        var b: *Pair = as_pair(&v + 16);
+        var c: *Pair = as_pair(&v + 32);
+        if (i >= SIGNS && i < 2 * SIGNS) {
+            a.x = f64_floor(a.x);
+            a.y = f64_floor(a.y);
+            b.x = f64_floor(b.x);
+            b.y = f64_floor(b.y);
+            c.x = a.x + (b.x - a.x) * 2.0;
+            c.y = a.y + (b.y - a.y) * 2.0;
+        }
+        if (i >= 2 * SIGNS) {
+            c.x = -b.x;
+            c.y = -b.y;
+            var tiny: f64 = 0.00000000000000000005421010862427522170037264004349708557128906250;
+            if (i >= 3 * SIGNS) { store64(&tiny, 0x1CF0000000000000); }
+            a.x = a.x * tiny;
+            a.y = a.y * tiny;
+        }
+        memcpy(o, &v, 48);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Every scene, once.
+fn set_up(): i64 {
+    var most = 40000;
+    G_out = alloc(1048576 * 8);
+    G_g = alloc(most * 8);
+    G_up = alloc(most * 8);
+    G_rhs = alloc(most * 8);
+    G_done = alloc(most);
+    G_heap = alloc(most * 8 * 24);
+    G_mids = alloc(most * sizeof(Mid));
+    S_open10 = grid_new(10, 10);
+    S_open20 = grid_new(20, 20);
+    S_open50 = grid_new(50, 50);
+    S_open100 = grid_new(100, 100);
+    S_maze50 = maze(50, 4, 2);
+    S_maze200 = maze(200, 20, 10);
+    S_half50 = grid_new(50, 50);
+    S_wall50 = grid_new(50, 50);
+    close_row(as_grid(S_wall50), 25, 25, 26);
+    var i = 0;
+    while (i < 50) {
+        close_row(as_grid(S_half50), i, 25, 26);
+        i = i + 1;
+    }
+    S_signs = alloc(4 * SIGNS * 48);
+    sign_triples(S_signs);
+    # A 20-gon with points about it, and one square cell with points on its corners and sides.
+    S_gon = alloc(20 * 8);
+    i = 0;
+    while (i < 20) {
+        gon_point(S_gon + i * 8, i, 10.0);
+        i = i + 1;
+    }
+    S_gon_points = alloc(POINTS * 8);
+    S_cell_points = alloc(POINTS * 8);
+    S_cells = alloc(32);
+    square(S_cells, 6.0, 4.0, 2.0);
+    var s = 7;
+    i = 0;
+    while (i < POINTS) {
+        s = next_word(s);
+        var x: f64 = part_of(s) * 11.0;
+        s = next_word(s);
+        set_vec(S_gon_points + i * 8, x, part_of(s) * 11.0);
+        set_vec(S_cell_points + i * 8, 5.0 + 0.5 * f64_from(i % 8), 4.0 + 2.0 * f64_from((i / 8) & 1));
+        i = i + 1;
+    }
+    # A square of 20 vertices, five to a side.
+    S_notched = alloc(20 * 8);
+    i = 0;
+    while (i < 5) {
+        var d: f64 = 2.0 * f64_from(i);
+        set_vec(S_notched + i * 8, d, 0.0);
+        set_vec(S_notched + (5 + i) * 8, 10.0, d);
+        set_vec(S_notched + (10 + i) * 8, 10.0 - d, 10.0);
+        set_vec(S_notched + (15 + i) * 8, 0.0, 10.0 - d);
+        i = i + 1;
+    }
+    # Portals along a winding way, and along a staircase of cells.
+    S_portals = alloc(PORTALS * 16);
+    S_steps = alloc(PORTALS * 16);
+    i = 0;
+    var cx = 0;
+    var cy = 0;
+    while (i < PORTALS) {
+        s = next_word(s);
+        var y: f64 = part_of(s) * 4.0;
+        s = next_word(s);
+        set_vec(S_portals + i * 16, 1.7 * f64_from(i), y + 1.0 + part_of(s) * 0.5);
+        set_vec(S_portals + i * 16 + 8, 1.7 * f64_from(i) + 0.3, y - 1.0);
+        # Four cells to the right, then four up.
+        if ((i & 7) < 4) {
+            set_vec(S_steps + i * 16, f64_from(cx + 1), f64_from(cy + 1));
+            set_vec(S_steps + i * 16 + 8, f64_from(cx + 1), f64_from(cy));
+            cx = cx + 1;
+        } else {
+            set_vec(S_steps + i * 16, f64_from(cx), f64_from(cy + 1));
+            set_vec(S_steps + i * 16 + 8, f64_from(cx + 1), f64_from(cy + 1));
+            cy = cy + 1;
+        }
+        i = i + 1;
+    }
+    store64(S_portals + 8, load64(S_portals));
+    store64(S_portals + (PORTALS - 1) * 16 + 8, load64(S_portals + (PORTALS - 1) * 16));
+    set_vec(S_steps, 0.5, 0.5);
+    set_vec(S_steps + 8, 0.5, 0.5);
+    set_vec(S_steps + (PORTALS - 1) * 16, 16.5, 16.5);
+    set_vec(S_steps + (PORTALS - 1) * 16 + 8, 16.5, 16.5);
+    S_mesh10 = linear_mesh(10);
+    S_mesh100 = linear_mesh(100);
+    S_mesh500 = linear_mesh(500);
+    S_mesh1000 = linear_mesh(1000);
+    S_zigzag = alloc(20 * 8);
+    i = 0;
+    while (i < 20) {
+        set_vec(S_zigzag + i * 8, f64_from(i), f64_from(i % 3 == 0));
+        i = i + 1;
+    }
+    S_bytes = alloc(8192);
+    S_size = to_bytes(S_mesh100, 100, S_bytes);
+    S_square = alloc(32);
+    square(S_square, 0.0, 0.0, 10.0);
+    S_l = alloc(48);
+    set_vec(S_l, 0.0, 0.0);
+    set_vec(S_l + 8, 6.0, 0.0);
+    set_vec(S_l + 16, 6.0, 3.0);
+    set_vec(S_l + 24, 3.0, 3.0);
+    set_vec(S_l + 32, 3.0, 6.0);
+    set_vec(S_l + 40, 0.0, 6.0);
+    S_circles = alloc(120);
+    S_inputs = alloc(96);
+    i = 0;
+    while (i < 10) {
+        set_three(S_circles + i * 12, f64_from(i) * 3.0 + 5.0, f64_from(i * 7 % 5) - 2.0, 1.0);
+        if (i < 8) { set_three(S_inputs + i * 12, f64_from(i), f64_from(8 - i), 1.0); }
+        i = i + 1;
+    }
+    S_way = alloc(32);
+    set_vec(S_way, 50.0, 0.0);
+    set_vec(S_way + 8, 10.0, 10.0);
+    set_vec(S_way + 16, 50.0, 50.0);
+    set_vec(S_way + 24, 1.0, 0.0);
+    S_values = alloc(40000);
+    # Twenty agents on a circle who want to its other side, and a hundred on a square who all want the same way.
+    S_rvo20 = alloc(20 * sizeof(Rvo));
+    S_rvo100 = alloc(100 * sizeof(Rvo));
+    var v: HVec2f;
+    i = 0;
+    while (i < 20) {
+        gon_point(&v, i, 10.0);
+        var w: HVec2f;
+        var a: f64 = 0.31415926535897932 * f64_from(i);
+        w.x = -2.0 * ganita_f64_cos_cr(a);
+        w.y = -2.0 * ganita_f64_sin_cr(a);
+        var vx: f64 = v.x;
+        var vy: f64 = v.y;
+        var wx: f64 = w.x;
+        var wy: f64 = w.y;
+        set_rvo(S_rvo20 + i * sizeof(Rvo), vx, vy, wx, wy);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 100) {
+        set_rvo(S_rvo100 + i * sizeof(Rvo), 3.0 * f64_from(i % 10), 3.0 * f64_from(i / 10), 1.0, 0.0);
+        i = i + 1;
+    }
+    # P1's planes about a circle, no two parallel, as f32s in both.
+    S_lines = alloc(LINES * sizeof(Line));
+    S_lines32 = alloc(LINES * sizeof(Line32));
+    i = 0;
+    while (i < LINES) {
+        var a: f64 = 0.4 * f64_from(i);
+        var m: *Line32 = as_line32(S_lines32 + i * sizeof(Line32));
+        m.nx = ganita_f64_cos_cr(a);
+        m.ny = ganita_f64_sin_cr(a);
+        m.c = 0.03 * f64_from(i) - 2.0;
+        var l: *Line = as_line(S_lines + i * sizeof(Line));
+        l.nx = m.nx;
+        l.ny = m.ny;
+        l.c = m.c;
+        i = i + 1;
+    }
+    S_fence = alloc(64);
+    var f: *Pair = as_pair(S_fence);
+    f.x = 0.0;
+    f.y = 0.0;
+    f = as_pair(S_fence + 16);
+    f.x = 20.0;
+    f.y = 0.0;
+    f = as_pair(S_fence + 32);
+    f.x = 20.0;
+    f.y = 20.0;
+    f = as_pair(S_fence + 48);
+    f.x = 0.0;
+    f.y = 20.0;
+    S_open = alloc(1600);
+    S_ids = alloc(1600 * 8);
+    S_rects = alloc(1600 * 48);
+    clear_all(1);
+    regions(S_open, 40, 40, 4, S_ids);
+    G_tris = alloc(100 * 36);
+    S_scene_n = scenes();
+    S_scene = G_tris + 2 * 36;
+    S_floor = alloc(sizeof(Field));
+    var o: *Field = as_field(S_floor);
+    var fifth: f32 = 0.2;
+    o.low.x = -0.5;
+    o.low.y = -fifth;
+    o.low.z = -0.5;
+    o.size = 0.5;
+    o.height = fifth;
+    o.w = 42;
+    o.d = 42;
+    return 0;
+}
+
+# The collider bench's cells: a boundary of 20 × 20, a circle and a box, both grown by 0.5.
+fn clear_all(near): i64 {
+    boundary_cells(S_open, 40, 40, 0.5, S_fence, near);
+    var a: Pair;
+    var b: Pair;
+    a.x = 10.0;
+    a.y = 10.0;
+    b = a;
+    close_shape(S_open, 40, 40, 0.5, &a, &b, 3.5);
+    a.x = 15.0;
+    a.y = 2.0;
+    b.x = 18.0;
+    b.y = 8.0;
+    return close_shape(S_open, 40, 40, 0.5, &a, &b, 0.5);
+}
+
+# A path, or −1 when an end is closed.
+fn search_or_none(g: *Grid, sx, sy, tx, ty): i64 {
+    if (open_at(g, sx, sy) == 0 || open_at(g, tx, ty) == 0) { return put(-1); }
+    return astar(g, sy * g.w + sx, ty * g.w + tx, 1.0);
+}
+
+# The signs of 64 triples.
+fn signs(p): i64 {
+    var i = 0;
+    var sum = 0;
+    while (i < SIGNS) {
+        var a: *Pair = as_pair(p + i * 48);
+        var b: *Pair = as_pair(p + i * 48 + 16);
+        var c: *Pair = as_pair(p + i * 48 + 32);
+        sum = sum * 3 + exact_side(a.x, a.y, b.x, b.y, c.x, c.y) + 1;
+        i = i + 1;
+    }
+    return put(sum);
+}
+
+# Where 64 points lie to one polygon.
+fn all_held(verts, n, points): i64 {
+    var i = 0;
+    var sum = 0;
+    while (i < POINTS) {
+        sum = sum * 3 + holds(verts, n, vert(points, i));
+        i = i + 1;
+    }
+    return put(sum);
+}
+
+# A path along the line of squares.
+fn along_mesh(polys, n): i64 {
+    var from: HVec2f;
+    var to: HVec2f;
+    from.x = 1.0;
+    from.y = 1.0;
+    to.x = 2.0 * f64_from(n) - 1.0;
+    to.y = 1.0;
+    return mesh_search(polys, n, &from, &to);
+}
+
+# What a call changes is as it was: the influence map holds 0.5 to 1.5 again.
+fn prepare(k): i64 {
+    if (k != L_STAMP && k != L_DECAY && k != L_DECAY_LANES) { return 0; }
+    var i = 0;
+    while (i < 10000) {
+        var v: f32 = 0.5 + f64_from(i) * 0.0001;
+        store32(S_values + i * 4, load32(&v));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Loop k, once.
+fn run(k): i64 {
+    G_outn = 0;
+    G_expanded = 0;
+    var out: Pair;
+    var f: f32 = 0.95;
+    var wide: f64 = f;
+    switch (k) {
+        case L_FLOOR: return 0;
+        case L_SIGN_FILTER: return signs(S_signs);
+        case L_SIGN_CERTIFICATE: return signs(S_signs + SIGNS * 48);
+        case L_SIGN_EXPANSION: return signs(S_signs + 2 * SIGNS * 48);
+        case L_SIGN_INTEGERS: return signs(S_signs + 3 * SIGNS * 48);
+        case L_HOLDS_ROUND: return all_held(S_gon, 20, S_gon_points);
+        case L_HOLDS_CELLS: return all_held(S_cells, 4, S_cell_points);
+        case L_EARS_ROUND: return triangulate(S_gon, 20);
+        case L_EARS_CELLS: return triangulate(S_notched, 20);
+        case L_FUNNEL_ROUND: return funnel(S_portals, PORTALS);
+        case L_FUNNEL_CELLS: return funnel(S_steps, PORTALS);
+        case L_MESH_10: return along_mesh(S_mesh10, 10);
+        case L_MESH_100: return along_mesh(S_mesh100, 100);
+        case L_MESH_500: return along_mesh(S_mesh500, 500);
+        case L_MESH_1000: return along_mesh(S_mesh1000, 1000);
+        case L_ASTAR_10: return astar(as_grid(S_open10), 0, 99, 1.0);
+        case L_ASTAR_50: return astar(as_grid(S_open50), 0, 2499, 1.0);
+        case L_ASTAR_100: return astar(as_grid(S_open100), 0, 9999, 1.0);
+        case L_ASTAR_MAZE: return astar(as_grid(S_maze50), 50, 2499, 1.0);
+        case L_ASTAR_W2: return astar(as_grid(S_open50), 0, 2499, 2.0);
+        case L_ASTAR_BATCH: {
+            var i = 0;
+            while (i < 100) {
+                search_or_none(as_grid(S_open50), i * 7 % 50, i * 13 % 50, (i * 11 + 3) % 50, (i * 17 + 7) % 50);
+                i = i + 1;
+            }
+            return 0;
+        }
+        case L_ASTAR_200: {
+            var j = 0;
+            while (j < 20) {
+                var gx = (j * 11 + 3) % 190 + 1;
+                var gy = 199 - j * 3 % 19;
+                search_or_none(as_grid(S_maze200), (j * 7 + 1) % 190 + 1, (j * 13 + 1) % 19 + 1, gx, gy);
+                j = j + 1;
+            }
+            return 0;
+        }
+        case L_ASTAR_HALF: return astar(as_grid(S_half50), 0, 2499, 1.0);
+        case L_ASTAR32_50: return astar32(as_grid(S_open50), 0, 2499);
+        case L_ASTAR32_MAZE: return astar32(as_grid(S_maze50), 50, 2499);
+        case L_FILL_200: {
+            fill_words(G_g, INF_BITS, 40000);
+            return memset(G_done, 0, 40000);
+        }
+        case L_FILL_LANES: {
+            fill_lanes(G_g, INF_BITS, 40000);
+            return fill_lanes(G_done, 0, 5000);
+        }
+        case L_THETA_50: return theta(as_grid(S_open50), 0, 2499);
+        case L_THETA_MAZE: return theta(as_grid(S_maze50), 50, 2499);
+        case L_JPS_50: return jps(as_grid(S_open50), 0, 2499);
+        case L_JPS_100: return jps(as_grid(S_open100), 0, 9999);
+        case L_JPS_MAZE: return jps(as_grid(S_maze50), 50, 2499);
+        case L_FLOW_20: return flow_field(as_grid(S_open20), 399);
+        case L_FLOW_50: return flow_field(as_grid(S_open50), 2499);
+        case L_COMPONENTS: return components(as_grid(S_open50));
+        case L_DSTAR: return dstar(as_grid(S_open50), 0, 2499);
+        case L_DSTAR_WALL: return dstar(as_grid(S_wall50), 0, 2499);
+        case L_SMOOTH: return funnel_smooth(S_zigzag, 20);
+        case L_TO_BYTES: return to_bytes(S_mesh100, 100, G_out);
+        case L_FROM_BYTES: return from_bytes(S_bytes, S_size);
+        case L_EARS_SQUARE: return triangulate(S_square, 4);
+        case L_EARS_L: return triangulate(S_l, 6);
+        case L_ARRIVE: {
+            arrive(7.0, 7.0, vert(S_way, 1), 5.0, 5.0, &out);
+            put32(out.x);
+            return put32(out.y);
+        }
+        case L_AVOID: {
+            avoid(1.0, 0.0, S_circles, 10, 30.0, 5.0, &out);
+            put32(out.x);
+            return put32(out.y);
+        }
+        case L_TICK: {
+            f = 0.016;
+            wide = f;
+            return agent_tick(S_way, 10.0, 20.0, 1.0, wide);
+        }
+        case L_BLEND: return blend(S_inputs, 8, 5.0);
+        case L_SLOTS: {
+            var n = 0;
+            while (n < 20) {
+                slot(vert(S_way, 2), vert(S_way, 3), n, 2.0, 5);
+                n = n + 1;
+            }
+            return 0;
+        }
+        case L_STAMP: return stamp(S_values, 100, 1.0, 50.0, 50.0, 10.0, 1.0);
+        case L_DECAY: return decay(S_values, 10000, wide);
+        case L_DECAY_LANES: return decay_lanes(S_values, 10000, f);
+        case L_RVO_20: {
+            f = 0.016;
+            wide = f;
+            return rvo_step(S_rvo20, 20, 3.0, wide);
+        }
+        case L_RVO_100: {
+            f = 0.016;
+            wide = f;
+            return rvo_step(S_rvo100, 100, 3.0, wide);
+        }
+        case L_CLIP64: return clip64(S_lines, LINES);
+        case L_CLIP_WIDENED: return clip_widened(S_lines32, LINES);
+        case L_CLIP32: return clip32(S_lines32, LINES);
+        case L_CLEAR_CELLS: return clear_all(0);
+        case L_CLEAR_NEAR: return clear_all(1);
+        case L_REGIONS: return regions(S_open, 40, 40, 4, S_ids);
+        case L_RECTANGLES: return rectangles(S_ids, 40, 40, S_rects);
+        case L_RASTER_FLOOR: return raster(S_floor, G_tris, 2);
+        case L_RASTER_SCENE: return raster(S_floor, S_scene, S_scene_n);
+        default: return 0;
+    }
+}
+
+# An answer that a loop left elsewhere, as words.
+fn collect(k, got): i64 {
+    var i = 0;
+    if (k == L_STAMP || k == L_DECAY || k == L_DECAY_LANES) {
+        while (i < 5000) {
+            put(load64(S_values + i * 8));
+            i = i + 1;
+        }
+    }
+    if (k == L_CLEAR_CELLS || k == L_CLEAR_NEAR) {
+        while (i < 200) {
+            put(load64(S_open + i * 8));
+            i = i + 1;
+        }
+    }
+    switch (k) {
+        case L_TO_BYTES: G_outn = got / 8;
+        case L_FROM_BYTES: {
+            while (i < got) {
+                var p: *Poly = as_poly(G_mids + i * sizeof(Poly));
+                put(p.id);
+                put(load64(p.verts + 16));
+                put(p.m);
+                put(load32(p.near));
+                i = i + 1;
+            }
+        }
+        case L_REGIONS: {
+            while (i < 1600) {
+                put(load64(S_ids + i * 8));
+                i = i + 1;
+            }
+        }
+        case L_RECTANGLES: {
+            while (i < got) {
+                put(load64(S_rects + i * 48));
+                put(load64(S_rects + i * 48 + 8));
+                put(load64(S_rects + i * 48 + 16));
+                put(load64(S_rects + i * 48 + 24));
+                i = i + 1;
+            }
+        }
+        default: return 0;
+    }
+    return 0;
+}
+
+# The answer's words in one.
+fn digest(): i64 {
+    var h = 0xCBF29CE484222325;
+    var i = 0;
+    while (i < G_outn) {
+        h = (h ^ load64(G_out + i * 8)) * 0x100000001B3;
+        h = h ^ (h >> 32);
+        i = i + 1;
+    }
+    return h;
+}
+
+# Whether this build runs a loop.
+fn wanted(k): i64 {
+    #ifdef SIGN_PLAIN
+    return k > L_SIGN_INTEGERS && k < L_LAST_SIGN;
+    #endif
+    #ifdef SIGN_CALL
+    return k > L_SIGN_INTEGERS && k < L_LAST_SIGN;
+    #endif
+    #ifdef SIGN_FILTER
+    return k > L_SIGN_INTEGERS && k < L_LAST_SIGN;
+    #endif
+    return k != L_LAST_SIGN;
+}
+
+# The least time of a call, in picoseconds: rounds of at least 20 µs, for 15 ms or seven rounds.
+fn least_time(k): i64 {
+    var calls = 1;
+    var least = 0x7FFFFFFFFFFFFFFF;
+    var begun = clock_now_ns();
+    var rounds = 0;
+    while (rounds < 7 || clock_now_ns() - begun < 15000000) {
+        prepare(k);
+        var i = 0;
+        var t0 = clock_now_ns();
+        while (i < calls) {
+            run(k);
+            i = i + 1;
+        }
+        var ns = clock_now_ns() - t0;
+        if (ns < 20000) {
+            calls = calls * 2;
+            continue;
+        }
+        if (ns * 1000 / calls < least) { least = ns * 1000 / calls; }
+        rounds = rounds + 1;
+    }
+    return least;
+}
+
+# Each loop once, or timed.
+fn main(): i64 {
+    alloc_init();
+    set_up();
+    var k = 0;
+    while (k < L_COUNT) {
+        if (wanted(k) == 1) {
+            var name = name_of(k);
+            prepare(k);
+            collect(k, run(k));
+            var h = digest();
+            var count = G_expanded;
+            #ifdef P6_TIME
+            print(name, strlen(name));
+            print(" ps ", 4);
+            print_num(least_time(k));
+            print(" count ", 7);
+            print_num(count);
+            print(" digest ", 8);
+            fmt_hex(h);
+            println("");
+            #else
+            print("model ", 6);
+            print(name, strlen(name));
+            print(" ", 1);
+            fmt_hex(h);
+            println("");
+            #endif
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+var p6_status = main();
+sys_exit_group(p6_status);

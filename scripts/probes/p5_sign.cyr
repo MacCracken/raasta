@@ -1,0 +1,58 @@
+# The exact sign of a turn as a loop asks for it (port plan §9, P5), in four forms: a plain f64 determinant (-D
+# SIGN_PLAIN), a call of hisab's orient2d_sign for each (-D SIGN_CALL), its filter written into the loop, which calls
+# orient2d_sign only for what it leaves open (-D SIGN_FILTER), and by default the same with one more test before the
+# call: three points on one upright or level line, or two of them equal, are a 0. p5_orient.cyr holds the default to
+# exact arithmetic, and p6_loops.cyr times all four.
+
+const FILTER = 0.00000000000000088817841970012523233890533447265625;       # 2^-50; hisab's own is 3.4e-16
+
+# hisab's sign; 0 for what it refuses, which no loop here asks.
+fn exact_side(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): i64 {
+    var e, s = orient2d_sign(ax, ay, bx, by, cx, cy);
+    if (e != 0) { return 0; }
+    return s;
+}
+
+# exact_side after the zeros that need no arithmetic.
+fn rare_side(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): i64 {
+    if ((ax == bx && (bx == cx || ay == by)) || (ay == by && by == cy)) { return 0; }
+    if ((cx == ax && cy == ay) || (cx == bx && cy == by)) { return 0; }
+    return exact_side(ax, ay, bx, by, cx, cy);
+}
+
+# The sign of l − r where rounding cannot have changed it, else 0. The least normal f64 is there for products that
+# lose digits below it.
+#inline
+fn decided(l: f64, r: f64): i64 {
+    var d: f64 = l - r;
+    var m: f64 = f64_add(FILTER * (f64_abs(l) + f64_abs(r)), F64_TINY);
+    if (d > m) { return 1; }
+    if (d < -m) { return -1; }
+    return 0;
+}
+
+# 1 when c lies left of a → b, −1 when right, 0 when on that line.
+#ifdef SIGN_PLAIN
+#inline
+fn side(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): i64 {
+    var d: f64 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+    return (d > 0.0) - (d < 0.0);
+}
+#else
+#ifdef SIGN_CALL
+#inline
+fn side(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): i64 { return exact_side(ax, ay, bx, by, cx, cy); }
+#else
+#inline
+fn side(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): i64 {
+    var s = decided((bx - ax) * (cy - ay), (cx - ax) * (by - ay));
+    if (s != 0) { return s; }
+    #ifdef SIGN_FILTER
+    return exact_side(ax, ay, bx, by, cx, cy);
+    #else
+    return rare_side(ax, ay, bx, by, cx, cy);
+    #endif
+}
+#endif
+#endif
+

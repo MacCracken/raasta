@@ -1,0 +1,558 @@
+# P6's loops over agents: steering, blending, formations, influence maps and ORCA, as scripts/oracle/model/steer.py,
+# agent.py, paths.py and rvo.py have them.
+
+struct Rvo { x: f64; y: f64; vx: f32; vy: f32; wx: f32; wy: f32; radius: f32; limit: f32; }
+struct Line { nx: f64; ny: f64; c: f64; }
+struct Line32 { nx: f32; ny: f32; c: f32; }
+struct Pair { x: f64; y: f64; }
+
+const LEAST = 0.00000011920928955078125;                        # f32::EPSILON
+const NOISE = 0.0000000000000035527136788005009293556213378906250;          # 2^-48 of the speed limit
+
+#inline
+fn as_pair(p): *Pair { return p; }
+#inline
+fn as_vec3(p): *HVec3f { return p; }
+#inline
+fn as_rvo(p): *Rvo { return p; }
+#inline
+fn as_line(p): *Line { return p; }
+#inline
+fn as_line32(p): *Line32 { return p; }
+
+#inline
+fn lesser(a: f64, b: f64): f64 {
+    if (b < a) { return b; }
+    return a;
+}
+#inline
+fn greater(a: f64, b: f64): f64 {
+    if (b > a) { return b; }
+    return a;
+}
+
+# Writes an f32 answer's bits.
+fn put32(v: f64): i64 {
+    var f: f32 = v;
+    return put(load32(&f));
+}
+
+# ── steering ──
+
+# `size` along (dx, dy); nothing when that is no direction.
+fn along(dx: f64, dy: f64, size: f64, out: *Pair): i64 {
+    var n: f64 = f64_sqrt(dx * dx + dy * dy);
+    out.x = 0.0;
+    out.y = 0.0;
+    if (n < LEAST) { return 0; }
+    out.x = dx / n * size;
+    out.y = dy / n * size;
+    return 0;
+}
+
+# Arrives at a target, slowing down within a radius of it.
+fn arrive(px: f64, py: f64, target: *HVec2f, speed: f64, slow: f64, out: *Pair): i64 {
+    var tx: f64 = target.x;
+    var ty: f64 = target.y;
+    var dx: f64 = tx - px;
+    var dy: f64 = ty - py;
+    var n: f64 = f64_sqrt(dx * dx + dy * dy);
+    if (n < slow) { speed = speed * (n / slow); }
+    return along(dx, dy, speed, out);
+}
+
+# A push aside from the first of n circles that the ray along v enters. The circles are x, y, radius.
+fn avoid(vx: f64, vy: f64, circles, n, look: f64, force: f64, out: *Pair): i64 {
+    var speed: f64 = f64_sqrt(vx * vx + vy * vy);
+    out.x = 0.0;
+    out.y = 0.0;
+    if (speed < LEAST || !(look > 0.0)) { return 0; }
+    var nearest: f64 = look + 1.0;
+    var hit = 0;
+    var way: f64 = 0.0;
+    var end = circles + n * 12;
+    while (circles < end) {
+        var c: *HVec3f = as_vec3(circles);
+        circles = circles + 12;
+        var dx: f64 = c.x;
+        var dy: f64 = c.y;
+        var radius: f64 = c.z;
+        var ahead: f64 = (vx * dx + vy * dy) / speed;
+        var across: f64 = (vx * dy - vy * dx) / speed;
+        var off: f64 = f64_abs(across);
+        var chord: f64 = (radius - off) * (radius + off);
+        if (!(radius >= 0.0 && chord >= 0.0)) { continue; }
+        var half: f64 = f64_sqrt(chord);
+        var enter: f64 = greater(ahead - half, 0.0);
+        if (ahead + half >= 0.0 && enter <= look) {
+            if (hit == 0 || enter < nearest) {
+                hit = 1;
+                nearest = enter;
+                way = 1.0;
+                if (across >= 0.0) { way = -1.0; }
+            }
+        }
+    }
+    if (hit == 0) { return 0; }
+    var size: f64 = way * force * (1.0 - nearest / look);
+    out.x = -vy / speed * size;
+    out.y = vx / speed * size;
+    return 0;
+}
+
+# One tick of an agent at 0 that stands still, on its way to the first of two waypoints: seek, limit, move.
+fn agent_tick(points, speed: f64, force: f64, near: f64, dt: f64): i64 {
+    var target: *HVec2f = as_vec(points);
+    var tx: f64 = target.x;
+    var ty: f64 = target.y;
+    var left: f64 = f64_sqrt(tx * tx + ty * ty);
+    if (left < near) { return 0; }
+    var f: Pair;
+    along(tx, ty, speed, &f);
+    var n: f64 = f64_sqrt(f.x * f.x + f.y * f.y);
+    if (n > force) {
+        f.x = f.x * (force / n);
+        f.y = f.y * (force / n);
+    }
+    put32(f.x);
+    put32(f.y);
+    n = f64_sqrt(f.x * f.x + f.y * f.y);
+    if (!(n > LEAST)) { return 0; }
+    if (n > speed) {
+        f.x = f.x / n * speed;
+        f.y = f.y / n * speed;
+    }
+    var step: f64 = f64_sqrt(f.x * f.x + f.y * f.y) * dt;
+    if (step > left) {
+        f.x = f.x * (left / step);
+        f.y = f.y * (left / step);
+    }
+    var vx: f32 = f.x;
+    var vy: f32 = f.y;
+    put(load32(&vx));
+    put(load32(&vy));
+    var wx: f64 = vx;
+    var wy: f64 = vy;
+    var x: f64 = 0.0 + wx * dt;
+    var y: f64 = 0.0 + wy * dt;
+    put(load64(&x));
+    return put(load64(&y));
+}
+
+# The weighted mean of n outputs (x, y, weight), held to a speed.
+fn blend(inputs, n, most: f64): i64 {
+    var x: f64 = 0.0;
+    var y: f64 = 0.0;
+    var weights: f64 = 0.0;
+    var end = inputs + n * 12;
+    while (inputs < end) {
+        var c: *HVec3f = as_vec3(inputs);
+        inputs = inputs + 12;
+        var vx: f64 = c.x;
+        var vy: f64 = c.y;
+        var w: f64 = c.z;
+        x = x + vx * w;
+        y = y + vy * w;
+        weights = weights + w;
+    }
+    if (weights == 0.0) { return 0; }
+    x = x / weights;
+    y = y / weights;
+    var size: f64 = f64_sqrt(x * x + y * y);
+    if (size > most) {
+        x = x / size * most;
+        y = y / size * most;
+    }
+    put32(x);
+    return put32(y);
+}
+
+# Slot `index` of a grid formation.
+fn slot(leader: *HVec2f, forward: *HVec2f, index, spacing: f64, columns): i64 {
+    if (index == 0) { return put(load64(leader)); }
+    var fx: f64 = forward.x;
+    var fy: f64 = forward.y;
+    var n: f64 = f64_sqrt(fx * fx + fy * fy);
+    fx = fx / n;
+    fy = fy / n;
+    var row = (index - 1) / columns;
+    var column = (index - 1) % columns;
+    var x: f64 = (f64_from(column) - (f64_from(columns) - 1.0) * 0.5) * spacing;
+    var y: f64 = -(f64_from(row) + 1.0) * spacing;
+    var px: f64 = leader.x;
+    var py: f64 = leader.y;
+    var out: HVec2f;
+    out.x = px + fx * y + fy * x;
+    out.y = py + fy * y + -fx * x;
+    return put(load64(&out));
+}
+
+# ── influence ──
+
+# Adds a value to the cells of a side × side map whose centre lies within a circle.
+fn stamp(values, side, size: f64, cx: f64, cy: f64, radius: f64, value: f64): i64 {
+    var x0 = f64_to(f64_floor((cx - radius) / size));
+    var x1 = f64_to(f64_floor((cx + radius) / size));
+    var y0 = f64_to(f64_floor((cy - radius) / size));
+    var y1 = f64_to(f64_floor((cy + radius) / size));
+    if (x0 < 0) { x0 = 0; }
+    if (y0 < 0) { y0 = 0; }
+    if (x1 >= side) { x1 = side - 1; }
+    if (y1 >= side) { y1 = side - 1; }
+    var reach: f64 = radius * radius;
+    var y = y0;
+    while (y <= y1) {
+        var dy: f64 = (f64_from(y) + 0.5) * size - cy;
+        var x = x0;
+        while (x <= x1) {
+            var dx: f64 = (f64_from(x) + 0.5) * size - cx;
+            if (dx * dx + dy * dy <= reach) {
+                var at = values + (y * side + x) * 4;
+                var old: f32 = load32(at);
+                var wide: f64 = old;
+                var new: f32 = wide + value;
+                store32(at, load32(&new));
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+
+# Multiplies n values, one at a time.
+fn decay(values, n, factor: f64): i64 {
+    var end = values + n * 4;
+    while (values < end) {
+        var old: f32 = load32(values);
+        var wide: f64 = old;
+        var new: f32 = wide * factor;
+        store32(values, load32(&new));
+        values = values + 4;
+    }
+    return 0;
+}
+
+# The same four at a time in f32. The product of two f32s is exact in f64, so one rounding is all that either form does.
+fn decay_lanes(values, n, factor: f32): i64 {
+    var row: f32[64];
+    var i = 0;
+    while (i < 64) {
+        store32(&row + i * 4, load32(&factor));
+        i = i + 1;
+    }
+    var end = values + n * 4;
+    while (values + 256 <= end) {
+        f32v_mul(values, values, &row, 64);
+        values = values + 256;
+    }
+    return decay(values, (end - values) / 4, factor);
+}
+
+# ── ORCA ──
+
+# The plane that a keeps to for b, as a unit normal and its distance from 0.
+fn half_plane(a: *Rvo, b: *Rvo, inv_tau: f64, inv_dt: f64, tie: f64, out: *Line): i64 {
+    var px: f64 = b.x - a.x;
+    var py: f64 = b.y - a.y;
+    var ax: f64 = a.vx;
+    var ay: f64 = a.vy;
+    var bx: f64 = b.vx;
+    var by: f64 = b.vy;
+    var vx: f64 = ax - bx;
+    var vy: f64 = ay - by;
+    var ra: f64 = a.radius;
+    var rb: f64 = b.radius;
+    var size: f64 = ra + rb;
+    var far2: f64 = px * px + py * py;
+    var size2: f64 = size * size;
+    var ux: f64 = 0.0;
+    var uy: f64 = 0.0;
+    var nx: f64 = tie;
+    var ny: f64 = 0.0;
+    if (far2 > size2) {
+        var wx: f64 = vx - px * inv_tau;
+        var wy: f64 = vy - py * inv_tau;
+        var w2: f64 = wx * wx + wy * wy;
+        var back: f64 = wx * px + wy * py;
+        if (back < 0.0 && back * back > size2 * w2) {
+            var n: f64 = f64_sqrt(w2);
+            nx = wx / n;
+            ny = wy / n;
+            ux = nx * (size * inv_tau - n);
+            uy = ny * (size * inv_tau - n);
+        } else {
+            var leg: f64 = f64_sqrt(far2 - size2);
+            var dx: f64 = 0.0;
+            var dy: f64 = 0.0;
+            if (px * wy - py * wx > 0.0) {
+                dx = px * leg - py * size;
+                dy = px * size + py * leg;
+            } else {
+                dx = -(px * leg + py * size);
+                dy = -(-px * size + py * leg);
+            }
+            dx = dx / far2;
+            dy = dy / far2;
+            var k: f64 = vx * dx + vy * dy;
+            ux = dx * k - vx;
+            uy = dy * k - vy;
+            nx = -dy;
+            ny = dx;
+        }
+    } else {
+        var wx: f64 = vx - px * inv_dt;
+        var wy: f64 = vy - py * inv_dt;
+        var n: f64 = f64_sqrt(wx * wx + wy * wy);
+        if (n > 0.0) {
+            nx = wx / n;
+            ny = wy / n;
+        } else {
+            n = 0.0;
+            var away: f64 = f64_sqrt(far2);
+            if (away > 0.0) {
+                nx = -px / away;
+                ny = -py / away;
+            }
+        }
+        ux = nx * (size * inv_dt - n);
+        uy = ny * (size * inv_dt - n);
+    }
+    out.nx = nx;
+    out.ny = ny;
+    out.c = nx * (ax + ux * 0.5) + ny * (ay + uy * 0.5);
+    return 0;
+}
+
+# The best velocity on the line of plane k, within the limit and the planes before it; 0 when there is none.
+fn on_line(lines, k, limit: f64, wx: f64, wy: f64, v: *Pair): i64 {
+    var own: *Line = as_line(lines + k * sizeof(Line));
+    var c: f64 = own.c;
+    if (!(f64_abs(c) <= limit)) { return 0; }
+    var dx: f64 = own.ny;
+    var dy: f64 = -own.nx;
+    var x: f64 = c * own.nx;
+    var y: f64 = c * own.ny;
+    var hi: f64 = f64_sqrt((limit - c) * (limit + c));
+    var lo: f64 = -hi;
+    var end = lines + k * sizeof(Line);
+    while (lines < end) {
+        var m: *Line = as_line(lines);
+        lines = lines + sizeof(Line);
+        var mx: f64 = m.nx;
+        var my: f64 = m.ny;
+        var slope: f64 = dx * mx + dy * my;
+        var short: f64 = m.c - (mx * x + my * y);
+        if (slope == 0.0) {
+            if (short > 0.0) { return 0; }
+        } else {
+            if (slope > 0.0) { lo = greater(lo, short / slope); } else { hi = lesser(hi, short / slope); }
+        }
+        if (lo > hi) { return 0; }
+    }
+    var t: f64 = dx * wx + dy * wy;
+    t = lesser(greater(t, lo), hi);
+    v.x = x + dx * t;
+    v.y = y + dy * t;
+    return 1;
+}
+
+# The velocity nearest the wanted one within the limit and n planes; returns the first plane that leaves none, or n.
+fn nearest_velocity(lines, n, limit: f64, wx: f64, wy: f64, v: *Pair): i64 {
+    var size: f64 = f64_sqrt(wx * wx + wy * wy);
+    v.x = wx;
+    v.y = wy;
+    if (size > limit) {
+        v.x = wx * (limit / size);
+        v.y = wy * (limit / size);
+    }
+    var k = 0;
+    while (k < n) {
+        var m: *Line = as_line(lines + k * sizeof(Line));
+        var short: f64 = m.c - (m.nx * v.x + m.ny * v.y);
+        if (short > NOISE * limit) {
+            G_expanded = G_expanded + k;                        # pairs of planes
+            if (on_line(lines, k, limit, wx, wy, v) == 0) { return k; }
+        }
+        k = k + 1;
+    }
+    return n;
+}
+
+# One tick of n agents, copied first as the bench does. They are walked in the order of the hash's cells: by y, by x,
+# by number. Returns how many had no velocity that keeps to every plane; no agent of these scenes does, and none is
+# solved for here.
+fn rvo_step(from, n, tau: f64, dt: f64): i64 {
+    var agents = G_g;
+    var order = G_up;
+    var lines = G_heap;
+    var found = G_mids;
+    memcpy(agents, from, n * sizeof(Rvo));
+    var far: f64 = tau * 20.0;
+    var far2: f64 = far * far;
+    var per_cell: f64 = 1.0 / far;
+    var inv_tau: f64 = 1.0 / tau;
+    var inv_dt: f64 = 1.0 / dt;
+    var i = 0;
+    while (i < n) {
+        var a: *Rvo = as_rvo(agents + i * sizeof(Rvo));
+        var kx = f64_to(f64_floor(a.x * per_cell)) + 1048576;
+        var ky = f64_to(f64_floor(a.y * per_cell)) + 1048576;
+        var key = (ky << 42) | (kx << 21) | i;
+        var j = i;
+        while (j > 0) {
+            var before = load64(order + (j - 1) * 8);
+            if (before < key) { break; }
+            store64(order + j * 8, before);
+            j = j - 1;
+        }
+        store64(order + j * 8, key);
+        i = i + 1;
+    }
+    var unsolved = 0;
+    i = 0;
+    while (i < n) {
+        var a: *Rvo = as_rvo(agents + i * sizeof(Rvo));
+        var ax: f64 = a.x;
+        var ay: f64 = a.y;
+        var m = 0;
+        var k = 0;
+        while (k < n) {
+            var j = load64(order + k * 8) & 0x1FFFFF;
+            k = k + 1;
+            if (j == i) { continue; }
+            var b: *Rvo = as_rvo(agents + j * sizeof(Rvo));
+            var dx: f64 = b.x - ax;
+            var dy: f64 = b.y - ay;
+            if (dx * dx + dy * dy > far2) { continue; }
+            var tie: f64 = 1.0;
+            if (j < i) { tie = -1.0; }
+            half_plane(a, b, inv_tau, inv_dt, tie, as_line(lines + m * sizeof(Line)));
+            m = m + 1;
+        }
+        var v: Pair;
+        var wx: f64 = a.wx;
+        var wy: f64 = a.wy;
+        var limit: f64 = a.limit;
+        if (nearest_velocity(lines, m, limit, wx, wy, &v) < m) { unsolved = unsolved + 1; }
+        set_vec(found + i * 8, v.x, v.y);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        var a: *Rvo = as_rvo(agents + i * sizeof(Rvo));
+        var v: *HVec2f = as_vec(found + i * 8);
+        a.vx = v.x;
+        a.vy = v.y;
+        var vx: f64 = v.x;
+        var vy: f64 = v.y;
+        a.x = a.x + vx * dt;
+        var y: f64 = a.y + vy * dt;
+        a.y = y;
+        put(load64(v));
+        put(load64(a));
+        put(load64(&y));
+        i = i + 1;
+    }
+    return unsolved;
+}
+
+# What the widening costs in the pair loop: each line clipped by those before it, from f64 lines, from f32 lines
+# evaluated in f64, and all in f32.
+fn clip64(lines, n): i64 {
+    var k = 0;
+    while (k < n) {
+        var own: *Line = as_line(lines + k * sizeof(Line));
+        var dx: f64 = own.ny;
+        var dy: f64 = -own.nx;
+        var x: f64 = own.c * own.nx;
+        var y: f64 = own.c * own.ny;
+        var hi: f64 = 1000.0;
+        var lo: f64 = -1000.0;
+        var p = lines;
+        var end = lines + k * sizeof(Line);
+        while (p < end) {
+            var m: *Line = as_line(p);
+            p = p + sizeof(Line);
+            var mx: f64 = m.nx;
+            var my: f64 = m.ny;
+            var slope: f64 = dx * mx + dy * my;
+            var short: f64 = m.c - (mx * x + my * y);
+            if (slope > 0.0) { lo = greater(lo, short / slope); } else { hi = lesser(hi, short / slope); }
+        }
+        put(load64(&lo) ^ load64(&hi));
+        k = k + 1;
+    }
+    return 0;
+}
+
+# clip64 from f32 lines.
+fn clip_widened(lines, n): i64 {
+    var k = 0;
+    while (k < n) {
+        var own: *Line32 = as_line32(lines + k * sizeof(Line32));
+        var nx: f64 = own.nx;
+        var ny: f64 = own.ny;
+        var c: f64 = own.c;
+        var dx: f64 = ny;
+        var dy: f64 = -nx;
+        var x: f64 = c * nx;
+        var y: f64 = c * ny;
+        var hi: f64 = 1000.0;
+        var lo: f64 = -1000.0;
+        var p = lines;
+        var end = lines + k * sizeof(Line32);
+        while (p < end) {
+            var m: *Line32 = as_line32(p);
+            p = p + sizeof(Line32);
+            var mx: f64 = m.nx;
+            var my: f64 = m.ny;
+            var mc: f64 = m.c;
+            var slope: f64 = dx * mx + dy * my;
+            var short: f64 = mc - (mx * x + my * y);
+            if (slope > 0.0) { lo = greater(lo, short / slope); } else { hi = lesser(hi, short / slope); }
+        }
+        put(load64(&lo) ^ load64(&hi));
+        k = k + 1;
+    }
+    return 0;
+}
+
+#inline
+fn lesser32(a: f32, b: f32): f32 {
+    if (b < a) { return b; }
+    return a;
+}
+#inline
+fn greater32(a: f32, b: f32): f32 {
+    if (b > a) { return b; }
+    return a;
+}
+
+# clip64 in f32.
+fn clip32(lines, n): i64 {
+    var k = 0;
+    while (k < n) {
+        var own: *Line32 = as_line32(lines + k * sizeof(Line32));
+        var dx: f32 = own.ny;
+        var dy: f32 = -own.nx;
+        var x: f32 = own.c * own.nx;
+        var y: f32 = own.c * own.ny;
+        var hi: f32 = 1000.0;
+        var lo: f32 = -1000.0;
+        var p = lines;
+        var end = lines + k * sizeof(Line32);
+        while (p < end) {
+            var m: *Line32 = as_line32(p);
+            p = p + sizeof(Line32);
+            var mx: f32 = m.nx;
+            var my: f32 = m.ny;
+            var slope: f32 = dx * mx + dy * my;
+            var short: f32 = m.c - (mx * x + my * y);
+            if (slope > 0.0) { lo = greater32(lo, short / slope); } else { hi = lesser32(hi, short / slope); }
+        }
+        put(load32(&lo) ^ load32(&hi));
+        k = k + 1;
+    }
+    return 0;
+}

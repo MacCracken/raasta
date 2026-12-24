@@ -19,7 +19,7 @@ python3 -I -B scripts/oracle/sweep.py --undo           # each repair of 1.1.0 ta
 python3 -I -B scripts/oracle/sweep.py --undo tile      # those whose name holds this, so that several can run side by side
 python3 -I -B scripts/oracle/cr_verify.py --quick      # P2: the correctly rounded functions on three targets
 python3 -I -B scripts/literals.py --check .            # every float literal in src/ is one of the spec's
-bash scripts/probes/run.sh                             # the gated probes (P1, P3)
+bash scripts/probes/run.sh                             # the gated probes (P1, P3, P5, P6)
 ```
 
 The scripts that build Cyrius (`cr_verify.py`, `run.sh`) run one at a time: each build refreshes `lib/`. The others can run

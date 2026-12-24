@@ -14,7 +14,8 @@ a speedup carries its numbers here and in the CHANGELOG.
 **Method for the twins**: the minimum of three runs on one pinned core, with nothing else running, read against a floor (the
 same loop with no call).
 
-Figures are ns per call. "—" is a twin not yet landed.
+Figures are ns per call. "—" is a twin not yet landed. What the twins are expected to take is P6's forecast, in
+[`port-parity.md`](development/port-parity.md); a forecast never stands in this table.
 
 | Bench | Rust 1.1.0 | Cyrius |
 |---|---:|---:|

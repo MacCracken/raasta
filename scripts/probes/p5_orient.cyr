@@ -1,0 +1,282 @@
+# P5's gated half (port plan §5 step 5): hisab's orient2d_sign gives the exact sign, also when several threads ask at
+# once, and so does the form that raasta's loops use (p5_sign.cyr). It refuses what is not finite. The triples are of
+# eight kinds, so that every tier of the function decides some: its float filter, its certificate, its expansion and
+# its integers. scripts/probes/p5_model.py makes the same triples, decides them in fractions, and counts the tiers.
+# scripts/probes/run.sh runs both, on x86_64 ELF, aarch64 (qemu) and PE (wine).
+#
+# With -D P5_SHARED the threads work in one global scratch, as a predicate does that keeps its scratch in globals.
+# That is the control: the probe must then find wrong signs, or it could not have found them in orient2d_sign.
+
+include "lib/io.cyr"
+include "lib/thread.cyr"
+include "p5_sign.cyr"
+
+const KINDS = 8;
+const EACH = 2048;
+const COUNT = 16384;
+const THREADS = 8;
+const ROUNDS = 4;
+
+struct Six { ax: f64; ay: f64; bx: f64; by: f64; cx: f64; cy: f64; }
+struct Job { signs: i64; next: *i64; ready: *i64; }
+
+# A worker's argument as the job.
+#inline
+fn as_job(p): *Job { return p; }
+
+# The next word of a linear congruential generator.
+fn next_word(s): i64 { return s * 6364136223846793005 + 1442695040888963407; }
+
+# 24 bits of a word as a whole number of −2²³ to 2²³ − 1.
+fn whole(s): f64 { return f64_from(((s >> 40) & 0xFFFFFF) - 8388608); }
+
+# Triple i, from i alone.
+fn triple(i, t: *Six): i64 {
+    var kind = i % KINDS;
+    var s = next_word(next_word(i * 7919 + 20261224));
+    var p: f64 = whole(s);
+    s = next_word(s);
+    var q: f64 = whole(s);
+    s = next_word(s);
+    var u: f64 = whole(s);
+    s = next_word(s);
+    var v: f64 = whole(s);
+    s = next_word(s);
+    var w: f64 = whole(s);
+    s = next_word(s);
+    var z: f64 = whole(s);
+    if (kind == 0) {                                            # anywhere within ±1024
+        t.ax = p * 0.0001220703125;
+        t.ay = q * 0.0001220703125;
+        t.bx = u * 0.0001220703125;
+        t.by = v * 0.0001220703125;
+        t.cx = w * 0.0001220703125;
+        t.cy = z * 0.0001220703125;
+        return kind;
+    }
+    if (kind == 1) {                                            # the corners of cells, on one line
+        t.ax = f64_floor(p * 0.00000762939453125) * 0.25;
+        t.ay = f64_floor(q * 0.00000762939453125) * 0.25;
+        t.bx = f64_floor(u * 0.00000762939453125) * 0.25;
+        t.by = f64_floor(v * 0.00000762939453125) * 0.25;
+        var k: f64 = f64_from((s >> 20) % 5) - 1.0;
+        t.cx = t.ax + (t.bx - t.ax) * k;
+        t.cy = t.ay + (t.by - t.ay) * k;
+        return kind;
+    }
+    if (kind == 2) {                                            # a point put on a line and rounded to f32
+        t.ax = p * 0.0001220703125;
+        t.ay = q * 0.0001220703125;
+        t.bx = u * 0.0001220703125;
+        t.by = v * 0.0001220703125;
+        var part: f64 = w * 0.00000011920928955078125;
+        var x: f32 = t.ax + (t.bx - t.ax) * part;
+        var y: f32 = t.ay + (t.by - t.ay) * part;
+        t.cx = x;
+        t.cy = y;
+        return kind;
+    }
+    if (kind == 3) {                                            # f32s of scales far apart, all but on one line
+        t.ax = p * 0.00000000000000000005421010862427522170037264004349708557128906250;
+        t.ay = q * 0.00000000000000000005421010862427522170037264004349708557128906250;
+        t.bx = u * 0.125;
+        t.by = v * 0.125;
+        t.cx = -t.bx * 2.0;
+        t.cy = -t.by * 2.0;
+        return kind;
+    }
+    if (kind == 4) {                                            # a small place on a far map
+        t.ax = 1048576.0 + f64_from((s >> 16) & 63) * 0.125;
+        t.ay = 1048576.0 + f64_from((s >> 22) & 63) * 0.125;
+        t.bx = 1048576.0 + f64_from((s >> 28) & 63) * 0.125;
+        t.by = 1048576.0 + f64_from((s >> 34) & 63) * 0.125;
+        t.cx = t.bx + (t.bx - t.ax);
+        t.cy = t.by + (t.by - t.ay) + f64_from((s >> 40) % 3 - 1) * 0.125;
+        return kind;
+    }
+    if (kind == 5) {                                            # beyond every f32
+        var least: f64 = f64_from_bits_of(0x1CF0000000000000);  # 2^-560
+        var great: f64 = f64_from_bits_of(0x5DF0000000000000);  # 2^480
+        t.ax = p * least;
+        t.ay = q * least;
+        t.bx = u * great;
+        t.by = v * great;
+        t.cx = -t.bx;
+        t.cy = -t.by;
+        return kind;
+    }
+    var small: f64 = 1.0;
+    # 2^-522 makes the seventh kind's points of the sixth's: products lose their digits there.
+    if (kind == 7) { small = f64_from_bits_of(0x1F50000000000000); }
+    # f64 positions, as an agent's, with a point put on a line and rounded to f64
+    t.ax = (p * 0.0001 + q * 0.00000000001) * small;
+    t.ay = (q * 0.0001 + u * 0.00000000001) * small;
+    t.bx = (u * 0.0001 + v * 0.00000000001) * small;
+    t.by = (v * 0.0001 + p * 0.00000000001) * small;
+    var part: f64 = w * 0.00000011920928955078125;
+    t.cx = t.ax + (t.bx - t.ax) * part;
+    t.cy = t.ay + (t.by - t.ay) * part;
+    # Some lie beside an upright or a level edge, by less than a product can show.
+    if (kind == 7 && ((s >> 24) & 7) == 0) {
+        t.bx = t.ax;
+        t.cx = t.ax + f64_from_bits_of(0x1CA0000000000000);
+    }
+    if (kind == 7 && ((s >> 24) & 7) == 1) {
+        t.by = t.ay;
+        t.cy = t.ay + f64_from_bits_of(0x1CA0000000000000);
+    }
+    return kind;
+}
+
+# The f64 of these bits.
+fn f64_from_bits_of(b): f64 {
+    var x: f64 = 0.0;
+    store64(&x, b);
+    return x;
+}
+
+#ifdef P5_SHARED
+var G_scratch: i64[6];
+#endif
+
+# An address as a triple.
+#inline
+fn as_six(p): *Six { return p; }
+
+# The sign of triple i as 0, 1 or 2; 9 when it is refused.
+fn sign_of(i): i64 {
+    var own: Six;
+    var t: *Six = &own;
+    #ifdef P5_SHARED
+    t = as_six(&G_scratch);
+    #endif
+    triple(i, t);
+    var e, s = orient2d_sign(t.ax, t.ay, t.bx, t.by, t.cx, t.cy);
+    if (e != 0) { return 9; }
+    return s + 1;
+}
+
+# 1 when orient2d_sign refuses a NaN and both infinities, in each of its six places.
+fn refuses(): i64 {
+    var place = 0;
+    while (place < 18) {
+        var t: Six;
+        triple(8, &t);
+        var bad = 0x7FF8000000000000;
+        if (place % 3 == 1) { bad = 0x7FF0000000000000; }
+        if (place % 3 == 2) { bad = 0xFFF0000000000000; }
+        store64(&t + place / 3 * 8, bad);
+        var e, s = orient2d_sign(t.ax, t.ay, t.bx, t.by, t.cx, t.cy);
+        if (e == 0) { return 0; }
+        place = place + 1;
+    }
+    return 1;
+}
+
+# Waits until every thread has started, then claims triples until none is left. Returns nothing; its share is counted.
+fn worker(arg): i64 {
+    var j: *Job = as_job(arg);
+    atomic_fetch_add(j.ready, 1);
+    while (atomic_load(j.ready) < THREADS) { }
+    while (1) {
+        var i = atomic_fetch_add(j.next, 1);
+        if (i >= COUNT) { break; }
+        store8(j.signs + i, sign_of(i));
+    }
+    return 0;
+}
+
+# FNV-1a over the eight bytes of v, continued from h.
+fn mix(h, v): i64 {
+    var k = 0;
+    while (k < 64) {
+        h = (h ^ ((v >> k) & 0xFF)) * 0x100000001B3;
+        k = k + 8;
+    }
+    return h;
+}
+
+# A line of the model's.
+fn model_line(what, v): i64 {
+    print("model ", 6);
+    print(what, strlen(what));
+    print(" ", 1);
+    fmt_hex(v);
+    println("");
+    return 0;
+}
+
+# The signs one after another, then by eight threads, four times over.
+fn main(): i64 {
+    alloc_init();
+    var alone = alloc(COUNT);
+    var signs = alloc(COUNT);
+    var points = 0xCBF29CE484222325;
+    var digest = 0xCBF29CE484222325;
+    var in_loops = digest;
+    var t: Six;
+    var i = 0;
+    while (i < COUNT) {
+        triple(i, &t);
+        var k = 0;
+        while (k < 6) {
+            points = mix(points, load64(&t + k * 8));
+            k = k + 1;
+        }
+        var s = sign_of(i);
+        store8(alone + i, s);
+        digest = mix(digest, s);
+        in_loops = mix(in_loops, side(t.ax, t.ay, t.bx, t.by, t.cx, t.cy) + 1);
+        i = i + 1;
+    }
+    model_line("points", points);
+    model_line("signs", digest);
+    model_line("loops", in_loops);
+    if (refuses() == 0) {
+        println("FAIL: orient2d_sign answers for what is not finite");
+        return 1;
+    }
+    var wrong = 0;
+    var round = 0;
+    while (round < ROUNDS) {
+        var next = 0;
+        var ready = 0;
+        var job: Job;
+        job.signs = signs;
+        job.next = &next;
+        job.ready = &ready;
+        memset(signs, 7, COUNT);
+        var id: i64[8];
+        i = 0;
+        while (i < THREADS) {
+            id[i] = thread_create(&worker, &job);
+            if (id[i] == 0) {
+                println("FAIL: a thread does not start");
+                return 1;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < THREADS) {
+            thread_join(id[i]);
+            i = i + 1;
+        }
+        i = 0;
+        while (i < COUNT) {
+            if (load8(signs + i) != load8(alone + i)) { wrong = wrong + 1; }
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    print("p5_orient: ", 11);
+    print_num(COUNT);
+    print(" triples alone and ", 19);
+    print_num(COUNT * ROUNDS);
+    print(" by threads, ", 13);
+    print_num(wrong);
+    println(" differ");
+    return wrong != 0;
+}
+
+var p5_status = main();
+sys_exit_group(p5_status);

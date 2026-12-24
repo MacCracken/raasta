@@ -1,0 +1,459 @@
+# P5's and P6's loops over plane geometry and meshes, as scripts/oracle/model/plane.py, mesh.py, smooth.py and
+# navbytes.py have them.
+
+struct Poly { verts: i64; n: i64; near: i64; m: i64; cost: f32; id: i32; }
+struct Mid { x: f64; y: f64; dx: f64; dy: f64; }
+
+#inline
+fn as_vec(p): *HVec2f { return p; }
+#inline
+fn as_poly(p): *Poly { return p; }
+#inline
+fn as_mid(p): *Mid { return p; }
+
+# The sign for three f32 points.
+fn turn(a: *HVec2f, b: *HVec2f, c: *HVec2f): i64 {
+    var ax: f64 = a.x;
+    var ay: f64 = a.y;
+    var bx: f64 = b.x;
+    var by: f64 = b.y;
+    var cx: f64 = c.x;
+    var cy: f64 = c.y;
+    return side(ax, ay, bx, by, cx, cy);
+}
+
+# Where p lies to a convex polygon: 2 inside it, 1 on its border, 0 outside.
+fn holds(verts, n, p: *HVec2f): i64 {
+    var px: f64 = p.x;
+    var py: f64 = p.y;
+    var last: *HVec2f = as_vec(verts + (n - 1) * 8);
+    var ax: f64 = last.x;
+    var ay: f64 = last.y;
+    var seen = 0;                                               # 1 for a left turn, 2 for a right one, 4 for level
+    var end = verts + n * 8;
+    while (verts < end) {
+        var v: *HVec2f = as_vec(verts);
+        var bx: f64 = v.x;
+        var by: f64 = v.y;
+        var s = side(ax, ay, bx, by, px, py);
+        if (s > 0) { seen = seen | 1; }
+        if (s < 0) { seen = seen | 2; }
+        if (s == 0) {
+            if (ax != bx || ay != by) { seen = seen | 4; }
+        }
+        if ((seen & 3) == 3) { return 0; }
+        ax = bx;
+        ay = by;
+        verts = verts + 8;
+    }
+    if ((seen & 3) == 0) { return 0; }
+    if ((seen & 4) != 0) { return 1; }
+    return 2;
+}
+
+#inline
+fn vert(verts, i): *HVec2f { return verts + i * 8; }
+
+# The turn at the lowest vertex of an outline whose neighbours all differ.
+fn winding(verts, n): i64 {
+    var k = 0;
+    var i = 1;
+    while (i < n) {
+        var a: *HVec2f = vert(verts, i);
+        var b: *HVec2f = vert(verts, k);
+        if (a.x < b.x || (a.x == b.x && a.y < b.y)) { k = i; }
+        i = i + 1;
+    }
+    return turn(vert(verts, (k + n - 1) % n), vert(verts, k), vert(verts, (k + 1) % n));
+}
+
+# Whether vertex i of the ring is an ear: a left turn whose triangle holds no other vertex, its border included.
+fn is_ear(verts, ring, m, i): i64 {
+    var ia = load64(ring + (i + m - 1) % m * 8);
+    var ib = load64(ring + i * 8);
+    var ic = load64(ring + (i + 1) % m * 8);
+    var a: *HVec2f = vert(verts, ia);
+    var b: *HVec2f = vert(verts, ib);
+    var c: *HVec2f = vert(verts, ic);
+    var ax: f64 = a.x;
+    var ay: f64 = a.y;
+    var bx: f64 = b.x;
+    var by: f64 = b.y;
+    var cx: f64 = c.x;
+    var cy: f64 = c.y;
+    if (side(ax, ay, bx, by, cx, cy) <= 0) { return 0; }
+    var k = 0;
+    while (k < m) {
+        var q = load64(ring + k * 8);
+        k = k + 1;
+        if (q == ia || q == ib || q == ic) { continue; }
+        var p: *HVec2f = vert(verts, q);
+        var px: f64 = p.x;
+        var py: f64 = p.y;
+        if (side(ax, ay, bx, by, px, py) < 0) { continue; }
+        if (side(bx, by, cx, cy, px, py) < 0) { continue; }
+        if (side(cx, cy, ax, ay, px, py) < 0) { continue; }
+        return 0;
+    }
+    return 1;
+}
+
+# Cuts the ears of an outline without equal neighbours; writes triples of indices, and returns how many.
+fn triangulate(verts, n): i64 {
+    var ring: i64[64];
+    var way = winding(verts, n);
+    var i = 0;
+    while (i < n) {
+        ring[i] = i;
+        if (way < 0) { ring[i] = n - 1 - i; }
+        i = i + 1;
+    }
+    if (way == 0) { return 0; }
+    var at = G_outn;
+    var m = n;
+    var turns = n * n;
+    i = 0;
+    while (m > 3 && turns > 0) {
+        turns = turns - 1;
+        if (is_ear(verts, &ring, m, i) == 1) {
+            put(ring[(i + m - 1) % m]);
+            put(ring[i]);
+            put(ring[(i + 1) % m]);
+            var k = i;
+            while (k + 1 < m) {
+                ring[k] = ring[k + 1];
+                k = k + 1;
+            }
+            m = m - 1;
+            if (i >= m) { i = 0; }
+        } else {
+            i = (i + 1) % m;
+        }
+    }
+    if (m != 3) {
+        G_outn = at;
+        return 0;
+    }
+    put(ring[0]);
+    put(ring[1]);
+    put(ring[2]);
+    return (G_outn - at) / 3;
+}
+
+#inline
+fn same(a: *HVec2f, b: *HVec2f): i64 { return a.x == b.x && a.y == b.y; }
+
+# Writes a waypoint, but none twice in a row.
+fn push_point(at, p: *HVec2f): i64 {
+    if (G_outn > at) {
+        if (same(vert(G_out, G_outn - 1), p)) { return 0; }
+    }
+    store64(G_out + G_outn * 8, load64(p));
+    G_outn = G_outn + 1;
+    return 0;
+}
+
+# The shortest way through n portals, each its left end and its right.
+fn funnel(portals, n): i64 {
+    var at = G_outn;
+    var apex: *HVec2f = vert(portals, 0);
+    var left: *HVec2f = apex;
+    var right: *HVec2f = vert(portals, 1);
+    var left_at = 0;
+    var right_at = 0;
+    push_point(at, apex);
+    var i = 1;
+    while (i < n) {
+        var nl: *HVec2f = vert(portals, i * 2);
+        var nr: *HVec2f = vert(portals, i * 2 + 1);
+        if (turn(apex, right, nr) >= 0) {
+            var keeps = same(apex, right);
+            if (keeps == 0) { keeps = turn(apex, left, nr) < 0; }
+            if (keeps == 0) {
+                push_point(at, left);
+                apex = left;
+                right = left;
+                right_at = left_at;
+                i = left_at + 1;
+                continue;
+            }
+            right = nr;
+            right_at = i;
+        }
+        if (turn(apex, left, nl) <= 0) {
+            var keeps = same(apex, left);
+            if (keeps == 0) { keeps = turn(apex, right, nl) > 0; }
+            if (keeps == 0) {
+                push_point(at, right);
+                apex = right;
+                left = right;
+                left_at = right_at;
+                i = right_at + 1;
+                continue;
+            }
+            left = nl;
+            left_at = i;
+        }
+        i = i + 1;
+    }
+    push_point(at, vert(portals, (n - 1) * 2));
+    return G_outn - at;
+}
+
+# Drops the waypoints where the way turns by less than about 15 degrees.
+fn funnel_smooth(points, n): i64 {
+    var kept = 0;
+    put(load64(points));
+    var i = 2;
+    while (i < n) {
+        var prev: *HVec2f = vert(points, kept);
+        var mid: *HVec2f = vert(points, i - 1);
+        var after: *HVec2f = vert(points, i);
+        var mx: f64 = mid.x;
+        var my: f64 = mid.y;
+        var px: f64 = prev.x;
+        var py: f64 = prev.y;
+        var qx: f64 = after.x;
+        var qy: f64 = after.y;
+        var ax: f64 = mx - px;
+        var ay: f64 = my - py;
+        var bx: f64 = qx - mx;
+        var by: f64 = qy - my;
+        var size: f64 = f64_sqrt(ax * ax + ay * ay) * f64_sqrt(bx * bx + by * by);
+        if (size > 0.0) {
+            var sine: f64 = f64_abs(ax * by - ay * bx) / size;
+            var cosine: f64 = (ax * bx + ay * by) / size;
+            if (sine > 0.26 || cosine < 0.0) {
+                put(load64(mid));
+                kept = i - 1;
+            }
+        }
+        i = i + 1;
+    }
+    put(load64(points + (n - 1) * 8));
+    return 0;
+}
+
+# ── meshes ──
+
+# The centroid from the first vertex, by areas.
+fn middle(p: *Poly, out: *Mid): i64 {
+    var verts = p.verts;
+    var n = p.n;
+    var o: *HVec2f = vert(verts, 0);
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var total: f64 = 0.0;
+    var x: f64 = 0.0;
+    var y: f64 = 0.0;
+    var ax: f64 = 0.0;
+    var ay: f64 = 0.0;
+    var k = 0;
+    while (k < n) {
+        var bx: f64 = 0.0;
+        var by: f64 = 0.0;
+        k = k + 1;
+        if (k < n) {
+            var v: *HVec2f = vert(verts, k);
+            var vx: f64 = v.x;
+            var vy: f64 = v.y;
+            bx = vx - ox;
+            by = vy - oy;
+        }
+        var w: f64 = ax * by - ay * bx;
+        total = total + w;
+        x = x + w * (ax + bx);
+        y = y + w * (ay + by);
+        ax = bx;
+        ay = by;
+    }
+    total = 3.0 * total;
+    out.x = ox;
+    out.y = oy;
+    out.dx = x / total;
+    out.dy = y / total;
+    return 0;
+}
+
+#inline
+fn between(a: *Mid, b: *Mid): f64 {
+    var dx: f64 = (a.x - b.x) + (a.dx - b.dx);
+    var dy: f64 = (a.y - b.y) + (a.dy - b.dy);
+    return f64_sqrt(dx * dx + dy * dy);
+}
+
+# The first polygon that holds p inside. No scene here starts or ends on a border.
+fn poly_at(polys, n, p: *HVec2f): i64 {
+    var i = 0;
+    while (i < n) {
+        var q: *Poly = as_poly(polys + i * sizeof(Poly));
+        if (holds(q.verts, q.n, p) == 2) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# The middle of polygon i, made when it is first asked for.
+fn mid_of(polys, mids, done, i): *Mid {
+    if ((load8(done + i) & 2) == 0) {
+        store8(done + i, load8(done + i) | 2);
+        middle(as_poly(polys + i * sizeof(Poly)), as_mid(mids + i * sizeof(Mid)));
+    }
+    return as_mid(mids + i * sizeof(Mid));
+}
+
+# The cheapest path between two polygons of a mesh whose least cost is 1: A* over the middles.
+fn mesh_search(polys, n, from: *HVec2f, to: *HVec2f): i64 {
+    var gs = G_g;
+    var up = G_up;
+    var done = G_done;
+    var heap = G_heap;
+    var mids = G_mids;
+    var s = poly_at(polys, n, from);
+    var t = poly_at(polys, n, to);
+    if (s < 0 || t < 0) { return 0; }
+    fill_lanes(gs, INF_BITS, n);
+    fill_lanes(done, 0, (n + 7) / 8);
+    store64(gs + s * 8, 0);
+    store64(up + s * 8, 0);
+    var goal: *Mid = mid_of(polys, mids, done, t);
+    var count = heap_push(heap, 0, between(mid_of(polys, mids, done, s), goal), s);
+    while (count > 0) {
+        var first: *Entry = as_entry(heap);
+        var i = first.idx;
+        count = heap_pop(heap, count);
+        if (i == t) { return walk_back(t); }
+        if ((load8(done + i) & 1) == 1) { continue; }
+        store8(done + i, load8(done + i) | 1);
+        G_expanded = G_expanded + 1;
+        var here: f64 = load64(gs + i * 8);
+        var a: *Mid = as_mid(mids + i * sizeof(Mid));
+        var p: *Poly = as_poly(polys + i * sizeof(Poly));
+        var near = p.near;
+        var end = near + p.m * 4;
+        while (near < end) {
+            var j = load32(near);
+            near = near + 4;
+            if ((load8(done + j) & 1) == 1) { continue; }
+            var b: *Mid = mid_of(polys, mids, done, j);
+            var q: *Poly = as_poly(polys + j * sizeof(Poly));
+            var c: f64 = q.cost;
+            var there: f64 = here + between(a, b) * c;
+            var old: f64 = load64(gs + j * 8);
+            if (there < old) {
+                store64(gs + j * 8, load64(&there));
+                store64(up + j * 8, i + 1);
+                count = heap_push(heap, count, there + between(b, goal), j);
+            }
+        }
+    }
+    return 0;
+}
+
+# The benches' line of n squares, 2 by 2.
+fn linear_mesh(n): i64 {
+    var polys = alloc(n * sizeof(Poly));
+    var i = 0;
+    while (i < n) {
+        var p: *Poly = as_poly(polys + i * sizeof(Poly));
+        p.verts = alloc(32);
+        p.n = 4;
+        p.near = alloc(8);
+        p.m = 0;
+        p.cost = 1.0;
+        p.id = i;
+        square(p.verts, 2.0 * f64_from(i), 0.0, 2.0);
+        if (i > 0) {
+            store32(p.near, i - 1);
+            p.m = 1;
+        }
+        if (i + 1 < n) {
+            store32(p.near + p.m * 4, i + 1);
+            p.m = p.m + 1;
+        }
+        i = i + 1;
+    }
+    return polys;
+}
+
+# Stores a vertex.
+fn set_vec(p, x: f64, y: f64): i64 {
+    var v: *HVec2f = as_vec(p);
+    v.x = x;
+    v.y = y;
+    return 0;
+}
+
+# The four vertices of a square, counter-clockwise.
+fn square(p, x: f64, y: f64, size: f64): i64 {
+    set_vec(p, x, y);
+    set_vec(p + 8, x + size, y);
+    set_vec(p + 16, x + size, y + size);
+    return set_vec(p + 24, x, y + size);
+}
+
+# RNAV version 2; returns the bytes written.
+fn to_bytes(polys, n, out): i64 {
+    var at = out;
+    store32(at, 0x56414E52);
+    store32(at + 4, 2);
+    store32(at + 8, n);
+    at = at + 12;
+    var i = 0;
+    while (i < n) {
+        var p: *Poly = as_poly(polys + i * sizeof(Poly));
+        store32(at, p.id);
+        store32(at + 4, p.n);
+        memcpy(at + 8, p.verts, p.n * 8);
+        at = at + 8 + p.n * 8;
+        store32(at, p.m);
+        memcpy(at + 4, p.near, p.m * 4);
+        at = at + 4 + p.m * 4;
+        var cost: f32 = p.cost;
+        store32(at, load32(&cost));
+        store32(at + 4, 0);
+        at = at + 8;
+        i = i + 1;
+    }
+    return at - out;
+}
+
+# Reads RNAV version 2 into polygons at G_mids; every count is checked against the bytes left. Returns the polygons,
+# or −1.
+fn from_bytes(data, size): i64 {
+    var end = data + size;
+    if (size < 12) { return -1; }
+    if (load32(data) != 0x56414E52 || load32(data + 4) != 2) { return -1; }
+    var n = load32(data + 8);
+    data = data + 12;
+    if (n > (end - data) / 20) { return -1; }
+    var polys = G_mids;
+    var room = polys + n * sizeof(Poly);
+    var i = 0;
+    while (i < n) {
+        if (end - data < 8) { return -1; }
+        var p: *Poly = as_poly(polys + i * sizeof(Poly));
+        p.id = load32(data);
+        p.n = load32(data + 4);
+        data = data + 8;
+        if (p.n > (end - data) / 8) { return -1; }
+        p.verts = room;
+        memcpy(room, data, p.n * 8);
+        room = room + p.n * 8;
+        data = data + p.n * 8;
+        if (end - data < 4) { return -1; }
+        p.m = load32(data);
+        data = data + 4;
+        if (p.m > (end - data) / 4) { return -1; }
+        p.near = room;
+        memcpy(room, data, p.m * 4);
+        room = room + ((p.m * 4 + 7) & ~7);
+        data = data + p.m * 4;
+        if (end - data < 8) { return -1; }
+        var cost: f32 = load32(data);
+        p.cost = cost;
+        data = data + 8;
+        i = i + 1;
+    }
+    return n;
+}

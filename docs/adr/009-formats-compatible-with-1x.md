@@ -27,6 +27,10 @@ read. Every count is checked against the bytes that remain before anything is al
 
 `Agent` and `RvoAgent` positions are f64 (ADR 007), so their JSON has more digits than 1.x's. 1.x reads it.
 
+**One key is added**: a `HeightSpan`'s exact `top`, in voxels and f64, after 1.x's own (E26, accepted 2026-12-24). It is written only where it is
+not `max_y`, and without it `top` is `max_y`, so a document of 1.x keeps its bytes. By reading, 1.x skips the key: nothing in 1.1.0 denies
+unknown fields.
+
 **The versions that define 1.x's JSON bytes**, recorded from `rust-old/Cargo.lock` so they outlive it:
 
 | Crate | Version | sha256 in the lockfile |

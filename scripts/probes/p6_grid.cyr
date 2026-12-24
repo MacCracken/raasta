@@ -1,0 +1,950 @@
+# P6's loops over grids: A*, Theta*, jump points, a flow field and components, as scripts/oracle/model/grid.py has them.
+# Records with inlined casts and an inlined comparison, by P1's decision. Each writes its answer to G_out.
+
+struct Grid { w: i64; h: i64; cells: i64; bits: i64; costs: i64; least: f64; }
+struct Entry { cost: f64; idx: i64; }
+
+const ROOT2 = 1.4142135623730951;
+const DIAGONAL = 0.41421356237309515;                           # √2 − 1, rounded once
+const INF_BITS = 0x7FF0000000000000;
+
+# The buffers of a search, as large as the largest grid needs: costs, parents + 1, flags, the heap.
+var G_g = 0;
+var G_up = 0;
+var G_done = 0;
+var G_heap = 0;
+# How many cells the last search expanded, or lines of sight it walked.
+var G_expanded = 0;
+
+#inline
+fn as_grid(p): *Grid { return p; }
+#inline
+fn as_entry(p): *Entry { return p; }
+
+# Whether entry a leaves the heap before b.
+#inline
+fn before(a: *Entry, b: *Entry): i64 {
+    if (a.cost < b.cost) { return 1; }
+    if (b.cost < a.cost) { return 0; }
+    return a.idx < b.idx;
+}
+
+# Pushes (cost, idx) on a heap of n entries; returns the new count.
+fn heap_push(h, n, cost: f64, idx): i64 {
+    var e: Entry;
+    e.cost = cost;
+    e.idx = idx;
+    var i = n;
+    while (i > 0) {
+        var up = (i - 1) >> 1;
+        if (before(&e, as_entry(h + up * sizeof(Entry))) == 0) { break; }
+        *as_entry(h + i * sizeof(Entry)) = *as_entry(h + up * sizeof(Entry));
+        i = up;
+    }
+    *as_entry(h + i * sizeof(Entry)) = e;
+    return n + 1;
+}
+
+# Pops the first of n entries, which the caller has read; the count falls by one.
+fn heap_pop(h, n): i64 {
+    n = n - 1;
+    var last: Entry;
+    last = *as_entry(h + n * sizeof(Entry));
+    var i = 0;
+    while (1) {
+        var c = i * 2 + 1;
+        if (c >= n) { break; }
+        if (c + 1 < n) {
+            var right = h + (c + 1) * sizeof(Entry);
+            if (before(as_entry(right), as_entry(h + c * sizeof(Entry))) == 1) { c = c + 1; }
+        }
+        if (before(&last, as_entry(h + c * sizeof(Entry))) == 1) { break; }
+        *as_entry(h + i * sizeof(Entry)) = *as_entry(h + c * sizeof(Entry));
+        i = c;
+    }
+    *as_entry(h + i * sizeof(Entry)) = last;
+    return n;
+}
+
+# Writes n words of one value.
+fn fill_words(p, v, n): i64 {
+    var end = p + n * 8;
+    while (p < end) {
+        store64(p, v);
+        p = p + 8;
+    }
+    return 0;
+}
+
+# fill_words, 64 words at a time in vector lanes.
+fn fill_lanes(p, v, n): i64 {
+    if (n < 256) { return fill_words(p, v, n); }
+    var row: i64[64];
+    fill_words(&row, v, 64);
+    var end = p + n * 8;
+    while (p + 512 <= end) {
+        iv_or(p, &row, &row, 64, 8);
+        p = p + 512;
+    }
+    return fill_words(p, v, (end - p) / 8);
+}
+
+#inline
+fn bit_at(bits, i): i64 { return (load64(bits + (i >> 6) * 8) >> (i & 63)) & 1; }
+
+#inline
+fn gap(a, b): i64 {
+    if (a < b) { return b - a; }
+    return a - b;
+}
+
+# The octile distance of two cells.
+#inline
+fn octile(x, y, gx, gy): f64 {
+    var a = gap(x, gx);
+    var b = gap(y, gy);
+    if (a < b) { return f64_from(b) + DIAGONAL * f64_from(a); }
+    return f64_from(a) + DIAGONAL * f64_from(b);
+}
+
+# Whether a cell is on the grid and open.
+#inline
+fn open_at(g: *Grid, x, y): i64 {
+    if (x < 0 || y < 0 || x >= g.w || y >= g.h) { return 0; }
+    return bit_at(g.bits, y * g.w + x);
+}
+
+# The steps in 1.1.0's order: the four sides, then the diagonals, each with the two sides it needs open.
+fn steps_of(w, dx, dy, dj, need): i64 {
+    store64(dx, 0); store64(dy, 1); store64(need, 0);
+    store64(dx + 8, 0); store64(dy + 8, -1); store64(need + 8, 0);
+    store64(dx + 16, 1); store64(dy + 16, 0); store64(need + 16, 0);
+    store64(dx + 24, -1); store64(dy + 24, 0); store64(need + 24, 0);
+    store64(dx + 32, 1); store64(dy + 32, 1); store64(need + 32, 5);
+    store64(dx + 40, 1); store64(dy + 40, -1); store64(need + 40, 6);
+    store64(dx + 48, -1); store64(dy + 48, 1); store64(need + 48, 9);
+    store64(dx + 56, -1); store64(dy + 56, -1); store64(need + 56, 10);
+    var d = 0;
+    while (d < 8) {
+        store64(dj + d * 8, load64(dy + d * 8) * w + load64(dx + d * 8));
+        d = d + 1;
+    }
+    return 0;
+}
+
+# Which of the four sides of a cell are on the grid, a bit each.
+#inline
+fn sides_of(x, y, w, h): i64 {
+    return (y + 1 < h) | ((y > 0) << 1) | ((x + 1 < w) << 2) | ((x > 0) << 3);
+}
+
+# Writes the cells from the start to i, as indices, and returns how many.
+fn walk_back(i): i64 {
+    var n = 0;
+    var k = i;
+    while (k >= 0) {
+        n = n + 1;
+        k = load64(G_up + k * 8) - 1;
+    }
+    k = n - 1;
+    while (k >= 0) {
+        store64(G_out + (G_outn + k) * 8, i);
+        i = load64(G_up + i * 8) - 1;
+        k = k - 1;
+    }
+    G_outn = G_outn + n;
+    return n;
+}
+
+# A* over a grid, its estimate times a weight.
+fn astar(g: *Grid, s, t, weight: f64): i64 {
+    var w = g.w;
+    var h = g.h;
+    var bits = g.bits;
+    var costs = g.costs;
+    var gs = G_g;
+    var up = G_up;
+    var done = G_done;
+    var heap = G_heap;
+    var least: f64 = g.least;
+    var tx = t % w;
+    var ty = t / w;
+    var dx: i64[8];
+    var dy: i64[8];
+    var dj: i64[8];
+    var need: i64[8];
+    steps_of(w, &dx, &dy, &dj, &need);
+    fill_lanes(gs, INF_BITS, g.cells);
+    fill_lanes(done, 0, (g.cells + 7) / 8);
+    store64(gs + s * 8, 0);
+    store64(up + s * 8, 0);
+    var n = heap_push(heap, 0, weight * (octile(s % w, s / w, tx, ty) * least), s);
+    while (n > 0) {
+        var first: *Entry = as_entry(heap);
+        var i = first.idx;
+        n = heap_pop(heap, n);
+        if (i == t) { return walk_back(t); }
+        if (load8(done + i) == 1) { continue; }
+        store8(done + i, 1);
+        G_expanded = G_expanded + 1;
+        var here: f64 = load64(gs + i * 8);
+        var x = i % w;
+        var y = i / w;
+        var on = sides_of(x, y, w, h);
+        var open = 0;
+        var d = 0;
+        while (d < 8) {
+            var k = d;
+            d = d + 1;
+            var step: f64 = 1.0;
+            if (k < 4) {
+                if (((on >> k) & 1) == 0) { continue; }
+            } else {
+                if ((open & need[k]) != need[k]) { continue; }
+                step = ROOT2;
+            }
+            var j = i + dj[k];
+            if (bit_at(bits, j) == 0) { continue; }
+            open = open | (1 << k);
+            if (load8(done + j) == 1) { continue; }
+            var c: f32 = load32(costs + j * 4);
+            var cost: f64 = c;
+            var there: f64 = here + step * cost;
+            var old: f64 = load64(gs + j * 8);
+            if (there < old) {
+                store64(gs + j * 8, load64(&there));
+                store64(up + j * 8, i + 1);
+                n = heap_push(heap, n, there + weight * (octile(x + dx[k], y + dy[k], tx, ty) * least), j);
+            }
+        }
+    }
+    return 0;
+}
+
+# ── the same in f32 throughout, as 1.1.0 computes: what the widening costs (D1) ──
+
+struct Entry32 { cost: f32; pad: f32; idx: i64; }
+
+#inline
+fn as_entry32(p): *Entry32 { return p; }
+
+#inline
+fn before32(a: *Entry32, b: *Entry32): i64 {
+    if (a.cost < b.cost) { return 1; }
+    if (b.cost < a.cost) { return 0; }
+    return a.idx < b.idx;
+}
+
+# heap_push for an f32 cost.
+fn heap_push32(h, n, cost: f32, idx): i64 {
+    var e: Entry32;
+    e.cost = cost;
+    e.pad = 0.0;
+    e.idx = idx;
+    var i = n;
+    while (i > 0) {
+        var up = (i - 1) >> 1;
+        if (before32(&e, as_entry32(h + up * sizeof(Entry32))) == 0) { break; }
+        *as_entry32(h + i * sizeof(Entry32)) = *as_entry32(h + up * sizeof(Entry32));
+        i = up;
+    }
+    *as_entry32(h + i * sizeof(Entry32)) = e;
+    return n + 1;
+}
+
+# heap_pop for f32 costs.
+fn heap_pop32(h, n): i64 {
+    n = n - 1;
+    var last: Entry32;
+    last = *as_entry32(h + n * sizeof(Entry32));
+    var i = 0;
+    while (1) {
+        var c = i * 2 + 1;
+        if (c >= n) { break; }
+        if (c + 1 < n) {
+            var right = h + (c + 1) * sizeof(Entry32);
+            if (before32(as_entry32(right), as_entry32(h + c * sizeof(Entry32))) == 1) { c = c + 1; }
+        }
+        if (before32(&last, as_entry32(h + c * sizeof(Entry32))) == 1) { break; }
+        *as_entry32(h + i * sizeof(Entry32)) = *as_entry32(h + c * sizeof(Entry32));
+        i = c;
+    }
+    *as_entry32(h + i * sizeof(Entry32)) = last;
+    return n;
+}
+
+const DIAGONAL32: f32 = 0.41421354;                             # f32(√2) − 1
+
+# The octile distance in f32.
+#inline
+fn octile32(x, y, gx, gy): f32 {
+    var a: f32 = f32_from_i64(gap(x, gx));
+    var b: f32 = f32_from_i64(gap(y, gy));
+    if (a < b) { return b + DIAGONAL32 * a; }
+    return a + DIAGONAL32 * b;
+}
+
+# A* in f32.
+fn astar32(g: *Grid, s, t): i64 {
+    var w = g.w;
+    var h = g.h;
+    var bits = g.bits;
+    var costs = g.costs;
+    var gs = G_g;
+    var up = G_up;
+    var done = G_done;
+    var heap = G_heap;
+    var least: f32 = g.least;
+    var root2: f32 = ROOT2;
+    var tx = t % w;
+    var ty = t / w;
+    var dx: i64[8];
+    var dy: i64[8];
+    var dj: i64[8];
+    var need: i64[8];
+    steps_of(w, &dx, &dy, &dj, &need);
+    var q = 0;
+    while (q < g.cells) {
+        store32(gs + q * 4, 0x7F800000);
+        q = q + 1;
+    }
+    fill_lanes(done, 0, (g.cells + 7) / 8);
+    store32(gs + s * 4, 0);
+    store64(up + s * 8, 0);
+    var n = heap_push32(heap, 0, octile32(s % w, s / w, tx, ty) * least, s);
+    while (n > 0) {
+        var first: *Entry32 = as_entry32(heap);
+        var i = first.idx;
+        n = heap_pop32(heap, n);
+        if (i == t) { return walk_back(t); }
+        if (load8(done + i) == 1) { continue; }
+        store8(done + i, 1);
+        G_expanded = G_expanded + 1;
+        var here: f32 = load32(gs + i * 4);
+        var x = i % w;
+        var y = i / w;
+        var on = sides_of(x, y, w, h);
+        var open = 0;
+        var d = 0;
+        while (d < 8) {
+            var k = d;
+            d = d + 1;
+            var step: f32 = 1.0;
+            if (k < 4) {
+                if (((on >> k) & 1) == 0) { continue; }
+            } else {
+                if ((open & need[k]) != need[k]) { continue; }
+                step = root2;
+            }
+            var j = i + dj[k];
+            if (bit_at(bits, j) == 0) { continue; }
+            open = open | (1 << k);
+            if (load8(done + j) == 1) { continue; }
+            var cost: f32 = load32(costs + j * 4);
+            var there: f32 = here + step * cost;
+            var old: f32 = load32(gs + j * 4);
+            if (there < old) {
+                store32(gs + j * 4, load32(&there));
+                store64(up + j * 8, i + 1);
+                n = heap_push32(heap, n, there + octile32(x + dx[k], y + dy[k], tx, ty) * least, j);
+            }
+        }
+    }
+    return 0;
+}
+
+# ── Theta* ──
+
+# The straight distance of two cells.
+#inline
+fn straight(x, y, gx, gy): f64 {
+    var a: f64 = f64_from(gap(x, gx));
+    var b: f64 = f64_from(gap(y, gy));
+    return f64_sqrt(a * a + b * b);
+}
+
+#inline
+fn sign_int(v): i64 { return (v > 0) - (v < 0); }
+
+# Whether the segment between two open cells' centres passes open cells only.
+fn in_sight(g: *Grid, a, b): i64 {
+    var w = g.w;
+    var bits = g.bits;
+    var x = b % w - a % w;
+    var y = b / w - a / w;
+    var sx = sign_int(x);
+    var sy = sign_int(y) * w;
+    var nx = x * sign_int(x);
+    var ny = y * sign_int(y);
+    var ix = 0;
+    var iy = 0;
+    while (ix < nx || iy < ny) {
+        var turn = (1 + 2 * ix) * ny - (1 + 2 * iy) * nx;
+        if (turn == 0) {
+            if (bit_at(bits, a + sx) == 0 || bit_at(bits, a + sy) == 0) { return 0; }
+        }
+        if (turn <= 0) {
+            a = a + sx;
+            ix = ix + 1;
+        }
+        if (turn >= 0) {
+            a = a + sy;
+            iy = iy + 1;
+        }
+        if (bit_at(bits, a) == 0) { return 0; }
+    }
+    return 1;
+}
+
+# Theta* over ground of cost 1.
+fn theta(g: *Grid, s, t): i64 {
+    var w = g.w;
+    var h = g.h;
+    var bits = g.bits;
+    var gs = G_g;
+    var up = G_up;
+    var done = G_done;
+    var heap = G_heap;
+    var tx = t % w;
+    var ty = t / w;
+    var dx: i64[8];
+    var dy: i64[8];
+    var dj: i64[8];
+    var need: i64[8];
+    steps_of(w, &dx, &dy, &dj, &need);
+    fill_lanes(gs, INF_BITS, g.cells);
+    fill_lanes(done, 0, (g.cells + 7) / 8);
+    store64(gs + s * 8, 0);
+    store64(up + s * 8, 0);
+    var n = heap_push(heap, 0, straight(s % w, s / w, tx, ty), s);
+    while (n > 0) {
+        var first: *Entry = as_entry(heap);
+        var i = first.idx;
+        n = heap_pop(heap, n);
+        if (i == t) { return walk_back(t); }
+        if (load8(done + i) == 1) { continue; }
+        store8(done + i, 1);
+        G_expanded = G_expanded + 1;
+        var here: f64 = load64(gs + i * 8);
+        var x = i % w;
+        var y = i / w;
+        var from = load64(up + i * 8) - 1;
+        var fx = from % w;
+        var fy = from / w;
+        var on = sides_of(x, y, w, h);
+        var open = 0;
+        var d = 0;
+        while (d < 8) {
+            var k = d;
+            d = d + 1;
+            var step: f64 = 1.0;
+            if (k < 4) {
+                if (((on >> k) & 1) == 0) { continue; }
+            } else {
+                if ((open & need[k]) != need[k]) { continue; }
+                step = ROOT2;
+            }
+            var j = i + dj[k];
+            if (bit_at(bits, j) == 0) { continue; }
+            open = open | (1 << k);
+            if (load8(done + j) == 1) { continue; }
+            var there: f64 = here + step;
+            var by = i;
+            if (from >= 0) {
+                if (in_sight(g, from, j) == 1) {
+                    var base: f64 = load64(gs + from * 8);
+                    there = base + straight(fx, fy, x + dx[k], y + dy[k]);
+                    by = from;
+                }
+            }
+            var old: f64 = load64(gs + j * 8);
+            if (there < old) {
+                store64(gs + j * 8, load64(&there));
+                store64(up + j * 8, by + 1);
+                n = heap_push(heap, n, there + straight(x + dx[k], y + dy[k], tx, ty), j);
+            }
+        }
+    }
+    return 0;
+}
+
+# ── jump points ──
+
+# The next jump point along a side from (x, y), or −1.
+fn jump_straight(g: *Grid, x, y, dx, dy, t): i64 {
+    var w = g.w;
+    while (1) {
+        x = x + dx;
+        y = y + dy;
+        if (open_at(g, x, y) == 0) { return -1; }
+        if (y * w + x == t) { return t; }
+        if (open_at(g, x + dy, y + dx) == 1) {
+            if (open_at(g, x + dy - dx, y + dx - dy) == 0) { return y * w + x; }
+        }
+        if (open_at(g, x - dy, y - dx) == 1) {
+            if (open_at(g, x - dy - dx, y - dx - dy) == 0) { return y * w + x; }
+        }
+    }
+    return -1;
+}
+
+# The next jump point in any direction, or −1.
+fn jump(g: *Grid, x, y, dx, dy, t): i64 {
+    if (dx == 0 || dy == 0) { return jump_straight(g, x, y, dx, dy, t); }
+    while (open_at(g, x + dx, y) == 1 && open_at(g, x, y + dy) == 1 && open_at(g, x + dx, y + dy) == 1) {
+        x = x + dx;
+        y = y + dy;
+        var i = y * g.w + x;
+        if (i == t) { return i; }
+        if (jump_straight(g, x, y, dx, 0, t) >= 0) { return i; }
+        if (jump_straight(g, x, y, 0, dy, t) >= 0) { return i; }
+    }
+    return -1;
+}
+
+# Adds a direction to the list of n at p; returns the new count.
+#inline
+fn add_way(p, n, dx, dy): i64 {
+    store64(p + n * 16, dx);
+    store64(p + n * 16 + 8, dy);
+    return n + 1;
+}
+
+# Jump point search over ground of cost 1.
+fn jps(g: *Grid, s, t): i64 {
+    var w = g.w;
+    var gs = G_g;
+    var up = G_up;
+    var done = G_done;
+    var heap = G_heap;
+    var tx = t % w;
+    var ty = t / w;
+    var ways: i64[16];
+    fill_lanes(gs, INF_BITS, g.cells);
+    fill_lanes(done, 0, (g.cells + 7) / 8);
+    store64(gs + s * 8, 0);
+    store64(up + s * 8, 0);
+    var n = heap_push(heap, 0, octile(s % w, s / w, tx, ty), s);
+    while (n > 0) {
+        var first: *Entry = as_entry(heap);
+        var i = first.idx;
+        n = heap_pop(heap, n);
+        if (i == t) { return fill_jumps(w, t); }
+        if (load8(done + i) == 1) { continue; }
+        store8(done + i, 1);
+        G_expanded = G_expanded + 1;
+        var here: f64 = load64(gs + i * 8);
+        var x = i % w;
+        var y = i / w;
+        var from = load64(up + i * 8) - 1;
+        var m = 0;
+        if (from < 0) {
+            m = add_way(&ways, m, 1, 0);
+            m = add_way(&ways, m, -1, 0);
+            m = add_way(&ways, m, 0, 1);
+            m = add_way(&ways, m, 0, -1);
+            m = add_way(&ways, m, 1, 1);
+            m = add_way(&ways, m, 1, -1);
+            m = add_way(&ways, m, -1, 1);
+            m = add_way(&ways, m, -1, -1);
+        } else {
+            var ux = sign_int(x - from % w);
+            var uy = sign_int(y - from / w);
+            if (ux != 0 && uy != 0) {
+                m = add_way(&ways, m, ux, 0);
+                m = add_way(&ways, m, 0, uy);
+                m = add_way(&ways, m, ux, uy);
+            } else {
+                m = add_way(&ways, m, ux, uy);
+                var side = 1;
+                while (side >= -1) {
+                    var sx = 0;
+                    var sy = side;
+                    if (ux == 0) {
+                        sx = side;
+                        sy = 0;
+                    }
+                    if (open_at(g, x + sx, y + sy) == 1 && open_at(g, x + sx - ux, y + sy - uy) == 0) {
+                        m = add_way(&ways, m, sx, sy);
+                        m = add_way(&ways, m, sx + ux, sy + uy);
+                    }
+                    side = side - 2;
+                }
+            }
+        }
+        var k = 0;
+        while (k < m) {
+            var j = jump(g, x, y, ways[k * 2], ways[k * 2 + 1], t);
+            k = k + 1;
+            if (j < 0) { continue; }
+            if (load8(done + j) == 1) { continue; }
+            var jx = j % w;
+            var jy = j / w;
+            var there: f64 = here + octile(x, y, jx, jy);
+            var old: f64 = load64(gs + j * 8);
+            if (there < old) {
+                store64(gs + j * 8, load64(&there));
+                store64(up + j * 8, i + 1);
+                n = heap_push(heap, n, there + octile(jx, jy, tx, ty), j);
+            }
+        }
+    }
+    return 0;
+}
+
+# Writes the cells of the path of jump points to t.
+fn fill_jumps(w, t): i64 {
+    var at = G_outn;
+    var points = walk_back(t);
+    var hold = G_heap;                                          # the search is over, so its heap is free
+    memcpy(hold, G_out + at * 8, points * 8);
+    var n = 0;
+    var i = load64(hold);
+    store64(G_out + at * 8, i);
+    var k = 1;
+    while (k < points) {
+        var to = load64(hold + k * 8);
+        var step = sign_int(to % w - i % w) + sign_int(to / w - i / w) * w;
+        while (i != to) {
+            i = i + step;
+            n = n + 1;
+            store64(G_out + (at + n) * 8, i);
+        }
+        k = k + 1;
+    }
+    G_outn = at + n + 1;
+    return n + 1;
+}
+
+# ── from every cell ──
+
+# The way from each cell towards t: Dijkstra from the goal. A cell's answer is its step as (dy + 1)·3 + dx + 1, 4 for
+# none.
+fn flow_field(g: *Grid, t): i64 {
+    var w = g.w;
+    var h = g.h;
+    var bits = g.bits;
+    var costs = g.costs;
+    var far = G_g;
+    var done = G_done;
+    var heap = G_heap;
+    var ways = G_out;
+    var dx: i64[8];
+    var dy: i64[8];
+    var dj: i64[8];
+    var need: i64[8];
+    steps_of(w, &dx, &dy, &dj, &need);
+    fill_lanes(far, INF_BITS, g.cells);
+    fill_lanes(ways, 4, g.cells);
+    fill_lanes(done, 0, (g.cells + 7) / 8);
+    store64(far + t * 8, 0);
+    var n = heap_push(heap, 0, 0.0, t);
+    while (n > 0) {
+        var first: *Entry = as_entry(heap);
+        var i = first.idx;
+        n = heap_pop(heap, n);
+        if (load8(done + i) == 1) { continue; }
+        store8(done + i, 1);
+        G_expanded = G_expanded + 1;
+        var here: f64 = load64(far + i * 8);
+        var c: f32 = load32(costs + i * 4);
+        var cost: f64 = c;
+        var on = sides_of(i % w, i / w, w, h);
+        var open = 0;
+        var d = 0;
+        while (d < 8) {
+            var k = d;
+            d = d + 1;
+            var step: f64 = 1.0;
+            if (k < 4) {
+                if (((on >> k) & 1) == 0) { continue; }
+            } else {
+                if ((open & need[k]) != need[k]) { continue; }
+                step = ROOT2;
+            }
+            var j = i + dj[k];
+            if (bit_at(bits, j) == 0) { continue; }
+            open = open | (1 << k);
+            if (load8(done + j) == 1) { continue; }
+            var there: f64 = here + step * cost;
+            var old: f64 = load64(far + j * 8);
+            if (there < old) {
+                store64(far + j * 8, load64(&there));
+                store64(ways + j * 8, (1 - dy[k]) * 3 + 1 - dx[k]);
+                n = heap_push(heap, n, there, j);
+            }
+        }
+    }
+    G_outn = g.cells;
+    return g.cells;
+}
+
+# An id for each open cell, −1 for a closed one: the first cell's order. A cell of infinite cost would be alone.
+fn components(g: *Grid): i64 {
+    var w = g.w;
+    var h = g.h;
+    var bits = g.bits;
+    var costs = g.costs;
+    var ids = G_out;
+    var queue = G_heap;
+    var dx: i64[8];
+    var dy: i64[8];
+    var dj: i64[8];
+    var need: i64[8];
+    steps_of(w, &dx, &dy, &dj, &need);
+    fill_lanes(ids, -1, g.cells);
+    var count = 0;
+    var s = 0;
+    while (s < g.cells) {
+        if (bit_at(bits, s) == 0 || load64(ids + s * 8) >= 0) {
+            s = s + 1;
+            continue;
+        }
+        store64(ids + s * 8, count);
+        store64(queue, s);
+        var at = 0;
+        var n = 1;
+        while (at < n) {
+            var i = load64(queue + at * 8);
+            at = at + 1;
+            if (load32(costs + i * 4) == 0x7F800000) { continue; }
+            G_expanded = G_expanded + 1;
+            var on = sides_of(i % w, i / w, w, h);
+            var open = 0;
+            var d = 0;
+            while (d < 8) {
+                var k = d;
+                d = d + 1;
+                if (k < 4) {
+                    if (((on >> k) & 1) == 0) { continue; }
+                } else {
+                    if ((open & need[k]) != need[k]) { continue; }
+                }
+                var j = i + dj[k];
+                if (bit_at(bits, j) == 0) { continue; }
+                open = open | (1 << k);
+                if (load64(ids + j * 8) >= 0) { continue; }
+                if (load32(costs + j * 4) == 0x7F800000) { continue; }
+                store64(ids + j * 8, count);
+                store64(queue + n * 8, j);
+                n = n + 1;
+            }
+        }
+        count = count + 1;
+        s = s + 1;
+    }
+    G_outn = g.cells;
+    return count;
+}
+
+# ── D* Lite, from nothing to the path (scripts/oracle/model/dstar.py) ──
+
+struct Key { k1: f64; k2: f64; idx: i64; }
+
+#inline
+fn as_key(p): *Key { return p; }
+
+#inline
+fn key_before(a: *Key, b: *Key): i64 {
+    if (a.k1 != b.k1) { return a.k1 < b.k1; }
+    if (a.k2 != b.k2) { return a.k2 < b.k2; }
+    return a.idx < b.idx;
+}
+
+# Pushes an entry of three words; returns the new count.
+fn key_push(h, n, e: *Key): i64 {
+    var i = n;
+    while (i > 0) {
+        var up = (i - 1) >> 1;
+        if (key_before(e, as_key(h + up * sizeof(Key))) == 0) { break; }
+        *as_key(h + i * sizeof(Key)) = *as_key(h + up * sizeof(Key));
+        i = up;
+    }
+    *as_key(h + i * sizeof(Key)) = *e;
+    return n + 1;
+}
+
+# Pops the first of n entries, which the caller has read.
+fn key_pop(h, n): i64 {
+    n = n - 1;
+    var last: Key;
+    last = *as_key(h + n * sizeof(Key));
+    var i = 0;
+    while (1) {
+        var c = i * 2 + 1;
+        if (c >= n) { break; }
+        if (c + 1 < n) {
+            if (key_before(as_key(h + (c + 1) * sizeof(Key)), as_key(h + c * sizeof(Key))) == 1) { c = c + 1; }
+        }
+        if (key_before(&last, as_key(h + c * sizeof(Key))) == 1) { break; }
+        *as_key(h + i * sizeof(Key)) = *as_key(h + c * sizeof(Key));
+        i = c;
+    }
+    *as_key(h + i * sizeof(Key)) = last;
+    return n;
+}
+
+var G_rhs = 0;
+var D_dx: i64[8];
+var D_dy: i64[8];
+var D_dj: i64[8];
+var D_need: i64[8];
+
+# The entry of cell i. The start and the goal stay where they are here, so that km is 0.
+fn key_of(g: *Grid, i, s, e: *Key): i64 {
+    var a: f64 = load64(G_g + i * 8);
+    var b: f64 = load64(G_rhs + i * 8);
+    if (a < b) { b = a; }
+    e.k1 = b + octile(i % g.w, i / g.w, s % g.w, s / g.w) * g.least;
+    e.k2 = b;
+    e.idx = i;
+    return 0;
+}
+
+# The open neighbours of a cell, as directions, a bit each.
+fn open_ways(g: *Grid, i): i64 {
+    var on = sides_of(i % g.w, i / g.w, g.w, g.h);
+    var open = 0;
+    var k = 0;
+    while (k < 8) {
+        var may = (on >> k) & 1;
+        if (k >= 4) { may = (open & D_need[k]) == D_need[k]; }
+        if (may == 1) { open = open | (bit_at(g.bits, i + D_dj[k]) << k); }
+        k = k + 1;
+    }
+    return open;
+}
+
+# The least cost of the way on from cell i, and the neighbour it goes through: one that is not passed, when `passed`
+# is 1.
+fn best_way(g: *Grid, i, passed, out): i64 {
+    var open = open_ways(g, i);
+    var best = -1;
+    var least: f64 = 0.0;
+    store64(&least, INF_BITS);
+    var k = 0;
+    while (open != 0) {
+        if ((open & 1) == 1) {
+            var j = i + D_dj[k];
+            var c: f32 = load32(g.costs + j * 4);
+            var step: f64 = c;
+            if (k >= 4) { step = ROOT2 * step; }
+            var on: f64 = load64(G_g + j * 8);
+            var there: f64 = step + on;
+            if (there < least && (passed == 0 || load8(G_done + j) == 0)) {
+                least = there;
+                best = j;
+            }
+        }
+        open = open >> 1;
+        k = k + 1;
+    }
+    store64(out, load64(&least));
+    return best;
+}
+
+# A cell's cost through its neighbours, and its place in the heap; returns the new count.
+fn dstar_update(g: *Grid, i, s, t, n): i64 {
+    if (i != t) {
+        store64(G_rhs + i * 8, INF_BITS);
+        if (bit_at(g.bits, i) == 1) { best_way(g, i, 0, G_rhs + i * 8); }
+    }
+    if (load64(G_g + i * 8) == load64(G_rhs + i * 8)) { return n; }
+    var e: Key;
+    key_of(g, i, s, &e);
+    return key_push(G_heap, n, &e);
+}
+
+# Every cost to t, then the path from s.
+fn dstar(g: *Grid, s, t): i64 {
+    steps_of(g.w, &D_dx, &D_dy, &D_dj, &D_need);
+    fill_lanes(G_g, INF_BITS, g.cells);
+    fill_lanes(G_rhs, INF_BITS, g.cells);
+    store64(G_rhs + t * 8, 0);
+    var e: Key;
+    key_of(g, t, s, &e);
+    var n = key_push(G_heap, 0, &e);
+    while (n > 0) {
+        var had: Key;
+        had = *as_key(G_heap);
+        var i = had.idx;
+        n = key_pop(G_heap, n);
+        key_of(g, i, s, &e);
+        if (had.k1 < e.k1 || (had.k1 == e.k1 && had.k2 < e.k2)) {
+            n = key_push(G_heap, n, &e);
+            continue;
+        }
+        var a: f64 = load64(G_g + i * 8);
+        var b: f64 = load64(G_rhs + i * 8);
+        if (a == b) { continue; }
+        G_expanded = G_expanded + 1;
+        if (a > b) {
+            store64(G_g + i * 8, load64(&b));
+        } else {
+            store64(G_g + i * 8, INF_BITS);
+            n = dstar_update(g, i, s, t, n);
+        }
+        var open = open_ways(g, i);
+        var k = 0;
+        while (open != 0) {
+            if ((open & 1) == 1) { n = dstar_update(g, i + D_dj[k], s, t, n); }
+            open = open >> 1;
+            k = k + 1;
+        }
+    }
+    put(load64(G_g + s * 8));
+    fill_lanes(G_done, 0, (g.cells + 7) / 8);
+    var at = s;
+    var cost = 0;
+    while (at >= 0) {
+        put(at);
+        if (at == t) { return 1; }
+        store8(G_done + at, 1);
+        at = best_way(g, at, 1, &cost);
+    }
+    return 0;
+}
+
+# A grid of open cells of cost 1.
+fn grid_new(w, h): *Grid {
+    var g: *Grid = as_grid(alloc(sizeof(Grid)));
+    g.w = w;
+    g.h = h;
+    g.cells = w * h;
+    g.bits = alloc((w * h + 63) / 64 * 8);
+    g.costs = alloc(w * h * 4);
+    g.least = 1.0;
+    memset(g.bits, 255, (w * h + 63) / 64 * 8);
+    var i = 0;
+    while (i < w * h) {
+        store32(g.costs + i * 4, 0x3F800000);
+        i = i + 1;
+    }
+    return g;
+}
+
+# Closes the cells of row y from x0 to before x1.
+fn close_row(g: *Grid, y, x0, x1): i64 {
+    while (x0 < x1) {
+        var i = y * g.w + x0;
+        store64(g.bits + (i >> 6) * 8, load64(g.bits + (i >> 6) * 8) & ~(1 << (i & 63)));
+        x0 = x0 + 1;
+    }
+    return 0;
+}
+
+# The benches' maze: rows `apart` cells from each other, open at the right end and at the left end in turn.
+fn maze(side, apart, door): *Grid {
+    var g: *Grid = grid_new(side, side);
+    var y = 0;
+    while (y < side) {
+        close_row(g, y, 0, side - door);
+        y = y + apart;
+    }
+    y = apart / 2;
+    while (y < side) {
+        close_row(g, y, door, side);
+        y = y + apart;
+    }
+    return g;
+}

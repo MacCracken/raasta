@@ -1,0 +1,562 @@
+# P6's loops of the bakers, as scripts/oracle/model/bake.py has them: cells clear of colliders, triangles in columns,
+# and cells joined into regions and rectangles.
+
+struct V3 { x: f64; y: f64; z: f64; }
+
+const SNAP = 0.0001;                                            # of a cell or a voxel
+
+#inline
+fn as_v3(p): *V3 { return p; }
+#inline
+fn coord(p, axis): f64 { return load64(p + axis * 8); }
+
+# ── cells clear of colliders ──
+
+# The square of the distance between a segment, but for its end, and a box; 0 when they meet.
+fn edge_gap2(a: *Pair, b: *Pair, lx: f64, ly: f64, hx: f64, hy: f64): f64 {
+    var ax: f64 = a.x;
+    var ay: f64 = a.y;
+    var bx: f64 = b.x;
+    var by: f64 = b.y;
+    var ux: f64 = bx - ax;
+    var uy: f64 = by - ay;
+    if (greater(ax, bx) >= lx && lesser(ax, bx) <= hx && greater(ay, by) >= ly && lesser(ay, by) <= hy) {
+        var s0: f64 = ux * (ly - ay) - uy * (lx - ax);
+        var s1: f64 = ux * (ly - ay) - uy * (hx - ax);
+        var s2: f64 = ux * (hy - ay) - uy * (hx - ax);
+        var s3: f64 = ux * (hy - ay) - uy * (lx - ax);
+        var low: f64 = lesser(lesser(s0, s1), lesser(s2, s3));
+        var high: f64 = greater(greater(s0, s1), greater(s2, s3));
+        if (low <= 0.0 && high >= 0.0) { return 0.0; }
+    }
+    var dx: f64 = greater(greater(lx - ax, ax - hx), 0.0);
+    var dy: f64 = greater(greater(ly - ay, ay - hy), 0.0);
+    var out: f64 = dx * dx + dy * dy;
+    var full: f64 = ux * ux + uy * uy;
+    if (full == 0.0) { return out; }
+    var k = 0;
+    while (k < 4) {
+        var x: f64 = lx;
+        var y: f64 = ly;
+        if (k == 1 || k == 2) { x = hx; }
+        if (k >= 2) { y = hy; }
+        k = k + 1;
+        var t: f64 = lesser(greater(((x - ax) * ux + (y - ay) * uy) / full, 0.0), 1.0);
+        dx = x - (ax + ux * t);
+        dy = y - (ay + uy * t);
+        out = lesser(out, dx * dx + dy * dy);
+    }
+    return out;
+}
+
+# Whether a segment comes into a box, which is all that the boundary's test asks for: edge_gap2 is 0 then, and only
+# then.
+fn edge_meets(a: *Pair, b: *Pair, lx: f64, ly: f64, hx: f64, hy: f64): i64 {
+    if (greater(a.x, b.x) < lx || lesser(a.x, b.x) > hx) { return 0; }
+    if (greater(a.y, b.y) < ly || lesser(a.y, b.y) > hy) { return 0; }
+    var gap2: f64 = edge_gap2(a, b, lx, ly, hx, hy);
+    return gap2 <= 0.0;
+}
+
+# Whether a cell of the bench lies inside the boundary, whose n points count from the grid's corner, and touches no
+# side. With `near` the whole distance is measured only for a side that comes near the cell.
+fn inside_clear(points, n, lx: f64, ly: f64, hx: f64, hy: f64, near): i64 {
+    var x: f64 = (lx + hx) / 2.0;
+    var y: f64 = (ly + hy) / 2.0;
+    var inside = 0;
+    var i = 0;
+    while (i < n) {
+        var a: *Pair = as_pair(points + (i + n - 1) % n * 16);
+        var b: *Pair = as_pair(points + i * 16);
+        i = i + 1;
+        if ((a.y > y) != (b.y > y)) {
+            if (x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) { inside = 1 - inside; }
+        }
+    }
+    if (inside == 0) { return 0; }
+    i = 0;
+    while (i < n) {
+        var a: *Pair = as_pair(points + (i + n - 1) % n * 16);
+        var b: *Pair = as_pair(points + i * 16);
+        i = i + 1;
+        if (near == 1) {
+            if (edge_meets(a, b, lx, ly, hx, hy) == 1) { return 0; }
+            continue;
+        }
+        var gap2: f64 = edge_gap2(a, b, lx, ly, hx, hy);
+        if (gap2 <= 0.0) { return 0; }
+    }
+    return 1;
+}
+
+# Closes the cells that a box, grown by `reach` with round corners, comes into: a circle is a box without extent.
+fn close_shape(open, w, h, size: f64, a: *Pair, b: *Pair, reach: f64): i64 {
+    var x0 = f64_to(f64_floor((a.x - reach) / size)) - 1;
+    var x1 = f64_to(f64_ceil((b.x + reach) / size)) + 1;
+    var y = f64_to(f64_floor((a.y - reach) / size)) - 1;
+    var y1 = f64_to(f64_ceil((b.y + reach) / size)) + 1;
+    if (x0 < 0) { x0 = 0; }
+    if (y < 0) { y = 0; }
+    if (x1 > w) { x1 = w; }
+    if (y1 > h) { y1 = h; }
+    var off: f64 = SNAP * size;
+    while (y < y1) {
+        var ly: f64 = f64_from(y) * size + off;
+        var hy: f64 = f64_from(y + 1) * size - off;
+        var dy: f64 = greater(greater(a.y - hy, ly - b.y), 0.0);
+        var x = x0;
+        while (x < x1) {
+            if (load8(open + y * w + x) == 1) {
+                var lx: f64 = f64_from(x) * size + off;
+                var hx: f64 = f64_from(x + 1) * size - off;
+                var dx: f64 = greater(greater(a.x - hx, lx - b.x), 0.0);
+                if (dx * dx + dy * dy <= reach * reach) { store8(open + y * w + x, 0); }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+
+# Every cell of a w × h grid: inside a boundary of four points.
+fn boundary_cells(open, w, h, size: f64, points, near): i64 {
+    var off: f64 = SNAP * size;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            var lx: f64 = f64_from(x) * size + off;
+            var ly: f64 = f64_from(y) * size + off;
+            var hx: f64 = f64_from(x + 1) * size - off;
+            var hy: f64 = f64_from(y + 1) * size - off;
+            store8(open + y * w + x, inside_clear(points, 4, lx, ly, hx, hy, near));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+
+# ── regions and rectangles ──
+
+# A number for each cell: 0 where it is closed or in a group of fewer than `least`.
+fn regions(open, w, h, least, ids): i64 {
+    var n = w * h;
+    var todo = G_heap;
+    var members = G_up;
+    var name = 1;
+    var s = 0;
+    fill_words(ids, 0, n);
+    while (s < n) {
+        if (load64(ids + s * 8) != 0 || load8(open + s) == 0) {
+            s = s + 1;
+            continue;
+        }
+        store64(ids + s * 8, name);
+        store64(todo, s);
+        var top = 1;
+        var count = 0;
+        while (top > 0) {
+            top = top - 1;
+            var i = load64(todo + top * 8);
+            store64(members + count * 8, i);
+            count = count + 1;
+            var x = i % w;
+            if (x > 0) { top = reach_cell(open, ids, i - 1, name, todo, top); }
+            if (x + 1 < w) { top = reach_cell(open, ids, i + 1, name, todo, top); }
+            if (i >= w) { top = reach_cell(open, ids, i - w, name, todo, top); }
+            if (i + w < n) { top = reach_cell(open, ids, i + w, name, todo, top); }
+        }
+        if (count < least) {
+            while (count > 0) {
+                count = count - 1;
+                store64(ids + load64(members + count * 8) * 8, -1);
+            }
+        } else {
+            name = name + 1;
+        }
+        s = s + 1;
+    }
+    s = 0;
+    while (s < n) {
+        if (load64(ids + s * 8) < 0) { store64(ids + s * 8, 0); }
+        s = s + 1;
+    }
+    return name - 1;
+}
+
+# Names an open cell that has no name yet, and puts it on the todo; returns the new count.
+#inline
+fn reach_cell(open, ids, j, name, todo, top): i64 {
+    if (load64(ids + j * 8) != 0 || load8(open + j) == 0) { return top; }
+    store64(ids + j * 8, name);
+    store64(todo + top * 8, j);
+    return top + 1;
+}
+
+# 1 when a neighbour is of the same region, else 0. Every such pair is linked here.
+#inline
+fn joined(ids, a, b): i64 { return load64(ids + a * 8) == load64(ids + b * 8); }
+
+# Joins the cells into rectangles: six words each at `rects`; returns how many.
+fn rectangles(ids, w, h, rects): i64 {
+    var ending = G_heap;
+    var going = G_up;
+    var ends = 0;
+    var count = 0;
+    var y = 0;
+    while (y < h) {
+        var base = y * w;
+        var goes = 0;
+        var at = 0;
+        var x = 0;
+        while (x < w) {
+            var name = load64(ids + (base + x) * 8);
+            if (name == 0) {
+                x = x + 1;
+                continue;
+            }
+            var x0 = x;
+            var down = 0;
+            if (y > 0) { down = joined(ids, base + x, base + x - w); }
+            x = x + 1;
+            while (x < w) {
+                if (load64(ids + (base + x) * 8) != name) { break; }
+                if (y > 0) { down = down | joined(ids, base + x, base + x - w); }
+                x = x + 1;
+            }
+            while (at < ends) {
+                if (load64(rects + load64(ending + at * 8) * 48) >= x0) { break; }
+                at = at + 1;
+            }
+            var found = 0;
+            if (at < ends) {
+                var r = rects + load64(ending + at * 8) * 48;
+                if (load64(r) == x0 && load64(r + 8) == x && down == 1) {
+                    if (load64(ids + (base - w + x0) * 8) == name) {
+                        store64(r + 24, y + 1);
+                        store64(going + goes * 8, load64(ending + at * 8));
+                        at = at + 1;
+                        found = 1;
+                    }
+                }
+            }
+            if (found == 0) {
+                var r = rects + count * 48;
+                store64(r, x0);
+                store64(r + 8, x);
+                store64(r + 16, y);
+                store64(r + 24, y + 1);
+                store64(r + 32, 0);
+                store64(r + 40, 0);
+                store64(going + goes * 8, count);
+                count = count + 1;
+            }
+            goes = goes + 1;
+        }
+        var swap = ending;
+        ending = going;
+        going = swap;
+        ends = goes;
+        y = y + 1;
+    }
+    return count;
+}
+
+# ── triangles in columns ──
+
+# How far p lies on the kept side of a line, 0 when within SNAP of it.
+#inline
+fn kept(x: f64, bound: f64, sign: f64): f64 {
+    var d: f64 = sign * (x - bound);
+    if (f64_abs(d) <= SNAP) { return 0.0; }
+    return d;
+}
+
+# The part of a polygon of n corners on one side of a line; returns its corners.
+fn clip(poly, n, axis, bound: f64, sign: f64, out): i64 {
+    var m = 0;
+    if (n == 0) { return 0; }
+    var a: *V3 = as_v3(poly + (n - 1) * 24);
+    var s: f64 = kept(coord(a, axis), bound, sign);
+    var i = 0;
+    while (i < n) {
+        var b: *V3 = as_v3(poly + i * 24);
+        var t: f64 = kept(coord(b, axis), bound, sign);
+        if ((s > 0.0 && t < 0.0) || (s < 0.0 && t > 0.0)) {
+            var k: f64 = s / (s - t);
+            var o: *V3 = as_v3(out + m * 24);
+            o.x = a.x + (b.x - a.x) * k;
+            o.y = a.y + (b.y - a.y) * k;
+            o.z = a.z + (b.z - a.z) * k;
+            m = m + 1;
+        }
+        if (t >= 0.0) {
+            *as_v3(out + m * 24) = *b;
+            m = m + 1;
+        }
+        a = b;
+        s = t;
+        i = i + 1;
+    }
+    return m;
+}
+
+# The part of a polygon in one row or column of cells.
+fn slab(poly, n, axis, lo: f64, out): i64 {
+    var half: i64[27];
+    var m = clip(poly, n, axis, lo, 1.0, &half);
+    return clip(&half, m, axis, lo + 1.0, -1.0, out);
+}
+
+# The least of n corners along an axis.
+fn least_of(poly, n, axis): f64 {
+    var v: f64 = coord(poly, axis);
+    var i = 1;
+    while (i < n) {
+        v = lesser(v, coord(poly + i * 24, axis));
+        i = i + 1;
+    }
+    return v;
+}
+
+# The greatest of n corners along an axis.
+fn most_of(poly, n, axis): f64 {
+    var v: f64 = coord(poly, axis);
+    var i = 1;
+    while (i < n) {
+        v = greater(v, coord(poly + i * 24, axis));
+        i = i + 1;
+    }
+    return v;
+}
+
+# Whether a polygon cut to row z spans its whole depth; from and to where, along x.
+fn full_x(row, n, z: f64, out: *Pair): i64 {
+    out.x = 1.0;
+    out.y = 0.0;
+    if (least_of(row, n, 2) > z + SNAP || most_of(row, n, 2) < z + 1.0 - SNAP) { return 0; }
+    var line = 0;
+    while (line < 2) {
+        var at: f64 = z + f64_from(line);
+        var any = 0;
+        var lo: f64 = 0.0;
+        var hi: f64 = 0.0;
+        var i = 0;
+        while (i < n) {
+            var p: *V3 = as_v3(row + i * 24);
+            i = i + 1;
+            if (f64_abs(p.z - at) <= SNAP) {
+                if (any == 0) {
+                    lo = p.x;
+                    hi = p.x;
+                }
+                lo = lesser(lo, p.x);
+                hi = greater(hi, p.x);
+                any = 1;
+            }
+        }
+        if (any == 0) { return 0; }
+        if (line == 0) {
+            out.x = lo;
+            out.y = hi;
+        } else {
+            out.x = greater(out.x, lo);
+            out.y = lesser(out.y, hi);
+        }
+        line = line + 1;
+    }
+    return out.x < out.y;
+}
+
+struct Field { low: V3; size: f64; height: f64; w: i64; d: i64; }
+
+#inline
+fn as_field(p): *Field { return p; }
+
+# Writes (cell, least voxel, end, height) for each column that a triangle of nine f32s runs through; returns how many.
+# G_expanded counts the columns that needed clipping.
+fn columns_of(f: *Field, tri): i64 {
+    var poly: i64[9];
+    var row: i64[27];
+    var cell: i64[27];
+    var i = 0;
+    while (i < 3) {
+        var v: *HVec3f = as_vec3(tri + i * 12);
+        var x: f64 = v.x;
+        var y: f64 = v.y;
+        var z: f64 = v.z;
+        var o: *V3 = as_v3(&poly + i * 24);
+        o.x = (x - f.low.x) / f.size;
+        o.y = (y - f.low.y) / f.height;
+        o.z = (z - f.low.z) / f.size;
+        i = i + 1;
+    }
+    var p: *V3 = as_v3(&poly);
+    var q: *V3 = as_v3(&poly + 24);
+    var r: *V3 = as_v3(&poly + 48);
+    var ux: f64 = q.x - p.x;
+    var uy: f64 = q.y - p.y;
+    var uz: f64 = q.z - p.z;
+    var wx: f64 = r.x - p.x;
+    var wy: f64 = r.y - p.y;
+    var wz: f64 = r.z - p.z;
+    var nx: f64 = uy * wz - uz * wy;
+    var ny: f64 = uz * wx - ux * wz;
+    var nz: f64 = ux * wy - uy * wx;
+    if (nx == 0.0 && ny == 0.0 && nz == 0.0) { return 0; }
+    var flat = f64_abs(ny) >= 0.000000001;
+    var bx: f64 = 0.0;
+    var bz: f64 = 0.0;
+    if (flat == 1) {
+        bx = -nx / ny;
+        bz = -nz / ny;
+        flat = f64_abs(bx) <= 64.0 && f64_abs(bz) <= 64.0;
+    }
+    var count = 0;
+    var z = f64_to(f64_floor(least_of(&poly, 3, 2) - SNAP));
+    var z1 = f64_to(f64_floor(most_of(&poly, 3, 2) + SNAP));
+    if (z < 0) { z = 0; }
+    if (z1 >= f.d) { z1 = f.d - 1; }
+    while (z <= z1) {
+        var fz: f64 = f64_from(z);
+        var n = slab(&poly, 3, 2, fz, &row);
+        if (n < 3) {
+            z = z + 1;
+            continue;
+        }
+        var full: Pair;
+        var whole = 0;
+        if (flat == 1) { whole = full_x(&row, n, fz, &full); }
+        var x = f64_to(f64_floor(least_of(&row, n, 0) - SNAP));
+        var x1 = f64_to(f64_floor(most_of(&row, n, 0) + SNAP));
+        if (x < 0) { x = 0; }
+        if (x1 >= f.w) { x1 = f.w - 1; }
+        while (x <= x1) {
+            var fx: f64 = f64_from(x);
+            var at = x;
+            x = x + 1;
+            var lo: f64 = 0.0;
+            var hi: f64 = 0.0;
+            if (whole == 1 && full.x <= fx && fx + 1.0 <= full.y) {
+                var y: f64 = p.y + bx * (fx - p.x) + bz * (fz - p.z);
+                lo = y + lesser(bx, 0.0) + lesser(bz, 0.0);
+                hi = y + greater(bx, 0.0) + greater(bz, 0.0);
+            } else {
+                G_expanded = G_expanded + 1;
+                var m = slab(&row, n, 0, fx, &cell);
+                if (m < 3) { continue; }
+                lo = least_of(&cell, m, 1);
+                hi = most_of(&cell, m, 1);
+            }
+            if (hi < 0.0) { continue; }
+            var from = f64_to(f64_floor(lo + SNAP));
+            if (from < 0) { from = 0; }
+            var to = f64_to(f64_ceil(hi - SNAP));
+            if (to < from + 1) { to = from + 1; }
+            put(z * f.w + at);
+            put(from);
+            put(to);
+            put(load64(&hi));
+            count = count + 1;
+        }
+        z = z + 1;
+    }
+    return count;
+}
+
+# ── the benches' triangles, in f32 arithmetic as there ──
+
+# Adds a triangle of nine f32s to those at G_tris.
+fn add_corner(x: f32, y: f32, z: f32): i64 {
+    var v: *HVec3f = as_vec3(G_tris + G_corners * 12);
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    G_corners = G_corners + 1;
+    return 0;
+}
+
+# A level rectangle.
+fn quad(x0: f32, z0: f32, x1: f32, z1: f32, y: f32): i64 {
+    add_corner(x0, y, z0);
+    add_corner(x0, y, z1);
+    add_corner(x1, y, z1);
+    add_corner(x0, y, z0);
+    add_corner(x1, y, z1);
+    return add_corner(x1, y, z0);
+}
+
+# A wall across x.
+fn wall_x(x: f32, z0: f32, z1: f32, y0: f32, y1: f32): i64 {
+    add_corner(x, y0, z0);
+    add_corner(x, y0, z1);
+    add_corner(x, y1, z1);
+    add_corner(x, y0, z0);
+    add_corner(x, y1, z1);
+    return add_corner(x, y1, z0);
+}
+
+# A wall across z.
+fn wall_z(z: f32, x0: f32, x1: f32, y0: f32, y1: f32): i64 {
+    add_corner(x0, y0, z);
+    add_corner(x1, y0, z);
+    add_corner(x1, y1, z);
+    add_corner(x0, y0, z);
+    add_corner(x1, y1, z);
+    return add_corner(x0, y1, z);
+}
+
+# A box of the obstacles' bench: its top and four sides.
+fn box(x: f32, z: f32): i64 {
+    var dx: f32 = 2.1;
+    var dz: f32 = 1.9;
+    var x1: f32 = x + dx;
+    var z1: f32 = z + dz;
+    quad(x, z, x1, z1, 1.5);
+    wall_x(x, z, z1, 0.0, 1.5);
+    wall_x(x1, z, z1, 0.0, 1.5);
+    wall_z(z, x, x1, 0.0, 1.5);
+    return wall_z(z1, x, x1, 0.0, 1.5);
+}
+
+# The floor's two triangles, then the obstacles' scene. Returns how many triangles the second has.
+fn scenes(): i64 {
+    add_corner(0.0, 0.0, 0.0);
+    add_corner(20.0, 0.0, 20.0);
+    add_corner(20.0, 0.0, 0.0);
+    add_corner(0.0, 0.0, 0.0);
+    add_corner(0.0, 0.0, 20.0);
+    add_corner(20.0, 0.0, 20.0);
+    quad(0.0, 0.0, 20.0, 14.0, 0.0);
+    box(3.3, 3.3);
+    box(8.7, 3.1);
+    box(3.2, 9.4);
+    box(9.1, 8.8);
+    wall_x(14.2, 1.0, 12.0, 0.0, 3.0);
+    var i = 0;
+    while (i < 6) {
+        var fifth: f32 = 0.2;
+        var z0: f32 = 14.0 + f64_from(i);
+        var z1: f32 = 15.0 + f64_from(i);
+        var rise: f32 = f32_from_i64(i + 1);
+        var y: f32 = fifth * rise;
+        var y0: f32 = y - fifth;
+        quad(0.0, z0, 20.0, z1, y);
+        wall_z(z0, 0.0, 20.0, y0, y);
+        i = i + 1;
+    }
+    return G_corners / 3 - 2;
+}
+
+# Every column of n triangles.
+fn raster(f: *Field, tris, n): i64 {
+    var count = 0;
+    var i = 0;
+    while (i < n) {
+        count = count + columns_of(f, tris + i * 36);
+        i = i + 1;
+    }
+    return count;
+}

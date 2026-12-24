@@ -1,6 +1,6 @@
 # 007 — f32 data, f64 evaluation, on hisab's vectors
 
-**Status**: Accepted (D1, D9). P5 measures the exact sign in raasta's loops; its result is appended here.
+**Status**: Accepted (D1, D9). P5 and P6 have measured what it costs; their results are at the end.
 **Date**: 2026-12-22
 
 ## Context
@@ -36,7 +36,7 @@ or returned.** A running cost stays in f64 for as long as it runs.
 
 - **Positive** — documents keep their size and form, and one rounding is the most a stored value carries.
 - **Negative**
-  - A conversion for each operand read and each result stored. P6 measures it.
+  - A conversion for each operand read and each result stored. P6 measured it, and it is small (at the end).
   - Cyrius only warns where an f32 meets an f64 in one expression, and computes on the raw bits. The gates take every float
     warning as an error.
   - **One mix does not warn** (P1): an f32 returned through a function pointer and bound to an f64. A callback's result is
@@ -54,3 +54,16 @@ or returned.** A running cost stays in f64 for as long as it runs.
 - **hisab's function for every operation.** Rejected: the extra roundings, and about six times the cost of the plain formula
   for a distance.
 - **raasta's own vector records.** Rejected: hisab has them now, and ADR 002 stands.
+
+## Results of P5 and P6 (2026-12-24)
+
+The figures and the method are in [`port-parity.md`](../development/port-parity.md).
+
+- **The exact sign holds from several threads**: 65,536 signs by eight threads on each of three targets, 0 wrong. With one scratch in
+  common, wrong signs appear in every run.
+- **It is not called for every sign.** A call for each makes a containment test 3.5 to 6.5 times as long. A loop decides inline what a float
+  filter can: the difference of the two products is more than 2⁻⁵⁰ of the sum of their sizes, plus the least normal number. It then looks for the
+  zeros that need no arithmetic, and asks `orient2d_sign` for the rest. The answers are the same, and the test takes 1.2 to 1.7 times the
+  plain form's time; a whole mesh search takes 1.06.
+- **Evaluating in f64 costs little.** A\* is no slower than in f32 (0.83 and 0.88 times). ORCA's pair loop takes 1.04 times as long, as long as
+  its planes are kept in f64 between two uses; kept in f32 they cost 1.24.
