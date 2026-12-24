@@ -191,6 +191,12 @@ for_target() { # sets `flag`, `how` and `exe`
         pe) flag=(--win) how=(wine) exe=$2.exe ;;
     esac
 }
+spans_are() { # <step> [<number>]: its output opens so many spans, and closes as many
+    local log=$OUT/steps/$1.out in out
+    in=$(grep -ac '\[ENTER\] raasta::' "$log")
+    out=$(grep -ac '\[EXIT\] raasta::' "$log")
+    [ "$in" -eq "$out" ] && [ "$in" -eq "${2:-$in}" ] || fail "$1 ($in spans open and $out close, not ${2:-as many})" "$log"
+}
 modules=$(find src -name '*.cyr' ! -name main.cyr | wc -l)
 if group build; then
     for t in elf aarch64 pe; do
@@ -205,12 +211,34 @@ if group build; then
         run distlib-check 'current: dist/raasta\.cyr' cyrius distlib --check
         # It only warns of a name that nothing defines, and a consumer would meet it at a call.
         ! grep -aq 'undefined' "$OUT/steps/distlib-check.out" || fail "distlib-check (the bundle uses a name nothing defines)" "$OUT/steps/distlib-check.out"
-        printf 'include "dist/raasta.cyr"\n\nalloc_init();\nprintln("raasta bundle ready");\nsys_exit_group(0);\n' > "$OUT/consumer.cyr"
+        # The bundle as a consumer takes it: included alone, built without a warning, and run, without spans and with them.
+        cat > "$OUT/consumer.cyr" << 'EOF'
+include "dist/raasta.cyr"
+
+alloc_init();
+#ifdef RAASTA_LOGGING
+print_num(raasta_log_init());
+println(" is the level");
+raasta_log_init();
+#endif
+println("raasta bundle ready");
+sys_exit_group(0);
+EOF
         for t in elf aarch64 pe; do
             for_target $t build/gates/consumer
             run "consumer-$t-build" 'OK \(' cyrius build "${flag[@]}" build/gates/consumer.cyr "$exe"
             clean "consumer-$t-build"
             run "consumer-$t" '^raasta bundle ready.?$' "${how[@]}" "$exe"
+            for_target $t build/gates/consumer-logging
+            run "logging-$t-build" 'OK \(' cyrius build "${flag[@]}" -D RAASTA_LOGGING build/gates/consumer.cyr "$exe"
+            clean "logging-$t-build"
+            # RAASTA_LOG is read, a level that shows spans shows the second call's two, and what is not understood is said.
+            run "logging-$t" '^4 is the level.?$' env RAASTA_LOG=warn,raasta=debug "${how[@]}" "$exe"
+            spans_are "logging-$t" 2
+            run "logging-$t-refused" 'RAASTA_LOG not understood' env RAASTA_LOG=raasta::grid=debug "${how[@]}" "$exe"
+            grep -aq '^3 is the level' "$OUT/steps/logging-$t-refused.out" || fail "logging-$t-refused (the default does not hold)" "$OUT/steps/logging-$t-refused.out"
+            run "logging-$t-off" '^0 is the level.?$' env RAASTA_LOG=off "${how[@]}" "$exe"
+            spans_are "logging-$t-off" 0
         done
     fi
 fi
@@ -233,6 +261,13 @@ if group suites; then
             fail "test-$t (its output differs from ELF's)" "$OUT/steps/test-$t.diff"
         fi
     done
+    # The suites again with the spans compiled in: each is built, on every way out of its function, and no result changes.
+    run test-logging "^$suites passed, 0 failed\$" cyrius test -D RAASTA_LOGGING
+    clean test-logging
+    spans_are test-logging
+    if ! diff <(told "$OUT/steps/test-elf.out") <(told "$OUT/steps/test-logging.out" | grep -avE '\[(ENTER|EXIT)\] raasta::') > "$OUT/steps/test-logging.diff"; then
+        fail "test-logging (its output differs from ELF's)" "$OUT/steps/test-logging.diff"
+    fi
 fi
 
 # ── probes: P1, P3, P5 and P6, and the correctly rounded functions (P2), on three targets ───────────────────────────

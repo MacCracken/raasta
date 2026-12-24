@@ -1,0 +1,237 @@
+# logging.tcyr — RAASTA_LOG and the spans (D14, ADR 005 rows 13, 110 and 111). It compiles them in whatever the command
+# line says.
+#
+# The golden rows are the level that each RAASTA_LOG value and each default gives, from the model of
+# tracing-subscriber's filter (scripts/oracle/model/logfilter.py); tests/parity_core.cyr replays them.
+
+#ifndef RAASTA_LOGGING
+#define RAASTA_LOGGING
+#endif
+
+include "src/logging.cyr"
+include "tests/parity_core.cyr"
+
+# What sakshi passed on since the last forget(): how many, and the text of all, each after its level and a colon.
+var seen = 0;
+var trail: i64[256];
+var trail_len = 0;
+
+# sakshi's hook: keeps the event.
+fn on_event(ts, level, category, msg, n, sixth): i64 {
+    seen = seen + 1;
+    if (trail_len + n + 24 < 2048) {
+        trail_len = trail_len + fmt_int_buf(level, &trail + trail_len);
+        store8(&trail + trail_len, 58);
+        memcpy(&trail + trail_len + 1, msg, n);
+        trail_len = trail_len + n + 2;
+        store8(&trail + trail_len - 1, 32);
+        store8(&trail + trail_len, 0);
+    }
+    return 0;
+}
+
+# Forgets what was seen, and sets the level for what comes.
+fn forget(level): i64 {
+    seen = 0;
+    trail_len = 0;
+    store8(&trail, 0);
+    return sakshi_set_level(level);
+}
+
+# logging: the level from a default and the variable's value, as _raasta_log_first puts them together.
+fn _par_dispatch(fp, n): i64 {
+    var at = 0;
+    var len = 4;
+    var otherwise = "info";
+    if (_par_eq(fp, n, "logging::init_with_level") == 1) {
+        at = 1;
+        otherwise = _par_in_text(0, &len);
+        if (otherwise == 0) { return 0; }
+    } elif (_par_eq(fp, n, "logging::init") == 0) {
+        return 0;
+    }
+    var level = -1;
+    var text_len = 0;
+    var text = _par_in_text(at, &text_len);
+    if (text != 0) { level = _raasta_log_list(text, text_len, 0); }
+    if (level < 0) { level = _raasta_log_list(otherwise, len, 1); }
+    _par_got(105, level);
+    return 1;
+}
+
+# The level this process's own RAASTA_LOG asks for, or `otherwise`.
+fn asked(otherwise): i64 {
+    var text = getenv("RAASTA_LOG");
+    if (text == 0) { return otherwise; }
+    var level = _raasta_log_list(text, strlen(text), 0);
+    if (level < 0) { return otherwise; }
+    return level;
+}
+
+# 1 when this process's RAASTA_LOG is refused, which the first call warns of.
+fn refused(): i64 {
+    var text = getenv("RAASTA_LOG");
+    if (text == 0) { return 0; }
+    return _raasta_log_list(text, strlen(text), 0) < 0;
+}
+
+# The first call sets sakshi's level, from RAASTA_LOG if this process has one; a later one leaves it.
+fn first_call_decides() {
+    test_group("raasta_log_init");
+    var want = asked(SK_INFO);
+    assert_eq(raasta_log_init(), want, "info, or what RAASTA_LOG asks for");
+    assert_eq(sakshi_get_level(), want, "... is sakshi's level");
+    assert_eq(raasta_log_init(), want, "a second call answers the same");
+    assert_eq(raasta_log_init_with_level("off"), want, "... and so does one with another default");
+    assert_eq(sakshi_get_level(), want, "... and changes nothing in sakshi either");
+    var levels: i64[6];
+    levels[0] = "off";
+    levels[1] = "error";
+    levels[2] = "warn";
+    levels[3] = "info";
+    levels[4] = "debug";
+    levels[5] = "trace";
+    for (var k = 0; k < 6; k += 1) {
+        _raasta_log_level = -1;                 # as in a process that has not called it yet
+        assert_eq(raasta_log_init_with_level(levels[k]), asked(k), levels[k]);
+        assert_eq(sakshi_get_level(), asked(k), "... is sakshi's level");
+    }
+    _raasta_log_level = -1;
+    var level = raasta_log_init_with_level("verbose,debug");
+    assert_eq(level, asked(SK_DEBUG), "a default is read past what it gets wrong");
+    _raasta_log_level = -1;
+    assert_eq(raasta_log_init_with_level("verbose"), asked(SK_ERROR), "... and is error with nothing left");
+    return 0;
+}
+
+# 1.1.0 marks both functions `#[instrument]`. Before the first call there is no subscriber, so that call records
+# nothing, whatever sakshi's level was.
+fn calls_traced() {
+    test_group("the two functions' own spans");
+    _raasta_log_level = -1;
+    forget(SK_TRACE);
+    raasta_log_init();
+    assert_eq(seen, refused(), "the first call has none");
+    _raasta_log_level = -1;
+    forget(SK_TRACE);
+    raasta_log_init_with_level("trace");
+    assert_eq(seen, refused(), "... nor has the other function's");
+    _raasta_log_level = SK_INFO;
+    forget(SK_INFO);
+    assert_eq(raasta_log_init(), SK_INFO, "a later call");
+    var want = "10:raasta::logging::init 10:raasta::logging::init_with_level ";
+    want = want_of(want, "11:raasta::logging::init_with_level 11:raasta::logging::init ");
+    assert_streq(&trail, want, "... has one in the other");
+    _raasta_log_level = SK_WARN;
+    forget(SK_WARN);
+    assert_eq(raasta_log_init(), SK_WARN, "at warn");
+    assert_eq(seen, 0, "... both are left out");
+    assert_eq(sakshi_span_depth(), 0, "every span was closed");
+    return 0;
+}
+
+# The two C strings joined, in memory that stays.
+fn want_of(a: cstring, b: cstring): i64 {
+    var p = alloc(strlen(a) + strlen(b) + 1);
+    memcpy(p, a, strlen(a));
+    memcpy(p + strlen(a), b, strlen(b) + 1);
+    return p;
+}
+
+# A function with three ways out, the shape of 1.1.0's `#[instrument]` functions: a value, a call's value, and one
+# worked out after a nested span.
+fn traced(which, out): f32 {
+    _raasta_span(SK_INFO, "raasta::grid::find_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    if (which == 0) { return -1.5; }
+    if (which == 1) { return halved(5.0); }
+    var x: f32 = traced(1, out);
+    store32(out, load32(&x));
+    var wide: f64 = x;
+    var more: f32 = wide + 1.0;
+    return more;
+}
+
+# Half of x.
+fn halved(x: f32): f32 {
+    var wide: f64 = x;
+    var half: f32 = wide / 2.0;
+    return half;
+}
+
+# One at trace, with a pair for a result.
+fn traced_low(): (i64, f32) {
+    _raasta_span(SK_TRACE, "raasta::steer::compute_steer");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    return (3, traced(0, 0));
+}
+
+# A span opens and closes once on every way out, its name on both sides, and the result is untouched.
+fn spans() {
+    test_group("spans");
+    var x: f32 = 0.0;
+    forget(SK_INFO);
+    assert(traced(0, 0) == -1.5, "an early return's value");
+    assert_streq(&trail, "10:raasta::grid::find_path 11:raasta::grid::find_path ", "... inside one ENTER and one EXIT");
+    forget(SK_INFO);
+    assert(traced(1, 0) == 2.5, "a call's value returned");
+    assert_eq(seen, 2, "... the same");
+    forget(SK_INFO);
+    assert(traced(2, &x) == 3.5 && x == 2.5, "a nested call's");
+    var want = want_of("10:raasta::grid::find_path 10:raasta::grid::find_path ",
+        "11:raasta::grid::find_path 11:raasta::grid::find_path ");
+    assert_streq(&trail, want, "... closed inside out");
+    forget(SK_TRACE);
+    var n, y = traced_low();
+    assert(n == 3 && y == -1.5, "a pair comes through whole");
+    want = want_of("10:raasta::steer::compute_steer 10:raasta::grid::find_path ",
+        "11:raasta::grid::find_path 11:raasta::steer::compute_steer ");
+    assert_streq(&trail, want, "an info span inside a trace one");
+    forget(SK_INFO);
+    n, y = traced_low();
+    want = "10:raasta::grid::find_path 11:raasta::grid::find_path ";
+    assert_streq(&trail, want, "at info the trace span is left out");
+    forget(SK_WARN);
+    n, y = traced_low();
+    assert_eq(seen, 0, "at warn there is none");
+    assert(n == 3 && y == -1.5, "... and the results are the same");
+    assert_eq(sakshi_span_depth(), 0, "every span was closed");
+    return 0;
+}
+
+# Many more calls than sakshi's stack has places leave it empty, whatever the level.
+fn spans_balance() {
+    test_group("spans over many calls");
+    var bad = 0;
+    for (var level = SK_FATAL; level <= SK_TRACE; level += 1) {
+        forget(level);
+        for (var k = 0; k < 200; k += 1) {
+            var out: f32 = 0.0;
+            var x: f32 = traced(k % 3, &out);
+        }
+        if (sakshi_span_depth() != 0) { bad = bad + 1; }
+    }
+    assert_eq(bad, 0, "no span is left open at any level");
+    assert_eq(sakshi_spans_dropped_count(), 0, "... and none was dropped");
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    assert_eq(sakshi_set_emit_hook(&on_event), 0, "the suite's own hook");
+    first_call_decides();
+    calls_traced();
+    spans();
+    spans_balance();
+    test_group("golden levels");
+    assert_eq(_par_file("tests/golden/logging.tsv") > 0, 1, "tests/golden/logging.tsv");
+    _par_summary();
+    assert_eq(_par_failed, 0, "every golden row is identical");
+    assert_eq(_par_ok, _par_rows, "every golden row was judged");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

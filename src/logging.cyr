@@ -1,0 +1,154 @@
+# logging.cyr — raasta's log level, and the spans that 1.1.0 traces (D14, ADR 005 rows 13, 110 and 111), on
+# lib/sakshi.cyr. The whole file is compiled only with `-D RAASTA_LOGGING`, 1.1.0's `logging` feature.
+# spec: logging.rs
+#
+# Levels are Rust's numbers, which are sakshi's: 0 off, 1 error, 2 warn, 3 info, 4 debug, 5 trace. The level is
+# sakshi's, so it is the whole process's, as Rust's subscriber is; a program that sets sakshi up itself needs nothing
+# from here. A consumer that defines RAASTA_LOGGING adds `sakshi` and `io` to its own stdlib leaves.
+#
+# Nearly every span is at info, which is sakshi's level from the start: with the flag, each call of a traced function
+# writes two lines unless the level is lower.
+#
+# The spans are for one thread: sakshi keeps one stack of them for the whole process. A program that defines
+# RAASTA_LOGGING calls raasta from one thread at a time, or the spans of one are closed by another; results are not
+# affected. Without the flag raasta has no state, and any number of threads may call it.
+
+#ifdef RAASTA_LOGGING
+# The level already set by raasta_log_init or raasta_log_init_with_level, or -1.
+var _raasta_log_level = -1;
+
+# raasta_log_init_with_level with `info`.
+fn raasta_log_init(): i64 {
+    if (_raasta_log_level < 0) { return _raasta_log_first("info"); }
+    _raasta_span(SK_INFO, "raasta::logging::init");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    return raasta_log_init_with_level("info");
+}
+
+# Sets the log level from the environment variable RAASTA_LOG, or from `default_level` when it is unset or not
+# understood. The first call of this or raasta_log_init decides; a later one changes nothing. Returns the level in
+# force.
+#
+# RAASTA_LOG is a comma-separated list. An item is a level, `trace` `debug` `info` `warn` `error` `off` in any case or
+# 5 to 0, or `raasta=<level>`, where `raasta` alone means trace. The last `raasta` item wins, then the last level; a
+# list with no item is off. Anything else, such as one module's level or another library's, is refused with a warning.
+#
+# `default_level` is such a list too. In it an item that is not understood is passed over, and with none left the level
+# is error, 1.1.0's own for a list with nothing valid in it.
+#
+# Call it before starting threads: it sets a level the whole process shares.
+fn raasta_log_init_with_level(default_level: cstring): i64 {
+    if (_raasta_log_level < 0) { return _raasta_log_first(default_level); }
+    _raasta_span(SK_INFO, "raasta::logging::init_with_level");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    return _raasta_log_level;
+}
+
+# The first call. It opens no span, since 1.1.0 has no subscriber to record one yet.
+fn _raasta_log_first(default_level: cstring): i64 {
+    var text = getenv("RAASTA_LOG");
+    var level = -1;
+    if (text != 0) { level = _raasta_log_list(text, strlen(text), 0); }
+    var refused = text != 0 && level < 0;
+    if (level < 0) { level = _raasta_log_list(default_level, strlen(default_level), 1); }
+    _raasta_log_level = level;
+    sakshi_set_level(level);
+    if (refused) {
+        var said = "raasta::logging: RAASTA_LOG not understood, using the default";
+        sakshi_warn(said, strlen(said));
+    }
+    return level;
+}
+
+# The level that the `n` bytes at `p` ask for. An item that is not understood makes it -1, or with `lenient` is passed
+# over, and then a list with nothing in it is SK_ERROR and not off.
+#must_use
+fn _raasta_log_list(p, n, lenient): i64 {
+    var all = 0;                 # the last level on its own: off until one comes
+    if (lenient == 1) { all = SK_ERROR; }
+    var own = -1;                # the last `raasta` item's
+    var at = 0;
+    while (at < n) {
+        var end = at;
+        while (end < n && load8(p + end) != 44) { end = end + 1; }
+        var q = p + at;
+        var len = end - at;
+        var level = 0;
+        if (len >= 6 && memeq(q, "raasta", 6) == 1 && (len == 6 || load8(q + 6) == 61)) {
+            level = SK_TRACE;
+            if (len > 7) { level = _raasta_log_word(q + 7, len - 7, 1); }
+            if (level >= 0) { own = level; }
+        } elif (len > 0) {
+            level = _raasta_log_word(q, len, 0);
+            if (level >= 0) { all = level; }
+        }
+        if (level < 0 && lenient == 0) { return -1; }
+        at = end + 1;
+    }
+    if (own >= 0) { return own; }
+    return all;
+}
+
+# The level the `n` bytes at `p`, at least one, name: a number, with `plus` after an optional `+` as Rust parses one, or
+# a word in any ASCII case. -1 for anything else.
+#must_use
+fn _raasta_log_word(p, n, plus): i64 {
+    var k = 0;
+    if (plus == 1 && n > 1 && load8(p) == 43) { k = 1; }
+    var v = 0;
+    while (k < n && load8(p + k) >= 48 && load8(p + k) <= 57) {
+        if (v <= SK_TRACE) { v = v * 10 + load8(p + k) - 48; }
+        k = k + 1;
+    }
+    if (k == n) {
+        if (v > SK_TRACE) { return -1; }
+        return v;
+    }
+    for (v = 0; v <= SK_TRACE; v += 1) {
+        if (_raasta_log_same(p, n, _raasta_log_name(v)) == 1) { return v; }
+    }
+    return -1;
+}
+
+# 1 when the `n` bytes at `p` are the lowercase word `w` in any ASCII case.
+#must_use
+fn _raasta_log_same(p, n, w: cstring): i64 {
+    if (strlen(w) != n) { return 0; }
+    for (var k = 0; k < n; k += 1) {
+        var c = load8(p + k);
+        if (c >= 65 && c <= 90) { c = c + 32; }
+        if (c != load8(w + k)) { return 0; }
+    }
+    return 1;
+}
+
+# The word for a level, 0 to 5.
+#must_use
+#pure
+fn _raasta_log_name(level): cstring {
+    match level {
+        SK_ERROR => { return "error"; }
+        SK_WARN => { return "warn"; }
+        SK_INFO => { return "info"; }
+        SK_DEBUG => { return "debug"; }
+        SK_TRACE => { return "trace"; }
+        _ => { return "off"; }
+    }
+    return "off";
+}
+
+# Opens the span of a function that 1.1.0 marks `#[instrument]`, at its level, under its module's and its own name. The
+# function closes it on every way out with a `defer` on the next line, at the same level:
+#
+#     #ifdef RAASTA_LOGGING
+#     _raasta_span(SK_INFO, "raasta::grid::find_path");
+#     defer { sakshi_span_exit_at(SK_INFO); }
+#     #endif
+#
+# sakshi keeps the name's address until then, so it is a literal. A level that is filtered out costs two compares.
+fn _raasta_span(level, name: cstring): i64 {
+    var n = 0;
+    if (level <= sakshi_get_level()) { n = strlen(name); }
+    return sakshi_span_enter_at(level, name, n);
+}
+#endif

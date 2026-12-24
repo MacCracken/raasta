@@ -580,6 +580,19 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Planted faults, M1 part 3
+
+**`logging`: 45 of 47 are caught**, each planted alone in a copy: 41 by the suite, and four by a program that takes the bundle and reads
+`RAASTA_LOG` from its environment, as the gate's does. The two that are left change how `Z`, or a character below `A`, is lower-cased. Neither gives
+a letter of a level's name.
+
+**The gate: 46 of 46 are refused**, and the seven copies with no fault pass. New are a bundle that does not read `RAASTA_LOG`, a span that stays
+open, and a result that is another with the spans.
+
+**A repair of the fault runner.** Its copies shared one wine prefix, and there a suite on PE now and then ended without its output: 8 of 18 runs
+of the suites from six copies at once, and 0 of 12 with a prefix for each. So a fault could be reported by a step that had not seen it, or a sound
+copy be refused. Each worker has its own now. The gate itself runs alone in its prefix and was never touched.
+
 ## Planted faults, M1 part 2
 
 **The modules: 76 of 80 are caught**, each planted alone in a scratch copy, by the suites, or by the fuzzers where they see nothing.

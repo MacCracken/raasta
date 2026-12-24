@@ -1,16 +1,17 @@
 """Plants one fault at a time in a copy of the tree, and requires scripts/gates.sh to refuse it by the step that is there for it.
 
-    python3 -I -B scripts/gates_faults.py                 # every fault, two to three minutes; exit 1 if one gets past the gate
+    python3 -I -B scripts/gates_faults.py                 # every fault, five to fifteen minutes; exit 1 if one gets past the gate
     python3 -I -B scripts/gates_faults.py --only suites    # those whose group or name holds this
     python3 -I -B scripts/gates_faults.py --keep           # leave the copies, for a look at their logs
 
-The maintainer's tree is only read. A copy lies in a folder of its own under the system's temporary folder, with a link to ../hisab
-beside it, and runs the one group of the gate that the fault belongs to. A group that refuses its copy with nothing planted would
+The maintainer's tree is only read, but for build/, which git ignores: there each copy has a folder of its own, with a link to ../hisab
+beside it. It runs the one group of the gate that the fault belongs to. A group that refuses its copy with nothing planted would
 refuse every fault, so each group first has to pass as it is. In a copy, the truth group is held to a few of its sweeps: that its
 checks see what is wrong in the solvers and the model is `truth_check.py --self-test`'s and `sweep.py --undo`'s to show.
 """
 import argparse
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -87,16 +88,22 @@ FAULTS = [
     ("build", "a bundle that uses what nothing defines", [*module(MODULE.replace("return side", "_raasta_gone();\n    return side")), ("$", None, "cyrius distlib")],
      "distlib-check"),
 
+    ("build", "a bundle that does not read RAASTA_LOG", [("src/logging.cyr", "getenv(\"RAASTA_LOG\")", "0"), ("$", None, "cyrius distlib")], "logging-elf "),
+    ("build", "a span that stays open", [("src/logging.cyr", "    defer { sakshi_span_exit_at(SK_INFO); }\n    return _raasta_log_level;", "    return _raasta_log_level;"),
+                                         ("$", None, "cyrius distlib")], "logging-elf (2 spans open and 1 close"),
+
     ("reference", "a constant that is not the generator's", [("src/constants.cyr", "6.283185307179586", "6.283185307179587")], "gen-committed"),
     ("suites", "an answer that is not the reference's", [("src/heap.cyr", "return a.idx < b.idx;", "return a.idx > b.idx;")], "test-elf "),
     ("suites", "an assertion that does not hold", [("tests/raasta.tcyr", "assert_eq(vec_len(v), 1", "assert_eq(vec_len(v), 2")], "test-elf "),
-    ("suites", "a suite that asserts nothing", [("tests/empty.tcyr", None, "alloc_init();\nsys_exit_group(0);\n")], "test-elf (5 of 6 suites"),
+    ("suites", "a suite that asserts nothing", [("tests/empty.tcyr", None, "alloc_init();\nsys_exit_group(0);\n")], "test-elf (6 of 7 suites"),
     ("suites", "a warning in a suite", [in_suite("    var a: f32 = 1.5;\n    var b: f64 = 2.5;\n    var c: f64 = b * a;\n    assert_eq(f64_eq(c, c), 1, \"it is itself\");\n")],
      "test-elf ("),
     ("suites", "an answer that is another on PE", [in_suite("    #ifdef CYRIUS_TARGET_WIN\n    println(\"another\");\n    #endif\n")],
      "test-win (its output differs"),
     ("suites", "an answer that is another on aarch64", [in_suite("    #ifdef CYRIUS_ARCH_AARCH64\n    println(\"another\");\n    #endif\n")],
      "test-aarch64 (its output differs"),
+    ("suites", "an answer that is another with the spans", [in_suite("    #ifdef RAASTA_LOGGING\n    println(\"another\");\n    #endif\n")],
+     "test-logging (its output differs"),
     ("suites", "a read past the end of an array", [in_suite("    var a: i64[4];\n    var i = 0;\n    while (i <= 4) { var x = a[i]; i = i + 1; }\n")], "test-elf-bounds"),
 
     ("hygiene", "a file out of format", [("src/main.cyr", "    alloc_init();", "      alloc_init();")], "hygiene"),
@@ -136,15 +143,26 @@ def edit(tree, file, old, new):
 
 
 def wine_prefix(folder):
-    """A wine prefix that the copies share, so that nothing is written into the maintainer's."""
+    """A wine prefix for the copies, so that nothing is written into the maintainer's."""
     env = {**os.environ, "WINEPREFIX": str(folder), "WINEDEBUG": "-all", "WINEDLLOVERRIDES": "mscoree=;mshtml="}
     subprocess.run(["wine", "wineboot", "--init"], env=env, capture_output=True, check=True)
     if shutil.which("wineserver"):
         subprocess.run(["wineserver", "-w"], env=env, check=True)
 
 
+PREFIXES = queue.Queue()        # a wine prefix for each worker: of runs that share one, some lose what they print
+
+
 def plant(job):
     """(what the gate says is wrong with the fault, or nothing; its failures; seconds)."""
+    prefix = PREFIXES.get()
+    try:
+        return planted(job, prefix)
+    finally:
+        PREFIXES.put(prefix)
+
+
+def planted(job, prefix):
     folder, (group, what, edits, step) = job
     tree, began = folder / "raasta", time.time()
     shutil.copytree(ROOT, tree, ignore=shutil.ignore_patterns(".git", "build", "__pycache__", ".claude", "golden"))
@@ -154,7 +172,7 @@ def plant(job):
         if said := edit(tree, *e):
             return f"it could not be planted: {said}", [], 0
     done = subprocess.run(["bash", "scripts/gates.sh", "--only", group], cwd=tree, capture_output=True, text=True, errors="replace",
-                          env={**os.environ, "RAASTA_WINEPREFIX": str(folder.parent / "wine")})
+                          env={**os.environ, "RAASTA_WINEPREFIX": str(prefix)})
     (folder / "gates.log").write_text(done.stdout + done.stderr, encoding="utf-8")
     failed = [line.removeprefix("=== FAILED: ") for line in done.stdout.splitlines() if line.startswith("=== FAILED: ")]
     seconds = time.time() - began
@@ -175,11 +193,17 @@ def main():
     if not asked:
         print(f"gates_faults: none is named like {a.only!r}")
         return 2
-    base, began = Path(tempfile.mkdtemp(prefix="raasta-gates-")), time.time()
+    (ROOT / "build").mkdir(exist_ok=True)                     # not /tmp: the copies and prefixes are gigabytes
+    base, began = Path(tempfile.mkdtemp(prefix="faults-", dir=ROOT / "build")), time.time()
+    os.environ["GIT_CEILING_DIRECTORIES"] = str(base)         # git in a copy must not find the maintainer's repository
     missed = 0
     try:
         if {f[0] for f in asked} & {"build", "suites", "probes"}:
-            wine_prefix(base / "wine")
+            wine_prefix(base / "wine0")
+            for k in range(1, a.jobs):
+                shutil.copytree(base / "wine0", base / f"wine{k}", symlinks=True)
+        for k in range(a.jobs):
+            PREFIXES.put(base / f"wine{k}")
         jobs = []
         for k, f in enumerate(asked):
             (base / str(k)).mkdir()

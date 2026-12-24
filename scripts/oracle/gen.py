@@ -11,14 +11,14 @@ Generated and committed:
 - tests/parity_const.cyr, which reads each constant back for the replay.
 No Rust is run.
 
-The golden modules, one tests/golden/<name>.tsv each, replayed by tests/parity.tcyr. modules.txt lists them:
+The golden modules, one tests/golden/<name>.tsv each, replayed by tests/parity.tcyr, and `logging` by tests/logging.tcyr. modules.txt lists them:
 - `constants`: the bits of each generated constant, so the replay proves that the compiler reads every literal alike;
 - `math`: sin, cos and hypot, the transcendentals 1.1.0 calls, each rounded once by MPFR; D1's rounding, f64 to f32; and Rust's
   `max`, `min` and `clamp`;
 - `text`: Rust's `{}` of an f32, and serde_json's text of an f32 and an f64, from the exact value;
 - `heap`: the order in which a search's open entries leave, each found as the least of a plain list;
 - `error`: the texts of 1.1.0's errors, from the spec's own format strings;
-- `json` and `path`, and every module after them: emit/<name>.py.
+- `json`, `path` and `logging`, and every module after them: emit/<name>.py.
 """
 import hashlib
 import math
@@ -31,7 +31,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from emit import json as emit_json, path as emit_path  # noqa: E402
+from emit import json as emit_json, logging as emit_logging, path as emit_path  # noqa: E402
 from model import num as N  # noqa: E402
 
 import golden as G  # noqa: E402
@@ -199,7 +199,7 @@ def text_rows():
 
 # Every committed generated file: path → its text's maker. literals.py reads this table.
 COMMITTED = {"src/constants.cyr": constants_file, "tests/parity_const.cyr": parity_const}
-MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit)
+MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit, emit_logging.emit)
 
 
 def committed():

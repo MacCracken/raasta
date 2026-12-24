@@ -71,6 +71,29 @@ fn _par_pct(p, n, k): (i64, i64) {
     return (v, 3);
 }
 
+# The bytes that the k-th input, a text token, spells, in memory that stays and with a NUL behind them, their number at
+# `len`. 0 for the token `n:`, a malformed one, or no memory.
+#must_use
+fn _par_in_text(k, len): i64 {
+    if (load64(&_par_in_kind + 8 * k) != 115) { return 0; }
+    var p = load64(&_par_in_val + 8 * k);
+    var n = load64(&_par_in_len + 8 * k);
+    var out = alloc(n + 1);
+    if (out == 0) { return 0; }
+    var got = 0;
+    var i = 0;
+    while (i < n) {
+        var c, used = _par_pct(p, n, i);
+        if (used == 0) { return 0; }
+        store8(out + got, c);
+        got = got + 1;
+        i = i + used;
+    }
+    store8(out + got, 0);
+    store64(len, got);
+    return out;
+}
+
 # 1 if the golden text token at `w` (percent-encoded, wn characters) spells the gn bytes at g.
 #must_use
 fn _par_text_is(w, wn, g, gn): i64 {

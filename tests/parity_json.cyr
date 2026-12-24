@@ -58,23 +58,6 @@ fn _par_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
     return 0 - 1;
 }
 
-# The bytes that an input text token spells, in memory that stays.
-fn _par_bytes(k, out: *RaastaBuf): i64 {
-    var p = load64(&_par_in_val + 8 * k);
-    var n = load64(&_par_in_len + 8 * k);
-    raasta_buf_init(out, bump_allocator());
-    if (_raasta_buf_reserve(out, n + 1, 1) != RAASTA_ERR_NONE) { return 0; }
-    var i = 0;
-    while (i < n) {
-        var c, used = _par_pct(p, n, i);
-        if (used == 0) { return 0; }
-        store8(out.ptr + out.len, c);
-        out.len = out.len + 1;
-        i = i + used;
-    }
-    return 1;
-}
-
 # json: documents read, and values written.
 fn _par_json(fp, n): i64 {
     if (n < 12 || memeq(fp, "serde_json::", 12) == 0) { return 0; }
@@ -95,22 +78,23 @@ fn _par_json(fp, n): i64 {
         raasta_path_result_drop(&r);
         return 1;
     }
-    var doc: RaastaBuf;
-    if (_par_bytes(0, &doc) == 0) { return 0; }
+    var len = 0;
+    var doc = _par_in_text(0, &len);
+    if (doc == 0) { return 0; }
     var j: RaastaJson;
     if (_par_eq(fp, n, "serde_json::from_str<f32>") == 1) {
-        var x: f32 = _raasta_json_f32(&j, _raasta_json_open(&j, doc.ptr, doc.len, 0));
+        var x: f32 = _raasta_json_f32(&j, _raasta_json_open(&j, doc, len, 0));
         var e = _raasta_json_close(&j);
         if (e != RAASTA_ERR_NONE) { return _par_document(e, &out); }
         return 1 + _par_got(104, load32(&x));
     }
     if (_par_eq(fp, n, "serde_json::from_str<usize>") == 1) {
-        var count = _raasta_json_count(&j, _raasta_json_open(&j, doc.ptr, doc.len, 0));
+        var count = _raasta_json_count(&j, _raasta_json_open(&j, doc, len, 0));
         var e2 = _raasta_json_close(&j);
         if (e2 != RAASTA_ERR_NONE) { return _par_document(e2, &out); }
         return 1 + _par_got(105, count);
     }
-    var code = _par_through(fp, n, doc.ptr, doc.len, &out);
+    var code = _par_through(fp, n, doc, len, &out);
     if (code < 0) { return 0; }
     return _par_document(code, &out);
 }

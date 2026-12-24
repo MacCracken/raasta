@@ -12,6 +12,8 @@ python3 -I -B scripts/oracle/gen.py --write .   # write the corpus that the suit
 cyrius test                              # run tests/*.tcyr
 ```
 
+With `-D RAASTA_LOGGING`, a build has 1.1.0's spans, and `RAASTA_LOG` sets their level once the program calls `raasta_log_init`.
+
 The corpus is generated and never committed, so a fresh checkout has none, and `tests/parity.tcyr` fails until it is written.
 
 ## Layout

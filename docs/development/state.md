@@ -28,7 +28,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M0 part 5: `gates.sh`, surface parity, the test and upstream ledgers, planted faults; CI runs the gates | done 2026-12-24 |
 | M1 part 1: `constants`, `mathx`, `owned`, `heap`, `error`; the bundle; the replay of the corpus | done 2026-12-24 |
 | M1 part 2: `json`, the error's JSON, `path` | done 2026-12-24 |
-| M1 part 3: `logging` and spans, and the close of M1 | — |
+| M1 part 3: `logging` and spans, and the close of M1 | done 2026-12-24; E28 is open |
 | M2–M9 | — |
 
 The split of M0 and of M1 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
@@ -208,7 +208,26 @@ written** (plan §5).
 - **Planted faults**: 76 of 80 in the modules; the other four change no outcome. In the gate 43 of 43, one of them rewritten since the library
   had outgrown it. See [`port-parity.md`](port-parity.md).
 
+### M1 part 3, 2026-12-24
+
+- **`logging`**, compiled only with `-D RAASTA_LOGGING`: `raasta_log_init` and `raasta_log_init_with_level`, which read `RAASTA_LOG`, and what the
+  modules call for 1.1.0's spans. A span is four lines at the top of its function, closed by a `defer` on every way out. The two functions have
+  spans of their own, which their first call does not open: 1.1.0 has no subscriber to record it yet.
+- **One level for the whole process**, where tracing's filters take one for each module, span or field (ADR 005 rows 110 and 111).
+- **The golden module `logging`**: 550 rows, by the rules of tracing-subscriber 0.3.24's own source; 8,574 in all.
+- **1.1.0's one event** is `heightfield`'s, so what writes it joins with that module, in M6.
+- **The gates** also build a consumer with the spans, on three targets, and run it with a `RAASTA_LOG` that is read, one that is refused and `off`; and
+  they run every suite with the spans compiled in: no result may change, and as many spans have to close as open.
+- **Planted faults**: 45 of 47 in the module; the other two change nothing. In the gate 46 of 46. Their runner gives each worker a wine prefix of
+  its own now: in a shared one, suites on PE lost their output. See [`port-parity.md`](port-parity.md).
+- **One choice** for the maintainer: E28 (plan §3.4). The code has D14's `info`.
+- **M1 is complete**: 44 of 44 items of its surface and 14 of 14 of its tests. It has none of 1.1.0's benches.
+
 ## Open questions
+
+- **E28**, needed by M2, which brings the first spans: `raasta_log_init` starts at `info`, where sakshi writes two lines for nearly every call and
+  1.1.0 writes none. Proposed: start at `warn` (plan §3.4).
+- **For M8**: sakshi keeps one stack of spans for the whole process, so `parallel`'s workers must open none.
 
 - **E20 to E23**, needed by M4 (plan §3.4): an eroded polygon can become several; "too narrow" is reported as the clearance that is kept;
   `smooth_path` uses the mesh's real walls; arcs in steps of 22.5°.
@@ -228,12 +247,12 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json` and `path`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Five suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (8,024 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115) and `path.tcyr` (65). `raasta.fcyr` fuzzes the foundation with memory that
+Six suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (8,024 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
 runs out, `json.fcyr` damages 60,000 documents, and `raasta.bcyr` times the heap and a buffer.
 
 The Rust test ledger stands at 14 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19).
@@ -241,7 +260,7 @@ The Rust test ledger stands at 14 of 744 (732 unit, 10 integration, 2 doc); 14 o
 ## Dependencies
 
 - **hisab** 3.6.0, the whole bundle
-- stdlib: string, fmt, alloc, vec, str, syscalls, fnptr, result, math, ganita, float_text, freelist, bayan; for tests, assert, bench and io
+- stdlib: string, fmt, alloc, vec, str, syscalls, fnptr, result, math, ganita, float_text, freelist, bayan; with `-D RAASTA_LOGGING` also sakshi and io; for tests, assert and bench
 
 A program that links hisab and calls none of it is 25,088 bytes on x86_64, 2,228,728 on aarch64 and 2,266,112 on PE: cyrius drops dead
 code only from an x86_64 ELF file so far.
@@ -253,4 +272,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M1 part 3: `logging` with its spans, and the close of M1 (plan §4.1), on the maintainer's word.
+M2, the grids (plan §4.1), on the maintainer's word, once E28 is settled. It is the first milestone with benches: 1.1.0's own are its twins' yardstick.
