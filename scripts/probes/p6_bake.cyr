@@ -5,8 +5,10 @@ struct V3 { x: f64; y: f64; z: f64; }
 
 const SNAP = 0.0001;                                            # of a cell or a voxel
 
+# The corner at address p.
 #inline
 fn as_v3(p): *V3 { return p; }
+# Coordinate 0, 1 or 2 of the corner at address p.
 #inline
 fn coord(p, axis): f64 { return load64(p + axis * 8); }
 
@@ -372,6 +374,7 @@ fn full_x(row, n, z: f64, out: *Pair): i64 {
 
 struct Field { low: V3; size: f64; height: f64; w: i64; d: i64; }
 
+# The heightfield record at address p.
 #inline
 fn as_field(p): *Field { return p; }
 

@@ -112,6 +112,7 @@ docs/:
   development/state.md            — live state: each part's status and checks
   development/roadmap.md          — completed, the port, backlog
   development/port-parity.md      — the probes' records and class F reports (from M0 part 2)
+  development/rust-test-ledger.md — every Rust test, bench and example, and what ports it (generated)
   benchmarks-rust-v-cyrius.md     — the Rust record and the Cyrius twins
   architecture/overview.md        — module map, data flow, consumers
   audit/                          — audits, dated

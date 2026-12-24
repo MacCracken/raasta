@@ -25,7 +25,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M0 part 4e: steering, ORCA and crowds | done 2026-12-24 |
 | M0 part 4f: baking and carving, and the closed forms' bound | done 2026-12-24 |
 | M0 part 4g: P5 and P6 | done 2026-12-24 |
-| M0 part 5: `gates.sh`, surface parity, the test and upstream ledgers, planted faults; CI runs the gates | — |
+| M0 part 5: `gates.sh`, surface parity, the test and upstream ledgers, planted faults; CI runs the gates | done 2026-12-24 |
 | M1–M9 | — |
 
 The split of M0 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
@@ -156,6 +156,24 @@ written** (plan §5).
 - **Planted faults**: 5 of 5 in P5; 8 of 12 in P6. The other four change nothing in the benches' scenes.
 - With this P1 to P6 are all done. No Cyrius source in `src/` changed.
 
+### M0 part 5, 2026-12-24
+
+- **`scripts/gates.sh`** runs every check in seven groups: the reference, the truth gate, the build, the suites on three targets (plain and with
+  `--bounds`), the probes, hygiene, and last and alone the benches, fuzzing, coverage and the audit. It verifies and never repairs, and skips by
+  name what it cannot look at: until M1 brings a module, those are the bundle with its consumer, and coverage.
+- **Surface parity** (`surface_parity.py`): 963 items of 1.1.0's public surface, each due when its module lands. `LANDED` in
+  `scripts/oracle/milestones.py` is the one list a module's part edits.
+- **The ledgers**: [`rust-test-ledger.md`](rust-test-ledger.md), generated, with 744 tests, 55 benches and 4 examples; and the upstream ledger of plan §10,
+  held to the issues in `../hisab`.
+- **Also new**: `hygiene.sh` (format, lint, comments, no abort path in `src/`) and `doc_links.py`. `sweep.py --undo --first` stops at each repair's first
+  objection: 13 to 19 s in place of 231, with the same verdicts.
+- **Planted faults** (`scripts/gates_faults.py`): 41 of 41 are refused, each by the step that is there for it, and nine sound copies pass, three of them
+  with a made-up first module.
+- **CI** runs the same script in two halves, one a runner. The workflow has not run yet: that takes a push.
+- The gate has a wine prefix of its own, `build/wine`, as part 4a's note asked.
+- **One choice** of how a type around one number is carried, and the maintainer accepted the proposal: it is that number, E27 (plan §3.4).
+- **M0 is complete.** No Cyrius source in `src/` changed.
+
 ## Open questions
 
 - **E20 to E23**, needed by M4 (plan §3.4): an eroded polygon can become several; "too narrow" is reported as the clearance that is kept;
@@ -198,4 +216,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M0 part 5: `gates.sh`, the surface parity check, the test and upstream ledgers, planted faults, and CI that runs the gates (plan §5).
+M1: the modules `constants` (generated), `mathx`, `owned`, `heap`, `error`, `json`, `logging` and `path` (plan §4.1), on the maintainer's word.

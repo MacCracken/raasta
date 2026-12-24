@@ -163,6 +163,7 @@ const POINTS = 64;
 const PORTALS = 33;
 const LINES = 32;
 
+# The next word of the generator that the scenes are drawn from.
 fn next_word(s): i64 { return s * 6364136223846793005 + 1442695040888963407; }
 
 # 24 bits of a word as −1 to 1.

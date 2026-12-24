@@ -580,6 +580,24 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Planted faults, M0 part 5
+
+`scripts/gates_faults.py` puts one fault at a time into a copy of the tree and runs the group of `gates.sh` that should refuse it. **41 of 41 are
+refused, each by the step that is there for it.** Every group first has to pass on a copy with no fault, and the build, the suites and coverage also
+on one with a made-up first module, so that the steps which wait for M1 have been seen to pass and to fail.
+
+| Group | Faults | What they are |
+|---|---:|---|
+| the lock, hygiene | 9 | an edited file in `lib/`; format, line length, a missing comment, an abort path, an include; a step that says nothing, writes into `lib/` or stages |
+| reference | 14 | digests and the generator; the spec and its record; a literal; a module without its surface, its tests or a true marker; stale ledgers and Rust times; the upstream ledger; links and names |
+| build | 5 | an entry that does not compile, warns, or fails on PE alone; a stale bundle, and one that calls what nothing defines |
+| suites | 6 | a wrong value, a suite that asserts nothing, a warning, output that differs on PE or on aarch64 alone, a read past an array's end |
+| probes, last | 4 | a changed triple of P5; a bench and a fuzzer that fail; a module that no test runs |
+| truth | 3 | a broken solver, the model without a repair, a repair that nothing shows to be needed |
+
+The truth group's copies run a few sweeps only. That its checks see mistakes in the solvers and the model is what `truth_check.py --self-test` (118 faults)
+and `sweep.py --undo` (71 repairs) show, and both are part of the gate.
+
 ## Planted faults, M0 part 4g
 
 **P5: 5 of 5 are caught**: no least normal in the filter, no bound at all, an upright edge taken for a zero, a level edge taken for one, and the call's

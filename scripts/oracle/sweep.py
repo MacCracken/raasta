@@ -5,6 +5,7 @@ on the edges.
     python3 -I -B scripts/oracle/sweep.py --only clusters   # the sweeps whose family/name holds this: mesh/ is all of a family
     python3 -I -B scripts/oracle/sweep.py --undo           # takes each repair away in turn: the truth must object every time
     python3 -I -B scripts/oracle/sweep.py --undo tile      # those whose name holds this
+    python3 -I -B scripts/oracle/sweep.py --undo --first   # the same verdicts, each at the first objection: what the gate runs
     python3 -I -B scripts/oracle/sweep.py --rust           # everything as 1.1.0 computes it, for the measured differences
     python3 -I -B scripts/oracle/sweep.py --seed 7         # other cases
 
@@ -73,6 +74,7 @@ def main():
     a.add_argument("--seed", type=int, default=0)
     a.add_argument("--rust", action="store_true")
     a.add_argument("--undo", nargs="?", const="")
+    a.add_argument("--first", action="store_true")
     a = a.parse_args()
     began = time.time()
     names = [n for n, (fn, _) in SWEEPS.items() if a.only in f"{fn.__module__.split('.')[-1]}/{n}"]
@@ -81,7 +83,7 @@ def main():
         return 2
     with ProcessPoolExecutor(a.jobs) as pool:
         if a.undo is not None:
-            return undo(pool, names, a.undo)
+            return undo(pool, names, a.undo, a.first)
         found, spent, errors = run_all(pool, names, RUST if a.rust else PORT, a.seed)
         wrong = report(found, spent, errors, True)
     cases = sum(c["cases"] for t in found.values() for c in t.of.values())
@@ -89,15 +91,33 @@ def main():
     return 1 if errors or wrong and not a.rust else 0
 
 
-def undo(pool, asked, held):
-    missed = done = 0
+def objection(job):
+    """The first sweep, case and error that a repair's absence brings up, in the order of the whole run; or None."""
+    rule, names = job
+    for name in names:
+        for part in range(SWEEPS[name][1]):
+            _, t, _, error = run((name, part, without(rule), 0))
+            for label, c in t.of.items():
+                if c["wrong"]:
+                    return f"{name}, {label}: {c['first'][:200]}"
+            if error:                                           # a sweep that breaks has judged nothing
+                return None
+    return None
+
+
+def undo(pool, asked, held, first=False):
+    missed = 0
     if {*UNDONE, *BETTER} != {f.name for f in fields(PORT)}:
         raise ValueError("each rule needs the sweep that shows it is needed")
-    for rule, names in [*UNDONE.items(), *BETTER.items()]:
-        names = [n for n in names.split() if n in asked]
-        if not names or held not in rule:
-            continue
-        done += 1
+    jobs = [(rule, names) for rule, text in [*UNDONE.items(), *BETTER.items()] if held in rule and (names := [n for n in text.split() if n in asked])]
+    done = len(jobs)
+    if first:                                                   # what is only better, and not right where 1.1.0 is wrong, takes the whole run
+        quick = [j for j in jobs if j[0] not in BETTER]
+        for (rule, _), said in zip(quick, pool.map(objection, quick)):
+            missed += said is None
+            print(f"without {rule}: {'the truth objects' if said else 'NOTHING OBJECTS'}\n    {said}", flush=True)
+        jobs = [j for j in jobs if j[0] in BETTER]
+    for rule, names in jobs:
         found, _, errors = run_all(pool, names, without(rule))
         lines, seen = [], False
         base = run_all(pool, names, PORT)[0] if rule in BETTER else None

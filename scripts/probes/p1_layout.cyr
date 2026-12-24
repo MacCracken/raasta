@@ -31,6 +31,7 @@ fn as_half(p): *P1Half { return p; }
 # The two again, inlined.
 #inline
 fn in_entry(p): *P1Entry { return p; }
+# The half-plane record at address p.
 #inline
 fn in_half(p): *P1Half { return p; }
 

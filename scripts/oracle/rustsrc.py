@@ -696,6 +696,29 @@ def benches():
 
 
 @fact()
+def bench_names_used():
+    """{bench: names}: the library's fn and type names that a bench's fn mentions, and the bench file's helpers it calls."""
+    known = {i["name"] for f in FILES for i in _lib_items(f) if i["kind"] in ("fn", "struct", "enum")} - {"new", "default"}
+    toks = _file_tokens("benches/benchmarks.rs")
+    end = next(k for k in range(len(toks)) if toks[k:k + 2] == (("id", "criterion_group"), ("op", "!")))
+    fns = {i["name"]: i["body"] for i in _items(toks[:end], "benchmarks.rs") if i["kind"] == "fn"}
+
+    def ids(name, seen):
+        used = {t for kind, t in fns[name] if kind == "id"}
+        for helper in used & fns.keys() - seen:
+            used |= ids(helper, seen | {name})
+        return used
+    out = {}
+    for name, body in fns.items():
+        for k in range(len(body) - 2):
+            if body[k] == ("id", "bench_function") and body[k + 2][0] == "str":
+                out[body[k + 2][1].strip('"')] = sorted(ids(name, set()) & known)
+    if list(out) != benches.live():
+        raise ValueError("a bench is named outside a fn, or twice")
+    return out
+
+
+@fact()
 def examples():
     """The name of every example, sorted."""
     return sorted(p.stem for p in (RUST / "examples").glob("*.rs"))

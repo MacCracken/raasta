@@ -9,22 +9,29 @@ struct Pair { x: f64; y: f64; }
 const LEAST = 0.00000011920928955078125;                        # f32::EPSILON
 const NOISE = 0.0000000000000035527136788005009293556213378906250;          # 2^-48 of the speed limit
 
+# The pair of f64 at address p.
 #inline
 fn as_pair(p): *Pair { return p; }
+# The f32 vector at address p.
 #inline
 fn as_vec3(p): *HVec3f { return p; }
+# The agent at address p.
 #inline
 fn as_rvo(p): *Rvo { return p; }
+# The half-plane in f64 at address p.
 #inline
 fn as_line(p): *Line { return p; }
+# The half-plane in f32 at address p.
 #inline
 fn as_line32(p): *Line32 { return p; }
 
+# The lesser of two; a where either is NaN.
 #inline
 fn lesser(a: f64, b: f64): f64 {
     if (b < a) { return b; }
     return a;
 }
+# The greater of two; a where either is NaN.
 #inline
 fn greater(a: f64, b: f64): f64 {
     if (b > a) { return b; }
@@ -518,11 +525,13 @@ fn clip_widened(lines, n): i64 {
     return 0;
 }
 
+# lesser, in f32.
 #inline
 fn lesser32(a: f32, b: f32): f32 {
     if (b < a) { return b; }
     return a;
 }
+# greater, in f32.
 #inline
 fn greater32(a: f32, b: f32): f32 {
     if (b > a) { return b; }

@@ -7,24 +7,47 @@ on:
     branches: [main]
   workflow_call:   # reusable: release.yml gates on this CI workflow
 
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels its older run; a run on main always finishes.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# CI is the gate: scripts/gates.sh, every group of it, as the maintainer runs it. The truth gate takes most of the time and shares
+# nothing with the rest, so it has a runner of its own. One thing needs what a runner has not, and the log names it: the upstream
+# ledger's look at the issues filed in ../hisab.
 jobs:
-  build-and-test:
-    name: Build & Test
+  gates:
+    name: Gates (${{ matrix.half }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        half: ["--without truth", "--only truth"]
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4 (pinned — the release-integrity hardening item)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (pinned, as falak's)
+
+      - name: Python 3.14
+        # The reference tooling is Python 3, standard library only, written and verified on 3.14. No Rust anywhere (ADR 006).
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (pinned)
+        with:
+          python-version: "3.14"
+
+      - name: MPFR, qemu and wine
+        # MPFR 4.x through ctypes is the accurate reference. qemu-user runs the aarch64 builds and wine the PE ones, which the
+        # kernel hands to it through a binfmt entry for the MZ magic. The gate makes its own wine prefix. (falak's CI recipe.)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libmpfr6 qemu-user wine >/dev/null
+          mountpoint -q /proc/sys/fs/binfmt_misc || sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+          [ -e /proc/sys/fs/binfmt_misc/DOSWin ] || echo ':DOSWin:M::MZ::/usr/bin/wine:' | \
+            sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null
 
       - name: Install Cyrius toolchain
-        # The cyrius.cyml [package].cyrius pin is the single source of
-        # truth for the toolchain version — never hardcode it here. Read
-        # the pin and hand it to the canonical upstream installer, which
-        # fetches + lays out $HOME/.cyrius/{bin,lib}. Do NOT hand-roll
-        # curl+tar+cp — scripts/install.sh is the supported entry point
-        # (matches patra / sigil).
+        # The cyrius.cyml [package].cyrius pin is the single source of truth for the toolchain version: never hardcode it here.
         run: |
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
@@ -33,18 +56,19 @@ jobs:
             CYRIUS_VERSION="$CYRIUS_VERSION" sh
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
-      - name: Resolve dependencies
-        run: cyrius deps
-
-      - name: Build
+      - name: Gates
         run: |
+          set -o pipefail
           mkdir -p build
-          cyrius build src/main.cyr build/${{ github.event.repository.name }}
+          bash scripts/gates.sh ${{ matrix.half }} 2>&1 | tee build/gates.log
 
-      - name: Test
-        # v5.6.28: bare `cyrius test` picks up the [build].test entry
-        # AND auto-discovers tests/*.tcyr — avoids the previous
-        # `cyrius test src/test.cyr` form that hard-failed when the
-        # stub didn't exist (Issue 1) and also wouldn't ever exercise
-        # tests/${proj}.tcyr.
-        run: cyrius test
+      - name: The gate's logs, on failure or a timeout
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (pinned)
+        with:
+          name: gates-logs-${{ strategy.job-index }}
+          path: |
+            build/gates.log
+            build/gates/steps/
+            build/probes/
+          retention-days: 14

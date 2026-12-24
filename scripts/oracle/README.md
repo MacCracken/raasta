@@ -16,13 +16,14 @@ python3 -I -B scripts/oracle/truth_check.py --self-test   # the same, then 118 p
 python3 -I -B scripts/oracle/sweep.py                  # P4: the port's algorithms judged by the solvers, one to three minutes
 python3 -I -B scripts/oracle/sweep.py --only mesh/     # one family; or part of one sweep's name
 python3 -I -B scripts/oracle/sweep.py --undo           # each repair of 1.1.0 taken away in turn; the solvers must object
+python3 -I -B scripts/oracle/sweep.py --undo --first   # the same verdicts in a tenth of the time, as the gate runs it
 python3 -I -B scripts/oracle/sweep.py --undo tile      # those whose name holds this, so that several can run side by side
 python3 -I -B scripts/oracle/cr_verify.py --quick      # P2: the correctly rounded functions on three targets
 python3 -I -B scripts/literals.py --check .            # every float literal in src/ is one of the spec's
 bash scripts/probes/run.sh                             # the gated probes (P1, P3, P5, P6)
 ```
 
-The scripts that build Cyrius (`cr_verify.py`, `run.sh`) run one at a time: each build refreshes `lib/`. The others can run
+`bash scripts/gates.sh` runs all of these and the rest of the gates. The scripts that build Cyrius (`cr_verify.py`, `run.sh`) run one at a time: each build refreshes `lib/`. The others can run
 side by side.
 
 | File | What it holds |
@@ -31,6 +32,7 @@ side by side.
 | `golden.py` | the golden row format (its docstring is the specification), and Rust's `{}` and serde_json's texts of an f32 and an f64 by exact arithmetic |
 | `rustsrc.py` | the readers of `rust-old/`: a tokenizer and an item parser that raise on any form they do not know |
 | `spec_facts.py`, `spec_facts.txt` | the readers' recorded answers (D15). Every tool reads the record, so deleting `rust-old/` breaks nothing |
+| `milestones.py` | which milestone each spec file, test, bench and example belongs to, and `LANDED`, the modules that have landed |
 | `gen.py`, `digests.txt` | the golden corpus and the generated Cyrius files; the corpus is never committed, its digests are |
 | `cr_verify.py` | probe P2: ganita's functions over raasta's arguments, against MPFR |
 | `truth/` | the truth gate's reference solvers, in exact arithmetic; its `__init__.py` lists the modules |

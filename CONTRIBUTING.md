@@ -67,9 +67,24 @@ cyrius deps --locked
 cyrius audit                            # never pipe it: you would read the last command's exit status
 ```
 
-The reference tooling has its own checks ([scripts/oracle](scripts/oracle/README.md)). `gates.sh` will run them all from M0 part 5:
+**`gates.sh` runs all of these, and the reference tooling's checks** ([scripts/oracle](scripts/oracle/README.md)). It needs Python 3.14, MPFR, qemu and
+wine, and CI runs the same script:
 
 ```bash
+bash scripts/gates.sh                   # everything; only this ends with "every gate passed"
+bash scripts/gates.sh --only suites     # some groups, by comma: reference truth build suites probes hygiene last
+bash scripts/gates.sh --without truth   # all but the solvers and sweeps, which take most of the time
+python3 -I -B scripts/gates_faults.py   # after a change to a gate: plants faults in copies, and each must be refused
+```
+
+One check by itself:
+
+```bash
+bash scripts/hygiene.sh
+python3 -I -B scripts/surface_parity.py .              # --list says what each item of 1.1.0 becomes
+python3 -I -B scripts/rust_test_ledger.py .            # writes the ledger; --check only compares
+python3 -I -B scripts/upstream_ledger.py --check
+python3 -I -B scripts/doc_links.py .
 python3 -I -B scripts/oracle/spec_facts.py --check .
 python3 -I -B scripts/oracle/gen.py --check .
 python3 -I -B scripts/oracle/gen.py --digests .
@@ -77,7 +92,7 @@ python3 -I -B scripts/oracle/mpfr_ref.py --check .
 python3 -I -B scripts/literals.py --check .
 python3 -I -B scripts/oracle/truth_check.py --self-test
 python3 -I -B scripts/oracle/sweep.py
-python3 -I -B scripts/oracle/sweep.py --undo
+python3 -I -B scripts/oracle/sweep.py --undo --first
 python3 -I -B scripts/oracle/cr_verify.py --quick
 bash scripts/probes/run.sh
 ```

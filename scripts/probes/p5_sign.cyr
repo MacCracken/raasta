@@ -33,6 +33,7 @@ fn decided(l: f64, r: f64): i64 {
 
 # 1 when c lies left of a → b, −1 when right, 0 when on that line.
 #ifdef SIGN_PLAIN
+# The plain f64 sign, which can be wrong.
 #inline
 fn side(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): i64 {
     var d: f64 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
@@ -40,9 +41,11 @@ fn side(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): i64 {
 }
 #else
 #ifdef SIGN_CALL
+# The exact sign, by a call for each.
 #inline
 fn side(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): i64 { return exact_side(ax, ay, bx, by, cx, cy); }
 #else
+# The exact sign as the loops take it: inline where the filter decides, and a call where it does not.
 #inline
 fn side(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): i64 {
     var s = decided((bx - ax) * (cy - ay), (cx - ax) * (by - ay));

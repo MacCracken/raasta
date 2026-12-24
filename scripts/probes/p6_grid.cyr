@@ -16,8 +16,10 @@ var G_heap = 0;
 # How many cells the last search expanded, or lines of sight it walked.
 var G_expanded = 0;
 
+# The grid record at address p.
 #inline
 fn as_grid(p): *Grid { return p; }
+# The heap entry at address p.
 #inline
 fn as_entry(p): *Entry { return p; }
 
@@ -89,9 +91,11 @@ fn fill_lanes(p, v, n): i64 {
     return fill_words(p, v, (end - p) / 8);
 }
 
+# Bit i of a bitset.
 #inline
 fn bit_at(bits, i): i64 { return (load64(bits + (i >> 6) * 8) >> (i & 63)) & 1; }
 
+# How far apart two cell numbers are.
 #inline
 fn gap(a, b): i64 {
     if (a < b) { return b - a; }
@@ -225,9 +229,11 @@ fn astar(g: *Grid, s, t, weight: f64): i64 {
 
 struct Entry32 { cost: f32; pad: f32; idx: i64; }
 
+# The heap entry with an f32 cost at address p.
 #inline
 fn as_entry32(p): *Entry32 { return p; }
 
+# before, for an f32 cost.
 #inline
 fn before32(a: *Entry32, b: *Entry32): i64 {
     if (a.cost < b.cost) { return 1; }
@@ -363,6 +369,7 @@ fn straight(x, y, gx, gy): f64 {
     return f64_sqrt(a * a + b * b);
 }
 
+# The sign of v: -1, 0 or 1.
 #inline
 fn sign_int(v): i64 { return (v > 0) - (v < 0); }
 
@@ -741,9 +748,11 @@ fn components(g: *Grid): i64 {
 
 struct Key { k1: f64; k2: f64; idx: i64; }
 
+# D* Lite's entry at address p.
 #inline
 fn as_key(p): *Key { return p; }
 
+# D* Lite's order: by the first key, the second, and then the cell.
 #inline
 fn key_before(a: *Key, b: *Key): i64 {
     if (a.k1 != b.k1) { return a.k1 < b.k1; }

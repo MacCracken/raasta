@@ -4,10 +4,13 @@
 struct Poly { verts: i64; n: i64; near: i64; m: i64; cost: f32; id: i32; }
 struct Mid { x: f64; y: f64; dx: f64; dy: f64; }
 
+# The f32 vector at address p.
 #inline
 fn as_vec(p): *HVec2f { return p; }
+# The polygon record at address p.
 #inline
 fn as_poly(p): *Poly { return p; }
+# The centre record at address p.
 #inline
 fn as_mid(p): *Mid { return p; }
 
@@ -51,6 +54,7 @@ fn holds(verts, n, p: *HVec2f): i64 {
     return 2;
 }
 
+# Vertex i of an outline.
 #inline
 fn vert(verts, i): *HVec2f { return verts + i * 8; }
 
@@ -140,6 +144,7 @@ fn triangulate(verts, n): i64 {
     return (G_outn - at) / 3;
 }
 
+# Whether two points are equal.
 #inline
 fn same(a: *HVec2f, b: *HVec2f): i64 { return a.x == b.x && a.y == b.y; }
 
@@ -275,6 +280,7 @@ fn middle(p: *Poly, out: *Mid): i64 {
     return 0;
 }
 
+# The distance between two centres.
 #inline
 fn between(a: *Mid, b: *Mid): f64 {
     var dx: f64 = (a.x - b.x) + (a.dx - b.dx);

@@ -3,7 +3,7 @@
 > **ACCEPTED, 2026-12-21**: the maintainer took D1–D21 (§0.2) and E1–E8 (§3.4) as proposed. Drafted 2026-12-20, and reviewed
 > 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). **M0 began on 2026-12-22**; [`state.md`](state.md) says how far it is.
 > Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it. E10–E14 were accepted on 2026-12-22, and E15–E19 on 2026-12-23. E20–E23
-> were found on 2026-12-23 and are open; M4 needs them. E24 to E26 were found and accepted on 2026-12-24.
+> were found on 2026-12-23 and are open; M4 needs them. E24 to E27 were found and accepted on 2026-12-24.
 >
 > **The goal**, in the maintainer's words (2026-12-20): "Rust is taken as functionality and features - accuracy is the
 > oracle. Moving away from Rust do not make oracles in that language. Bridges can be held until after primary port
@@ -331,6 +331,13 @@ the repair means for a caller. The model has the accepted form, and 1.1.0's as a
 | E25 | A riser on the side of a cell is in the floor's cell too. When is the top of such a cell walkable? 1.1.0 asks for a walkable triangle within one voxel, and so refuses steps that `max_climb` allows, depending on where they lie | **When a walkable triangle comes within `max_climb` of the top, and the top is not a ceiling.** Recast's rasterizer favours the walkable mark in the same way. A curb or a thin wall that is lower than the climb is then stepped over. `mark_walkable_from_triangles` is not told the climb, so it stays as it is, and `mark_walkable_from_triangles_climb` stands beside it, as `erode_walkable_climb` stands beside `erode_walkable`; the bake uses it | as now, and document that a riser may close a step. Or add the climb to the one function, which changes its signature |
 | E26 | E5 needs the exact height of each floor. `HeightSpan` has only whole voxels, and so has its JSON | **A third number in the span, `top`, in voxels and f64.** It is written to JSON as one more key, which 1.x skips when it reads, and only where it is not the voxel's upper edge: a document of 1.x keeps its bytes. Without the key it is that edge | keep it out of the JSON. The bytes are then those of 1.x always, but a heightfield that is saved, loaded and baked can join other steps than before |
 
+**Found by the surface gate, and accepted by the maintainer, 2026-12-24.** M3 has the first such types (`hpa`, `batch`).
+It is row 105 of [ADR 005](../adr/005-port-api-divergences.md), and `surface_parity.py` asks for the accepted form.
+
+| # | Question | Accepted | Not chosen |
+|---|---|---|---|
+| E27 | Seven of 1.1.0's types are a struct around one `u32`: `NavPolyId`, `CarvedObstacleId`, `OffMeshLinkId`, `LayerId`, `AbstractNodeId`, `PathRequestId` and `RequestPriority`. Rust's compiler keeps them apart at no cost. What are they in Cyrius? | **The number itself**, an i64 argument, field or array element. Nothing is allocated or read through a pointer in the search loops, and the JSON is already a bare number. The compiler does not notice when a layer's number is passed for a polygon's; argument names and range checks have to | a struct with one field for each. Every id in a path, a neighbour list or a heap entry then goes by address, through seven types that hold nothing else |
+
 ---
 
 ## 4. Scope
@@ -434,7 +441,8 @@ tracing, tracing-subscriber and criterion.
 
 ### 6.2 Functional parity with Rust, without running Rust
 
-- **Surface parity**: every public item has a counterpart or a register row. Gated.
+- **Surface parity**: every public item has a counterpart or a register row. Gated for each module from the part that lists it in
+  `scripts/oracle/milestones.py`, and for all of them at M9.
 - **The test ledger**: 730 of 744 at M9, and the 14 of `bridge` marked *held*. A Rust test whose expected value came
   from something §3.3 repairs keeps its scenario and takes the oracle's value.
 - **Invariants**, in the model and the port: every returned path is connected and walkable; its cost is the sum of its
@@ -563,6 +571,9 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-24**: the maintainer: "Accept E27", as proposed.
+- **2026-12-24**: M0 is done. `gates.sh` is green and refuses 41 planted faults, each by the step that is there for it, and CI runs it. The surface
+  gate brought up one choice, put to the maintainer (E27).
 - **2026-12-24**: P5 and P6 are done, and with them the probes. hisab's exact sign holds from several threads; D1 and D9 stand; the port is
   forecast at 2.4 times Rust's time at the median. What they decide is how loops are written, so nothing is put to the maintainer.
 - **2026-12-24**: the maintainer: "Accept both", E25 and E26 as proposed.
