@@ -8,7 +8,7 @@ from model.rules import PORT
 from truth import grid as truth
 from truth.exact import Roots, Wrong, q, root
 
-from . import BETTER, INF, LIMIT, NAN, needs, sweep
+from . import BETTER, HAIR, INF, LIMIT, NAN, needs, sweep
 
 # ── maps ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -465,6 +465,14 @@ def beside(x, n):
     return M.from_bits32(b if b >= 0 else 2 ** 31 - b)
 
 
+def last_before(rng):
+    """(size, k, x) with x the last f32 before k·size, nearer to it than f64 can tell: k·size less one unit of the size's last place."""
+    m, bits = rng.randrange(2 ** 23 + 1, 2 ** 24, 2), rng.randint(24, 31)
+    k = pow(m, -1, 2 ** bits)
+    size, x = m * 2.0 ** -20, (k * m - 1) * 2.0 ** -20
+    return (size, -k, -x) if rng.random() < .5 else (size, k, x)    # below 0, −k·size is reached from beneath
+
+
 @sweep(6)
 def places(rng, rules, t):
     """A position's cell, on the last f32 before a cell's edge, on it and after it; a cell's middle; the way there and back."""
@@ -474,12 +482,8 @@ def places(rng, rules, t):
         x = M.f32(k * size)
         if not math.isinf(x):
             x = beside(x, rng.choice((-1, 0, 0, 1)))
-        if rng.random() < .1:                                   # k·size less one unit of the size's last place is an f32 itself
-            m, bits = rng.randrange(2 ** 23 + 1, 2 ** 24, 2), rng.randint(24, 31)
-            k = pow(m, -1, 2 ** bits)
-            size, x = m * 2.0 ** -20, (k * m - 1) * 2.0 ** -20
-            if rng.random() < .5:                               # and the same below 0, where −k·size is reached from beneath
-                k, x = -k, -x
+        if rng.random() < .1:
+            size, k, x = last_before(rng)
             if M.f32(x) != x:
                 continue
         if math.isinf(x):
@@ -491,7 +495,7 @@ def places(rng, rules, t):
         middle = truth.centre_of((k,), size)[0]
         if abs(middle) < 2 ** 128 - 2 ** 103:
             got = g.grid_to_world((k, k))[0]
-            t.add("grid_to_world, in ulps past a half", max(off_by(got, middle) - F(1, 2), 0), F(1, 2 ** 20), says=f"cell {k} by {size!r}: {got!r}")
+            t.close("grid_to_world", past_half(got, middle), abs(middle) * q(HAIR), f"{got!r}", f"cell {k} by {size!r}")
             if truth.cell_of((M.round_exact32(middle),), size)[0] == k:      # where an f32 can hold a point of the cell at its middle
                 t.add("there and back", wrong="" if g.world_to_grid((got, got)) == (k, k) else "another cell", says=f"cell {k} by {size!r}")
     g = model.NavGrid(3, 3, 1.0, rules)
@@ -502,15 +506,15 @@ def places(rng, rules, t):
         t.add("world_to_grid far out", wrong="" if g.world_to_grid((x, 0.0)) == (want, 0) else "not the last cell", says=str(x))
 
 
-def off_by(got, exact):
-    """|got − exact| in units of the last place of an f32 at `exact`."""
+def past_half(got, exact):
+    """|got − exact| past half a unit of the last place of an f32 at `exact`."""
     size = abs(exact)
     if not size:
-        return F(0 if got == 0 else 1)
+        return abs(q(got))
     e = max(math.frexp(M.round_exact32(size) or 2.0 ** -149)[1] - 24, -149)
     if F(2) ** (e + 23) > size and e > -149:                    # rounded up to the next power of two
         e -= 1
-    return abs(q(got) - exact) / F(2) ** e
+    return abs(q(got) - exact) - F(2) ** e / 2
 
 
 @sweep(6)
@@ -559,7 +563,7 @@ def sight(rng, rules, t):
 
 @sweep(4)
 def lengths(rng, rules, t):
-    """A path result's length, in units of the f32's last place past the half that one rounding may cost."""
+    """A path result's length."""
     for _ in range(60):
         n, scale, dim = rng.choice((0, 1, 2, 3, 20, 200)), math.exp(rng.uniform(-40, 40)), rng.choice((2, 2, 3))
         points = [tuple(M.f32(rng.choice((rng.uniform(-1, 1), 0, .5)) * scale) for _ in range(dim)) for _ in range(n)]
@@ -569,7 +573,7 @@ def lengths(rng, rules, t):
         got = paths.path_length(points, rules)
         want = sum((root(sum((q(x) - q(y)) ** 2 for x, y in zip(a, b))) for a, b in zip(points, points[1:])), Roots()) if len(points) < 30 else None
         value = value_of(want) if want is not None else long_length(points)
-        t.add("length, in ulps past a half", max(off_by(got, value) - F(1, 2), 0), F(1, 2 ** 10), says=f"{len(points)} points, {got!r}")
+        t.close("length", past_half(got, value), value * q(HAIR) * (1 + F(len(points), 32)), f"{got!r}", f"{len(points)} points")
 
 
 def value_of(roots):

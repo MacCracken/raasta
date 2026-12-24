@@ -12,7 +12,7 @@ from model.tiled import TiledNavMesh
 from truth import mesh as truth, plane, space
 from truth.exact import Wrong, distance, point, q
 
-from . import INF, NAN, needs, sweep
+from . import HAIR, INF, NAN, needs, sweep
 from .mesh import COSTS, baked, exact_polys, plan, priced, radical, shown, spot, ulp
 
 PLACES = ((0, 1), (0, 1), (0, 1), (100, 1), (1e4, 1), (1e6, 1), (0, 1e-2), (0, 1e-5), (0, 1e4))
@@ -113,13 +113,12 @@ def in_space(rng, rules, t):
         polys, says = corners(mesh), shown(mesh)
         for k, poly in enumerate(polys):
             v, n = mesh.polys[k].vertices, space.normal(poly)
-            loose = thin(poly) * 2.0 ** -48
-            got, size = tuple(map(M.f32, solid.normal(v, rules))), math.sqrt(float(space.dot(n, n)))
-            t.add("normal", wrong="" if all(abs(g - float(c) / size) <= 2.0 ** -25 * (1 + 1e-6) + loose for g, c in zip(got, n)) else f"{got}", says=f"{v}")
-            got, want = tuple(map(M.f32, solid.centroid(v, rules))), space.centroid(poly)
-            off = max(abs(float(q(g) - c)) - ulp(float(c)) / 2 for g, c in zip(got, want))
-            t.add("centroid in space", wrong="" if off <= wide(poly) * loose + max(map(abs, map(float, want))) * 2.0 ** -50 else f"{got}, not {tuple(map(float, want))}",
-                  says=f"{v}")
+            loose = thin(poly) * HAIR
+            got, size = solid.normal(v, rules), math.sqrt(float(space.dot(n, n)))
+            t.close("normal", max(abs(g - float(c) / size) for g, c in zip(got, n)), loose, f"{got}", f"{v}")
+            got, want = solid.centroid(v, rules), space.centroid(poly)
+            off = max(abs(float(q(g) - c)) for g, c in zip(got, want))
+            t.close("centroid in space", off, wide(poly) * loose + max(map(abs, map(float, want))) * HAIR, f"{got}, not {tuple(map(float, want))}", f"{v}")
         for _ in range(5):
             foot_on_side(rng, rules, t)
             noise_holds(rng, rules, t)
@@ -150,7 +149,7 @@ def in_space(rng, rules, t):
 def has_foot(rules, t, ring, p):
     poly, e = [point(v) for v in ring], point(p)
     got, want = solid.foot(ring, p, rules), space.holds(poly, e)
-    bad = got != want and (want or beyond(poly, e) > wide(poly, e) * 2.0 ** -44)
+    bad = got != want and (want or beyond(poly, e) > wide(poly, e) * HAIR)
     t.add("contains_point_projected", wrong=f"{got}, not {want}" if bad else "", says=f"{p} {ring}")
 
 
@@ -205,7 +204,7 @@ def rounded(rng, rules, rings, t):
     about = sorted(steps_about(r), key=gap)
     want = next((c for some in ([ring], rings) for c in ([r] if some == [ring] and has(some, r) else about) if has(some, c)), r)
     fine = got == want or abs(float(gap(got) - gap(want))) <= float(gap(want)) * 1e-9 and has(rings, got) or any(
-        beyond([point(v) for v in s], point(got)) <= wide(s, got) * 2.0 ** -44 for s in rings)
+        beyond([point(v) for v in s], point(got)) <= wide(s, got) * HAIR for s in rings)
     t.add("the f32 point for one of the ground", wrong="" if fine else f"{got}, not {want}", says=f"{p} {ring} {rings}")
 
 
@@ -218,7 +217,7 @@ def slack(poly, p):
     """What f64 may miss of the height of a slope: more where it is steep."""
     n = space.normal(poly)
     steep = 1 + float(max(abs(n[0]), abs(n[2])) / abs(n[1]))
-    return (wide(poly, p) * steep * thin(poly) + abs(float(poly[0][1]))) * 2.0 ** -48
+    return (wide(poly, p) * steep * thin(poly) + abs(float(poly[0][1]))) * HAIR
 
 
 def beyond(poly, p):
@@ -238,14 +237,14 @@ def judge_nearest(polys, p, got):
     """Of the polygons that p is over or has its foot on, one that is nearest, to the last places of f64."""
     found = space.standing_on(polys, p)
     if got is None or got not in found:
-        if got is not None and beyond(polys[got], p) <= wide(polys[got], p) * 2.0 ** -44:
+        if got is not None and beyond(polys[got], p) <= wide(polys[got], p) * HAIR:
             return 0
         if got is None and not found:
             return 0
         raise Wrong(f"{got}, where {found} are under it or at its foot")
     least = min(found.values())
     off = float(found[got] - least)
-    if off > (wide(polys[got], p) * thin(polys[got]) + abs(float(max(p, key=abs)))) * 2.0 ** -46:
+    if off > (wide(polys[got], p) * thin(polys[got]) + abs(float(max(p, key=abs)))) * HAIR:
         raise Wrong(f"{got} is {off:.3g} farther than the nearest of {found}")
     return 0
 
@@ -256,7 +255,7 @@ def judge_path(path, polys, start, goal):
     def beside(p):
         out = [p]
         for v in (r.verts for r in polys):
-            if any(space.normal(v)) and not space.holds(v, p) and beyond(v, p) <= wide(v, p) * 2.0 ** -44:
+            if any(space.normal(v)) and not space.holds(v, p) and beyond(v, p) <= wide(v, p) * HAIR:
                 out.append(tuple(a + b - c for a, b, c in zip(p, space.nearest(v, p), space.foot(v, p))))
         return out
     first = None
@@ -297,8 +296,7 @@ def space_middles(rng, rules, t):
             got = solid.between(solid.middle(p.vertices, rules), solid.middle(r.vertices, rules), rules.e)
             want = float(distance(space.centroid(one), space.centroid(two)))
             off = abs(got - want) / max(want, wide(one, *two))
-            t.add("distance of two centroids in space", wrong="" if off <= max(thin(one), thin(two)) * 2.0 ** -50 else f"{got} is {off:.2g} off",
-                  says=f"{p.vertices} {r.vertices}")
+            t.close("distance of two centroids in space", off, max(thin(one), thin(two)) * HAIR, f"{got}", f"{p.vertices} {r.vertices}")
     for _ in range(25):
         far, step = rng.choice(((0, 2.0 ** -8), (1e4, 2.0 ** -10), (1e6, .0625), (8e6, .5)))
 
@@ -468,8 +466,8 @@ def tile_places(rng, rules, t):
         got = tiles._apart((k, flat.middle(one, rules)), (m, flat.middle(two, rules)))
         a, b = (tuple(c + s * q(size) for c, s in zip(plane.centroid([point(v) for v in r]), at)) for r, at in ((one, k), (two, m)))
         want = float(distance(a, b))
-        t.add("distance of two centroids over a border", wrong="" if abs(got - want) <= max(want, *(r[1][0] - r[0][0] for r in (one, two))) * 2.0 ** -48 else f"{got}, not {want}",
-              says=f"{one} in {k}, {two} in {m}, size {size}")
+        t.close("distance of two centroids over a border", abs(got - want), max(want, *(r[1][0] - r[0][0] for r in (one, two))) * HAIR, f"{got}, not {want}",
+                f"{one} in {k}, {two} in {m}, size {size}")
 
 
 def nearest32(x):
@@ -495,7 +493,7 @@ def tile_paths(rng, rules, t):
         t.add("joined in order", wrong="" if old == tiles.joins and [j[:2] for j in old] == order else "another order than all built at once", says=says)
         for a, b, cost in tiles.joins:
             far = distance(*(tuple(c + k * q(tiles.size) for c, k in zip(plane.centroid(exact[s][i].verts), s)) for s, i in (a, b)))
-            t.add("the cost of a join", wrong="" if abs(cost - float(far)) <= ulp(float(far)) * (.5 + 1e-6) else f"{cost}, not {float(far)}", says=f"{a} {b} {says}")
+            t.close("the cost of a join", abs(q(cost) - q(float(far))) - q(ulp(float(far))) / 2, max(float(far), tiles.size) * HAIR, f"{cost}, not {float(far)}", f"{a} {b} {says}")
         for _ in range(5):
             a, b = somewhere(rng, tiles), somewhere(rng, tiles)
             path, line = tiles.find_polygons(a, b), tiles.find_path(a, b)
@@ -503,8 +501,8 @@ def tile_paths(rng, rules, t):
             if path:
                 want = [tuple(c + k * q(tiles.size) for c, k in zip(plane.centroid(exact[s][i].verts), s)) for s, i in path]
                 off = max(abs(q(g) - w) - q(ulp(float(w))) / 2 for p, r in zip(line, want) for g, w in zip(p, r))
-                fine = len(line) == len(path) and off <= max(abs(c) for w in want for c in w) * F(1, 2 ** 48) + q(tiles.size) * F(1, 2 ** 48)
-                t.add("waypoints of a path over tiles", wrong="" if fine else f"{line} is {float(off):.3g} off", says=f"{path} {says}")
+                t.close("waypoints of a path over tiles", off if len(line) == len(path) else INF, (max(abs(c) for w in want for c in w) + q(tiles.size)) * q(HAIR), f"{line}",
+                        f"{path} {says}")
 
 
 @sweep(4)

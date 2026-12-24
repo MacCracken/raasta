@@ -17,11 +17,11 @@ from .space import dot, minus, points
 
 # ── cells against colliders (E4) ────────────────────────────────────────────────────────────────────────────────────
 
-def square(cell, origin, size):
-    """The square of a cell, counter-clockwise from its least corner."""
-    x, y = (q(o) + c * q(size) for o, c in zip(origin, cell))
-    s = q(size)
-    return [(x, y), (x + s, y), (x + s, y + s), (x, y + s)]
+def square(cell, origin, size, off=0):
+    """The square of a cell, counter-clockwise from its least corner; larger by `off` of its side all round, or smaller."""
+    more, s = q(off) * q(size), q(size)
+    (x, y), (u, v) = zip(*((q(o) + c * s - more, q(o) + (c + 1) * s + more) for o, c in zip(origin, cell)))
+    return [(x, y), (u, y), (u, v), (x, v)]
 
 
 def _meets_inside(sq, shape):
@@ -35,23 +35,23 @@ def _meets_inside(sq, shape):
 
 def blocks(shape, padding, sq):
     """Whether a collider, grown by the padding on all sides, covers part of the inside of a square. A shape is ("circle", centre,
-    radius), ("box", least, greatest) or ("poly", vertices)."""
+    radius), ("box", least, greatest) or ("poly", vertices). A negative padding makes a circle or a box smaller, and what it leaves
+    nothing of blocks nothing (K4); a polygon stays as it is, as in 1.1.0."""
     kind, *of = shape
     pad = q(padding)
     if kind == "circle":
         reach, body = q(of[1]) + pad, [point(of[0])]
         if reach < 0:
-            return False                                        # K4: a circle shrunk to nothing blocks nothing
+            return False
     else:
-        if pad < 0:
-            raise ValueError("blocks: no document says what a negative padding does to a box or a polygon")
         if kind == "box":
-            (ax, ay), (bx, by) = point(of[0]), point(of[1])
+            less, pad = max(-pad, 0), max(pad, 0)
+            (ax, ay), (bx, by) = (c + less for c in point(of[0])), (c - less for c in point(of[1]))
             if ax > bx or ay > by:
                 return False
             corners = [(ax, ay), (bx, ay), (bx, by), (ax, by)]
         else:
-            corners = [point(v) for v in of[0]]
+            corners, pad = [point(v) for v in of[0]], max(pad, 0)
         body, reach = [v for k, v in enumerate(corners) if v != corners[k - 1] or len(corners) == 1] or corners[:1], pad
     if reach == 0:
         return _meets_inside(sq, body)
@@ -67,15 +67,15 @@ def _middle(sq):
     return tuple(sum(c) / 4 for c in zip(*sq))
 
 
-def clear_cells(outline, shapes, size, padding):
-    """((width, height), the cells that are clear), on the grid laid from the least corner of the outline."""
+def clear_cells(outline, shapes, size, padding, off=0):
+    """((width, height), the cells that are clear), on the grid laid from the least corner of the outline. `off` as for `square`."""
     outline = [point(v) for v in outline]
     low = [min(c) for c in zip(*outline)]
     count = [-(-(max(c) - lo) // q(size)) for c, lo in zip(zip(*outline), low)]
     out = set()
     for y in range(count[1]):
         for x in range(count[0]):
-            sq = square((x, y), low, size)
+            sq = square((x, y), low, size, off)
             if within(outline, sq) and not any(blocks(s, padding, sq) for s in shapes):
                 out.add((x, y))
     return tuple(count), out
@@ -101,7 +101,8 @@ def regions(cells, linked=None):
 
 def judge_cell_mesh(cells, polys, neighbours, origin, size, linked=None):
     """The polygons must be whole cells joined together: every corner the f32 nearest a corner of the grid, each polygon
-    convex, none overlapping, all the cells covered and no more. Two are neighbours when linked cells lie along their border."""
+    convex, none overlapping, all the cells covered and no more. Two are neighbours when linked cells lie along their border. No
+    polygon holds two cells side by side that are not linked, and no border has both kinds."""
     grid = []
     for k, poly in enumerate(polys):
         corners = []
@@ -127,12 +128,21 @@ def judge_cell_mesh(cells, polys, neighbours, origin, size, linked=None):
     if linked is None:
         judge_neighbours(grid, neighbours)
         return
-    want = [set() for _ in grid]
+    want, parted = [set() for _ in grid], set()
     for x, y in cells:
         for c in ((x + 1, y), (x, y + 1)):
-            if c in owner and owner[c] != owner[x, y] and linked((x, y), c):
-                want[owner[c]].add(owner[x, y])
-                want[owner[x, y]].add(owner[c])
+            if c in owner:
+                j, k = sorted((owner[c], owner[x, y]))
+                if not linked((x, y), c):
+                    parted.add((j, k))
+                elif j != k:
+                    want[j].add(k)
+                    want[k].add(j)
+    for j, k in parted:
+        if j == k:
+            raise Wrong(f"polygon {k} runs over a step")
+        if k in want[j]:
+            raise Wrong(f"polygons {j} and {k} are linked along part of their border only")
     for k, w in enumerate(want):
         if sorted(neighbours[k]) != sorted(w):
             raise Wrong(f"polygon {k} lists {sorted(neighbours[k])} and is linked to {sorted(w)}")
@@ -165,15 +175,51 @@ def column(triangle, sq):
     return low, high, "wall" if any(runs_inside(sq, a, b) for a, b in edges(flat)) else "edge"
 
 
+def facing(triangle):
+    """Above 0 for a triangle seen from above, below 0 from below, 0 for a vertical one; None for one without area."""
+    a, b, c = points(triangle)
+    n = cross3(minus(b, a), minus(c, a))
+    return n[1] if any(n) else None
+
+
 @R.wide
 def walkable_slope(triangle, limit):
     """Whether a triangle faces up at no more than `limit` radians from level: normal.y ≥ cos(limit)·|normal|, and above 0 (H5)."""
     a, b, c = points(triangle)
     n = cross3(minus(b, a), minus(c, a))
-    if n[1] <= 0:
+    if n[1] <= 0 or limit < 0:
         return False
+    if R.Real(q(limit)) * 2 >= R.pi():
+        return True
     least = R.cos(R.Real(q(limit)))
-    return least <= 0 or R.Real(n[1] ** 2) >= least * least * dot(n, n)
+    return R.Real(n[1] ** 2) >= least * least * dot(n, n)
+
+
+def over_cell(triangle, cell, origin, size, height, off=0):
+    """`column` of a triangle over a cell of a heightfield, its heights in voxels above the origin. `off` as for `square`."""
+    got = column(triangle, square(cell, (origin[0], origin[2]), size, off))
+    return got and ((got[0] - q(origin[1])) / q(height), (got[1] - q(origin[1])) / q(height), got[2])
+
+
+def joined(spans):
+    """Ranges [least, end) of voxels as the fewest that hold the same voxels, in order: those that overlap or touch become one."""
+    out = []
+    for lo, hi in sorted(spans):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return [tuple(s) for s in out]
+
+
+def stands(pieces, climb):
+    """Whether an agent can stand on what triangles fill in one cell without a gap. `pieces`: [(highest point, "walk" for a slope it can
+    walk on, "steep" for another that faces up or a wall, "down")], in voxels. The slope must come within one voxel of the top; or within
+    the climb, when the top is not a ceiling: then the rest is a step, a curb or a riser (H1)."""
+    top, walk = max(h for h, _ in pieces), [h for h, way in pieces if way == "walk"]
+    if not walk:
+        return False
+    return top - max(walk) <= 1 or top - max(walk) <= climb and any(h == top and way != "down" for h, way in pieces)
 
 
 # ── erosion and climb (E5) ──────────────────────────────────────────────────────────────────────────────────────────
@@ -188,6 +234,24 @@ def eroded(open_cells, blocked, size, radius):
     if q(radius) <= 0:
         return set(open_cells)
     return {c for c in open_cells if all(cell_gap2(c, b, size) >= q(radius) ** 2 for b in blocked)}
+
+
+def kept(heights, count, size, radius, climb):
+    """The cells that erosion leaves, of `heights`: {cell: the height of its surface} on a grid of `count` cells. Every cell whose square
+    is nearer than the radius must be on the grid, have a surface, and be reached over cells as near, by steps of no more than the climb."""
+    if q(radius) <= 0:
+        return set(heights)
+    far = 1
+    while cell_gap2((0, 0), (far, 0), size) < q(radius) ** 2:
+        far += 1
+    disc = [(x, y) for x in range(-far, far + 1) for y in range(-far, far + 1) if cell_gap2((0, 0), (x, y), size) < q(radius) ** 2]
+    out = set()
+    for x, y in heights:
+        near = [(x + a, y + b) for a, b in disc]
+        if all(0 <= a < count[0] and 0 <= b < count[1] and (a, b) in heights for a, b in near) and \
+                len(regions(near, lambda a, b: climb is None or climbs(heights[a], heights[b], climb))) == 1:
+            out.add((x, y))
+    return out
 
 
 def climbs(a, b, most):

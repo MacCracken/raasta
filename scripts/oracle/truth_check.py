@@ -1770,7 +1770,7 @@ def columns(rng):
                              for x, z in [((c[0][0] + c[1][0]) / 2, (c[0][2] + c[1][2]) / 2)])
                 assert (got[2] == "wall") == inside, (t, got)
         k = space.cross(space.minus(t[1], t[0]), space.minus(t[2], t[0]))
-        limit = M.f32(rng.choice((math.pi / 4, .3, 1.2, math.pi / 2, 2.0, 0)))
+        limit = M.f32(rng.choice((math.pi / 4, .3, 1.2, math.pi / 2, 2.0, 0, 6.2, -.3)))
         with R.wide_range():
             angle = R.atan2(R.sqrt(R.Real(k[0] ** 2 + k[2] ** 2)), R.Real(k[1]))
             assert bake.walkable_slope(t, limit) == (k[1] > 0 and angle <= R.Real(limit)), (t, limit)
@@ -1778,6 +1778,8 @@ def columns(rng):
     ramp = [(0., 0., 0.), (0., 1., 1.), (1., 0., 0.)]
     limit = M.f32(math.pi / 4)                                  # a little above π/4; the f32 below it is less
     assert bake.walkable_slope(ramp, limit) and not bake.walkable_slope(ramp, M.from_bits32(M.bits32(limit) - 1))
+    level = [(0., 0., 0.), (0., 0., 1.), (1., 0., 0.)]
+    assert [bake.walkable_slope(t, a) for t in (level, level[::-1], ramp) for a in (0., -.3, 6.2)] == [True, False, True, False, False, False, False, False, True]
     for _ in range(10):
         size, r = M.f32(rng.choice((.3, .5, 1))), M.f32(rng.choice((0, .5, .6, 1, 1.1)))
         shut = {(rng.randrange(8), rng.randrange(8)) for _ in range(3)}
@@ -1854,6 +1856,104 @@ def colliders(rng):
         g = grid.Grid((7, 5), [(i % 7, i // 7) in cells for i in range(35)], diagonal=False)
         assert len(groups) == len(set(g.components()) - {None})
         n += 1
+    return n
+
+
+@check(8)
+def bakes(rng):
+    """What a bake does with cells: squares of another size as plain boxes; heights in voxels as those of a triangle in voxels; solids as
+    sets of voxels; erosion by closing the pairs of cells in reach; and meshes with steps, of single cells and of cells joined."""
+    n = 0
+    for _ in range(12):
+        size, high, off = M.f32(rng.choice((.3, .5, 1))), M.f32(rng.choice((.1, .2, 1))), F(rng.randint(-30, 30), 100)
+        o, cell = [f32(rng, -9, 9) for _ in range(3)], (rng.randint(0, 3), rng.randint(0, 3))
+        a, _, c, _ = bake.square(cell, (o[0], o[2]), size, off)
+        assert [c[k] - a[k] for k in (0, 1)] == [F(size) * (1 + 2 * off)] * 2
+        assert [(c[k] + a[k]) / 2 for k in (0, 1)] == [F(x) + (k + F(1, 2)) * F(size) for x, k in zip((o[0], o[2]), cell)]
+        t = [tuple(f32(rng, -9, 9) for _ in range(3)) for _ in range(3)]
+        cells = [tuple((F(v[k]) - F(o[k])) / F(s) for k, s in enumerate((size, high, size))) for v in t]
+        assert bake.over_cell(t, cell, o, size, high, off) == bake.column(cells, bake.square(cell, (0, 0), 1, off))
+        up = plane.orient(*((exact.q(v[2]), exact.q(v[0])) for v in t))    # seen from above, z runs before x
+        way = bake.facing(t)
+        assert (way > 0) == (up > 0) and (way < 0) == (up < 0) and bake.facing(t[::-1]) == -way
+        spans = [(lo, lo + rng.randint(1, 4)) for lo in (rng.randint(0, 25) for _ in range(rng.randint(1, 7)))]
+        got, held = bake.joined(spans), {v for lo, hi in spans for v in range(lo, hi)}
+        assert [v for lo, hi in got for v in range(lo, hi)] == sorted(held) and all(a[1] not in held for a in got), (spans, got)
+        shape = rng.choice((("circle", (0., 0.), 2.), ("box", (-2., -1.), (2., 3.))))
+        pad, sq = -rng.randint(0, 5) / 2, bake.square((rng.randint(-3, 3), rng.randint(-3, 3)), (0, 0), 1)
+        less = ("circle", (0., 0.), 2. + pad) if shape[0] == "circle" else ("box", (-2. - pad, -1. - pad), (2. + pad, 3. + pad))
+        assert bake.blocks(shape, pad, sq) == (pad >= -2 and bake.blocks(less, 0., sq)), (shape, pad, sq)
+        three = ("poly", [(0., 0.), (2., 0.), (0., 2.)])
+        assert bake.blocks(three, pad, sq) == bake.blocks(three, 0., sq)
+        n += 5
+    assert bake.facing([(0., 0., 0.), (0., 1., 0.), (0., 0., 1.)]) == 0 and bake.facing([(0., 0., 0.), (1., 1., 1.), (2., 2., 2.)]) is None
+    # A floor; a riser of 3 voxels under a climb of 4 and of 2; a wall; a ceiling that comes down to the floor; what is steep; a slab.
+    for pieces, climb, want in (([(1, "walk")], 0, True), ([(1, "walk"), (4, "steep")], 4, True), ([(1, "walk"), (4, "steep")], 2, False),
+                                ([(1, "walk"), (4, "steep")], 3, True), ([(1, "walk"), (2, "steep")], 0, True), ([(1, "walk"), (15, "steep")], 4, False),
+                                ([(1, "walk"), (4, "down")], 4, False), ([(1, "walk"), (4, "down"), (4, "steep")], 4, True),
+                                ([(3, "steep")], 9, False), ([(1, "down"), (3, "walk")], 0, True), ([(1, "down")], 9, False)):
+        assert bake.stands(pieces, climb) == want, (pieces, climb)
+        assert bake.stands([(h + 5, way) for h, way in pieces[::-1]], climb) == want
+        n += 1
+    for _ in range(3):
+        w, d = rng.randint(3, 8), rng.randint(3, 8)
+        heights = {c: F(rng.choice((0, 0, 0, 1, 2)), 2) for c in product(range(w), range(d)) if rng.random() < .95}
+        size, radius, climb = M.f32(rng.choice((.5, .3))), M.f32(rng.choice((0, .3, .5, .6, 1))), rng.choice((None, 0, .5))
+        want, mid = set(), bake.square((0, 0), (0, 0), size)
+        disc = [c for c in product(range(-6, 7), repeat=2) if plane.polygon_gap2(mid, bake.square(c, (0, 0), size)) < F(radius) ** 2]
+        for a in heights:
+            near = [(a[0] + x, a[1] + y) for x, y in disc]
+            if any(b not in heights for b in near):
+                continue
+            step = [sum(1 << j for j, c in enumerate(near) if b == c or abs(b[0] - c[0]) + abs(b[1] - c[1]) == 1 and (
+                climb is None or abs(heights[b] - heights[c]) <= F(climb))) for b in near]
+            for k in range(len(near)):                          # Warshall, with the cells reached from each as a set of bits
+                step = [r | step[k] if r >> k & 1 else r for r in step]
+            if all(r == (1 << len(near)) - 1 for r in step):
+                want.add(a)
+        assert bake.kept(heights, (w, d), size, radius, climb) == want, (heights, size, radius, climb)
+        n += 1
+    for _ in range(5):
+        heights = {c: rng.choice((0, 0, 0, 1)) for c in product(range(5), range(4)) if rng.random() < .8}
+        names = {c: k for k, c in enumerate(sorted(heights))}
+
+        def linked(a, b):
+            return heights[a] == heights[b]
+
+        def laid(boxes, near):
+            polys = [[(a / 2, b / 2), (c / 2, b / 2), (c / 2, d / 2), (a / 2, d / 2)] for a, b, c, d in boxes]
+            return heights.keys(), polys, near, (0., 0.), .5
+        beside = {(a, b) for a, b in product(names, names) if abs(a[0] - b[0]) + abs(a[1] - b[1]) == 1}
+        single = [(x, y, x + 1, y + 1) for x, y in names]
+        near = [[names[b] for b in names if (a, b) in beside and linked(a, b)] for a in names]
+        bake.judge_cell_mesh(*laid(single, near), linked=linked)
+        for a, b in sorted(beside):                             # two cells made one, which only cells of a height may be
+            if a > b:
+                continue
+            others = [c for c in names if c not in (a, b)]
+            place = {c: k for k, c in enumerate(others)} | {a: len(others), b: len(others)}
+            lists = [set() for _ in range(len(others) + 1)]
+            part = set()
+            for c, e in beside:
+                if place[c] != place[e]:
+                    (lists[place[c]].add(place[e]) if linked(c, e) else part.add((place[c], place[e])))
+            boxes = [single[names[c]] for c in others] + [(a[0], a[1], b[0] + 1, b[1] + 1)]
+            mixed = any(k in lists[j] for j, k in part)
+            job = laid(boxes, [sorted(m) for m in lists])
+            if linked(a, b) and not mixed:
+                bake.judge_cell_mesh(*job, linked=linked)
+            else:
+                assert refuses(bake.judge_cell_mesh, *job, linked), (heights, a, b)
+            n += 1
+    heights = {(0, 0): 0, (0, 1): 0, (1, 0): 0, (1, 1): 1}      # two columns, linked along half of their border
+    job = heights.keys(), [[(0., 0.), (1., 0.), (1., 2.), (0., 2.)], [(1., 0.), (2., 0.), (2., 1.), (1., 1.)], [(1., 1.), (2., 1.), (2., 2.), (1., 2.)]]
+    bake.judge_cell_mesh(*job, [[1], [0], []], (0., 0.), 1., lambda a, b: heights[a] == heights[b])
+    heights[0, 1] = 1
+    assert refuses(bake.judge_cell_mesh, *job, [[1, 2], [0], [0]], (0., 0.), 1., lambda a, b: heights[a] == heights[b])
+    heights.update({(0, 1): 0, (1, 1): 0, (0, 2): 5, (1, 2): 0})
+    tall = heights.keys(), [[(0., 0.), (1., 0.), (1., 2.), (0., 2.)], [(1., 0.), (2., 0.), (2., 3.), (1., 3.)], [(0., 2.), (1., 2.), (1., 3.), (0., 3.)]]
+    bake.judge_cell_mesh(*tall, [[1], [0], []], (0., 0.), 1., lambda a, b: heights[a] == heights[b])
+    assert refuses(bake.judge_cell_mesh, *tall, [[1], [0], []], (0., 0.), 1., lambda a, b: {a, b} != {(0, 1), (1, 1)} and heights[a] == heights[b])
     return n
 
 
@@ -2039,11 +2139,26 @@ FAULTS = (
     ("space.py", "found[first] + LEVEL * max(size[i], size[first])", "found[first]", "surfaces"),
     ("space.py", "LEVEL = Fraction(1, 2 ** 21)", "LEVEL = Fraction(1, 2 ** 9)", "surfaces"),
     ("bake.py", "w = Fraction(s) / (s - t)", "w = Fraction(s) / (s + abs(t) + 1)", "columns"),
-    ("bake.py", "    if n[1] <= 0:\n        return False\n", "", "columns"),
+    ("bake.py", "    if n[1] <= 0 or limit < 0:\n        return False\n", "", "columns"),
+    ("bake.py", "if n[1] <= 0 or limit < 0:", "if n[1] <= 0:", "columns"),
+    ("bake.py", "* 2 >= R.pi():", "* 2 >= R.pi() * 3:", "columns"),
     ("bake.py", "max(abs(x - y) - 1, 0) ** 2", "abs(x - y) ** 2", "columns"),
     ("bake.py", "return polygon_gap2(sq, body) < reach * reach", "return polygon_gap2(sq, body) <= reach * reach", "colliders"),
     ("bake.py", "not any(runs_inside(sq, a, b) for a, b in edges(outline))", "True", "colliders"),
     ("bake.py", "if len(owner) != len(cells):", "if False:", "colliders"),
+    ("bake.py", "q(o) + (c + 1) * s + more)", "q(o) + (c + 1) * s)", "bakes"),
+    ("bake.py", "less, pad = max(-pad, 0), max(pad, 0)", "less, pad = 0, max(pad, 0)", "bakes"),
+    ("bake.py", "[point(v) for v in of[0]], max(pad, 0)", "[point(v) for v in of[0]], pad", "bakes"),
+    ("bake.py", "(got[1] - q(origin[1])) / q(height), got[2])", "got[1] / q(height), got[2])", "bakes"),
+    ("bake.py", "return n[1] if any(n) else None", "return -n[1] if any(n) else None", "bakes"),
+    ("bake.py", "if out and lo <= out[-1][1]:", "if out and lo < out[-1][1]:", "bakes"),
+    ("bake.py", "if out and lo <= out[-1][1]:", "if out and lo <= out[-1][1] + 1:", "bakes"),
+    ("bake.py", " and any(h == top and way != \"down\" for h, way in pieces)", "", "bakes"),
+    ("bake.py", "top - max(walk) <= 1 or ", "", "bakes"),
+    ("bake.py", "(x, y), size) < q(radius) ** 2]", "(x, y), size) <= q(radius) ** 2]", "bakes"),
+    ("bake.py", "climbs(heights[a], heights[b], climb))) == 1:", "climbs(heights[a], heights[b], climb))) >= 1:", "bakes"),
+    ("bake.py", "        if j == k:\n", "        if False:\n", "bakes"),
+    ("bake.py", "        if k in want[j]:\n", "        if False:\n", "bakes"),
 )
 
 

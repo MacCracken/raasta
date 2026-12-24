@@ -79,6 +79,20 @@ class Rules:
     nearest_least: bool = True      # S3: of the velocities that break the planes least, the nearest to the preferred
     unit_normals: bool = True       # S17: every normal is brought to length 1, not only those far from it
     crowd_checked: bool = True      # S12, S13: a horizon, a density or a cell size that is not positive is refused; cells are i64
+    # ── baking and voxels ──
+    whole_squares: bool = True      # K1, K2 (E4): a cell is clear when its whole square is, and not its centre alone
+    round_corners_kept: bool = True # K3: a radius round a box is a distance, so its corners are round
+    snapped: bool = True            # H9: what is over a whole cell or voxel by a 10⁻⁴th of it is not over it
+    grid_limited: bool = True       # H12: a grid of more than 2³¹ − 1 cells is refused before memory is taken for it
+    low_steps: bool = True          # H1: a riser or a curb no higher than the climb is stepped on
+    square_gaps: bool = True        # H2 (E5): erosion keeps the radius between the squares of cells, in world units
+    exact_tops: bool = True         # H3 (E5): a step is the difference of two exact heights
+    slope_checked: bool = True      # H5: only what faces up is walkable, and a slope that is no angle admits nothing
+    wide_integers: bool = True      # H7, V4: voxels go up to 2³² − 1, and the difference of two positions is an i64
+    own_bounds: bool = True         # H8: the grid is laid round the triangles that count
+    touching_only: bool = True      # H10: solids with a voxel of air between them stay two
+    columns_in_order: bool = True   # ADR 008: a column's spans are in order, whatever came first
+    least_in_step: bool = True      # ADR 008: a volume's least cost rises again with its cells, so a loaded one takes the same way
 
     def e(self, x):
         """One operation's result, as the evaluation's own type holds it."""

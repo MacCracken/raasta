@@ -23,7 +23,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M0 part 4c: what an agent's radius does: erosion, and string pulling round corners (E3) | done 2026-12-23; E20 to E23 are open |
 | M0 part 4d: 3D, tiled and layered navmeshes | done 2026-12-24 |
 | M0 part 4e: steering, ORCA and crowds | done 2026-12-24 |
-| M0 part 4f: baking and carving, and the closed forms' bound | — |
+| M0 part 4f: baking and carving, and the closed forms' bound | done 2026-12-24; E25 and E26 are open |
 | M0 part 4g: P5 and P6 | — |
 | M0 part 5: `gates.sh`, surface parity, the test and upstream ledgers, planted faults; CI runs the gates | — |
 | M1–M9 | — |
@@ -132,8 +132,23 @@ written** (plan §5).
 - **The solvers** gained an agent's tick and a judge for ORCA's velocities: 103 planted faults, all caught.
 - No Cyrius source changed.
 
+### M0 part 4f, 2026-12-24
+
+- **The model** of `region_mesh`, `collider_nav`, `heightfield` and `voxel`: `model/bake.py`, `voxel.py`. Carving was done in part 4b.
+- **The sweep** (`sweeps/baking.py`): 25,157 new cases, 0 wrong; 469,508 in all. Each of the 13
+  new repairs is needed: 71 with the others.
+- **H1 to H12, K1 to K6, R1 and V1 to V5 are confirmed** (ADR 005 rows 87 to 101, and the measures of rows 20 and 21), and three more
+  conflicts are found (rows 102 to 104).
+- **Two choices are put to the maintainer**: E25 and E26 (plan §3.4).
+- **The bound for the closed forms is fixed**: 2⁻⁴⁸ of the size of what goes in (ADR 006). At most 0.08 of it is used.
+- **110 of 122 planted faults are caught**; the other 12 change no answer that can be called wrong.
+- **The solvers** gained a check, `bakes`: 27 checks, 83,873 cases; 118 planted faults, all caught.
+- No Cyrius source changed.
+
 ## Open questions
 
+- **E25 and E26**, needed by M6 (plan §3.4): a riser, a curb or a thin wall lower than `max_climb` is stepped on; a span keeps its exact top,
+  in its JSON too.
 - **E20 to E23**, needed by M4 (plan §3.4): an eroded polygon can become several; "too narrow" is reported as the clearance that is kept;
   `smooth_path` uses the mesh's real walls; arcs in steps of 22.5°.
 - **E9**, needed by M7: does `separation` push harder when a neighbour is closer? Proposed: as it is, with the sentence
@@ -174,4 +189,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M0 part 4f: baking and carving: their models and their sweep, and the bound for the closed forms. The audit's H, K and V belong to it.
+M0 part 4g: the last probes, P5 and P6 (plan §5).

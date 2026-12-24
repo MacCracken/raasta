@@ -9,7 +9,7 @@ from model.rules import EPSILON
 from truth import mesh as truth, plane
 from truth.exact import Roots, Wrong, distance, point, q, root
 
-from . import INF, NAN, needs, sweep
+from . import HAIR, INF, NAN, needs, sweep
 
 COSTS = {"unit": (1.0,), "mixed": (.25, .5, 1.0, 3.0), "roads": (.01, 1.0, 1.0), "walls": (1.0, 1.0, .5, INF), "tiny": (EPSILON, 1e-6, 1.0)}
 # Where a mesh lies and how large its unit is.
@@ -295,13 +295,13 @@ def middles(rng, rules, t):
             want = distance(*(plane.centroid([point(v) for v in s.vertices]) for s in (p, r)))
             wide = max(max(x) - min(x) for x in zip(*p.vertices, *r.vertices))
             off = abs(got - float(want)) / max(float(want), wide)
-            t.add("distance of two centroids", wrong="" if off <= 2.0 ** -50 else f"{got} is {off:.2g} off", says=f"{p.vertices} {r.vertices}")
+            t.close("distance of two centroids", off, HAIR, f"{got}", f"{p.vertices} {r.vertices}")
         for poly in polys:
-            got = tuple(map(M.f32, flat.centroid(poly.vertices, rules)))
+            got = flat.centroid(poly.vertices, rules)
             want = plane.centroid([point(v) for v in poly.vertices])
-            noise = max(abs(c) for v in poly.vertices for c in v) * F(1, 2 ** 48)
-            off = [abs(a - b) - q(ulp(float(b))) / 2 for a, b in zip(point(got), want)]
-            t.add("centroid", wrong="" if max(off) <= noise else f"{got}, not {tuple(map(float, want))}", says=f"{poly.vertices}")
+            noise = max(abs(c) for v in poly.vertices for c in v) * q(HAIR)
+            off = [abs(a - b) for a, b in zip(point(got), want)]
+            t.close("centroid", max(off), noise, f"{got}, not {tuple(map(float, want))}", f"{poly.vertices}")
 
 
 @sweep(4)
@@ -348,7 +348,7 @@ def judge_ray(polys, o, d, got):
         raise Wrong(f"{got}, where {want and [float(a + want * b) for a, b in zip(point(o), point(d))]} is right")
     if got:
         hit = tuple(a + want * b for a, b in zip(point(o), point(d)))
-        noise = max(abs(c) for p in (hit, point(o), *(v for r in polys for v in r)) for c in p) * F(1, 2 ** 48)
+        noise = max(abs(c) for p in (hit, point(o), *(v for r in polys for v in r)) for c in p) * q(HAIR)
         if any(abs(a - b) > q(ulp(float(b))) / 2 + noise for a, b in zip(point(got), hit)):
             raise Wrong(f"{got} is {float(max(abs(a - b) for a, b in zip(point(got), hit))):.3g} off")
 

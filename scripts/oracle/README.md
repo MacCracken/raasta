@@ -12,7 +12,7 @@ python3 -I -B scripts/oracle/gen.py --check .          # every generated file is
 python3 -I -B scripts/oracle/gen.py --digests .        # the corpus matches digests.txt
 python3 -I -B scripts/oracle/mpfr_ref.py --check .     # every single-primitive class-C row against MPFR
 python3 -I -B scripts/oracle/truth_check.py            # every reference solver against a second method, about a minute
-python3 -I -B scripts/oracle/truth_check.py --self-test   # the same, then 103 planted faults, each of which must be caught
+python3 -I -B scripts/oracle/truth_check.py --self-test   # the same, then 118 planted faults, each of which must be caught
 python3 -I -B scripts/oracle/sweep.py                  # P4: the port's algorithms judged by the solvers, one to three minutes
 python3 -I -B scripts/oracle/sweep.py --only mesh/     # one family; or part of one sweep's name
 python3 -I -B scripts/oracle/sweep.py --undo           # each repair of 1.1.0 taken away in turn; the solvers must object
@@ -35,10 +35,8 @@ side by side.
 | `cr_verify.py` | probe P2: ganita's functions over raasta's arguments, against MPFR |
 | `truth/` | the truth gate's reference solvers, in exact arithmetic; its `__init__.py` lists the modules |
 | `truth_check.py` | a second method for each of them, and the faults that prove the checks can fail |
-| `model/` | the port's own algorithms in Python, for the bits gate: `grid.py`, `dstar.py`, `hpa.py`, `paths.py` (results, the incremental search, the batcher, influence maps), `plane.py` (signs, areas, borders), `mesh.py` (triangulation, the mesh, its searches, links, carving), `smooth.py` (portals, the funnel, corridors), `erode.py` and `pull.py` (what an agent's radius does to a mesh and to a string), `mesh3d.py`, `tiled.py` and `multilayer.py` (meshes in space, in tiles and in layers), `steer.py`, `agent.py` and `rvo.py` (steering and blending; followers, agents and formations; ORCA and crowds), `jsontext.py` (the JSON of every serialized type) and `navbytes.py` (the binary navmeshes). `rules.py` names each repair of 1.1.0, and can take it away |
+| `model/` | the port's own algorithms in Python, for the bits gate: `grid.py`, `dstar.py`, `hpa.py`, `paths.py` (results, the incremental search, the batcher, influence maps), `plane.py` (signs, areas, borders), `mesh.py` (triangulation, the mesh, its searches, links, carving), `smooth.py` (portals, the funnel, corridors), `erode.py` and `pull.py` (what an agent's radius does to a mesh and to a string), `mesh3d.py`, `tiled.py` and `multilayer.py` (meshes in space, in tiles and in layers), `steer.py`, `agent.py` and `rvo.py` (steering and blending; followers, agents and formations; ORCA and crowds), `bake.py` and `voxel.py` (heightfields, meshes round colliders and the mesh made of cells; voxel volumes), `jsontext.py` (the JSON of every serialized type) and `navbytes.py` (the binary navmeshes). `rules.py` names each repair of 1.1.0, and can take it away |
 | `sweep.py`, `sweeps/` | probe P4: the models' answers, judged by `truth/`. `sweeps/` has a file for each family, and names the sweep that needs each repair |
-
-To come in M0: the models of baking (part 4f).
 
 **A solver in `truth/`** answers what a function's documentation asks, never by 1.1.0's formula. It takes `Fraction`s or f32 values,
 gives exact numbers, and raises `exact.Wrong` for an answer the documentation does not allow. A new one needs a check by a method

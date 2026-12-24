@@ -3,7 +3,7 @@
 > **ACCEPTED, 2026-12-21**: the maintainer took D1–D21 (§0.2) and E1–E8 (§3.4) as proposed. Drafted 2026-12-20, and reviewed
 > 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). **M0 began on 2026-12-22**; [`state.md`](state.md) says how far it is.
 > Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it. E10–E14 were accepted on 2026-12-22, and E15–E19 on 2026-12-23. E20–E23
-> were found on 2026-12-23 and are open; M4 needs them. E24 was found and accepted on 2026-12-24.
+> were found on 2026-12-23 and are open; M4 needs them. E24 was found and accepted on 2026-12-24. E25 and E26 were found on 2026-12-24 and are open; M6 needs them.
 >
 > **The goal**, in the maintainer's words (2026-12-20): "Rust is taken as functionality and features - accuracy is the
 > oracle. Moving away from Rust do not make oracles in that language. Bridges can be held until after primary port
@@ -322,6 +322,15 @@ has the accepted form, and the foot alone as an option. The measured differences
 |---|---|---|---|
 | E24 | Which polygon of a mesh in space is a point on? `find_poly_at` promises those whose plane the point projects onto, at right angles. `sample_height` and `snap_to_surface` go straight down. Above a ridge no slope has the point's foot, so an agent there is on no polygon and has no path, even one that `snap_to_surface` has just put on the ground and that rounding to f32 left a hair above it | **Either way counts**: a polygon that has the point's foot, or one that the point is straight above or below. Of these the one nearest to the point wins. Whatever `snap_to_surface` returns is then on the mesh. `contains_point_projected` stays the foot alone, as it is documented | the foot alone, as documented, and say that a point above a ridge is on no polygon |
 
+**Found by P4 on baking, 2026-12-24: open, and M6 needs them.** Both follow from repairs that were accepted before, H1 and E5, and settle what
+the repair means for a caller. The model has the proposed form, and rows 87 and 88 of [ADR 005](../adr/005-port-api-divergences.md) are written as
+if it were accepted.
+
+| # | Question | Proposed | Otherwise |
+|---|---|---|---|
+| E25 | A riser on the side of a cell is in the floor's cell too. When is the top of such a cell walkable? 1.1.0 asks for a walkable triangle within one voxel, and so refuses steps that `max_climb` allows, depending on where they lie | **When a walkable triangle comes within `max_climb` of the top, and the top is not a ceiling.** Recast's rasterizer favours the walkable mark in the same way. A curb or a thin wall that is lower than the climb is then stepped over. `mark_walkable_from_triangles` is not told the climb, so it stays as it is, and `mark_walkable_from_triangles_climb` stands beside it, as `erode_walkable_climb` stands beside `erode_walkable`; the bake uses it | as now, and document that a riser may close a step. Or add the climb to the one function, which changes its signature |
+| E26 | E5 needs the exact height of each floor. `HeightSpan` has only whole voxels, and so has its JSON | **A third number in the span, `top`, in voxels and f64.** It is written to JSON as one more key, which 1.x skips when it reads, and only where it is not the voxel's upper edge: a document of 1.x keeps its bytes. Without the key it is that edge | keep it out of the JSON. The bytes are then those of 1.x always, but a heightfield that is saved, loaded and baked can join other steps than before |
+
 ---
 
 ## 4. Scope
@@ -551,6 +560,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-24**: P4 is done for baking and voxels: H1 to H12, K1 to K6, R1 and V1 to V5 are confirmed, and two choices are put to the maintainer
+  (E25 and E26). The bound for the closed forms is fixed, at 2⁻⁴⁸ (ADR 006). With that P4 has judged every module; only P5 and P6 are left of the probes.
 - **2026-12-24**: P4 is done for steering, ORCA and crowds: S1 to S21 are settled, all but S7 (E9), and no new choice came up. S3's form, which
   was not prototyped, works: a second search over the same planes, eased by what they must be broken by.
 - **2026-12-24**: the maintainer: "Accept E24", as proposed.

@@ -373,6 +373,80 @@ point; who needs room adds it to the obstacles' radii.
 breaks them than it must, and how much farther it is. Each has a second method. `truth_check.py`: 26 checks, 82,486 cases, 103 of 103
 planted faults caught.
 
+## P4 — the conflict sweep, baking and voxels (M0 part 4f, 2026-12-24)
+
+`model/bake.py` holds the port's own algorithms for `region_mesh`, `collider_nav` and `heightfield`, and `model/voxel.py` those for `voxel`.
+`sweeps/baking.py` judges them: **25,157 cases, 0 wrong**, and none at four other seeds. With the other families it is 469,508 cases.
+As 1.1.0 computes, 4,147 of 23,700 are wrong. **Each of the 13 new repairs is needed** (`--undo`): 71 with the others. So are 7 of the older
+ones, by these modules alone. Carving (E2) was already modelled and judged in part 4b.
+
+**How it works.**
+
+- **A heightfield** is filled as in 1.1.0: each triangle is cut to the cells in f64, counted from the grid's corner. New is that a span keeps its
+  exact top. Steps, climbs and erosion go by that, and the whole voxels serve only to say what is solid and how much air is above it.
+- **A cell against a collider** is a square against a shape, by their distance. The square is taken 10⁻⁴ of a cell smaller on each side: 100 cells
+  of 0.1 are not 10 in f32, and a wall drawn along a side would close the cells on both sides of it.
+- **The mesh of cells** is 1.1.0's, step for step. Which cells belong together is decided by whole numbers, so only its corners are rounded.
+
+**The audit's findings.** All 24 are confirmed ([ADR 005](../adr/005-port-api-divergences.md) rows 20, 21 and 87 to 101). H1 and H3 leave a
+choice each, E25 and E26 (plan §3.4).
+
+**New, found by no audit**: a slope limit below 0 or past π is read through its cosine (row 89); the lowest floor of a scene counts one voxel too
+high (row 88); a NaN collider, and a box whose corners are the wrong way round, can block cells (row 104).
+
+**Held against 1.1.0's own tests**: 18 scenes from the tests of `heightfield.rs` (walls, stairs, cliffs, boxes, ceilings, holes) were run through the
+model, and all come out as the tests say, with the repairs and without. So neither E25 nor E26 changes one. The rule that E5 replaces
+has a test of its own, `erode_walkable_matches_the_radius_window_rule`. M6 ports it with the new rule.
+
+**Measured, for the documentation the modules will carry:**
+
+| What | Measured |
+|---|---|
+| how much of the ground an exact radius costs: 120 bakes, cells of 0.3, a box on a floor | the mesh begins at 1.00 to 1.69 radii from the box, 1.17 on average, as whole cells are kept or not. 1.1.0's begins at 0.16 to 1.09 |
+| walls of 0.05 to 0.45 m across a room, cells of 0.5 | none is walked through; with 1.1.0 96 of 200 are |
+
+**For M6**, limits that the port has to document, and notes for the modules:
+
+- A curb or a thin wall that is no higher than `max_climb` is stepped over, wherever it stands (E25).
+- One surface a cell: the lowest walkable one. A floor below another hides it, as in 1.1.0.
+- What a triangle reaches over the side of a cell by less than 10⁻⁴ of it may count or not. A wall that stands on a side is in both cells.
+- Cells smaller than the step between two f32s where the map lies have corners that fall together, and their polygons have no area.
+- `mark_walkable_from_triangles` needs all triangles in one call, with the same slope for all.
+- A cell is open or not by its whole square, so a doorway needs its width and up to one cell more.
+
+**The bound for the closed forms** is fixed at 2⁻⁴⁸ ([ADR 006](../adr/006-two-gates-truth-and-bits.md)). Before, the sweeps of the navmeshes and of
+motion had allowances of their own, from 2⁻⁴⁰ to 2⁻⁵⁰. All judge by the one number now, and the values are compared before they are stored, where
+f32 would hide what f64 did. `sweep.py` prints the share of the bound that each form uses:
+
+| Closed forms | At most, of the bound |
+|---|---|
+| seek, flee, arrive, in the plane and in space; `steer_to_slot` | 0.06 |
+| pursuit, evade, wander, cohesion, alignment, `avoid_obstacles` | 0.03 |
+| separation | 0.04 |
+| blends | 0.02 |
+| centroids; normals in space | 0.07 |
+| distances of two centroids, in the plane, in space and over a tile's border | 0.08 |
+| the distance over 26 neighbours | 0.07 |
+
+**Changed in the solvers**: squares larger or smaller than a cell, negative radii, what a triangle fills in voxels, which tops can be stood on,
+erosion with a climb, and meshes whose cells are not all linked. Each has a second method. `truth_check.py`: 27 checks, 83,873 cases,
+118 of 118 planted faults caught.
+
+## Planted faults, M0 part 4f
+
+122 faults were put into scratch copies of the two models, beside the 13 repairs taken away: **110 are caught.** The other 12 change no answer
+that can be called wrong. Four make other rectangles of the same cells: in up to 1,590 of 6,000 grids, and each of those meshes is
+right too. One looks at a pair of cells from one side only, and changes nothing in the 6,000. The rest are limits that no case can stand on exactly, a
+shortcut that gives what the long way gives, a margin round the grid, and a count that corrects itself.
+
+The first run caught 88 of 113, and 11 of the misses were gaps in the sweep. Nothing asked for neighbours in order, for the last grid that is
+allowed, or for a box whose corners are the wrong way round. No triangle had its corners on whole cells, where touching a cell and being in it differ, and no
+radius ever ended just short of a cell. One more fault showed code that was not needed, and it was taken out.
+
+**Three mistakes were the sweep's own.** The rooms were judged by a rule that forgot E25: from the top of one box an agent steps to the next, and over a
+wall that is no higher than `max_climb` from there. Seed 1 showed it, and 101 seeds of the corrected rule are clean. A sweep had the name of another family's and silently took its place; `sweep` refuses that now. And the
+allowance for slivers was stricter than anything 1.1.0 or the port promises.
+
 ## Planted faults, M0 part 4e
 
 141 faults were put into scratch copies of the three models and of the path lengths, beside the 9 repairs taken away: **139 are caught.** The

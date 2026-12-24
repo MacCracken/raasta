@@ -1,6 +1,6 @@
 # 006 — Two gates: the truth and the bits
 
-**Status**: Accepted (D3, D4). P4 fixes the bounds and they are recorded here: the searches' are, the closed forms' are to come.
+**Status**: Accepted (D3, D4). P4 has fixed the bounds, and they are recorded here.
 **Date**: 2026-12-22
 
 ## Context
@@ -25,6 +25,11 @@ Every function passes two gates.
    hisab's own contract, the f32 nearest the exact value.
 
 - **P4 fixes the bound for closed forms once**, from the whole library. It is never raised for one function.
+- **A closed form's bound** (P4, 2026-12-24): past half an ulp of f32, f64 may move a value by 2⁻⁴⁸ of the size of the numbers that go in,
+  times how far the exact answer turns on them. That is 32 roundings; a sum of n steps may have n/32 times as much more. The size is that of the
+  differences a function takes, not of the coordinates, so the bound does not grow with the distance from the origin where the port promises that.
+  Measured on the f64 values before they are stored, over steering, blending, formations, centroids, normals, distances and voxels: at most 0.08
+  of it is used, which is less than three roundings. `HAIR` in `scripts/oracle/sweeps/` is this number, and every sweep judges by it.
 - **A search's bound** (P4, 2026-12-22): the exact cost of its path is at most 2⁻⁴² of the least cost above it. That is what f64 can
   move in 2,000 steps. With costs from 2⁻²³ to 2⁵² the excess was exactly 0 in every case; with 10³⁰ and more beside 1 it reached
   8·10⁻³⁰. A navmesh keeps the bound only when lengths do not depend on where it lies: with centroids as plain f64 points, 3 of 360 near ties
@@ -40,7 +45,7 @@ Every function passes two gates.
 
 Who wins, in order: what the function's documentation and its published algorithm promise; the exact mathematics; then Rust
 1.1.0, for everything else (signatures, guards, defaults, messages, and the choice of method). A choice none of them settles is
-the maintainer's (E1–E24).
+the maintainer's (E1–E26).
 
 ## Consequences
 

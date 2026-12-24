@@ -10,21 +10,20 @@ from model.rules import EPSILON
 from truth import motion as truth, orca, real as R
 from truth.exact import Wrong, distance, point, q
 
-from . import INF, NAN, needs, sweep
+from . import HAIR, INF, NAN, needs, sweep
 from .mesh import ulp
 
-HAIR = 2.0 ** -48                                               # what a few steps in f64 may move, over the size of their numbers
 STILL = (0.0, 0.0)
 TICK = M.from_decimal32("0.016666667")
 
 
-def close(got, want, room):
-    """`got` is `want` rounded to f32, but for what f64 may have moved before: `room`."""
-    return all(math.isfinite(g) and abs(float(R.Real(g) - w)) <= .5 * ulp(float(w)) + room for g, w in zip(got, want))
+def off(got, want, stored):
+    """How far `got` is from `want`: as f64 has it, or `stored`, past the half ulp that rounding to f32 may cost."""
+    return max(abs(float(R.Real(g) - w)) - (.5 * ulp(float(w)) if stored else 0) for g, w in zip(got, want)) if all(map(math.isfinite, got)) else INF
 
 
-def verdict(got, wants, room):
-    return "" if any(close(got, w, room) for w in wants) else f"{got}, not {[tuple(map(float, w)) for w in wants]}"
+def close(t, label, got, wants, room, says, stored=False):
+    t.close(label, min(off(got, w, stored) for w in wants), room, f"{got}, not {[tuple(map(float, w)) for w in wants]}", says)
 
 
 def dist(a, b):
@@ -54,7 +53,7 @@ def to_a_point(rng, rules, t):
                 a = p[:-1] + (rng.choice((p[-1], M.f32(p[-1] + 1e-7), M.f32(p[-1] + 2e-7))),)
             for name, got, want in (("seek", steer.seek(p, a, s, rules), truth.seek(p, a, s)), ("flee", steer.flee(p, a, s, rules), truth.flee(p, a, s)),
                                     ("arrive", steer.arrive(p, a, s, slow, rules), truth.arrive(p, a, s, slow))):
-                t.add(f"{name} {m}D", wrong=verdict(steer.stored(got), [want], s * HAIR), says=f"{p} {a} at {s}, slow {slow}")
+                close(t, f"{name} {m}D", got, [want], s * HAIR, says=f"{p} {a} at {s}, slow {slow}")
         v = near(rng, STILL, rng.choice((5, 1e-3)))
         far = dist(p := p[:2], a := a[:2])
         lost = (far + math.hypot(*v) * far / s) * HAIR
@@ -64,14 +63,14 @@ def to_a_point(rng, rules, t):
             want = truth.pursuit(p, a, v, s, away)
             aim = math.hypot(*(b - c + d * far / s for b, c, d in zip(a, p, v)))
             room = s * (lost / aim + HAIR if aim else HAIR)
-            t.add("evade" if away else "pursuit", wrong=verdict(steer.stored(steer.pursuit(p, a, v, s, rules, away)), [want], room), says=f"{p} {a} {v} at {s}")
+            close(t, "evade" if away else "pursuit", steer.pursuit(p, a, v, s, rules, away), [want], room, says=f"{p} {a} {v} at {s}")
         reach, r, turn = M.f32(rng.uniform(0, 5)), M.f32(rng.uniform(.1, 3)), M.f32(rng.uniform(-7, 7))
         v = rng.choice((v, STILL, near(rng, STILL, 1e-7)))
         n = math.hypot(*v)
         ahead = tuple(c / n for c in v) if n > EPSILON else (1, 0)
         aim = math.hypot(ahead[0] * reach + r * math.cos(turn), ahead[1] * reach + r * math.sin(turn))
-        t.add("wander", wrong=verdict(steer.stored(steer.wander(p, v, s, reach, r, turn, rules)), [truth.wander(v, s, reach, r, turn)],
-                                      s * HAIR * (1 + (reach + r) / aim)), says=f"{p} {v} at {s}, {reach} {r} {turn}")
+        close(t, "wander", steer.wander(p, v, s, reach, r, turn, rules), [truth.wander(v, s, reach, r, turn)],
+              s * HAIR * (1 + (reach + r) / aim), says=f"{p} {v} at {s}, {reach} {r} {turn}")
 
 
 @sweep(8)
@@ -91,14 +90,14 @@ def among_others(rng, rules, t):
         push = math.hypot(*(sum((a - b) / d ** 2 for o, d in gaps for a, b in [(p[k], o[k])]) for k in (0, 1)))
         lost = sum(1 / d for _, d in gaps) * HAIR
         room = s * (2 if push <= 4 * lost else lost / push) + s * HAIR
-        t.add("separation", wrong=verdict(steer.stored(steer.separation(p, others, radius, s, rules)), [truth.separation(p, others, radius, s)], room),
+        close(t, "separation", steer.separation(p, others, radius, s, rules), [truth.separation(p, others, radius, s)], room,
               says=f"{p} {others} {radius} {s}")
         for name, own, them in (("cohesion", p, others), ("alignment", *flock(rng))):
             want = getattr(truth, name)(own, them, s)
             mean = math.hypot(*(sum(o[k] - own[k] for o in them) for k in (0, 1))) if them else 1
             lost = sum(dist(o, own) for o in them) * HAIR
             room = s * (2 if mean <= 4 * lost else lost / mean) + s * HAIR if lost else s * HAIR
-            t.add(name, wrong=verdict(steer.stored(getattr(steer, name)(own, them, s, rules)), [want], room), says=f"{own} {them} {s}")
+            close(t, name, getattr(steer, name)(own, them, s, rules), [want], room, says=f"{own} {them} {s}")
 
 
 def flock(rng):
@@ -137,9 +136,9 @@ def past_obstacles(rng, rules, t):
             rocks.append((at, r))
         room, unsure = ray_room(p, v, rocks, look)
         if not unsure:
-            got = steer.stored(steer.avoid_obstacles(p, v, rocks, look, force, rules))
+            got = steer.avoid_obstacles(p, v, rocks, look, force, rules)
             wants = truth.avoid(p, v, rocks, look, force)
-            t.add("avoid_obstacles", wrong=verdict(got, wants[:1] if len(wants) == 1 else wants, force * (room + HAIR)), says=f"{p} {v} {rocks} {look} {force}")
+            close(t, "avoid_obstacles", got, wants[:1] if len(wants) == 1 else wants, force * (room + HAIR), says=f"{p} {v} {rocks} {look} {force}")
 
 
 @sweep(4)
@@ -157,15 +156,15 @@ def blends(rng, rules, t):
         plain = [(v, w) for v, _, w in inputs]
         slack = room(plain)
         if slack < .01:
-            t.add("blend_weighted", wrong=verdict(steer.stored(steer.blend_weighted(plain, s, rules)), [truth.blend_weighted(plain, s)], slack + s * HAIR),
+            close(t, "blend_weighted", steer.blend_weighted(plain, s, rules), [truth.blend_weighted(plain, s)], slack + s * HAIR,
                   says=f"{plain} {s}")
         least = rng.choice((s, M.f32(rng.uniform(0, 4)), 0.0, -1.0, M.f32(math.hypot(*inputs[0][0])) if inputs else 1.0))
         groups = [[(v, w) for v, p, w in inputs if p == level] for level in range(4)]
         slack = max(map(room, groups))
         means = [math.hypot(*(float(c) for c in truth._blend(g))) for g in groups if g]
         if slack < .01 and all(abs(n - least) > slack + 1e-14 or n == least for n in means):
-            t.add("blend_priority", wrong=verdict(steer.stored(steer.blend_priority(inputs, s, least, rules)), [truth.blend_priority(inputs, s, least)],
-                                                  slack + s * HAIR), says=f"{inputs} {s} {least}")
+            close(t, "blend_priority", steer.blend_priority(inputs, s, least, rules), [truth.blend_priority(inputs, s, least)],
+                  slack + s * HAIR, says=f"{inputs} {s} {least}")
 
 
 @sweep(4)
@@ -181,20 +180,20 @@ def slots(rng, rules, t):
         f = agents.Formation(shape, rules)
         f.update_leader(at, forward)
         n = R.hypot(*forward)
-        t.add("the leader's direction", wrong=verdict(f.forward, [(R.Real(forward[0]) / n, R.Real(forward[1]) / n) if n > 0 else (R.Real(1), R.Real(0))], HAIR),
-              says=f"{forward}")
+        close(t, "the leader's direction", f.forward, [(R.Real(forward[0]) / n, R.Real(forward[1]) / n) if n > 0 else (R.Real(1), R.Real(0))], HAIR,
+              says=f"{forward}", stored=True)
         if rng.random() < .2:                                   # read from a file, it need not have length 1
             f.forward = near(rng, STILL, 3)
         for index in (0, 1, 2, rng.randint(3, 40), rng.randint(3, 10 ** 6)):
             want = truth.slot_position(shape, at, f.forward, index)
             reach = math.hypot(*map(float, truth.slot_offset(shape, index))) if index else 0.0
             room = (reach + math.hypot(*at)) * HAIR
-            t.add("slot_position", wrong=verdict(f.slot_position(index), [want], room), says=f"{shape} {at} {f.forward} slot {index}")
+            close(t, "slot_position", f.slot_position(index), [want], room, says=f"{shape} {at} {f.forward} slot {index}", stored=True)
             p, s = near(rng, tuple(map(float, want)), size), M.f32(rng.uniform(.1, 9))
             far = dist(p, want)
             if far:
-                got, want = steer.stored(f.steer_to_slot(p, index, s)), truth.arrive(p, tuple(map(R.ratio, want)), s, F(s) / 2)
-                t.add("steer_to_slot", wrong=verdict(got, [want], s * (room / far + HAIR)), says=f"{shape} {at} {f.forward} slot {index} from {p} at {s}")
+                got, want = f.steer_to_slot(p, index, s), truth.arrive(p, tuple(map(R.ratio, want)), s, F(s) / 2)
+                close(t, "steer_to_slot", got, [want], s * (room / far + HAIR), says=f"{shape} {at} {f.forward} slot {index} from {p} at {s}")
 
 
 @sweep(4)
@@ -207,13 +206,12 @@ def drawn_paths(rng, rules, t):
         else:
             path = [near(rng, STILL, 50) for _ in range(rng.randint(0, 200))]
         with R.wide_range():
-            total, wrong = R.Real(0), "" if len(path) == len(got := lengths_along(path, rules)) else "another number of points"
+            total, got = R.Real(0), lengths_along(path, rules)
+            t.add("a length for each point", wrong="" if len(got) == len(path) else f"{len(got)}", says=f"{len(path)}")
             for i, length in enumerate(got):
                 if i:
                     total = total + R.hypot(q(path[i][0]) - q(path[i - 1][0]), q(path[i][1]) - q(path[i - 1][1]))
-                if not wrong and not close((length,), (total,), float(total) * 2.0 ** -40):
-                    wrong = f"{length} after {i} steps, not {float(total)}"
-        t.add("the length up to each point", wrong=wrong, says=f"{path[:4]}, {len(path)} points")
+                close(t, "the length up to each point", (length,), [(total,)], float(total) * HAIR * (1 + i / 32), says=f"{path[:4]}, point {i}", stored=True)
 
 
 # ── agents ──────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -242,10 +240,10 @@ def ticks(rng, rules, t):
             if unsure or min(gaps, default=1) < 1e-9 * size:
                 continue
             aimed, wants = truth.agent_tick(p, v, most, force, path, current, threshold, slow, rocks, dt)
-            says, room = f"{p} {v} {path} from {current} {rocks} {most} {force} {threshold} {slow} {dt}", (most + force) * (room + 2.0 ** -40)
+            says, room = f"{p} {v} {path} from {current} {rocks} {most} {force} {threshold} {slow} {dt}", (most + force) * (room + HAIR)
             t.add("the next waypoint", wrong="" if not a.follower or a.follower.current == aimed else f"{a.follower.current}, not {aimed}", says=says)
-            t.add("an agent's force", wrong=verdict(force_out, [f for f, _ in wants], room), says=says)
-            t.add("an agent's velocity", wrong=verdict(a.velocity, [w for _, w in wants], room), says=says)
+            close(t, "an agent's force", force_out, [f for f, _ in wants], room, says=says, stored=True)
+            close(t, "an agent's velocity", a.velocity, [w for _, w in wants], room, says=says, stored=True)
             t.add("an agent's step", wrong=step_of(p, a.velocity, dt, a.position), says=says)
 
 

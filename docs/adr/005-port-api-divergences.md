@@ -46,8 +46,8 @@ Accepted 2026-12-21 (plan §3.4), where accuracy alone does not settle the quest
 | 17 | E1 | a polygon's centroid is the mean of its vertices | its area centroid. Some navmesh costs and paths change: on 893 plans of rectangular rooms 5 paths did (P4) |
 | 18 | E2 | a carved obstacle blocks a polygon when it covers the centroid | when the two overlap. Of 240 sets of obstacles 1.1.0 blocks other polygons in 126 (P4) |
 | 19 | E3 | the agent radius is lost across portals and at corners; a portal too narrow is squeezed to its middle | erosion and string pulling keep the radius from every wall; a portal too narrow is reported, with the path still returned |
-| 20 | E4 | a cell is clear of colliders by its centre | when its whole square is clear and inside the boundary. Thin walls block; polygon counts change |
-| 21 | E5 | heightfield erosion and climb count whole cells and voxels | distances in world units: to the cell's square, and between exact heights |
+| 20 | E4 | a cell is clear of colliders by its centre | when its whole square is clear and inside the boundary. Thin walls block; polygon counts change. Of 200 walls of 0.05 to 0.45 across a room, at the default cell of 0.5, 1.1.0 lets a path through 96 (P4) |
+| 21 | E5 | heightfield erosion and climb count whole cells and voxels | distances in world units: to the cell's square, and between exact heights. In 117 of 120 bakes with the default cell of 0.3, 1.1.0's mesh is nearer to a box than the radius, on average by 30 % of it (P4) |
 | 22 | E6 | walking to and from an off-mesh link is free | both walks are charged. Another path on 67 of 1,248 (P4) |
 | 23 | E8 | a Theta\* shortcut costs its grid length | its straight-line length. On 81 open maps of 40 × 40 (P4), 1.1.0's path is longer on 35 and shorter on 12, by 0.3 % on average |
 
@@ -176,6 +176,30 @@ S16, S18 and S19, and row 15 is S5. Measured with only that repair undone, but w
 | 84 | S18, S19, S20 | `cohesion`, `alignment`, `wander`, `pursuit` and `evade` go by way of world coordinates | all from the agent: the mean of the differences, and `to_target + v·T` | 1.1.0 pushes 3,342 of 5,000 flocks that are aligned already, with full force. The heading of `cohesion` is off by up to 0.4° at 10⁴ and 23° at 10⁵; the port's by 3·10⁻⁶° |
 | 85 | S21 | `PathVisualization` sums costs, and `Circle` slots turn, in f32 | in f64, each stored value rounded once | as 1.1.0 computes, 35 of 48 long paths have a cost that is not the rounded one |
 | 86 | P4 | a formation takes the leader's `forward` as it is stored, or read from a file, for a unit vector | its direction, whatever its length | rounding only after `update_leader`. A `forward` of another length, from JSON, moves every slot |
+
+**Baking and voxels** (P4, 2026-12-24). In every row the port's rule gave 0 wrong answers on the same cases. Measured with only that repair
+undone, but where the row says 1.1.0. H2, K1 and K2 are rows 20 and 21.
+
+| # | Finding | Rust 1.1.0 | Cyrius 2.0.0 | Measured |
+|---|---|---|---|---|
+| 87 | H1, E25 | `mark_walkable_from_triangles` asks for a walkable triangle within one voxel of a solid's top, so a riser on the side of a cell closes the floor beside it | the same function, and `mark_walkable_from_triangles_climb`, which the bake uses: a walkable triangle within `max_climb` of the top is enough when the top is not a ceiling | with the default sizes, 58 of 330 steps of 0.2 to 0.9 m are refused though the climb is 0.9: none up to 0.4 m, and 58 of 211 above |
+| 88 | H3, E26 | a step is a difference of whole voxels, and the lowest floor of a scene counts one voxel too high | each span keeps its exact `top` beside `min_y` and `max_y`, and a step is the difference of two | of 400 steps of 0.6 to 1.2 m for a climb of 0.9, 17 are refused from 0.81 m on, and 15 are climbed up to 0.997 m. From the lowest floor all up to 1.0 m are |
+| 89 | H4, H5 | the slope by an f32 normal and cosine, and any limit is taken | f64. Only what faces up is walkable; a limit that is NaN or below 0 admits nothing, and one of π/2 or more every upward face | of 20,000 ramps of exactly 45°, 4,599 are refused at 45°. Under a NaN limit everything is walkable, ceilings too; −0.5 is taken for 0.5, and 2π for level ground alone |
+| 90 | H6, K5 | "no area" and "no length" are below 1.2·10⁻⁷ | exactly 0 | a floor 3.4·10⁻⁴ wide bakes to nothing, and so does one 5·10⁹ wide |
+| 91 | H7 | voxels are u16 and saturate | u32: 1.x cannot read a heightfield with a voxel past 65,535 | with voxels of 0.01, floors at 700 m and 900 m connect |
+| 92 | H8 | the grid is laid round every vertex | round the triangles that count: those that are finite and have an area | one vertex at −∞ or 10³⁰ spoils the whole bake |
+| 93 | H9 | heights and radii are divided in f32 and rounded up | what is over a whole voxel or cell by less than 10⁻⁴ of it is not over it; the same holds for colliders and their cells | 5 voxels of 0.12 are no room for an agent of 0.6 |
+| 94 | H10, H11 | spans with one voxel of air between them become one. `mark_walkable` says it looks at the slope | only spans that overlap or touch, as documented. `mark_walkable` marks every span as before, and says so | 158 of 1,581 columns |
+| 95 | H12 | a grid is refused only when its cell count overflows a `usize` | a grid of more than 2³¹ − 1 cells gives the 1 × 1 heightfield or the empty mesh, and memory that is refused is an error | by reading: 1,000 m in cells of 10⁻⁶ ends the program |
+| 96 | K3 | a radius grows a box by its sides, with square corners | round corners, as for the same box given as a polygon | with cells of 0.25 a box of 4 × 4 and its polygon block different cells at radii of 1 and 2; with square corners 70 of 1,200 cells beside a shape are wrong |
+| 97 | K4 | a circle's radius and the agent's are added and squared, whatever the sign | nothing is blocked when the sum is below 0. A box shrinks by a negative radius as before, and a polygon stays as it is | a radius of −3 blocks a circle of 1 as if it were 2 |
+| 98 | K6, R1, V3 | centres and corners of cells in f32, rounded twice | f64, rounded once | 365 of 1,560 middles of voxels, out to index 2³¹ |
+| 99 | V1, V2 | `world_to_voxel` floors an f32 quotient, and NaN is voxel 0 | as rows 27 and 28 | 888 of 1,560 positions beside a voxel's side, out to 2³¹ |
+| 100 | V4 | differences of positions wrap at 2³¹ | i64: `chebyshev_distance` returns one | from −2·10⁹ to 2·10⁹ is 294,967,296 |
+| 101 | V5 | a `NavVolume` from a file takes any cost | below 0 is 0, as `set_cost` has it, and NaN is refused; `null` is infinity (row 24) | a cost of −2 is loaded, and A\* is then not optimal |
+| 102 | P4 | `NavVolume` keeps the least cost it ever had, and does not store it | it rises again with the cells, so a volume that is saved and loaded gives the same paths | 7 of 576 paths differ after loading |
+| 103 | P4 | the spans of a column come in the order they were made, until something sorts them | from the lowest up, always ([ADR 008](008-specified-orders.md)) | 140 of 1,581 columns |
+| 104 | P4 | a collider or a boundary that is not finite, a NaN radius, and a box whose corners are the wrong way round go into the comparisons | a NaN collider and such a box block nothing; a NaN radius or a boundary that is not finite gives the empty mesh | a polygon with one NaN corner still blocks 32 cells, and the box 1,120 once a radius is added |
 
 ## Consequences
 

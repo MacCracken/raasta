@@ -26,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from model.rules import PORT, RUST, without  # noqa: E402
-from sweeps import BETTER, SWEEPS, UNDONE, Tally, families, grid, mesh, motion, radius  # noqa: E402,F401
+from sweeps import BETTER, SWEEPS, UNDONE, Tally, baking, families, grid, mesh, motion, radius  # noqa: E402,F401
 
 
 def run(job):
@@ -57,7 +57,8 @@ def report(found, spent, errors, examples):
         for label, c in t.of.items():
             wrong += c["wrong"]
             mean = f", mean {c['total'] / c['cases']:.3g}, worst {c['worst']:.3g}" if c["worse"] else ""
-            print(f"  {label:42} {c['cases']:7,} cases  {c['wrong']:5,} wrong  {c['worse']:5,} not the best{mean}")
+            much = f"at most {c['share']:.2f} of the bound" if c["share"] else f"{c['worse']:5,} not the best{mean}"
+            print(f"  {label:42} {c['cases']:7,} cases  {c['wrong']:5,} wrong  {much}")
             if c["first"] and examples:
                 print(f"      {c['first'][:330]}")
     for e in {e.split(":")[0]: e for e in errors}.values():    # one of each sweep's
