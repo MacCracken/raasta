@@ -1,7 +1,7 @@
 """Probe P4, the conflict sweep: the port's own algorithms (model/) judged by the reference solvers (truth/), on random cases and
 on the edges.
 
-    python3 -I -B scripts/oracle/sweep.py                 # the port's rules: about a minute; exit 1 on a conflict
+    python3 -I -B scripts/oracle/sweep.py                 # the port's rules: one to three minutes; exit 1 on a conflict
     python3 -I -B scripts/oracle/sweep.py --only clusters   # the sweeps whose family/name holds this: mesh/ is all of a family
     python3 -I -B scripts/oracle/sweep.py --undo           # takes each repair away in turn: the truth must object every time
     python3 -I -B scripts/oracle/sweep.py --undo tile      # those whose name holds this
@@ -26,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from model.rules import PORT, RUST, without  # noqa: E402
-from sweeps import BETTER, SWEEPS, UNDONE, Tally, families, grid, mesh, radius  # noqa: E402,F401
+from sweeps import BETTER, SWEEPS, UNDONE, Tally, families, grid, mesh, motion, radius  # noqa: E402,F401
 
 
 def run(job):

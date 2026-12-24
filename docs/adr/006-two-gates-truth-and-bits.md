@@ -31,6 +31,9 @@ Every function passes two gates.
   at 10⁶ and 8·10⁶ went past it, by 80 times at worst. So a centroid is kept as the polygon's first vertex and an offset from there
   (P4, 2026-12-22), and the excess is again exactly 0. In a tiled mesh that vertex stays in its tile's own coordinates, and whole tiles are
   counted between (P4, 2026-12-24).
+- **A velocity from ORCA** (P4, 2026-12-24) is within the speed limit, breaks the planes by no more than it must, and is no farther from the
+  preferred than the best, each to within 2⁻²³ of the limit, which is f32's rounding. Planes that are almost parallel have a corner that f64
+  cannot place so well. There it must be the best for planes whose offsets are moved by no more than that.
 - **A row outside is a conflict, and accuracy wins**: the model changes, then the port, and
   [ADR 005](005-port-api-divergences.md) gets a row.
 - **Ties**: the truth gate accepts any path of the least cost; the bits gate pins one ([ADR 008](008-specified-orders.md)).

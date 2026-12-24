@@ -1418,10 +1418,26 @@ def orca_speeds(rng):
         lines = [((nx / s, ny / s), (px * nx + py * ny) / s) for (px, py), (nx, ny) in planes for s in [math.hypot(nx, ny)]]
         x, y, o = float(v[0]), float(v[1]), float(over)
         near = math.dist((x, y), want)
+        assert orca.judge_velocity(v, planes, want, limit) < 1e-30
+        with R.wide_range():                                    # the best for planes that are a hair off is good enough, however far
+            size = [R.hypot(*n) for _, n in planes]
+            hair = [R.Real(rng.uniform(-1, 1) * 1e-9) for _ in planes]
+            other = [(tuple(R.Real(c) + d * h / s for c, d in zip(p, n)), n) for (p, n), s, h in zip(planes, size, hair)]
+        there, _ = orca.best_velocity(other, want, limit)
+        assert orca.judge_velocity(there, planes, want, limit, F(2, 10 ** 9)) < 2.1e-9, (planes, want, limit)
+        t = (x + .02, y - .02)                                  # what touches none of them is judged as before
+        worse = max(0, math.hypot(*t) - limit, max(b - m[0] * t[0] - m[1] * t[1] for m, b in lines) - o, math.dist(t, want) - near)
+        if all(abs(b - o - m[0] * t[0] - m[1] * t[1]) > 1e-4 for m, b in lines):
+            assert abs(orca.judge_velocity(t, planes, want, limit, F(1, 10 ** 4)) - worse) < 1e-9, (planes, want, limit)
         for _ in range(1000):
             r, a = limit * math.sqrt(rng.random()), rng.uniform(0, math.tau)
             t = (r * math.cos(a), r * math.sin(a))
             worst = max(b - m[0] * t[0] - m[1] * t[1] for m, b in lines)
+            if rng.random() < .01:                              # what it is worse by, a little faster than the limit too
+                t = tuple(c * 1.2 for c in t)
+                worse = max(0, math.hypot(*t) - limit, max(b - m[0] * t[0] - m[1] * t[1] for m, b in lines) - o, math.dist(t, want) - near)
+                assert abs(orca.judge_velocity(t, planes, want, limit) - worse) < 1e-9, (planes, want, limit, t)
+                continue
             if o > 0:                                           # no velocity breaks the planes by less
                 assert worst >= o - 1e-12, (planes, want, limit, t)
             else:                                               # and none that keeps to them is nearer
@@ -1432,6 +1448,53 @@ def orca_speeds(rng):
 
 
 # ── closed forms ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+@check(2)
+def agent_ticks(rng):
+    """An agent's tick, in decimal arithmetic: the route's next waypoint, the two pushes, their sum held to the force, the velocity held to
+    the speed and to the waypoint."""
+    n = 0
+    with localcontext() as c:
+        c.prec = 110
+
+        def long(v):
+            return sum(x * x for x in v).sqrt()
+
+        def held(v, most):
+            size = long(v)
+            return [x * most / size for x in v] if size > most else v
+        for _ in range(250):
+            p, v = ((f32(rng, -3, 3), f32(rng, -3, 3)) for _ in range(2))
+            route = [(f32(rng, -3, 3), f32(rng, -3, 3)) for _ in range(rng.randint(0, 4))]
+            most, force, near, slow = f32(rng, .1, 5), f32(rng, .1, 5), f32(rng, 0, 3), rng.choice((0., f32(rng, .1, 5)))
+            dt, start = rng.choice((0., f32(rng, .01, 1), f32(rng, .01, 1))), rng.randint(0, len(route))
+            rocks = [((f32(rng, -5, 5), f32(rng, -5, 5)), f32(rng, .1, 1.5)) for _ in range(rng.choice((0, 1, 1, 2)))]
+            if rng.random() < .1:
+                v = (0., 0.)
+            left = route[start:]
+            while left and long([dec(a) - dec(b) for a, b in zip(left[0], p)]) < dec(near):
+                left = left[1:]
+            aimed, answers = motion.agent_tick(p, v, most, force, route, start, near, slow, rocks, dt)
+            assert aimed == len(route) - len(left)
+            wish, gap = [Decimal(0)] * 2, None
+            if left:
+                d = [dec(a) - dec(b) for a, b in zip(left[0], p)]
+                gap = long(d)
+                pace = dec(most) * (min(1, gap / dec(slow)) if len(left) == 1 and slow else 1)
+                wish = [x / gap * pace for x in d]
+            pushes = [(Decimal(0),) * 2] if not (rocks and any(v)) else [
+                tuple(map(dec, x)) for x in motion.avoid(p, v, rocks, 2 * F(most), force)]     # closed_forms has tried these
+            assert len(answers) == len(pushes)
+            for (total, moves), push in zip(answers, pushes):
+                want = held([a + b for a, b in zip(wish, push)], dec(force))
+                assert all(close(dec(a), b) for a, b in zip(total, want)), (p, v, route, rocks)
+                want = held(want, dec(most))
+                if gap is not None and dt:
+                    want = held(want, gap / dec(dt))
+                assert all(close(dec(a), b) for a, b in zip(moves, want)), (p, v, route, rocks)
+            n += 1
+    return n
+
 
 def lies_along(got, aim, size):
     """Whether a result has the given size (which may be negative) along `aim`: by its square, and by the determinants."""
@@ -1559,6 +1622,10 @@ def closed_forms(rng):
     for got in (motion.seek(still, still, 1.), motion.pursuit(still, (1., 0.), still, 0.), motion.alignment(still, [], 1.),
                 motion.blend_weighted([((1., 2.), 1.), ((3., 4.), -1.)], 5.), motion.avoid(still, still, [], 1., 1.)[0]):
         assert not any(map(float, got))
+    # Two neighbours that balance each other but for two steps of an f32: half of what is left is below 2⁻²³, and is the answer.
+    for steps, size in ((2, F(1, 2 ** 23) / (1 + F(2, 2 ** 23))), (3, 4)):
+        got = motion.separation(still, [(1., 0.), (-1. - steps * 2. ** -23, 0.)], 5., 4.)
+        assert [float(c) for c in got] == [-float(size), 0]
     return n
 
 
@@ -1950,9 +2017,19 @@ FAULTS = (
     ("mesh.py", "if not all(on_border(*bend) for bend in bends):", "if False:", "false_strings"),
     ("mesh.py", "if turn < 0:\n            raise", "if False:\n            raise", "false_strings"),
     ("motion.py", "return tuple(R.Real(c * q(speed) / slow) for c in d)", "return _towards(d, q(speed))", "closed_forms"),
-    ("motion.py", "push = [p + c / _len2(d)", "push = [p + c", "closed_forms"),
+    ("motion.py", "[p + c / _len2(d) for", "[p + c for", "closed_forms"),
+    ("motion.py", "push = [p / max(near, 1) for p in push]", "pass", "closed_forms"),
+    ("motion.py", "if _len2(push) > NEAR ** 2 else tuple(map(R.Real, push))", "if _len2(push) > NEAR ** 2 else STILL", "closed_forms"),
     ("motion.py", "hits.append((t, -1 if across >= 0 else 1))", "hits.append((t, 1 if across >= 0 else -1))", "closed_forms"),
     ("motion.py", "out, half, n = out + half * (n & 1), half / 2, n >> 1", "out, half, n = out + half * (n & 1), half / 2, n >> 2", "closed_forms"),
+    ("orca.py", "violation(lines, v) - over, ", "", "orca_speeds"),
+    ("orca.py", "at if abs(at - b) <= q(unsure) else b", "b", "orca_speeds"),
+    ("orca.py", "at if abs(at - b) <= q(unsure) else b", "at", "orca_speeds"),
+    ("orca.py", "out = [_size(v) - max(q(limit), 0), ", "out = [", "orca_speeds"),
+    ("motion.py", "if n > force:\n", "if n > most:\n", "agent_ticks"),
+    ("motion.py", "if n * q(dt) > left:", "if False:", "agent_ticks"),
+    ("motion.py", "avoid(position, velocity, obstacles, 2 * most, force)", "avoid(position, velocity, obstacles, most, force)", "agent_ticks"),
+    ("motion.py", "if current == len(route) - 1 else seek(", "if current == len(route) else seek(", "agent_ticks"),
     ("motion.py", "if t < 0 or _len2(out) > t * t:", "if t < 0 or _len2(out) < t * t:", "closed_forms"),
     ("space.py", "drop = max(range(3), key=lambda k: abs(n[k]))", "drop = min(range(3), key=lambda k: abs(n[k]))", "surfaces"),
     ("space.py", "for k, c in enumerate(foot(poly, v)) if k != drop)", "for k, c in enumerate(v) if k != drop)", "surfaces"),

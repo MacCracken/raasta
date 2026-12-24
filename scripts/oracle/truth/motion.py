@@ -85,13 +85,15 @@ def wander(velocity, speed, circle_distance, circle_radius, angle):
 
 @R.wide
 def separation(position, neighbours, radius, force):
-    """Away from the neighbours within the radius, each weighed by 1/distance. Its size is the whole force (choice E9, open)."""
-    push = [Fraction(0), Fraction(0)]
+    """Away from the neighbours within the radius, each weighed by 1/distance. Its size is the whole force (choice E9, open), but for
+    neighbours that balance each other: 1.1.0 returns a mean push of no more than NEAR as it is."""
+    push, near = [Fraction(0), Fraction(0)], 0
     for n in neighbours:
         d = _sub(_vec(position), _vec(n))
         if NEAR ** 2 < _len2(d) < q(radius) ** 2 and q(radius) > 0:
-            push = [p + c / _len2(d) for p, c in zip(push, d)]
-    return _towards(push, q(force))
+            push, near = [p + c / _len2(d) for p, c in zip(push, d)], near + 1
+    push = [p / max(near, 1) for p in push]
+    return _towards(push, q(force)) if _len2(push) > NEAR ** 2 else tuple(map(R.Real, push))
 
 
 @R.wide
@@ -221,6 +223,34 @@ def next_waypoint(waypoints, current, position, threshold):
             break
         current += 1
     return current
+
+
+@R.wide
+def agent_tick(position, velocity, most, force, route, current, near, slow, obstacles, dt):
+    """(the waypoint it goes to next, [(force, velocity)]) of an agent that follows `route` from `current`: it seeks the waypoint, or
+    arrives at the last one, and is pushed aside by what it would run into within two seconds at its speed. The sum is held to its
+    force. That is its velocity, held to its speed, and to what takes it to the waypoint in this tick (E7). Several answers when two
+    obstacles are as near."""
+    current = next_waypoint(route, current, position, near)
+    aim, still, most, force = route[current] if current < len(route) else None, NEAR, q(most), q(force)
+    wish = STILL if aim is None else arrive(position, aim, most, slow) if current == len(route) - 1 else seek(position, aim, most)
+    pushes = avoid(position, velocity, obstacles, 2 * most, force) if obstacles and _len2(_vec(velocity)) > NEAR else [STILL]
+    out = []
+    for push in pushes:
+        total = tuple(a + b for a, b in zip(wish, push))
+        n = R.hypot(*total)
+        if n > force:
+            total, n = tuple(c * (force / n) for c in total), force
+        v = total if n > still else STILL
+        n = R.hypot(*v)
+        if n > most:
+            v, n = tuple(c * (most / n) for c in v), R.Real(most)
+        if aim is not None and dt > 0:
+            left = R.sqrt(R.Real(_len2(_sub(_vec(aim), _vec(position)))))
+            if n * q(dt) > left:
+                v = tuple(c * (left / (n * q(dt))) for c in v)
+        out.append((total, v))
+    return current, out
 
 
 @R.wide

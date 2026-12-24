@@ -20,7 +20,7 @@ EPS = R.tiny(140)                       # far above the error of 256 bits on f32
 
 
 def _reals(v):
-    return tuple(R.Real(q(c)) for c in v)
+    return tuple(c if isinstance(c, R.Real) else R.Real(q(c)) for c in v)
 
 
 def _dot(a, b):
@@ -181,6 +181,22 @@ def best_velocity(planes, preferred, limit):
     if not fit:
         raise ArithmeticError("best_velocity: no vertex is permitted")
     return min(fit, key=lambda v: _Key(_size(_sub(v, want)))), over
+
+
+@R.wide
+def judge_velocity(v, planes, preferred, limit, unsure=0):
+    """How much worse v is than the best velocity: the most by which it is faster than the limit, breaks the planes by more, or is
+    farther from the preferred. Where the least violation is reached far off by a hair, a nearer velocity within that hair is as good:
+    so v is not compared with the best velocity itself. Nor is that known when the offsets are, to within `unsure`: the corner of two
+    planes that are almost parallel moves by much more. Then v need only be the best for the planes moved by no more than that, so
+    that those it all but touches pass through it."""
+    best, over = best_velocity(planes, preferred, limit)
+    lines, want, v = _lines(planes), _reals(preferred), _reals(v)
+    if unsure and _size(_sub(v, want)) > _size(_sub(best, want)):
+        there = [(n, b - over, _dot(n, v)) for n, b in lines]
+        best, _ = best_velocity([(_scaled(n, at if abs(at - b) <= q(unsure) else b), n) for n, b, at in there], want, limit)
+    out = [_size(v) - max(q(limit), 0), violation(lines, v) - over, _size(_sub(v, want)) - _size(_sub(best, want))]
+    return max(0.0, *map(float, out))
 
 
 @R.wide

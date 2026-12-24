@@ -12,7 +12,7 @@ the best one. `truth_check.py` checks every solver here against a second method.
 | `plane` | polygons: triangulations, convex parts, neighbours, walls, clearance, nearest points, rays |
 | `mesh` | the navmesh graphs, flat, in space, in tiles and in layers; portals, and the shortest path through a sleeve, with and without a radius |
 | `orca` | velocity obstacles and the best permitted velocity |
-| `motion` | the closed forms of steering, blending, formations, crowds and influence |
+| `motion` | the closed forms of steering, blending, formations, crowds and influence, and an agent's tick |
 | `space` | polygons in 3D: the foot on their plane, membership, centroids, the polygons a point is on, heights at a place |
 | `bake` | cells against colliders, triangles in columns, slopes, erosion and climb |
 """

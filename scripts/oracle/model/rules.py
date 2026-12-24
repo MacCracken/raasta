@@ -69,6 +69,17 @@ class Rules:
     narrow_reported: bool = True    # M5 (E3): the clearance a string really keeps is reported
     walls_known: bool = True        # a corridor's string knows its polygons' walls, and leaves open ground out of account (P4)
 
+    # ── steering, ORCA and crowds ──
+    from_agent: bool = True         # S20: what lies ahead, and the middle of a flock, are taken from the agent, not by way of the world
+    ray_cast: bool = True           # S6: obstacles are met by the ray along the velocity, at the point where it enters them
+    before_limit: bool = True       # S10: a group's blend is compared with the threshold before it is held to the speed
+    wide_state: bool = True         # S5: a position that adds up from tick to tick is an f64
+    forward_unit: bool = True       # a leader's stored direction is taken for a direction, whatever its length (P4)
+    plane_offsets: bool = True      # S1, S2, S4, S16: a half-plane is a unit normal and an offset, and no two are "almost parallel"
+    nearest_least: bool = True      # S3: of the velocities that break the planes least, the nearest to the preferred
+    unit_normals: bool = True       # S17: every normal is brought to length 1, not only those far from it
+    crowd_checked: bool = True      # S12, S13: a horizon, a density or a cell size that is not positive is refused; cells are i64
+
     def e(self, x):
         """One operation's result, as the evaluation's own type holds it."""
         return x if self.f64 else M.f32(x)

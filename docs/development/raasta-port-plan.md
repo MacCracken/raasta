@@ -3,7 +3,7 @@
 > **ACCEPTED, 2026-12-21**: the maintainer took D1–D21 (§0.2) and E1–E8 (§3.4) as proposed. Drafted 2026-12-20, and reviewed
 > 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). **M0 began on 2026-12-22**; [`state.md`](state.md) says how far it is.
 > Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it. E10–E14 were accepted on 2026-12-22, and E15–E19 on 2026-12-23. E20–E23
-> were found on 2026-12-23 and are open; M4 needs them. E24 was found on 2026-12-24 and is open; M5 needs it.
+> were found on 2026-12-23 and are open; M4 needs them. E24 was found and accepted on 2026-12-24.
 >
 > **The goal**, in the maintainer's words (2026-12-20): "Rust is taken as functionality and features - accuracy is the
 > oracle. Moving away from Rust do not make oracles in that language. Bridges can be held until after primary port
@@ -240,8 +240,8 @@ measured again. The rates are the audit's.
 
 | # | Where | What 1.1.0 does | Measured | The accurate form |
 |---|---|---|---|---|
-| S1, S2, S4 | ORCA's linear programs | call near-parallel planes infeasible, as RVO2 does | full speed in the wrong direction; violation 2.161 where 0.156 is possible | planes as normal and offset, no threshold: prototyped, at most 1.1e-12 off on 100,000 sets |
-| S3 | the infeasible case | several answers are equally good; list order picks | an agent squeezed from both sides darts 2 m/s one way | the one nearest the preferred velocity. **Not prototyped** |
+| S1, S2, S4 | ORCA's linear programs | call near-parallel planes infeasible, as RVO2 does | full speed in the wrong direction; violation 2.161 where 0.156 is possible | planes as normal and offset, no threshold: prototyped, at most 1.1e-12 off on 100,000 sets; modelled in P4 |
+| S3 | the infeasible case | several answers are equally good; list order picks | an agent squeezed from both sides darts 2 m/s one way | the one nearest the preferred velocity: modelled in P4 |
 | S5 | positions of `Agent` and `RvoAgent` | add small steps in f32 | §3.2 | f64 state (D1) |
 | S6 | `avoid_obstacles` | a box test, documented as a ray | full force for an obstacle the ray misses | the ray |
 | S7 | `separation` | divides its own weighting out | the same force at 0.1 m and 4.9 m, documented as stronger when closer | **choice E9**, open |
@@ -315,8 +315,8 @@ out. The model has the proposed form. The measured differences are rows 58 to 67
 | E22 | `funnel_portals` is given portals and no mesh, `smooth_path` has the mesh. Do both treat the sides of the corridor as walls? | **`smooth_path` uses the mesh's real walls**; `funnel_portals` takes the sides for walls, as it cannot know better | both by the portals: one algorithm and less code, but 16 of 244 corridors then seem to have room and do not, and 40 have room and are called too narrow |
 | E23 | How finely are arcs divided? More segments keep more ground and make more polygons | **At most 22.5° each**: 1.96 % of the radius is given away at most, so a door closes for good between 2 and 2.04 radii | 45°: 3 polygons in 10 fewer, 8.2 % given away, and doors close between 2 and 2.16 radii |
 
-**Found by P4 on the meshes in space, 2026-12-24: OPEN, the maintainer's to accept.** The audit left it open too (M10, "Decision"). The model
-has the proposed form. The measured differences are rows 68 to 74 of [ADR 005](../adr/005-port-api-divergences.md).
+**Found by P4 on the meshes in space, and accepted by the maintainer, 2026-12-24.** The audit had left it open (M10, "Decision"). The model
+has the accepted form, and the foot alone as an option. The measured differences are rows 68 to 74 of [ADR 005](../adr/005-port-api-divergences.md).
 
 | # | Question | Proposed | Otherwise |
 |---|---|---|---|
@@ -551,6 +551,9 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-24**: P4 is done for steering, ORCA and crowds: S1 to S21 are settled, all but S7 (E9), and no new choice came up. S3's form, which
+  was not prototyped, works: a second search over the same planes, eased by what they must be broken by.
+- **2026-12-24**: the maintainer: "Accept E24", as proposed.
 - **2026-12-24**: P4 is done for the meshes in space, in tiles and in layers: M10, M14, M15 and M19 are confirmed, two more conflicts are
   found, and one choice is put to the maintainer (E24).
 - **2026-12-23**: P4 is done for the radius (E3): M1, M2, M4, M5 and the erosion half of M24 are confirmed, two more conflicts are found, and

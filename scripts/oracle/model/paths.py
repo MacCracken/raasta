@@ -9,14 +9,20 @@ from .rules import EPSILON, F32_MAX, M, PORT
 
 def path_length(waypoints, rules=PORT):
     """The length of a path between f32 points of the plane or of space, as `PathResult` stores it."""
-    e, total = rules.e, 0.0
+    return ([0.0] + lengths_along(waypoints, rules))[-1]
+
+
+def lengths_along(waypoints, rules=PORT):
+    """The length of the path up to each waypoint, as `PathVisualization` stores them: the sum runs on in f64."""
+    e, total, out = rules.e, 0.0, [0.0][:len(waypoints)]
     for a, b in zip(waypoints, waypoints[1:]):
         square = 0.0
         for p, q in zip(a, b):
             d = e(q - p)
             square = e(square + e(d * d))
         total = e(total + e(sqrt(square)))
-    return M.f32(total)
+        out.append(M.f32(total))
+    return out
 
 
 class IncrementalGridPath:

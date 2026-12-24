@@ -1,4 +1,4 @@
-"""Probe P4: `grid`, `mesh`, `radius` and `families` (meshes in space, in tiles and in layers). Each module registers its sweeps here,
+"""Probe P4: `grid`, `mesh`, `radius`, `families` (meshes in space, in tiles and in layers) and `motion`. Each module registers its sweeps here,
 and says which of them shows that a repair is needed (`UNDONE`, `BETTER`); `sweep.py` runs them."""
 import math
 import sys

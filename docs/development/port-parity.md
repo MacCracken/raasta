@@ -296,7 +296,7 @@ than the audit said:
   are asked whenever its own tile has no polygon with the position inside.
 
 **New, found by no audit**: a connection between layers leads into closed ground (row 72), and the order of the connections between tiles tells
-what was loaded when (row 73). One choice is the maintainer's, E24 (plan §3.4, row 74).
+what was loaded when (row 73). One choice was the maintainer's, E24 (plan §3.4, row 74), since accepted.
 
 **Measured, for the documentation the modules will carry:**
 
@@ -320,6 +320,80 @@ what was loaded when (row 73). One choice is the maintainer's, E24 (plan §3.4, 
 **Changed in the solvers**: the centroid of a polygon in space, the polygons a point is on, and paths over ground in space, over tiles and over
 layers have judges of their own, with the near tile or layer first; and nothing leads into ground of infinite cost. Each has a second method.
 `truth_check.py`: 25 checks, 81,986 cases, 93 of 93 planted faults caught.
+
+## P4 — the conflict sweep, steering, ORCA and crowds (M0 part 4e, 2026-12-24)
+
+`model/steer.py` holds the port's own algorithms for `steer`, `steer3d` and `blend`, `agent.py` those for `follow`, `agent` and `formation`,
+and `rvo.py` those for `rvo` and `crowd`. `sweeps/motion.py` judges them: **76,222 cases, 0 wrong**, and none at six other seeds of all of it,
+nor at nine more of the velocities and the crowds. With the other families it is 423,528 cases. As 1.1.0 computes, 33,101 of 74,186 answers are
+wrong; the cases seek out far places and planes that are almost parallel, so that is no rate for a real game. **Each of the 9 new repairs is
+needed** (`--undo`): 58 with the others. So are 4 of the older ones, by these modules alone.
+
+**How it works.**
+
+- **Steering** takes everything from the agent, never by way of the world: a target is where it is from the agent. So the answer does not depend
+  on where the map lies.
+- **A half-plane** is a unit normal and an offset. The search has RVO2's steps, and no threshold for "parallel": where f64 cannot tell, either
+  answer breaks the planes by no more than f64 is off. When no velocity keeps to all planes, the one that breaks them least is found as RVO2
+  does. A second search then takes the nearest to the preferred, with every plane eased by that much and 2⁻³⁰ of the speed limit.
+- **An agent** moves by the f32 velocity that a caller can read, and its position is an f64.
+- Two fallbacks remain in the search, for an answer that rounding might deny. In 2.2 million problems neither ran.
+
+**The audit's findings.** S1 to S6 and S9 to S21 are confirmed ([ADR 005](../adr/005-port-api-divergences.md) rows 75 to 85). S7 is the choice
+E9, and the model has it as proposed: one neighbour at 0.1 m, 1 m or 4.9 m gives a push of `max_force`. S8 is E7: `evade` is as it was.
+
+**New, found by no audit**: a formation read from a file may have a `forward` of any length (row 86), and a time step that is not finite
+destroys every position (row 83).
+
+**Measured, for the documentation the modules will carry:**
+
+| What | Measured |
+|---|---|
+| walks of 20 m past one to three rocks, 900 worlds, `max_speed` 3 and `max_force` 10 | with the ray 879 arrive, and 58 go into a rock, by 0.53 m at most. With 1.1.0's box 865 and 32, by 0.11 m |
+| the same with `max_force` 3 | all arrive with either. With the ray 144 go into a rock, with the box 208 |
+| 60 agents that all go to one spot, 4 s | the port is over the speed limit by 7·10⁻⁸ m/s, 1.1.0 by 0.49 |
+
+So **the documented ray lets a fast-turning agent clip rocks more often than the box did**, and a slow-turning one less often. An `Agent` is a
+point; who needs room adds it to the obstacles' radii.
+
+**For M7**, limits that the port has to document, and notes for the modules:
+
+- Rocks can hold an agent off: with `max_force` 10, 21 of the 900 had not arrived after 30 s with the ray, and 35 with the box.
+- Of two obstacles that the ray enters at the same distance the first in the list counts, also when the agent is inside both.
+- Two agents that would meet on one spot just as the horizon ends have no shortest way out. They take a leg of the obstacle, the right one when
+  dead ahead, as RVO2 does.
+- The order of a hash cell's agents decides only the bits: in 2,400 random velocities no answer moved with it by more than 1 mm/s.
+- A density cell needs the sign of x − k·size only from k = 2²⁹ on. Below, the border is an exact f64, and the quotient does not round up to it.
+- `separation` returns a mean push of 2⁻²³ or less as it is, as 1.1.0 does: neighbours that balance each other give next to nothing.
+- A slot on a circle takes the bits of its index in reverse, as a u64. From index 2 on the top bit can be set, so an i64 of them is
+  negative: the port has to turn it into an f64 without its sign.
+- Radii below 0 are not refused, as in 1.1.0; a NaN radius makes an agent nobody's neighbour.
+
+**Changed in the solvers**: an agent's tick, and a judge for a velocity among half-planes, which says how much too fast it is, how much more it
+breaks them than it must, and how much farther it is. Each has a second method. `truth_check.py`: 26 checks, 82,486 cases, 103 of 103
+planted faults caught.
+
+## Planted faults, M0 part 4e
+
+141 faults were put into scratch copies of the three models and of the path lengths, beside the 9 repairs taken away: **139 are caught.** The
+other two take away the fallbacks that never ran.
+
+The first run caught 125 of 146. Seven of the rest changed no answer. Two of them showed code that was not needed, and it was taken out: the
+upward half of a density cell's correction, and the size of a plane in the noise it is allowed. The others showed gaps in the sweep: no planes
+that all but coincide, no agent about to land on another, no plane at infinity beside a real one, no agent at NaN in a crowd's cells.
+
+**The mistakes were the sweep's own this time**, five of them, and other seeds showed two:
+
+- two borders of an obstacle can be equally near, and either is right;
+- agents in a ring head for the very spot where the others will be, so that every way out is as short;
+- the corner of two planes 10⁻⁸ apart in angle moves by 5·10⁻⁹ with the last bit of an offset. The first rule for that, planes that all ask for
+  more, failed for planes that face each other. The rule now asks whether the answer is the best for planes moved by no more than the noise;
+- the allowance for a long walk did not grow with its length;
+- an expectation of two agents that turn although they only just touch.
+
+**One mistake was in the model and in the solver alike**, so that no sweep could show it: where neighbours balance each other, `separation`
+gave nothing, and 1.1.0 gives the small mean itself. It was found by reading. All branches of the eight modules were then read against
+`rust-old/` once more, and nothing else differed.
 
 ## Planted faults, M0 part 4d
 

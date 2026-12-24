@@ -153,11 +153,29 @@ arithmetic and rules.
 | 72 | P4 | a connection between layers leads into ground of infinite cost | it does not. It still leads out of such ground | 32 of 2,880 paths |
 | 73 | ADR 008 | `rebuild_tile_connections` puts a tile's connections last, so their order, and the JSON, tell what was loaded when | the order that `rebuild_connections` gives, always | 58 of 252 worlds |
 
-**A choice the sweep of meshes in space raised**, open until the maintainer takes it (plan §3.4, E24). The model has the proposed form:
+**A choice the sweep of meshes in space raised**, accepted by the maintainer on 2026-12-24 (plan §3.4, E24):
 
-| # | Choice | Rust 1.1.0 | Cyrius 2.0.0, as proposed | Measured |
+| # | Choice | Rust 1.1.0 | Cyrius 2.0.0 | Measured |
 |---|---|---|---|---|
 | 74 | E24 | `find_poly_at` and `find_path` in space know the polygons that have a point's foot, at right angles to their planes | also those that the point is straight above or below; the nearest wins. `contains_point_projected` stays the foot alone | with the foot alone, 533 of 18,401 middles of sides find no polygon after `snap_to_surface`. Of the paths that exist, 158 of 5,618 between points on the ground are lost, and 1,290 of 5,757 where the points may be above it |
+
+**Steering, ORCA and crowds** (P4, 2026-12-24). In every row the port's rule gave 0 wrong answers on the same cases. Row 4 alone repairs
+S16, S18 and S19, and row 15 is S5. Measured with only that repair undone, but where the row says 1.1.0.
+
+| # | Finding | Rust 1.1.0 | Cyrius 2.0.0 | Measured |
+|---|---|---|---|---|
+| 75 | S1, S2, S4, S16 | `solve_velocity` takes planes within 10⁻⁵ of parallel as parallel, as RVO2 does, and turns points about the middle of a circle in f32 | a plane is a unit normal and an offset, and no two are "almost parallel". One without a direction, or that is not finite, says nothing | 20,000 sets of planes, many almost parallel. 1.1.0 is up to 88 m/s over a limit of 2, and breaks the planes by more than it must in 677, by up to 3 m/s. In f64 it still does in 158. The port does in none, and is over the limit by f32's rounding, 8·10⁻⁸ |
+| 76 | S3 | where no velocity keeps to all planes, the last step of the search picks one of those that break them least | the nearest of them to the preferred velocity | an agent at rest, squeezed from two sides: in 3,000 of 3,000 it darts sideways, at up to its full speed. The port's stays |
+| 77 | S17 | normals within 10⁻⁴ of length 1 are used as they are | every normal is brought to length 1 | 57 of 2,040 velocities, by up to 5·10⁻⁵ |
+| 78 | S5 | see row 15 | `velocity` stays f32, and the position moves by the velocity that a caller can read | the last 10 m to a waypoint take 2,762 ticks at the origin. With an f32 position the agent stops 0.29 m short for ever at 10⁴, and 2.34 m at 10⁵. As 1.1.0 computes, nobody in a crowd at 10⁶ moves at all |
+| 79 | S6 | `avoid_obstacles` tests a box along the ray, goes by the centres, and pushes for what lies beside or behind | the ray, as documented: it meets the obstacle where it enters it, and the push is `max_force·(1 − t/look_ahead)`. No look-ahead gives no push | of 20,000 rocks 87 pushed though the ray misses them, and 379 did not though it meets them. Otherwise the push is stronger, by 9 % of `max_force` on average. For whole walks see the parity record |
+| 80 | S9, S11 | weights that add up to less than 1.2·10⁻⁷ give no velocity; a leader's direction shorter than that is +x, and so short a relative velocity of two that overlap is none | only a sum of exactly 0 gives none, so a negative sum is a sum; a direction or a relative velocity of any length but 0 counts. "The target is reached" stays at 1.2·10⁻⁷ | a weight of 10⁻⁸ gives (0, 0) for (3, 4). A direction (0, 10⁻⁸) turns the formation by 90° |
+| 81 | S10 | `blend_priority` compares a group's speed with the threshold after it is held to the limit | before | with the threshold at the limit the first group never surely wins: 66 of 1,649 blends |
+| 82 | S12, S13, S14 | a horizon of 0 or less is an infinite one; a cell size of 0 is 1.2·10⁻⁷, and cells end at 2³¹; a negative `max_density` makes agents walk backwards | a horizon, a neighbour distance or a cell size that is not above 0, and a `max_density` below 0 or NaN, are refused; 0 is a full stop. Cells are i64, and a cell is k with k·size ≤ x < (k + 1)·size. `compute_orca_half_plane` says that both agents of a pair on one spot get the same side | 1.1.0 has 974 of 1,200 positions in another cell, out to 10¹⁴ cells |
+| 83 | S15 | an agent at NaN is a ghost at the origin's cell. A NaN preferred velocity or time step makes the position NaN for good | who is nowhere is nobody's neighbour, and in no cell. A preferred velocity that is not finite is 0, and so is such a time step: velocities are set, and nobody moves. `PathFollower` refuses a NaN threshold and waypoints that are not finite | beside one agent at NaN, another that wants (1, 0) in an empty field is forced to (2, 0) or (−2, 0) |
+| 84 | S18, S19, S20 | `cohesion`, `alignment`, `wander`, `pursuit` and `evade` go by way of world coordinates | all from the agent: the mean of the differences, and `to_target + v·T` | 1.1.0 pushes 3,342 of 5,000 flocks that are aligned already, with full force. The heading of `cohesion` is off by up to 0.4° at 10⁴ and 23° at 10⁵; the port's by 3·10⁻⁶° |
+| 85 | S21 | `PathVisualization` sums costs, and `Circle` slots turn, in f32 | in f64, each stored value rounded once | as 1.1.0 computes, 35 of 48 long paths have a cost that is not the rounded one |
+| 86 | P4 | a formation takes the leader's `forward` as it is stored, or read from a file, for a unit vector | its direction, whatever its length | rounding only after `update_leader`. A `forward` of another length, from JSON, moves every slot |
 
 ## Consequences
 
