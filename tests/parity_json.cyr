@@ -93,6 +93,12 @@ fn _par_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
         raasta_entrance_drop(&way);
         return e12;
     }
+    if (fn_len > 25 && memeq(fp, "serde_json::from_str<Nav", 24) == 1) {
+        return _par_mesh_through(fp, fn_len, p, n, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<AreaCostMultiplier>") == 1) {
+        return _par_mesh_through(fp, fn_len, p, n, out);
+    }
     if (_par_eq(fp, fn_len, "serde_json::from_str<Vec<Vec2>>") == 1) {
         var j: RaastaJson;
         var b: RaastaBuf;

@@ -529,6 +529,23 @@ def odd_inputs(rng, rules, t):
     says("nowhere", [empty.find_poly_at(here), empty.closest_point(here), empty.raycast(here, (1.0, 0.0)), empty.random_point(.5, .5, .5),
                      empty.find_path(here, here), empty.find_path_partial(here, here)], [None] * 6)
 
+    # One bad corner, wherever it is, takes the whole polygon away, and nothing else.
+    for bad in (NAN, INF, -INF):
+        for k in range(4):
+            ring = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            ring[k] = (bad, ring[k][1]) if k % 2 else (ring[k][0], bad)
+            torn = model.NavMesh(rules)
+            torn.add_poly(model.NavPoly(0, ring))
+            alone = [torn.find_poly_at(here), torn.closest_point(here), torn.raycast((-1.0, .5), (1.0, 0.0)), torn.random_point(.5, .5, .5)]
+            torn.add_poly(model.NavPoly(1, [(2.0, 0.0), (3.0, 0.0), (3.0, 1.0), (2.0, 1.0)]))
+            says(f"a corner {k} of {bad}", [*alone, torn.find_poly_at(here), torn.closest_point(here), torn.raycast((-1.0, .5), (1.0, 0.0)), torn.random_point(0.0, 0.0, 0.0)],
+                 [None] * 5 + [(2.0, .5), (2.0, .5), (2.0, 0.0)])
+    pair = model.NavMesh.bake([(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)], rules)
+    for k in range(3):
+        for r, end in ((-1.0, 0.0), (-INF, 0.0), (NAN, 0.0), (2.0, 1.0), (INF, 1.0)):
+            odd, held = ([.25] * k + [x] + [.25] * (2 - k) for x in (r, end))
+            says(f"a random point for {odd}", pair.random_point(*odd), pair.random_point(*held))
+
     def row(*costs, ids=None):
         """Unit squares from left to right."""
         mesh = model.NavMesh(rules)
@@ -860,7 +877,8 @@ for rule, names in {
     "zero_tests": "outlines spots chances sleeves simplified", "whole_outline": "odd_inputs tangled", "no_spikes": "patches heaps",
     "once_round": "tangled heaps",
     "every_border": "mesh_paths carved", "cost_checked": "mesh_paths odd_inputs", "walk_to_links": "mesh_paths",
-    "nearest_end": "mesh_paths far_beside", "partial_charged": "mesh_paths", "overlap_blocks": "carved", "finite_only": "spots",
+    "nearest_end": "mesh_paths far_beside", "partial_charged": "mesh_paths", "overlap_blocks": "carved", "finite_only": "spots odd_inputs",
+    "chances_held": "odd_inputs",
     "on_the_mesh": "spots chances", "whole_border": "strung", "exact_border": "strung", "far_border": "crossings",
     "once": "strung sleeves corridors", "loops_cut": "corridors pushed_off", "goal_kept": "corridors",
 }.items():

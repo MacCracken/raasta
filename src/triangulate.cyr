@@ -255,7 +255,7 @@ fn _raasta_seam_at(p): *RaastaSeam { return p; }
 
 # What a merge works in, all of it in one block: three corners for each triangle, their edges in order without
 # repetition, and for each polygon its first corner, or 0 for one that has gone into another.
-struct RaastaMerge { vertices; heads; parts; seams; seam_count; }
+struct RaastaMerge { vertices; heads; parts; seams; seam_count; joins; }
 
 # The first corner of polygon k.
 #must_use
@@ -321,6 +321,7 @@ fn _raasta_merge_begin(g: *RaastaMerge, work: *RaastaBuf, vertices, n, triangles
     g.parts = g.heads + 8 * count;
     g.seams = g.parts + corners * sizeof(RaastaPart);
     g.seam_count = 0;
+    g.joins = 0;
     var owners = g.seams + corners * sizeof(RaastaSeam);
     var room = owners + 8 * corners;
     for (var i = 0; i < corners; i += 1) {
@@ -519,25 +520,33 @@ fn raasta_merge_convex(vertices, n, triangles, count, polys: *RaastaBuf, ends: *
     return e;
 }
 
-# raasta_merge_convex for arguments that are in order, with the memory of `work`.
+# Joins the `count` triangles at `triangles`, whose vertices are among the `n` at `vertices`, as raasta_merge_convex
+# says. The polygons are left in `g`, whose memory is that of `work`: `heads` has a word for each triangle, the first
+# corner of the polygon that has its place or 0, and `joins` is how many triangles fewer the polygons are.
 #must_use
-fn _raasta_merge_all(work: *RaastaBuf, vertices, n, triangles, count, polys: *RaastaBuf, ends: *RaastaBuf): i64 {
-    var g: RaastaMerge;
-    var e = _raasta_merge_begin(&g, work, vertices, n, triangles, count);
+fn _raasta_merge_run(g: *RaastaMerge, work: *RaastaBuf, vertices, n, triangles, count): i64 {
+    var e = _raasta_merge_begin(g, work, vertices, n, triangles, count);
     if (e != RAASTA_ERR_NONE) { return e; }
-    var joins = 0;
     var k = 0;
     while (k < g.seam_count) {
-        var low = _raasta_merge_join(&g, k);
+        var low = _raasta_merge_join(g, k);
         k = k + 1;
         if (low >= 0) {
-            joins = joins + 1;
+            g.joins = g.joins + 1;
             # Of the edges before this one, only the new polygon's can have become fit to be joined over.
             if (low < k) { k = low; }
         }
     }
-    e = _raasta_buf_reserve(polys, 3 * count - 2 * joins, 8);
-    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(ends, count - joins, 8); }
+    return e;
+}
+
+# raasta_merge_convex for arguments that are in order, with the memory of `work`.
+#must_use
+fn _raasta_merge_all(work: *RaastaBuf, vertices, n, triangles, count, polys: *RaastaBuf, ends: *RaastaBuf): i64 {
+    var g: RaastaMerge;
+    var e = _raasta_merge_run(&g, work, vertices, n, triangles, count);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(polys, 3 * count - 2 * g.joins, 8); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(ends, count - g.joins, 8); }
     if (e != RAASTA_ERR_NONE) { return e; }
     polys.len = 0;
     ends.len = 0;

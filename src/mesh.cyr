@@ -1,0 +1,1393 @@
+# mesh.cyr — the navigation mesh: convex polygons that know their neighbours, how one is baked from an outline, what it
+# holds, and its bytes and its documents; and what an agent adds to it, factors on its costs and a filter.
+# spec: mesh.rs
+#
+# A mesh keeps the corners of all its polygons in one block, and their neighbours in another. The RaastaNavPoly records
+# that it shows are views into these. No polygon changes after it has joined, but for its cost, so what a query needs of
+# its corners is worked out once, when it joins.
+
+# ── polygons ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A convex polygon of a mesh. `vertices` has an HVec2f for each corner, in order and of either winding, and `neighbors`
+# a word for each polygon beside this one, its id. `cost` is what a unit of distance in it costs: 1 is normal, more is
+# dearer, and infinity closes it. `layer` groups polygons, ground 0 and water 1 for example. Ids and layers are u32s.
+#
+# Call raasta_nav_poly_init on a new record before anything else, and raasta_nav_poly_drop when done with it.
+struct RaastaNavPoly { id; vertices: RaastaBuf; neighbors: RaastaBuf; layer; cost: f32; }
+
+# The address p as a polygon.
+#must_use
+#inline
+fn _raasta_nav_poly_at(p): *RaastaNavPoly { return p; }
+
+# The corners of `p`.
+#must_use
+#inline
+fn _raasta_nav_poly_corners(p: *RaastaNavPoly): *RaastaBuf {
+    var at = p;
+    return at + offsetof(RaastaNavPoly, vertices);
+}
+
+# The neighbours of `p`.
+#must_use
+#inline
+fn _raasta_nav_poly_beside(p: *RaastaNavPoly): *RaastaBuf {
+    var at = p;
+    return at + offsetof(RaastaNavPoly, neighbors);
+}
+
+# Makes `p` the polygon 0 without corners and neighbours, of cost 1 and on layer 0, its memory to come from the
+# Allocator `owner` (0: the freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_nav_poly_init(p: *RaastaNavPoly, owner): i64 {
+    p.id = 0;
+    p.layer = 0;
+    p.cost = 1.0;                              # lit: a normal cost
+    raasta_buf_init(_raasta_nav_poly_corners(p), owner);
+    return raasta_buf_init(_raasta_nav_poly_beside(p), owner);
+}
+
+# Frees what `p` holds and leaves it as raasta_nav_poly_init does, with the same owner. It is not for a mesh's own.
+fn raasta_nav_poly_drop(p: *RaastaNavPoly): i64 {
+    raasta_buf_drop(_raasta_nav_poly_corners(p));
+    raasta_buf_drop(_raasta_nav_poly_beside(p));
+    return raasta_nav_poly_init(p, p.vertices.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_nav_poly_init does.
+#must_use
+fn raasta_nav_poly_clone(dst: *RaastaNavPoly, src: *RaastaNavPoly): i64 {
+    raasta_nav_poly_init(dst, src.vertices.owner);
+    var e = _raasta_buf_clone(_raasta_nav_poly_corners(dst), _raasta_nav_poly_corners(src), sizeof(HVec2f));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_clone(_raasta_nav_poly_beside(dst), _raasta_nav_poly_beside(src), 8); }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_poly_drop(dst);
+        return e;
+    }
+    dst.id = src.id;
+    dst.layer = src.layer;
+    dst.cost = src.cost;
+    return e;
+}
+
+# Gives `p` the `n` corners at `vertices`, HVec2f records, and the `m` neighbours at `neighbors`, a word for each, in
+# place of its own; its id, cost and layer stay. RAASTA_ERR_INVALID_PARAMETER for a count below 0, and
+# RAASTA_ERR_OUT_OF_MEMORY, leave `p` as it was.
+#must_use
+fn raasta_nav_poly_set(p: *RaastaNavPoly, vertices, n, neighbors, m): i64 {
+    var corners: RaastaBuf;
+    var beside: RaastaBuf;
+    raasta_buf_init(&corners, p.vertices.owner);
+    raasta_buf_init(&beside, p.neighbors.owner);
+    var e = _raasta_buf_append(&corners, vertices, n, sizeof(HVec2f));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_append(&beside, neighbors, m, 8); }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&corners);
+        return e;
+    }
+    raasta_buf_drop(_raasta_nav_poly_corners(p));
+    raasta_buf_drop(_raasta_nav_poly_beside(p));
+    p.vertices = corners;
+    p.neighbors = beside;
+    return e;
+}
+
+# Writes the middle of the polygon to `out`: the centroid of its area, or the mean of its corners when it has none, and
+# (0, 0) without corners. Returns RAASTA_ERR_NONE.
+fn raasta_nav_poly_centroid(p: *RaastaNavPoly, out: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::centroid");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    out.x = 0.0;
+    out.y = 0.0;
+    if (p.vertices.len < 1) { return RAASTA_ERR_NONE; }
+    var dx, dy = _raasta_poly_middle(p.vertices.ptr, p.vertices.len);
+    var first: *HVec2f = _raasta_vec2_at(p.vertices.ptr);
+    var x: f64 = first.x;
+    var y: f64 = first.y;
+    out.x = x + dx;
+    out.y = y + dy;
+    return RAASTA_ERR_NONE;
+}
+
+# 1 when the polygon holds `point`, its border included. One without area, or with a corner that is not finite, holds
+# nothing, and a point that is not finite is in none.
+#must_use
+fn raasta_nav_poly_contains_point(p: *RaastaNavPoly, point: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::contains_point");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (_raasta_all_finite(p.vertices.ptr, p.vertices.len) == 0) { return 0; }
+    var x: f64 = point.x;
+    var y: f64 = point.y;
+    return _raasta_poly_where(p.vertices.ptr, p.vertices.len, x, y) > 0;
+}
+
+# Whether each of the `n` words at `ids` is a u32.
+#must_use
+fn _raasta_all_ids(ids, n): i64 {
+    for (var k = 0; k < n; k += 1) {
+        if (_raasta_is_u32(load64(ids + 8 * k)) == 0) { return 0; }
+    }
+    return 1;
+}
+
+# Whether the id, the layer and the neighbours of `p` are u32s.
+#must_use
+fn _raasta_nav_poly_fits(p: *RaastaNavPoly): i64 {
+    if (_raasta_is_u32(p.id) == 0 || _raasta_is_u32(p.layer) == 0) { return 0; }
+    return _raasta_all_ids(p.neighbors.ptr, p.neighbors.len);
+}
+
+# ── an agent's factors ──────────────────────────────────────────────────────────────────────────────────────────────
+
+# What an agent multiplies a polygon's cost by.
+struct RaastaAreaCost { id; factor: f32; }
+
+# An agent's factors on the costs of polygons: one that dislikes water gives the polygons under water high ones.
+# `multipliers` has a RaastaAreaCost for each polygon that has another factor than 1.
+#
+# Call raasta_area_cost_multiplier_init on a new record before anything else, and raasta_area_cost_multiplier_drop when
+# done with it.
+struct RaastaAreaCostMultiplier { multipliers: RaastaBuf; }
+
+# The address p as a factor.
+#must_use
+#inline
+fn _raasta_area_cost_at(p): *RaastaAreaCost { return p; }
+
+# The factors of `c`.
+#must_use
+#inline
+fn _raasta_area_costs(c: *RaastaAreaCostMultiplier): *RaastaBuf {
+    var p = c;
+    return p + offsetof(RaastaAreaCostMultiplier, multipliers);
+}
+
+# Makes `c` empty: every polygon has the factor 1. Its memory is to come from the Allocator `owner` (0: the freelist).
+# It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_area_cost_multiplier_init(c: *RaastaAreaCostMultiplier, owner): i64 {
+    return raasta_buf_init(_raasta_area_costs(c), owner);
+}
+
+# Frees what `c` holds and leaves it as raasta_area_cost_multiplier_init does, with the same owner.
+fn raasta_area_cost_multiplier_drop(c: *RaastaAreaCostMultiplier): i64 {
+    return raasta_buf_drop(_raasta_area_costs(c));
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_area_cost_multiplier_init does.
+#must_use
+fn raasta_area_cost_multiplier_clone(dst: *RaastaAreaCostMultiplier, src: *RaastaAreaCostMultiplier): i64 {
+    return _raasta_buf_clone(_raasta_area_costs(dst), _raasta_area_costs(src), sizeof(RaastaAreaCost));
+}
+
+# Makes `c` empty, in place of what it was. Returns RAASTA_ERR_NONE.
+fn raasta_area_cost_multiplier_new(c: *RaastaAreaCostMultiplier): i64 { return raasta_area_cost_multiplier_drop(c); }
+
+# raasta_area_cost_multiplier_new: Rust's `Default`.
+fn raasta_area_cost_multiplier_default(c: *RaastaAreaCostMultiplier): i64 {
+    return raasta_area_cost_multiplier_drop(c);
+}
+
+# The factor held for the polygon `id`, or 0 when there is none.
+#must_use
+fn _raasta_area_cost_of(c: *RaastaAreaCostMultiplier, id): *RaastaAreaCost {
+    for (var k = 0; k < c.multipliers.len; k += 1) {
+        var held: *RaastaAreaCost = _raasta_area_cost_at(c.multipliers.ptr + k * sizeof(RaastaAreaCost));
+        if (held.id == id) { return held; }
+    }
+    return 0;
+}
+
+# Gives the polygon `id` the factor `multiplier`: infinity closes it to this agent, and less than 0 counts as 0.
+# RAASTA_ERR_INVALID_PARAMETER for an id that is no u32 and for a NaN, and RAASTA_ERR_OUT_OF_MEMORY, leave `c` as it
+# was.
+#must_use
+fn raasta_area_cost_multiplier_set(c: *RaastaAreaCostMultiplier, id, multiplier: f32): i64 {
+    var factor: f64 = multiplier;
+    if (_raasta_is_u32(id) == 0 || factor != factor) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var held: *RaastaAreaCost = _raasta_area_cost_of(c, id);
+    if (held == 0) {
+        var one: RaastaAreaCost;
+        one.id = id;
+        one.factor = multiplier;
+        return _raasta_buf_append(_raasta_area_costs(c), &one, 1, sizeof(RaastaAreaCost));
+    }
+    held.factor = multiplier;
+    return RAASTA_ERR_NONE;
+}
+
+# The factor of the polygon `id`, 1 when none was given.
+#must_use
+fn raasta_area_cost_multiplier_get(c: *RaastaAreaCostMultiplier, id): f32 {
+    var held: *RaastaAreaCost = _raasta_area_cost_of(c, id);
+    var factor: f32 = 1.0;
+    if (held != 0) { factor = held.factor; }
+    return factor;
+}
+
+# ── an agent's filter ───────────────────────────────────────────────────────────────────────────────────────────────
+
+# Which polygons an agent may enter, without a mesh of its own: none of those in `exclude`, and when `include_only` is
+# not empty only those in it. Each is a word for each id.
+#
+# Call raasta_nav_query_filter_init on a new record before anything else, and raasta_nav_query_filter_drop when done
+# with it.
+struct RaastaNavQueryFilter { exclude: RaastaBuf; include_only: RaastaBuf; }
+
+# The list of `f` at `offset`.
+#must_use
+#inline
+fn _raasta_filter_ids(f: *RaastaNavQueryFilter, offset): *RaastaBuf {
+    var p = f;
+    return p + offset;
+}
+
+# Makes `f` allow every polygon, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_nav_query_filter_init(f: *RaastaNavQueryFilter, owner): i64 {
+    raasta_buf_init(_raasta_filter_ids(f, offsetof(RaastaNavQueryFilter, exclude)), owner);
+    return raasta_buf_init(_raasta_filter_ids(f, offsetof(RaastaNavQueryFilter, include_only)), owner);
+}
+
+# Frees what `f` holds and leaves it as raasta_nav_query_filter_init does, with the same owner.
+fn raasta_nav_query_filter_drop(f: *RaastaNavQueryFilter): i64 {
+    raasta_buf_drop(_raasta_filter_ids(f, offsetof(RaastaNavQueryFilter, exclude)));
+    return raasta_buf_drop(_raasta_filter_ids(f, offsetof(RaastaNavQueryFilter, include_only)));
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_nav_query_filter_init does.
+#must_use
+fn raasta_nav_query_filter_clone(dst: *RaastaNavQueryFilter, src: *RaastaNavQueryFilter): i64 {
+    raasta_nav_query_filter_init(dst, src.exclude.owner);
+    var at = offsetof(RaastaNavQueryFilter, exclude);
+    var e = _raasta_buf_clone(_raasta_filter_ids(dst, at), _raasta_filter_ids(src, at), 8);
+    at = offsetof(RaastaNavQueryFilter, include_only);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_clone(_raasta_filter_ids(dst, at), _raasta_filter_ids(src, at), 8); }
+    if (e != RAASTA_ERR_NONE) { raasta_nav_query_filter_drop(dst); }
+    return e;
+}
+
+# Makes `f` allow every polygon, in place of what it was. Returns RAASTA_ERR_NONE.
+fn raasta_nav_query_filter_new(f: *RaastaNavQueryFilter): i64 { return raasta_nav_query_filter_drop(f); }
+
+# raasta_nav_query_filter_new: Rust's `Default`.
+fn raasta_nav_query_filter_default(f: *RaastaNavQueryFilter): i64 { return raasta_nav_query_filter_drop(f); }
+
+# Whether `id` is among those in `b`.
+#must_use
+fn _raasta_ids_have(b: *RaastaBuf, id): i64 {
+    for (var k = 0; k < b.len; k += 1) {
+        if (load64(b.ptr + 8 * k) == id) { return 1; }
+    }
+    return 0;
+}
+
+# Excludes the polygon `id`. RAASTA_ERR_INVALID_PARAMETER for an id that is no u32, and RAASTA_ERR_OUT_OF_MEMORY, leave
+# `f` as it was.
+#must_use
+fn raasta_nav_query_filter_exclude(f: *RaastaNavQueryFilter, id): i64 {
+    if (_raasta_is_u32(id) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var out: *RaastaBuf = _raasta_filter_ids(f, offsetof(RaastaNavQueryFilter, exclude));
+    if (_raasta_ids_have(out, id) == 1) { return RAASTA_ERR_NONE; }
+    return _raasta_buf_append(out, &id, 1, 8);
+}
+
+# Takes back that the polygon `id` is excluded. Returns RAASTA_ERR_NONE.
+fn raasta_nav_query_filter_remove_exclude(f: *RaastaNavQueryFilter, id): i64 {
+    var left = 0;
+    for (var k = 0; k < f.exclude.len; k += 1) {
+        var held = load64(f.exclude.ptr + 8 * k);
+        if (held != id) {
+            store64(f.exclude.ptr + 8 * left, held);
+            left = left + 1;
+        }
+    }
+    f.exclude.len = left;
+    return RAASTA_ERR_NONE;
+}
+
+# Allows only the `n` polygons whose ids are the words at `ids`, less those that are excluded, or all again when `n` is
+# 0. RAASTA_ERR_INVALID_PARAMETER for a count below 0 and for an id that is no u32, and RAASTA_ERR_OUT_OF_MEMORY, leave
+# `f` as it was.
+#must_use
+fn raasta_nav_query_filter_set_include_only(f: *RaastaNavQueryFilter, ids, n): i64 {
+    if (_raasta_all_ids(ids, n) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var only: RaastaBuf;
+    raasta_buf_init(&only, f.include_only.owner);
+    var e = _raasta_buf_append(&only, ids, n, 8);              # they may be the ones that it has
+    if (e != RAASTA_ERR_NONE) { return e; }
+    raasta_buf_drop(_raasta_filter_ids(f, offsetof(RaastaNavQueryFilter, include_only)));
+    f.include_only = only;
+    return e;
+}
+
+# Takes back what raasta_nav_query_filter_set_include_only did. Returns RAASTA_ERR_NONE.
+fn raasta_nav_query_filter_clear_include_only(f: *RaastaNavQueryFilter): i64 {
+    f.include_only.len = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# 1 when the filter allows the polygon `id`.
+#must_use
+fn raasta_nav_query_filter_allows(f: *RaastaNavQueryFilter, id): i64 {
+    if (f.include_only.len > 0) {
+        var only: *RaastaBuf = _raasta_filter_ids(f, offsetof(RaastaNavQueryFilter, include_only));
+        if (_raasta_ids_have(only, id) == 0) { return 0; }
+    }
+    return _raasta_ids_have(_raasta_filter_ids(f, offsetof(RaastaNavQueryFilter, exclude)), id) == 0;
+}
+
+# Allows every polygon again. Returns RAASTA_ERR_NONE.
+fn raasta_nav_query_filter_clear(f: *RaastaNavQueryFilter): i64 {
+    f.exclude.len = 0;
+    f.include_only.len = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# ── the mesh ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# What a query needs of a polygon's corners: the rectangle around them, which is `lo` beyond `hi` when there is no
+# corner or one is not finite, and the areas of the polygons up to this one, added in their order.
+struct RaastaPolyShape { lo: HVec2f; hi: HVec2f; upto: f64; }
+
+# A mesh of convex polygons. The id of each should be its place among them, as raasta_nav_mesh_bake numbers them; one
+# with another id cannot be found by it, and no path leads through it.
+#
+# `polys` has a RaastaNavPoly for each, whose lists lie in `points`, an HVec2f for each corner, and `links`, a word for
+# each neighbour, one polygon's behind the other's. `shapes` has a RaastaPolyShape for each. `min_cost` is the least of
+# their costs, infinity when there is none.
+#
+# Call raasta_nav_mesh_init on a new record before anything else, and raasta_nav_mesh_drop when done with it.
+struct RaastaNavMesh { polys: RaastaBuf; shapes: RaastaBuf; points: RaastaBuf; links: RaastaBuf; min_cost: f32; }
+
+# The most polygons, corners or neighbours a mesh has: its bytes count them in 32 bits.
+const _RAASTA_MESH_MAX = 4294967295;
+
+# The address p as a polygon's shape.
+#must_use
+#inline
+fn _raasta_poly_shape_at(p): *RaastaPolyShape { return p; }
+
+# The buffer of `m` at `offset`.
+#must_use
+#inline
+fn _raasta_mesh_buf(m: *RaastaNavMesh, offset): *RaastaBuf {
+    var p = m;
+    return p + offset;
+}
+
+# The polygon at place k.
+#must_use
+#inline
+fn _raasta_mesh_poly(m: *RaastaNavMesh, k): *RaastaNavPoly {
+    return _raasta_nav_poly_at(m.polys.ptr + k * sizeof(RaastaNavPoly));
+}
+
+# The shape of the polygon at place k.
+#must_use
+#inline
+fn _raasta_mesh_shape(m: *RaastaNavMesh, k): *RaastaPolyShape {
+    return _raasta_poly_shape_at(m.shapes.ptr + k * sizeof(RaastaPolyShape));
+}
+
+# Makes `m` a mesh without polygons, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_nav_mesh_init(m: *RaastaNavMesh, owner): i64 {
+    m.min_cost = F32_INFINITY;
+    raasta_buf_init(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, polys)), owner);
+    raasta_buf_init(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, shapes)), owner);
+    raasta_buf_init(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, points)), owner);
+    return raasta_buf_init(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, links)), owner);
+}
+
+# Frees what `m` holds and leaves it as raasta_nav_mesh_init does, with the same owner.
+fn raasta_nav_mesh_drop(m: *RaastaNavMesh): i64 {
+    raasta_buf_drop(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, polys)));
+    raasta_buf_drop(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, shapes)));
+    raasta_buf_drop(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, points)));
+    raasta_buf_drop(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, links)));
+    return raasta_nav_mesh_init(m, m.polys.owner);
+}
+
+# Copies the buffer of `src` at `offset`, whose elements have `esize` bytes, to that of `dst`.
+#must_use
+fn _raasta_mesh_copy(dst: *RaastaNavMesh, src: *RaastaNavMesh, offset, esize): i64 {
+    return _raasta_buf_clone(_raasta_mesh_buf(dst, offset), _raasta_mesh_buf(src, offset), esize);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_nav_mesh_init does.
+#must_use
+fn raasta_nav_mesh_clone(dst: *RaastaNavMesh, src: *RaastaNavMesh): i64 {
+    raasta_nav_mesh_init(dst, src.polys.owner);
+    var e = _raasta_mesh_copy(dst, src, offsetof(RaastaNavMesh, polys), sizeof(RaastaNavPoly));
+    e = e | _raasta_mesh_copy(dst, src, offsetof(RaastaNavMesh, shapes), sizeof(RaastaPolyShape));
+    e = e | _raasta_mesh_copy(dst, src, offsetof(RaastaNavMesh, points), sizeof(HVec2f));
+    e = e | _raasta_mesh_copy(dst, src, offsetof(RaastaNavMesh, links), 8);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_mesh_drop(dst);
+        return e;
+    }
+    dst.min_cost = src.min_cost;
+    _raasta_mesh_views(dst);
+    return e;
+}
+
+# Points the lists of every polygon at where they now are.
+fn _raasta_mesh_views(m: *RaastaNavMesh): i64 {
+    var corners = m.points.ptr;
+    var beside = m.links.ptr;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        p.vertices.ptr = corners;
+        p.neighbors.ptr = beside;
+        corners = corners + p.vertices.len * sizeof(HVec2f);
+        beside = beside + 8 * p.neighbors.len;
+    }
+    return 0;
+}
+
+# Makes room for so many polygons, corners and neighbours more. RAASTA_ERR_OUT_OF_MEMORY leaves the mesh as it was.
+#must_use
+fn _raasta_mesh_room(m: *RaastaNavMesh, polys, corners, beside): i64 {
+    var most = _RAASTA_MESH_MAX;
+    if (polys > most - m.polys.len || corners > most - m.points.len || beside > most - m.links.len) {
+        return RAASTA_ERR_OUT_OF_MEMORY;
+    }
+    var points = m.points.ptr;
+    var links = m.links.ptr;
+    var many = m.polys.len + polys;
+    var e = _raasta_buf_reserve(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, polys)), many, sizeof(RaastaNavPoly));
+    e = e | _raasta_buf_reserve(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, shapes)), many, sizeof(RaastaPolyShape));
+    many = m.points.len + corners;
+    e = e | _raasta_buf_reserve(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, points)), many, sizeof(HVec2f));
+    e = e | _raasta_buf_reserve(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, links)), m.links.len + beside, 8);
+    if (m.points.ptr != points || m.links.ptr != links) { _raasta_mesh_views(m); }
+    return e;
+}
+
+# Adds a polygon, for which there is room, whose corners are the last of `points` from the place `corner` on, and whose
+# neighbours the last of `links` from the place `link` on.
+fn _raasta_mesh_join(m: *RaastaNavMesh, corner, link, id, cost: f32, layer): i64 {
+    var k = m.polys.len;
+    var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+    raasta_nav_poly_init(p, m.polys.owner);
+    p.id = id;
+    p.cost = cost;
+    p.layer = layer;
+    p.vertices.ptr = m.points.ptr + corner * sizeof(HVec2f);
+    p.vertices.len = m.points.len - corner;
+    p.neighbors.ptr = m.links.ptr + 8 * link;
+    p.neighbors.len = m.links.len - link;
+    var upto: f64 = 0.0;
+    if (k > 0) {
+        var before: *RaastaPolyShape = _raasta_mesh_shape(m, k - 1);
+        upto = before.upto;
+    }
+    _raasta_poly_shape(_raasta_mesh_shape(m, k), p.vertices.ptr, p.vertices.len, upto);
+    m.polys.len = k + 1;
+    m.shapes.len = k + 1;
+    var new: f64 = cost;
+    var least: f64 = m.min_cost;
+    if (new < least) { m.min_cost = cost; }                    # which a NaN is not
+    return 0;
+}
+
+# Makes `s` the shape of the `n` corners at `points`, behind polygons whose areas add up to `upto`. The area is that of
+# a fan of triangles from the first corner.
+fn _raasta_poly_shape(s: *RaastaPolyShape, points, n, upto: f64): i64 {
+    s.upto = upto;
+    if (n < 1 || _raasta_all_finite(points, n) == 0) {
+        s.lo.x = F32_INFINITY;
+        s.lo.y = F32_INFINITY;
+        s.hi.x = -F32_INFINITY;
+        s.hi.y = -F32_INFINITY;
+        return 0;
+    }
+    var o: *HVec2f = _raasta_vec2_at(points);
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var lo_x: f64 = ox;
+    var lo_y: f64 = oy;
+    var hi_x: f64 = ox;
+    var hi_y: f64 = oy;
+    var ax: f64 = 0.0;
+    var ay: f64 = 0.0;
+    var total: f64 = 0.0;
+    for (var k = 1; k < n; k += 1) {
+        var at: *HVec2f = _raasta_vec2_at(points + k * sizeof(HVec2f));
+        var x: f64 = at.x;
+        var y: f64 = at.y;
+        if (x < lo_x) { lo_x = x; } elif (x > hi_x) { hi_x = x; }
+        if (y < lo_y) { lo_y = y; } elif (y > hi_y) { hi_y = y; }
+        x = x - ox;
+        y = y - oy;
+        total = total + (ax * y - ay * x);
+        ax = x;
+        ay = y;
+    }
+    s.lo.x = lo_x;
+    s.lo.y = lo_y;
+    s.hi.x = hi_x;
+    s.hi.y = hi_y;
+    s.upto = upto + f64_abs(total) * 0.5;      # lit: the sum is of twice the areas
+    return 0;
+}
+
+# Makes `m` a mesh without polygons, in place of what it was. Returns RAASTA_ERR_NONE.
+fn raasta_nav_mesh_new(m: *RaastaNavMesh): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return raasta_nav_mesh_drop(m);
+}
+
+# raasta_nav_mesh_new: Rust's `Default`.
+fn raasta_nav_mesh_default(m: *RaastaNavMesh): i64 { return raasta_nav_mesh_new(m); }
+
+# Where the address `at` lies in what `b` holds, elements of 8 bytes, or -1 when it does not.
+#must_use
+fn _raasta_mesh_within(b: *RaastaBuf, at): i64 {
+    if (at >= b.ptr && at < b.ptr + 8 * b.len) { return at - b.ptr; }
+    return -1;
+}
+
+# Appends the `n` elements of 8 bytes at `src` to `b`, which has room for them; or, for a `within` that is not -1, those
+# at that place in `b`.
+fn _raasta_mesh_append(b: *RaastaBuf, src, within, n): i64 {
+    if (within >= 0) { src = b.ptr + within; }
+    if (n > 0) { memcpy(b.ptr + 8 * b.len, src, 8 * n); }
+    b.len = b.len + n;
+    return 0;
+}
+
+# Adds a copy of `poly`, which stays the caller's, as the last polygon. Its corners should be convex; those of a polygon
+# in the mesh do not change any more. RAASTA_ERR_INVALID_PARAMETER for an id, a layer or a neighbour that is no u32, and
+# RAASTA_ERR_OUT_OF_MEMORY, leave the mesh as it was.
+#must_use
+fn raasta_nav_mesh_add_poly(m: *RaastaNavMesh, poly: *RaastaNavPoly, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::add_poly");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (_raasta_nav_poly_fits(poly) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "an id, a layer or a neighbour that is no 32-bit count");
+    }
+    var p: RaastaNavPoly = *poly;              # it may be one of the mesh's own, and move
+    var points: *RaastaBuf = _raasta_mesh_buf(m, offsetof(RaastaNavMesh, points));
+    var links: *RaastaBuf = _raasta_mesh_buf(m, offsetof(RaastaNavMesh, links));
+    var own = _raasta_mesh_within(points, p.vertices.ptr);
+    var own_links = _raasta_mesh_within(links, p.neighbors.ptr);
+    var e = _raasta_mesh_room(m, 1, p.vertices.len, p.neighbors.len);
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a polygon of a mesh"); }
+    var corner = points.len;
+    var link = links.len;
+    _raasta_mesh_append(points, p.vertices.ptr, own, p.vertices.len);
+    _raasta_mesh_append(links, p.neighbors.ptr, own_links, p.neighbors.len);
+    _raasta_mesh_join(m, corner, link, p.id, p.cost, p.layer);
+    return e;
+}
+
+# The address of the polygons, a RaastaNavPoly each, and how many there are; (0, 0) when there is none. They are the
+# mesh's own, to be read and not changed, and hold until one is added or the mesh is dropped.
+#must_use
+fn raasta_nav_mesh_polys(m: *RaastaNavMesh): (i64, i64) {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::polys");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (m.polys.len == 0) { return (0, 0); }
+    return (m.polys.ptr, m.polys.len);
+}
+
+# The polygon `id`, or 0 when there is none or its id is not its place. It is the mesh's own, as those of
+# raasta_nav_mesh_polys are.
+#must_use
+fn raasta_nav_mesh_get_poly(m: *RaastaNavMesh, id): *RaastaNavPoly {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::get_poly");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_mesh_get(m, id);
+}
+
+# raasta_nav_mesh_get_poly for the library itself.
+#must_use
+fn _raasta_mesh_get(m: *RaastaNavMesh, id): *RaastaNavPoly {
+    if (id < 0 || id >= m.polys.len) { return 0; }
+    var p: *RaastaNavPoly = _raasta_mesh_poly(m, id);
+    if (p.id != id) { return 0; }
+    return p;
+}
+
+# How many polygons there are.
+#must_use
+fn raasta_nav_mesh_poly_count(m: *RaastaNavMesh): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::poly_count");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return m.polys.len;
+}
+
+# Sets what a unit of distance in the polygon `id` costs: at least 2⁻²³, so 0 and less count as that; infinity closes
+# it. A NaN is ignored, and so is an id that raasta_nav_mesh_get_poly does not find. Returns RAASTA_ERR_NONE.
+fn raasta_nav_mesh_set_poly_cost(m: *RaastaNavMesh, id, cost: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::set_poly_cost");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var p: *RaastaNavPoly = _raasta_mesh_get(m, id);
+    var asked: f64 = cost;
+    if (p == 0 || asked != asked) { return RAASTA_ERR_NONE; }
+    var old: f64 = p.cost;
+    p.cost = _raasta_cell_cost(cost);
+    var new: f64 = p.cost;
+    var least: f64 = m.min_cost;
+    if (new < least) {
+        m.min_cost = p.cost;
+    } elif ((old > least) == 0) {              # it may have been the least, or a NaN
+        least = F64_INFINITY;
+        for (var k = 0; k < m.polys.len; k += 1) {
+            var q: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+            var c: f64 = q.cost;
+            if (c < least) { least = c; }
+        }
+        m.min_cost = least;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# ── baking ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `m` the mesh of the outline of the `n` HVec2f records at `boundary`, in order and of either winding, in place of
+# what it was. The outline is cut into triangles, these are joined into convex polygons, and polygons that share an edge
+# are neighbours. They have the ids 0, 1, 2 and so on, cost 1 and are on layer 0. An outline without area gives a mesh
+# without polygons.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a count below 0, a coordinate that is not finite, and an outline that crosses or
+# touches itself so that it cannot be cut, and RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
+#must_use
+fn raasta_nav_mesh_bake(m: *RaastaNavMesh, boundary, n, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::bake");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var triangles: RaastaBuf;
+    var work: RaastaBuf;
+    var made: RaastaNavMesh;
+    raasta_buf_init(&triangles, 0);
+    raasta_buf_init(&work, 0);
+    raasta_nav_mesh_init(&made, m.polys.owner);
+    var e = raasta_triangulate(boundary, n, &triangles, err);
+    if (e == RAASTA_ERR_NONE) {
+        e = _raasta_mesh_bake(&made, &work, boundary, n, triangles.ptr, triangles.len);
+        if (e != RAASTA_ERR_NONE) { _raasta_fail(err, e, "the polygons of a mesh"); }
+    }
+    raasta_buf_drop(&triangles);
+    raasta_buf_drop(&work);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_mesh_drop(&made);
+        return e;
+    }
+    raasta_nav_mesh_drop(m);
+    *m = made;
+    return e;
+}
+
+# Gives `m`, which is empty, the polygons that the `count` triangles at `triangles` join into, whose vertices are among
+# the `n` at `vertices`, with the memory of `work`.
+#must_use
+fn _raasta_mesh_bake(m: *RaastaNavMesh, work: *RaastaBuf, vertices, n, triangles, count): i64 {
+    var g: RaastaMerge;
+    var e = _raasta_merge_run(&g, work, vertices, n, triangles, count);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var corners = 3 * count - 2 * g.joins;     # and no polygon has more neighbours than corners
+    e = _raasta_mesh_room(m, count - g.joins, corners, corners);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var parts = _raasta_mesh_number(&g, count);
+    for (var k = 0; k < parts; k += 1) {
+        var corner = m.points.len;
+        var link = m.links.len;
+        var head: *RaastaPart = _raasta_merge_head(&g, k);
+        var s: *RaastaPart = head;
+        while (1) {
+            store64(m.points.ptr + m.points.len * sizeof(HVec2f), load64(_raasta_merge_point(&g, s)));     # both halves
+            m.points.len = m.points.len + 1;
+            var seam: *RaastaSeam = _raasta_merge_seam(&g, s.edge);
+            if (seam.len == 2) {
+                var beside = load64(seam.owners);
+                if (beside == k) { beside = load64(seam.owners + 8); }
+                _raasta_mesh_link(m, link, beside);
+            }
+            s = s.next;
+            if (s == head) { break; }
+        }
+        var cost: f32 = 1.0;                   # lit: a normal cost
+        _raasta_mesh_join(m, corner, link, k, cost, 0);
+    }
+    return e;
+}
+
+# Numbers the polygons that the `count` triangles of `g` became by their order, where before each had the number of a
+# triangle: in `heads` and with the edges. Returns how many there are. No number grows, so none is taken for another.
+fn _raasta_mesh_number(g: *RaastaMerge, count): i64 {
+    var parts = 0;
+    for (var i = 0; i < count; i += 1) {
+        var head: *RaastaPart = _raasta_merge_head(g, i);
+        if (head == 0) { continue; }
+        store64(g.heads + 8 * parts, head);
+        var s: *RaastaPart = head;
+        while (1) {
+            var seam: *RaastaSeam = _raasta_merge_seam(g, s.edge);
+            for (var j = 0; j < seam.len; j += 1) {
+                if (load64(seam.owners + 8 * j) == i) { store64(seam.owners + 8 * j, parts); }
+            }
+            s = s.next;
+            if (s == head) { break; }
+        }
+        parts = parts + 1;
+    }
+    return parts;
+}
+
+# Puts `id` in its place among the last neighbours in `links`, those from the place `link` on, which ascend; one that is
+# there already is not put there again. There is room for it.
+fn _raasta_mesh_link(m: *RaastaNavMesh, link, id): i64 {
+    var i = m.links.len;
+    while (i > link && load64(m.links.ptr + 8 * i - 8) > id) { i = i - 1; }
+    if (i > link && load64(m.links.ptr + 8 * i - 8) == id) { return 0; }
+    for (var j = m.links.len; j > i; j -= 1) { store64(m.links.ptr + 8 * j, load64(m.links.ptr + 8 * j - 8)); }
+    store64(m.links.ptr + 8 * i, id);
+    m.links.len = m.links.len + 1;
+    return 0;
+}
+
+# ── points ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Where (x, y) lies to the polygon at place k, as _raasta_poly_where has it. Outside the rectangle around a polygon
+# there is none of it; and that of one with a corner that is not finite has nothing inside it, nor has a point that is
+# not.
+#must_use
+fn _raasta_mesh_where(m: *RaastaNavMesh, k, x: f64, y: f64): i64 {
+    var s: *RaastaPolyShape = _raasta_mesh_shape(m, k);
+    var lo_x: f64 = s.lo.x;
+    var hi_x: f64 = s.hi.x;
+    if ((x >= lo_x && x <= hi_x) == 0) { return 0; }
+    var lo_y: f64 = s.lo.y;
+    var hi_y: f64 = s.hi.y;
+    if ((y >= lo_y && y <= hi_y) == 0) { return 0; }
+    var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+    return _raasta_poly_where(p.vertices.ptr, p.vertices.len, x, y);
+}
+
+# Whether the polygon at place k has corners, and all of them finite: only then is a point given on it.
+#must_use
+fn _raasta_mesh_whole(m: *RaastaNavMesh, k): i64 {
+    var s: *RaastaPolyShape = _raasta_mesh_shape(m, k);
+    var lo_x: f64 = s.lo.x;
+    var hi_x: f64 = s.hi.x;
+    return lo_x <= hi_x;
+}
+
+# The place of the first polygon that holds (x, y), or -1.
+#must_use
+fn _raasta_mesh_find(m: *RaastaNavMesh, x: f64, y: f64): i64 {
+    for (var k = 0; k < m.polys.len; k += 1) {
+        if (_raasta_mesh_where(m, k, x, y) > 0) { return k; }
+    }
+    return -1;
+}
+
+# The id of the first polygon that holds `point`, or -1 when none does. A point on a border is in each that it touches.
+#must_use
+fn raasta_nav_mesh_find_poly_at(m: *RaastaNavMesh, point: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::find_poly_at");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var x: f64 = point.x;
+    var y: f64 = point.y;
+    var k = _raasta_mesh_find(m, x, y);
+    if (k < 0) { return k; }
+    var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+    return p.id;
+}
+
+# Writes (x, y), a point of the polygon at place k, to `out` as an f32 point that the mesh holds: the nearest one, or of
+# the eight around it the nearest that this polygon holds, or else that another does. At the tip of a needle none may be
+# held; then it is the nearest one.
+fn _raasta_mesh_place(m: *RaastaNavMesh, k, x: f64, y: f64, out: *HVec2f): i64 {
+    out.x = x;
+    out.y = y;
+    var at_x: f32 = out.x;
+    var at_y: f32 = out.y;
+    var qx: f64 = at_x;
+    var qy: f64 = at_y;
+    if (_raasta_mesh_where(m, k, qx, qy) > 0) { return 0; }
+    for (var others = 0; others < 2; others += 1) {
+        var best: f64 = F64_INFINITY;
+        for (var j = 0; j < 9; j += 1) {
+            var side_x: f32 = _raasta_f32_beside(at_x, j % 3 - 1);
+            var side_y: f32 = _raasta_f32_beside(at_y, j / 3 - 1);
+            qx = side_x;
+            qy = side_y;
+            var gap: f64 = (x - qx) * (x - qx) + (y - qy) * (y - qy);
+            if (gap < best && _raasta_mesh_has(m, k, others, qx, qy) == 1) {
+                best = gap;
+                out.x = side_x;
+                out.y = side_y;
+            }
+        }
+        if (best < F64_INFINITY) { return 0; }
+    }
+    return 0;
+}
+
+# Whether the polygon at place k holds (x, y), or with `others` any.
+#must_use
+fn _raasta_mesh_has(m: *RaastaNavMesh, k, others, x: f64, y: f64): i64 {
+    if (others == 0) { return _raasta_mesh_where(m, k, x, y) > 0; }
+    return _raasta_mesh_find(m, x, y) >= 0;
+}
+
+# Writes the point of the mesh that is nearest to `point` to `out`: `point` itself when a polygon holds it, and
+# otherwise one on a border, as near as an f32 point of the mesh can be; of equals that of the first polygon. Returns 1,
+# or 0 with `out` as it was when there is no polygon or `point` is not finite.
+#must_use
+fn raasta_nav_mesh_closest_point(m: *RaastaNavMesh, point: *HVec2f, out: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::closest_point");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (_raasta_all_finite(point, 1) == 0) { return 0; }
+    var x: f64 = point.x;
+    var y: f64 = point.y;
+    if (_raasta_mesh_find(m, x, y) >= 0) {
+        *out = *point;
+        return 1;
+    }
+    var found = -1;
+    var best_x: f64 = 0.0;
+    var best_y: f64 = 0.0;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        if (_raasta_mesh_whole(m, k) == 0) { continue; }
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        var near_x, near_y = _raasta_nearest_on_border(p.vertices.ptr, p.vertices.len, x, y);
+        if (found < 0 || _raasta_nearer(x, y, near_x, near_y, best_x, best_y) == 1) {
+            found = k;
+            best_x = near_x;
+            best_y = near_y;
+        }
+    }
+    if (found < 0) { return 0; }
+    _raasta_mesh_place(m, found, best_x, best_y, out);
+    return 1;
+}
+
+# The point nearest to (x, y) on the sides of the polygon of the `n` corners at `points`, of which there is one: of
+# equals that of the first side.
+#must_use
+fn _raasta_nearest_on_border(points, n, x: f64, y: f64): (f64, f64) {
+    var best_x: f64 = 0.0;
+    var best_y: f64 = 0.0;
+    for (var k = 0; k < n; k += 1) {
+        var a: *HVec2f = _raasta_vec2_at(points + k * sizeof(HVec2f));
+        var b: *HVec2f = _raasta_vec2_at(points + (k + 1) % n * sizeof(HVec2f));
+        var ax: f64 = a.x;
+        var ay: f64 = a.y;
+        var bx: f64 = b.x;
+        var by: f64 = b.y;
+        var near_x, near_y = _raasta_nearest_on_side(x, y, ax, ay, bx, by);
+        if (k == 0 || _raasta_nearer(x, y, near_x, near_y, best_x, best_y) == 1) {
+            best_x = near_x;
+            best_y = near_y;
+        }
+    }
+    return (best_x, best_y);
+}
+
+# A ray: where it starts and leads to, the first point it has met, and how far along it that is, in units of the square
+# of the direction's length; infinity as long as there is none.
+struct RaastaRay { x: f64; y: f64; dx: f64; dy: f64; hit_x: f64; hit_y: f64; best: f64; }
+
+# Writes the first point where the ray from `origin` in the direction `direction`, of any length but 0, meets a side of
+# a polygon to `out`. That can be a side between two polygons, and never `origin` itself. A side along the ray is met at
+# its ends. Returns 1, or 0 with `out` as it was when no side is met. A coordinate that is not finite meets none, for
+# nothing is then a finite way ahead.
+#must_use
+fn raasta_nav_mesh_raycast(m: *RaastaNavMesh, origin: *HVec2f, direction: *HVec2f, out: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::raycast");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var ray: RaastaRay;
+    ray.x = origin.x;
+    ray.y = origin.y;
+    ray.dx = direction.x;
+    ray.dy = direction.y;
+    ray.best = F64_INFINITY;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        if (_raasta_mesh_whole(m, k) == 1) {
+            var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+            _raasta_ray_sides(&ray, p.vertices.ptr, p.vertices.len);
+        }
+    }
+    if (ray.best == F64_INFINITY) { return 0; }
+    out.x = ray.hit_x;
+    out.y = ray.hit_y;
+    return 1;
+}
+
+# Meets the ray with the sides of the polygon of the `n` corners at `points`. On which side of the ray a corner lies is
+# asked of the corner, so that both of its sides have the same answer, and no ray passes between them.
+fn _raasta_ray_sides(r: *RaastaRay, points, n): i64 {
+    var a: *HVec2f = _raasta_vec2_at(points);
+    var ax: f64 = a.x;
+    var ay: f64 = a.y;
+    var s: f64 = r.dx * (ay - r.y) - r.dy * (ax - r.x);
+    for (var k = 1; k <= n; k += 1) {
+        var b: *HVec2f = _raasta_vec2_at(points + k % n * sizeof(HVec2f));
+        var bx: f64 = b.x;
+        var by: f64 = b.y;
+        var t: f64 = r.dx * (by - r.y) - r.dy * (bx - r.x);
+        if (s == 0.0) {
+            _raasta_ray_meet(r, ax, ay);
+        } elif ((s < 0.0 && t > 0.0) || (s > 0.0 && t < 0.0)) {
+            # The side is met ahead when the ray's start lies on that side of it.
+            var way = _raasta_side(ax, ay, bx, by, r.x, r.y);
+            if ((way > 0 && t > s) || (way < 0 && t < s)) {
+                var w: f64 = s / (s - t);
+                _raasta_ray_meet(r, ax + w * (bx - ax), ay + w * (by - ay));
+            }
+        }
+        ax = bx;
+        ay = by;
+        s = t;
+    }
+    return 0;
+}
+
+# Keeps (x, y), a point on the ray or behind it, when it is ahead and before all that were met.
+fn _raasta_ray_meet(r: *RaastaRay, x: f64, y: f64): i64 {
+    var along: f64 = (x - r.x) * r.dx + (y - r.y) * r.dy;
+    if (along > 0.0 && along < r.best) {
+        r.best = along;
+        r.hit_x = x;
+        r.hit_y = y;
+    }
+    return 0;
+}
+
+# Writes a point of the mesh for three random numbers from 0 to 1 to `out`: spread evenly over the area of its polygons
+# when the numbers are. `pick` chooses the polygon, `u` and `v` the point in it. One that is less than 0, or a NaN,
+# counts as 0, and more than 1 as 1. Returns 1, or 0 with `out` as it was when no polygon has an area.
+#must_use
+fn raasta_nav_mesh_random_point(m: *RaastaNavMesh, pick: f32, u: f32, v: f32, out: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::random_point");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var n = m.polys.len;
+    if (n == 0) { return 0; }
+    var last: *RaastaPolyShape = _raasta_mesh_shape(m, n - 1);
+    var target: f64 = _raasta_chance(pick) * last.upto;
+    if (last.upto == 0.0) { return 0; }
+    # The first polygon up to which there is as much area as that, and some.
+    var low = 0;
+    var high = n - 1;
+    while (low < high) {
+        var k = (low + high) / 2;
+        var s: *RaastaPolyShape = _raasta_mesh_shape(m, k);
+        if (s.upto >= target && s.upto > 0.0) { high = k; } else { low = k + 1; }
+    }
+    var p: *RaastaNavPoly = _raasta_mesh_poly(m, low);
+    var x, y = _raasta_poly_random(p.vertices.ptr, p.vertices.len, _raasta_chance(u), _raasta_chance(v));
+    _raasta_mesh_place(m, low, x, y, out);
+    return 1;
+}
+
+# A number for a random point as one from 0 to 1.
+#must_use
+fn _raasta_chance(x: f32): f64 {
+    var wide: f64 = x;
+    if (wide > 1.0) { return 1.0; }
+    if (wide > 0.0) { return wide; }
+    return 0.0;
+}
+
+# The point for `u` and `v`, from 0 to 1, of the polygon of the `n` corners at `points`, which has an area: of the fan
+# of triangles from the first corner `u` chooses one, and how far it is into that one's share takes its place.
+#must_use
+fn _raasta_poly_random(points, n, u: f64, v: f64): (f64, f64) {
+    var o: *HVec2f = _raasta_vec2_at(points);
+    var a: *HVec2f = _raasta_vec2_at(points + sizeof(HVec2f));
+    var b: *HVec2f = _raasta_vec2_at(points + 2 * sizeof(HVec2f));
+    if (n > 3) {
+        var total: f64 = 0.0;
+        for (var k = 1; k < n - 1; k += 1) { total = total + _raasta_fan_area2(points, k); }
+        var target: f64 = u * total;
+        var upto: f64 = 0.0;
+        for (var j = 1; j < n - 1; j += 1) {
+            var area: f64 = _raasta_fan_area2(points, j);
+            if (area > 0.0) {
+                a = _raasta_vec2_at(points + j * sizeof(HVec2f));
+                b = _raasta_vec2_at(points + (j + 1) * sizeof(HVec2f));
+                u = _raasta_clamp((target - upto) / area, 0.0, 1.0);
+                upto = upto + area;
+                if (upto >= target) { break; }
+            }
+        }
+    }
+    if (u + v > 1.0) {
+        u = 1.0 - u;
+        v = 1.0 - v;
+    }
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var ax: f64 = a.x;
+    var ay: f64 = a.y;
+    var bx: f64 = b.x;
+    var by: f64 = b.y;
+    return (ox + (ax - ox) * u + (bx - ox) * v, oy + (ay - oy) * u + (by - oy) * v);
+}
+
+# Twice the area of the triangle of the first corner at `points` and those at the places k and k + 1.
+#must_use
+fn _raasta_fan_area2(points, k): f64 {
+    var o: *HVec2f = _raasta_vec2_at(points);
+    var a: *HVec2f = _raasta_vec2_at(points + k * sizeof(HVec2f));
+    var b: *HVec2f = _raasta_vec2_at(points + (k + 1) * sizeof(HVec2f));
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var ax: f64 = a.x;
+    var ay: f64 = a.y;
+    var bx: f64 = b.x;
+    var by: f64 = b.y;
+    return f64_abs((ax - ox) * (by - oy) - (ay - oy) * (bx - ox));
+}
+
+# ── bytes ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+# `RNAV`, the version, the number of polygons, and for each its id, the number of its corners, their coordinates, the
+# number of its neighbours, their ids, its cost and, from version 2 on, its layer. Each is 32 bits, the lowest first.
+
+# `RNAV` as those 32 bits, and the version that is written.
+const _RAASTA_RNAV = 1447120466;
+const _RAASTA_RNAV_VERSION = 2;
+
+# Bytes being read: the place of the next, which may lie past the end, and the end.
+struct RaastaBytes { at; end; }
+
+# The next 32 bits as a u32, or -1 when there are fewer.
+#must_use
+fn _raasta_bytes_word(r: *RaastaBytes): i64 {
+    if (r.end - r.at < 4) { return -1; }
+    var w = load32(r.at);
+    r.at = r.at + 4;
+    return w;
+}
+
+# Appends the mesh in its binary form, version 2, to `out`. raasta_nav_mesh_from_bytes reads it.
+# RAASTA_ERR_OUT_OF_MEMORY leaves `out` as it was.
+#must_use
+fn raasta_nav_mesh_to_bytes(m: *RaastaNavMesh, out: *RaastaBuf): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::to_bytes");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var size = 12 + 20 * m.polys.len + sizeof(HVec2f) * m.points.len + 4 * m.links.len;
+    var e = _raasta_buf_reserve(out, out.len + size, 1);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var at = out.ptr + out.len;
+    store32(at, _RAASTA_RNAV);
+    store32(at + 4, _RAASTA_RNAV_VERSION);
+    store32(at + 8, m.polys.len);
+    at = at + 12;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        store32(at, p.id);
+        store32(at + 4, p.vertices.len);
+        at = at + 8;
+        for (var i = 0; i < p.vertices.len; i += 1) { store64(at + 8 * i, load64(p.vertices.ptr + 8 * i)); }
+        at = at + sizeof(HVec2f) * p.vertices.len;
+        store32(at, p.neighbors.len);
+        at = at + 4;
+        for (var j = 0; j < p.neighbors.len; j += 1) { store32(at + 4 * j, load64(p.neighbors.ptr + 8 * j)); }
+        at = at + 4 * p.neighbors.len;
+        var cost: f32 = p.cost;
+        store32(at, load32(&cost));
+        store32(at + 4, p.layer);
+        at = at + 8;
+    }
+    out.len = out.len + size;
+    return e;
+}
+
+# Reads the `n` bytes at `p`, a mesh in its binary form, version 1 or 2, into the mesh `m`, in place of what it was.
+# What comes behind the last polygon is ignored; version 1 has no layers, and they are 0. No number in the bytes is
+# believed before it is known that they are long enough for it.
+#
+# RAASTA_ERR_DESERIALIZE when they are no such mesh, and RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
+#must_use
+fn raasta_nav_mesh_from_bytes(m: *RaastaNavMesh, p, n, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::from_bytes");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var r: RaastaBytes;
+    r.at = p;
+    r.end = p + n;
+    if (p == 0 || _raasta_bytes_word(&r) != _RAASTA_RNAV) {
+        return _raasta_fail(err, RAASTA_ERR_DESERIALIZE, "no bytes of a mesh");
+    }
+    var version = _raasta_bytes_word(&r);
+    if (version != 1 && version != _RAASTA_RNAV_VERSION) {
+        return _raasta_fail(err, RAASTA_ERR_DESERIALIZE, "a version that is not known");
+    }
+    var layered = version == _RAASTA_RNAV_VERSION;
+    var many = _raasta_bytes_word(&r);
+    var from = r.at;
+    var corners, beside = _raasta_bytes_mesh(&r, many, layered, 0);
+    if (corners < 0) { return _raasta_fail(err, RAASTA_ERR_DESERIALIZE, "the bytes of a mesh end too early"); }
+    var made: RaastaNavMesh;
+    raasta_nav_mesh_init(&made, m.polys.owner);
+    var e = _raasta_mesh_room(&made, many, corners, beside);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_mesh_drop(&made);
+        return _raasta_fail(err, e, "a mesh");
+    }
+    r.at = from;
+    _raasta_bytes_mesh(&r, many, layered, &made);
+    raasta_nav_mesh_drop(m);
+    *m = made;
+    return e;
+}
+
+# Goes through `many` polygons, which have a layer when `layered` is 1, and adds each to `m`, which has room for it,
+# unless `m` is 0. Returns how many corners and how many neighbours they have, or (-1, -1) when the bytes end before: a
+# number that promises more than there is leads past the end, where there is no next one.
+fn _raasta_bytes_mesh(r: *RaastaBytes, many, layered, m: *RaastaNavMesh): (i64, i64) {
+    var corners = 0;
+    var beside = 0;
+    if (many < 0) { return (-1, -1); }
+    for (var k = 0; k < many; k += 1) {
+        var id = _raasta_bytes_word(r);
+        var n = _raasta_bytes_word(r);
+        if (n < 0) { return (-1, -1); }
+        var points = r.at;
+        r.at = r.at + n * sizeof(HVec2f);
+        var links = _raasta_bytes_word(r);
+        if (links < 0) { return (-1, -1); }
+        var ids = r.at;
+        r.at = r.at + 4 * links;
+        if (r.end - r.at < 4 + 4 * layered) { return (-1, -1); }
+        var cost: f32 = load32(r.at);
+        var layer = 0;
+        if (layered == 1) { layer = load32(r.at + 4); }
+        r.at = r.at + 4 + 4 * layered;
+        if (m != 0) {
+            for (var i = 0; i < n; i += 1) { store64(m.points.ptr + 8 * (corners + i), load64(points + 8 * i)); }
+            for (var j = 0; j < links; j += 1) { store64(m.links.ptr + 8 * (beside + j), load32(ids + 4 * j)); }
+            m.points.len = corners + n;
+            m.links.len = beside + links;
+            _raasta_mesh_join(m, corners, beside, id, cost, layer);
+        }
+        corners = corners + n;
+        beside = beside + links;
+    }
+    return (corners, beside);
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the polygon as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for an id, a layer or a
+# neighbour that is no u32. A number that is not finite is `null`: as a cost that is read again as infinity, and as a
+# coordinate not at all, as in 1.1.0.
+#must_use
+fn raasta_nav_poly_to_json(p: *RaastaNavPoly, out: *RaastaBuf): i64 {
+    if (_raasta_nav_poly_fits(p) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "id") | _raasta_buf_int(out, p.id);
+    e = e | _raasta_json_put_key(out, "vertices");
+    e = e | _raasta_json_put_vectors(out, p.vertices.ptr, p.vertices.len, 2);
+    e = e | _raasta_json_put_key(out, "neighbors");
+    e = e | _raasta_json_put_u64s(out, p.neighbors.ptr, p.neighbors.len);
+    e = e | _raasta_json_put_key(out, "cost") | _raasta_json_put_f32(out, p.cost);
+    e = e | _raasta_json_put_key(out, "layer") | _raasta_buf_int(out, p.layer) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# The node `v` as a polygon: its corners and its neighbours go behind those in `corners` and `beside`, and the rest to
+# `out`. What is there after a read that failed is of no use.
+fn _raasta_json_nav_poly(r: *RaastaJson, v, corners: *RaastaBuf, beside: *RaastaBuf, out: *RaastaNavPoly): i64 {
+    var at = _raasta_json_struct(r, v, 5);
+    out.id = _raasta_json_u32(r, _raasta_json_field(r, at, 0, "id"));
+    _raasta_json_vectors(r, _raasta_json_field(r, at, 1, "vertices"), 2, corners);
+    _raasta_json_ids(r, _raasta_json_field(r, at, 2, "neighbors"), beside);
+    out.cost = _raasta_json_cost(r, _raasta_json_field(r, at, 3, "cost"));
+    out.layer = _raasta_json_u32(r, _raasta_json_field(r, at, 4, "layer"));
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `NavPoly`, into the record at `out`, in place of what it was. A cost that
+# is `null` is infinity.
+#must_use
+fn raasta_nav_poly_from_json(out: *RaastaNavPoly, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaNavPoly;
+    raasta_nav_poly_init(&read, out.vertices.owner);
+    var v = _raasta_json_open(&r, p, n, err);
+    _raasta_json_nav_poly(&r, v, _raasta_nav_poly_corners(&read), _raasta_nav_poly_beside(&read), &read);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_poly_drop(&read);
+        return e;
+    }
+    raasta_nav_poly_drop(out);
+    *out = read;
+    return e;
+}
+
+# Appends the factors as serde writes them.
+#must_use
+fn raasta_area_cost_multiplier_to_json(c: *RaastaAreaCostMultiplier, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "multipliers") | _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < c.multipliers.len && e == RAASTA_ERR_NONE; k += 1) {
+        var held: *RaastaAreaCost = _raasta_area_cost_at(c.multipliers.ptr + k * sizeof(RaastaAreaCost));
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | _raasta_buf_cstr(out, "[") | _raasta_buf_int(out, held.id) | _raasta_buf_cstr(out, ",");
+        e = e | _raasta_json_put_f32(out, held.factor) | _raasta_buf_cstr(out, "]");
+    }
+    e = e | _raasta_buf_cstr(out, "]}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads an `AreaCostMultiplier`, into the record at `out`, in place of what it was.
+# A factor that is `null` is infinity. Of two for one polygon the first counts.
+#must_use
+fn raasta_area_cost_multiplier_from_json(out: *RaastaAreaCostMultiplier, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaBuf;
+    raasta_buf_init(&read, out.multipliers.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 1);
+    _raasta_json_area_costs(&r, _raasta_json_field(&r, v, 0, "multipliers"), &read);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&read);
+        return e;
+    }
+    raasta_area_cost_multiplier_drop(out);
+    out.multipliers = read;
+    return e;
+}
+
+# Appends the factors of the array node `v` to `b`, whose elements they are: each an array of an id and a number.
+fn _raasta_json_area_costs(r: *RaastaJson, v, b: *RaastaBuf): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    if (_raasta_buf_reserve(b, n, sizeof(RaastaAreaCost)) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
+        var pair = bayan_json_v_arr_get(v, k);
+        if (bayan_json_v_arr_len(pair) != 2) {                          # 0 for what is no array
+            return _raasta_json_not(r, pair, "expected an array of an id and a number");
+        }
+        var held: *RaastaAreaCost = _raasta_area_cost_at(b.ptr + k * sizeof(RaastaAreaCost));
+        held.id = _raasta_json_u32(r, bayan_json_v_arr_get(pair, 0));
+        held.factor = _raasta_json_cost(r, bayan_json_v_arr_get(pair, 1));
+        b.len = k + 1;
+    }
+    return 0;
+}
+
+# Appends the filter as serde writes it.
+#must_use
+fn raasta_nav_query_filter_to_json(f: *RaastaNavQueryFilter, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "exclude");
+    e = e | _raasta_json_put_u64s(out, f.exclude.ptr, f.exclude.len);
+    e = e | _raasta_json_put_key(out, "include_only");
+    e = e | _raasta_json_put_u64s(out, f.include_only.ptr, f.include_only.len) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `NavQueryFilter`, into the record at `out`, in place of what it was.
+#must_use
+fn raasta_nav_query_filter_from_json(out: *RaastaNavQueryFilter, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaNavQueryFilter;
+    raasta_nav_query_filter_init(&read, out.exclude.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    var at = offsetof(RaastaNavQueryFilter, exclude);
+    _raasta_json_ids(&r, _raasta_json_field(&r, v, 0, "exclude"), _raasta_filter_ids(&read, at));
+    at = offsetof(RaastaNavQueryFilter, include_only);
+    _raasta_json_ids(&r, _raasta_json_field(&r, v, 1, "include_only"), _raasta_filter_ids(&read, at));
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_query_filter_drop(&read);
+        return e;
+    }
+    raasta_nav_query_filter_drop(out);
+    *out = read;
+    return e;
+}
+
+# Appends the mesh as serde writes it, each polygon as raasta_nav_poly_to_json does.
+#must_use
+fn raasta_nav_mesh_to_json(m: *RaastaNavMesh, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "polys") | _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < m.polys.len && e == RAASTA_ERR_NONE; k += 1) {
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | raasta_nav_poly_to_json(_raasta_mesh_poly(m, k), out);
+    }
+    e = e | _raasta_buf_cstr(out, "]}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `NavMesh`, into the mesh at `out`, in place of what it was. A cost that is
+# `null` is infinity.
+#must_use
+fn raasta_nav_mesh_from_json(out: *RaastaNavMesh, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var made: RaastaNavMesh;
+    raasta_nav_mesh_init(&made, out.polys.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 1);
+    _raasta_json_polys(&r, _raasta_json_field(&r, v, 0, "polys"), &made);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_mesh_drop(&made);
+        return e;
+    }
+    raasta_nav_mesh_drop(out);
+    *out = made;
+    return e;
+}
+
+# Gives `m`, which is empty, the polygons of the array node `v`.
+fn _raasta_json_polys(r: *RaastaJson, v, m: *RaastaNavMesh): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    if (_raasta_mesh_room(m, n, 0, 0) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    var points: *RaastaBuf = _raasta_mesh_buf(m, offsetof(RaastaNavMesh, points));
+    var links: *RaastaBuf = _raasta_mesh_buf(m, offsetof(RaastaNavMesh, links));
+    var p: RaastaNavPoly;
+    for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
+        var corner = points.len;
+        var link = links.len;
+        _raasta_json_nav_poly(r, bayan_json_v_arr_get(v, k), points, links, &p);
+        _raasta_mesh_join(m, corner, link, p.id, p.cost, p.layer);
+    }
+    _raasta_mesh_views(m);                     # the two blocks may have moved since the first of them joined
+    return 0;
+}

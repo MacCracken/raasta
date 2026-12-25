@@ -194,6 +194,13 @@ fn _raasta_json_f32(r: *RaastaJson, v): f32 {
     return x;
 }
 
+# The node `v` as a cost: an f32, or `null`, which is how an infinite one is written (ADR 005 row 24).
+fn _raasta_json_cost(r: *RaastaJson, v): f32 {
+    var closed: f32 = F32_INFINITY;
+    if (bayan_json_v_is_null(v)) { return closed; }
+    return _raasta_json_f32(r, v);
+}
+
 # Puts the vector of `n` f32s that the node `v` is at `out`: an array of exactly so many.
 fn _raasta_json_f32s(r: *RaastaJson, v, out, n): i64 {
     if (bayan_json_v_is_arr(v) == 0 || bayan_json_v_arr_len(v) != n) {
@@ -259,6 +266,18 @@ fn _raasta_json_u64s(r: *RaastaJson, v, b: *RaastaBuf): i64 {
     return 0;
 }
 
+# Appends the ids of the array node `v`, each a u32, to `b`, whose elements are words.
+fn _raasta_json_ids(r: *RaastaJson, v, b: *RaastaBuf): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    if (_raasta_buf_reserve(b, b.len + n, 8) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
+        store64(b.ptr + 8 * b.len, _raasta_json_u32(r, bayan_json_v_arr_get(v, k)));
+        b.len = b.len + 1;
+    }
+    return 0;
+}
+
 # Appends the f32s of the array node `v` to `b`, whose elements they are. With `costs` a `null` is infinity, as it is
 # written; else it is refused.
 fn _raasta_json_numbers(r: *RaastaJson, v, b: *RaastaBuf, costs): i64 {
@@ -267,8 +286,8 @@ fn _raasta_json_numbers(r: *RaastaJson, v, b: *RaastaBuf, costs): i64 {
     if (_raasta_buf_reserve(b, b.len + n, 4) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
     for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
         var c = bayan_json_v_arr_get(v, k);
-        var x: f32 = F32_INFINITY;
-        if (costs == 0 || bayan_json_v_is_null(c) == 0) { x = _raasta_json_f32(r, c); }
+        var x: f32 = 0.0;                      # lit: read below
+        if (costs == 0) { x = _raasta_json_f32(r, c); } else { x = _raasta_json_cost(r, c); }
         store32(b.ptr + 4 * b.len, load32(&x));
         b.len = b.len + 1;
     }

@@ -72,6 +72,7 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 | `batch` | 580 | A, T | a batcher through scripts of requests, cancellations, changes to the map and frames with their budgets, with the ids, the counts and each frame's answers in order; and the JSON of a request |
 | `hpa` | 986 | A, S | HPA\* through scripts of changes to the map, of new clusters and of new graphs, with the entrances, the counts, the clusters of places and their bounds, and paths over graphs that are up to date or not; and the JSON of a cluster's id and of an entrance |
 | `triangulate` | 3,346 | A, S | the sign of a turn, where each of its steps decides and where f64 alone would be wrong; outlines of every kind cut into triangles, as indices and as points, or refused; and triangles joined into convex polygons, of outlines, of patches with vertices inside, and in heaps that overlap |
+| `mesh` | 4,047 | A, S, T | the middle of a polygon, and whether a point is in it, on its border or outside; which polygon of a mesh holds a point, the point nearest to one, where rays end, and random points; meshes baked from outlines, or refused; costs, an agent's factors and its filter through scripts; and meshes in their bytes, whole, cut short, damaged and of version 1, and as documents |
 
 `tests/parity.tcyr` replays every module that `modules.txt` lists but `logging`, which is `tests/logging.tcyr`'s, and fails on a row it does not know. `gen.py` also writes two files that are
 committed: `src/constants.cyr` and `tests/parity_const.cyr`.

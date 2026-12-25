@@ -58,6 +58,7 @@ modules = [
     "src/hpa.cyr",
     "src/plane.cyr",
     "src/triangulate.cyr",
+    "src/mesh.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

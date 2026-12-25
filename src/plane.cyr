@@ -1,6 +1,9 @@
-# plane.cyr — on which side of a line a point lies: the exact sign that decides every structure on a mesh (D9, ADR 005
-# row 43).
+# plane.cyr — plane geometry for meshes: the exact sign that decides every structure on one (D9, ADR 005 row 43), and
+# from it what a convex polygon holds; its middle; and the point of a side that is nearest to another.
 # own: 1.1.0 has glam's `perp_dot` in f32, and compares it with small numbers
+#
+# A polygon is `n` HVec2f records at an address. All but the sign is computed in f64 from one of its corners, so that it
+# does not depend on where the polygon lies (ADR 005 row 44), and is not rounded.
 #
 # hisab's orient2d_sign gives the sign exactly, but as a call for each it makes a loop over a mesh's edges up to six
 # times as long. P5 measured this form instead: two products and their difference, inline, whose sign is taken where
@@ -22,8 +25,8 @@ fn _raasta_side_clear(l: f64, r: f64): i64 {
     return 0;
 }
 
-# 1 when c lies left of the line from a to b, -1 when right of it, 0 when on it, exactly. The coordinates must be
-# finite: with one that is not, the answer means nothing.
+# 1 when c lies left of the line from a to b, -1 when right of it, 0 when on it, exactly; and 0 when a coordinate is not
+# finite.
 #must_use
 #inline
 fn _raasta_side(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): i64 {
@@ -55,14 +58,122 @@ fn _raasta_turn(a: *HVec2f, b: *HVec2f, c: *HVec2f): i64 {
     return _raasta_side(ax, ay, bx, by, cx, cy);
 }
 
+# The bits of an f32's exponent.
+const _RAASTA_F32_EXPONENT = 2139095040;
+
 # 1 when every coordinate of the `n` HVec2f records at `points` is finite.
 #must_use
 fn _raasta_all_finite(points, n): i64 {
     for (var k = 0; k < n; k += 1) {
-        var at: *HVec2f = _raasta_vec2_at(points + k * sizeof(HVec2f));
-        var x: f64 = at.x;
-        var y: f64 = at.y;
-        if (f64_is_finite(x) == 0 || f64_is_finite(y) == 0) { return 0; }
+        var both = load64(points + k * sizeof(HVec2f));
+        # An exponent of nothing but ones is that of an infinity or a NaN.
+        if ((both & _RAASTA_F32_EXPONENT) == _RAASTA_F32_EXPONENT) { return 0; }
+        if ((both >> 32 & _RAASTA_F32_EXPONENT) == _RAASTA_F32_EXPONENT) { return 0; }
     }
     return 1;
+}
+
+# ── polygons ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Where the point (x, y) lies to the convex polygon of the `n` corners at `points`, of either winding: 2 inside it, 1 on
+# its border, 0 outside. A polygon without area holds nothing, and a point that is not finite is outside: no sign is
+# told for it. The corners must be finite.
+#must_use
+fn _raasta_poly_where(points, n, x: f64, y: f64): i64 {
+    if (n < 3) { return 0; }
+    var last: *HVec2f = _raasta_vec2_at(points + (n - 1) * sizeof(HVec2f));
+    var ax: f64 = last.x;
+    var ay: f64 = last.y;
+    var left = 0;
+    var right = 0;
+    var level = 0;
+    for (var k = 0; k < n; k += 1) {
+        var at: *HVec2f = _raasta_vec2_at(points + k * sizeof(HVec2f));
+        var bx: f64 = at.x;
+        var by: f64 = at.y;
+        var s = _raasta_side(ax, ay, bx, by, x, y);
+        if (s > 0) {
+            if (right == 1) { return 0; }
+            left = 1;
+        } elif (s < 0) {
+            if (left == 1) { return 0; }
+            right = 1;
+        } elif (ax != bx || ay != by) {
+            level = 1;
+        }
+        ax = bx;
+        ay = by;
+    }
+    if (left == right) { return 0; }           # every corner is on one line with the point
+    return 2 - level;
+}
+
+# The middle of the polygon of the `n` corners at `points`, as what lies between the first of them and it. It is the
+# centroid of the area, or the mean of the corners where there is no area. There is a corner.
+#must_use
+fn _raasta_poly_middle(points, n): (f64, f64) {
+    var x: f64 = 0.0;
+    var y: f64 = 0.0;
+    var o: *HVec2f = _raasta_vec2_at(points);
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var ax: f64 = ox - ox;
+    var ay: f64 = oy - oy;
+    var total: f64 = 0.0;
+    var sum_x: f64 = 0.0;
+    var sum_y: f64 = 0.0;
+    for (var k = 1; k <= n; k += 1) {
+        var at: *HVec2f = _raasta_vec2_at(points + k % n * sizeof(HVec2f));
+        var bx: f64 = at.x;
+        var by: f64 = at.y;
+        bx = bx - ox;
+        by = by - oy;
+        var w: f64 = ax * by - ay * bx;
+        total = total + w;
+        x = x + w * (ax + bx);
+        y = y + w * (ay + by);
+        sum_x = sum_x + ax;
+        sum_y = sum_y + ay;
+        ax = bx;
+        ay = by;
+    }
+    if (total != 0.0) {
+        total = 3.0 * total;                   # lit: a triangle's centroid is a third of the sum of its corners
+        return (x / total, y / total);
+    }
+    var many: f64 = f64_from(n);
+    return (sum_x / many, sum_y / many);
+}
+
+# The point of the side from (ax, ay) to (bx, by) that is nearest to (px, py): one of its ends exactly, where that is
+# nearest.
+#must_use
+fn _raasta_nearest_on_side(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64): (f64, f64) {
+    var ux: f64 = bx - ax;
+    var uy: f64 = by - ay;
+    var full: f64 = ux * ux + uy * uy;
+    if (full == 0.0) { return (ax, ay); }
+    var t: f64 = ((px - ax) * ux + (py - ay) * uy) / full;
+    if (t <= 0.0) { return (ax, ay); }
+    if (t >= 1.0) { return (bx, by); }
+    return (ax + ux * t, ay + uy * t);
+}
+
+# Whether (ax, ay) lies nearer to (px, py) than (bx, by) does. The squares of the two distances are not compared but
+# subtracted: seen from far away they are the same f64 for every point of a mesh (ADR 005 row 50).
+#must_use
+fn _raasta_nearer(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64): i64 {
+    return (ax - bx) * ((px - ax) + (px - bx)) + (ay - by) * ((py - ay) + (py - by)) > 0.0;
+}
+
+# The f32 beside x, below it for a step of -1 and above it for 1; x itself for 0.
+#must_use
+fn _raasta_f32_beside(x: f32, step): f32 {
+    var bits = load32(&x);
+    var wide: f64 = x;
+    if (wide == 0.0 && step != 0) { bits = 1 + (step < 0) * 2147483648; }     # the least f32 of either sign
+    elif (wide > 0.0) { bits = bits + step; }
+    else { bits = bits - step; }
+    var beside: f32 = load32(&bits);
+    return beside;
 }

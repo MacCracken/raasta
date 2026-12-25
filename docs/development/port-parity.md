@@ -580,6 +580,38 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## The mesh, M4 part 2
+
+**Two things came out of writing the Cyrius twin, and went into the model first**:
+
+- **One torn polygon spoiled the whole mesh.** The model passed a polygon with a NaN corner on to `closest_point`, which then gave a NaN, and its sum of areas
+  left `random_point` without an answer. No sweep had asked. Such a polygon now holds nothing and gives no point, and all others keep theirs (ADR 005 row 129).
+- **A random number past 1** puts the point outside its polygon, and a NaN makes it one. They are held to 0 to 1 (row 130).
+
+**A point that is returned lies on the mesh**, wherever one of the nine f32 points about it does (E16). Random triangles need the four diagonal ones of these so rarely that no
+golden row did. Triangles a few f32 steps wide, of 10^-44, need them all, with ties and with coordinates of 0; the rows have three of each kind, as far as they were found.
+
+**Do the sweeps see a fault?** 57, one at a time, in the model: 36 are found. Golden rows see sixteen more: fourteen change some, and two stop the script that writes them. They are
+the least of the costs, which only a search will show (part 3), the order of neighbours and of ties, a polygon whose id is not its place, and a corner that is there
+twice. Five change nothing: a border of three polygons, which no outline has; a point on the mesh, which is nearest to itself; a ray without a direction, which gets nowhere; two corners, which
+hold nothing either way; and the end of a side, taken as it is or computed.
+
+**Planted faults: 333 of 352 are caught** in `mesh` and in what `plane`, `json` and `triangulate` gained, by the golden rows, the suite and the fuzzer. An untouched copy passes. The
+nineteen that are left change no answer: eight only cost or save time; six move a point by less than an f32 can hold; three leave the owner of a copy to its buffers, which bring it
+with them; one makes an empty rectangle empty in another way; and one looks again for the least cost only where that can have changed.
+
+The first round caught 294 of 369. **42 were gaps**: whose the memory of a record is that was read or set (nine); a border told from the inside, which the searches will ask
+for (five); the f32 beside 0 and below it (four), and which of the nine is taken (four); what is left of a text when writing to it fails (three); what a record held before it was
+read into (three); a mesh as full as 32 bits can count (two); two polygons that share two sides of a straight line (two); and ten others. The second round showed one more, a
+version 1 file that ends right behind an id. **Fourteen changed code that did nothing**, and it is gone: a check of each count in a file against its length, which the reading itself makes;
+whether a ray or a point is finite, for which no sign and no distance is told anyway; and half of a double area, of which only the ratio counts.
+
+**Not timed for the record yet**: the host is busy, with a load of 8 to 31. Under that load reading a mesh from its bytes was the one twin that stood out; with the area and the rectangle
+taken in one loop, and corners asked for infinities by their bits, it takes about half of what it took.
+
+**The gate** passes whole on x86_64, PE (wine) and aarch64 (qemu), and its 46 planted faults are caught as they should be. The first run stopped at one step, the suites with the spans compiled in:
+`mesh.tcyr` did not include `logging`. With it the step passes, and each of the suite's 10,751 spans that opens closes.
+
 ## Triangulation, M4 part 1
 
 **Three things came out of writing the Cyrius twin, and went into the model first**:

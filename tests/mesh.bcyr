@@ -1,0 +1,181 @@
+# mesh.bcyr — the twins of 1.1.0's benches of the mesh itself: baking an outline, its bytes, and a random point.
+#
+# A call frees what it makes, as Rust's does. The times in docs/benchmarks-rust-v-cyrius.md hold the loop itself too,
+# whose own time is printed last. Another number of polygons, bytes or corners, or another point, fails the harness.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/mesh.cyr"
+
+enum What {
+    SQUARE = 0;
+    ELL = 1;
+    WRITE = 2;
+    READ = 3;
+    RANDOM = 4;
+    NOTHING = 5;
+}
+
+const ROW = 100;                   # polygons of 1.1.0's row
+
+var bad = 0;
+var count = 0;                     # a digest of the answers
+var square: i64[4];                # HVec2f records
+var ell: i64[6];
+var row: *RaastaNavMesh = 0;
+var plain: *RaastaNavMesh = 0;
+var bytes: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# Puts the corner (x, y) at place k of the outline at p.
+fn at(p, k, x: f64, y: f64): i64 {
+    var c: *HVec2f = _raasta_vec2_at(p + 8 * k);
+    c.x = x;
+    c.y = y;
+    return 0;
+}
+
+# Puts 1.1.0's outlines and meshes in place.
+fn build(): i64 {
+    at(&square, 0, 0.0, 0.0);
+    at(&square, 1, 10.0, 0.0);
+    at(&square, 2, 10.0, 10.0);
+    at(&square, 3, 0.0, 10.0);
+    at(&ell, 0, 0.0, 0.0);
+    at(&ell, 1, 6.0, 0.0);
+    at(&ell, 2, 6.0, 3.0);
+    at(&ell, 3, 3.0, 3.0);
+    at(&ell, 4, 3.0, 6.0);
+    at(&ell, 5, 0.0, 6.0);
+    raasta_nav_mesh_init(row, 0);
+    raasta_nav_mesh_init(plain, 0);
+    var e = RAASTA_ERR_NONE;
+    for (var i = 0; i < ROW; i += 1) {
+        var x: f64 = 2.0 * f64_from(i);
+        var corners: i64[4];
+        var beside: i64[2];
+        var n = 0;
+        at(&corners, 0, x, 0.0);
+        at(&corners, 1, x + 2.0, 0.0);
+        at(&corners, 2, x + 2.0, 2.0);
+        at(&corners, 3, x, 2.0);
+        if (i > 0) {
+            beside[n] = i - 1;
+            n = n + 1;
+        }
+        if (i < ROW - 1) {
+            beside[n] = i + 1;
+            n = n + 1;
+        }
+        var p: RaastaNavPoly;
+        raasta_nav_poly_init(&p, 0);
+        p.id = i;
+        e = e | raasta_nav_poly_set(&p, &corners, 4, &beside, n) | raasta_nav_mesh_add_poly(row, &p, 0);
+        raasta_nav_poly_drop(&p);
+    }
+    e = e | raasta_nav_mesh_to_bytes(row, &bytes);
+    var wide: i64[4];
+    at(&wide, 0, 0.0, 0.0);
+    at(&wide, 1, 100.0, 0.0);
+    at(&wide, 2, 100.0, 100.0);
+    at(&wide, 3, 0.0, 100.0);
+    e = e | raasta_nav_mesh_bake(plain, &wide, 4, 0);
+    if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
+    return 0;
+}
+
+# One call.
+fn call(what): i64 {
+    var m: RaastaNavMesh;
+    var e = RAASTA_ERR_NONE;
+    match what {
+        SQUARE => {
+            raasta_nav_mesh_init(&m, 0);
+            e = raasta_nav_mesh_bake(&m, &square, 4, 0);
+            count = count + 100 * m.polys.len + m.points.len;
+            raasta_nav_mesh_drop(&m);
+        }
+        ELL => {
+            raasta_nav_mesh_init(&m, 0);
+            e = raasta_nav_mesh_bake(&m, &ell, 6, 0);
+            count = count + 100 * m.polys.len + 10 * m.points.len + m.links.len;
+            raasta_nav_mesh_drop(&m);
+        }
+        WRITE => {
+            var out: RaastaBuf;
+            raasta_buf_init(&out, 0);
+            e = raasta_nav_mesh_to_bytes(row, &out);
+            count = count + out.len;
+            raasta_buf_drop(&out);
+        }
+        READ => {
+            raasta_nav_mesh_init(&m, 0);
+            e = raasta_nav_mesh_from_bytes(&m, bytes.ptr, bytes.len, 0);
+            count = count + m.polys.len + m.points.len + m.links.len;
+            raasta_nav_mesh_drop(&m);
+        }
+        RANDOM => {
+            var p: HVec2f;
+            var pick: f32 = 0.5;
+            var u: f32 = 0.3;
+            var v: f32 = 0.7;
+            count = count + raasta_nav_mesh_random_point(plain, pick, u, v, &p) + (load64(&p) & 65535);
+        }
+        _ => { count = count + 0; }
+    }
+    if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
+    return 0;
+}
+
+# Times calls that count `each`, in windows of `n`. The least window is the figure to take, for other work on the host
+# only ever adds to one.
+fn time_calls(name: cstring, what, windows, n, each): i64 {
+    count = 0;
+    var b = bench_new(name);
+    for (var w = 0; w < windows; w += 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n; i += 1) { call(what); }
+        bench_batch_stop(b, n);
+    }
+    if (count != windows * n * each) {
+        bad = bad + 1;
+        print_num(count / (windows * n));
+        println(" is what a call counts");
+    }
+    return bench_report(b);
+}
+
+# Times the twins.
+fn main(): i64 {
+    alloc_init();
+    var hundred: RaastaNavMesh;
+    var one: RaastaNavMesh;
+    row = &hundred;
+    plain = &one;
+    build();
+
+    # rust benches/benchmarks.rs: navmesh_bake_square
+    time_calls("navmesh_bake_square", SQUARE, 200, 2000, 104);
+    # rust benches/benchmarks.rs: navmesh_bake_l_shape
+    time_calls("navmesh_bake_l_shape", ELL, 200, 1000, 282);
+    # rust benches/benchmarks.rs: navmesh_to_bytes_100
+    time_calls("navmesh_to_bytes_100", WRITE, 200, 1000, 6004);
+    # rust benches/benchmarks.rs: navmesh_from_bytes_100
+    time_calls("navmesh_from_bytes_100", READ, 200, 400, 698);
+    # rust benches/benchmarks.rs: navmesh_random_point
+    time_calls("navmesh_random_point", RANDOM, 200, 10000, 1);
+
+    time_calls("the floor: a call that asks nothing", NOTHING, 20, 100000, 0);
+    return bad > 0;
+}
+
+var r = main();
+sys_exit_group(r);

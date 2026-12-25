@@ -35,8 +35,8 @@ Figures are ns per call. "—" is a twin not yet landed, and "— ³" one that h
 | `navmesh_path_100_polys` | 2,537 | — |
 | `navmesh_path_500_polys` | 13,131 | — |
 | `navmesh_path_1000_polys` | 29,097 | — |
-| `navmesh_bake_square` | 1,426 | — |
-| `navmesh_bake_l_shape` | 2,486 | — |
+| `navmesh_bake_square` | 1,426 | — ³ |
+| `navmesh_bake_l_shape` | 2,486 | — ³ |
 | `triangulate_20gon` | 661 | — ³ |
 | `funnel_smooth_20_points` | 69.0 | — |
 | `steer_seek` | folded | — |
@@ -60,9 +60,9 @@ Figures are ns per call. "—" is a twin not yet landed, and "— ³" one that h
 | `navmesh_path_costs_100` | 2,682 | — |
 | `navmesh_path_filtered_100` | 3,477 | — |
 | `navmesh_path_carved_100` | 2,871 | — |
-| `navmesh_to_bytes_100` | 1,648 | — |
-| `navmesh_from_bytes_100` | 10,930 | — |
-| `navmesh_random_point` | 18.1 | — |
+| `navmesh_to_bytes_100` | 1,648 | — ³ |
+| `navmesh_from_bytes_100` | 10,930 | — ³ |
+| `navmesh_random_point` | 18.1 | — ³ |
 | `erode_navmesh_20` | 3,621 | — |
 | `rvo_step_100_agents` | 126,070 | — |
 | `blend_weighted_8` | 8.2 | — |

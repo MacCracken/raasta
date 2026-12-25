@@ -48,7 +48,8 @@ class Rules:
     nearest_end: bool = True        # M8: a partial path ends at the polygon nearest the goal, not at the nearest centroid
     partial_charged: bool = True    # M9: a partial path is charged for the cost of the polygons it enters
     overlap_blocks: bool = True     # M12 (E2): an obstacle blocks the polygons it overlaps
-    finite_only: bool = True        # M28: a point or a direction that is not finite has no answer
+    finite_only: bool = True        # M28: a point or a direction that is not finite has no answer, and a polygon with such a corner gives none
+    chances_held: bool = True       # a number for a random point that is outside [0, 1] counts as the nearer end, and a NaN as 0
     on_the_mesh: bool = True        # a point given as on the mesh is rounded to one the mesh holds (P4)
     whole_border: bool = True       # M3: a portal is the whole border of two polygons
     exact_border: bool = True       # M26: edges that lie exactly along each other meet at any scale

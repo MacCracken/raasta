@@ -42,8 +42,9 @@ ENUMS = {e[0]: {v[0]: [tuple(p.split(":", 1)) for p in _split(v[1][1:-1])] if v[
 TYPES = [*STRUCTS, *NEWTYPES, *ENUMS]
 VECTORS = {"Vec2": 2, "Vec3": 3}
 INTS = {"i32": (-2 ** 31, 2 ** 31 - 1), "u16": (0, 2 ** 16 - 1), "u32": (0, 2 ** 32 - 1), "u64": (0, 2 ** 64 - 1), "usize": (0, 2 ** 64 - 1)}
-# Costs that may be infinite (the grid's setter documents it, the volume's accepts it); serde_json writes `null`.
-COSTS = {("NavGrid", "costs"), ("NavVolume", "costs")}
+# Costs that may be infinite (the grid's setter documents it, the others' accept it), and their type with that said; serde_json writes `null`.
+COSTS = {("NavGrid", "costs"): "Vec<cost>", ("NavVolume", "costs"): "Vec<cost>", ("NavPoly", "cost"): "cost",
+         ("AreaCostMultiplier", "multipliers"): "Vec<(NavPolyId,cost)>"}
 # Positions that add up: f64 in the port (D1), f32 in 1.x.
 WIDE = {("Agent", "position"), ("RvoAgent", "position")}
 
@@ -60,8 +61,7 @@ def fields(pairs, values, owner="", wide=False, without=()):
     for (name, ty), v in zip(pairs, values, strict=True):
         if name in without:
             continue
-        if (owner, name) in COSTS:
-            ty = "Vec<cost>"
+        ty = COSTS.get((owner, name), ty)
         if wide and (owner, name) in WIDE:
             ty = "[f64;2]"
         parts.append((name, text(ty, v, wide)))
@@ -86,8 +86,6 @@ def text(ty, v, wide=False, without=()):
     are left out of the outermost struct."""
     if ty in ("f32", "f64", "cost"):
         t = G.serde_text(v, 64 if ty == "f64" else 32)
-        if ty == "cost" and t == "null" and v != math.inf:
-            raise ValueError(f"a cost of {v}: only its infinity is written as null")
         return t, {"f64": "F", "f32": "f", "cost": "c"}[ty] if t != "null" or ty == "cost" else "n"
     if ty in INTS:
         lo, hi = INTS[ty]
@@ -132,7 +130,7 @@ def sample(ty, rng, f32, owner=""):
     if ty in NEWTYPES:
         return sample(NEWTYPES[ty], rng, f32)
     if ty in STRUCTS:
-        return [[math.inf if rng.random() < 0.2 else f32() for _ in range(5)] if (ty, n) in COSTS else sample(t, rng, f32)
+        return [[math.inf if rng.random() < 0.2 else f32() for _ in range(5)] if COSTS.get((ty, n)) == "Vec<cost>" else sample(t, rng, f32)
                 for n, t in STRUCTS[ty]]
     if ty in ENUMS:
         name = rng.choice([*ENUMS[ty]])

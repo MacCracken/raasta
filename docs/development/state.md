@@ -38,7 +38,8 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M3 part 2: `incremental` and `batch` | done 2026-12-25 |
 | M3 part 3: `hpa`, and the close of M3 | done 2026-12-25 |
 | M4 part 1: `triangulate`, and the sign that the mesh modules share | done 2026-12-25 |
-| M4 parts 2 to 5: `mesh`; `offmesh` and the searches; erosion and carving; string pulling and corridors, and the close of M4 | — |
+| M4 part 2: `mesh`: its polygons, baking, queries and formats | done 2026-12-25 |
+| M4 parts 3 to 5: `offmesh` and the searches; erosion and carving; string pulling and corridors, and the close of M4 | — |
 | M5–M9 | — |
 
 The split of M0 to M4 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
@@ -389,6 +390,22 @@ written** (plan §5).
 - **Planted faults**: 165 of 180 in the two modules, and the other fifteen change no answer. In the model 30 of 34 are found by the sweeps; golden rows
   pin three more, and one changes nothing. In the gate 46 of 46. The whole gate passed. See [`port-parity.md`](port-parity.md).
 
+### M4 part 2, 2026-12-25
+
+- **`mesh`**: a mesh of convex polygons, baked from an outline or put together, in 1.1.0's bytes and JSON; which polygon holds a point, the nearest
+  point, where a ray ends, a random point; costs, and an agent's factors and filter. Its searches, erosion and carving are parts 3 and 4.
+- **How it is kept**: all corners in one block and all neighbours in another, and beside each polygon the rectangle around it and the area up to it. So most
+  polygons are passed over by four comparisons, and a random point finds its polygon by halving.
+- **Six small differences** are new (ADR 005 rows 125 to 130): how answers and refusals come out (three); `null` for a closed polygon's cost is read again; a
+  polygon with a corner that is not finite holds nothing, and leaves the others alone; and random numbers are held to 0 to 1. No new choice came up.
+- **The model had two of these wrong**, and was corrected first: one torn polygon took the nearest and the random point from a whole mesh. The sweep
+  `odd_inputs` asks for both now.
+- **Golden rows**: `mesh` with 4,047; 27,199 in eighteen modules. Each is asked of the mesh as it is read, of a copy, and of one put together a polygon at a time.
+- **53 of `mesh.rs`'s tests** are ported, those that need no search, erosion or carving, and five bench twins. The suite `mesh.tcyr`, and a twelfth fuzzer.
+- **Speed**: not in the record yet: other work keeps the host busy (load 8 to 31). Eight twins wait for a quiet one.
+- **Planted faults**: 333 of 352 in what is new, and the other nineteen change no answer. In the model 36 of 57 are found by the sweeps; golden rows
+  see sixteen more, and five change nothing. In the gate 46 of 46. The whole gate passed at the second run. See [`port-parity.md`](port-parity.md).
+
 ## Open questions
 
 - **For M8**: sakshi keeps one stack of spans for the whole process, so `parallel`'s workers must open none.
@@ -409,19 +426,20 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch`, `hpa`, `plane`, `triangulate` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch`, `hpa`, `plane`, `triangulate`, `mesh` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Seventeen suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (22,602 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523), `hpa.tcyr` (211), `triangulate.tcyr` (104) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+Eighteen suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (26,649 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523), `hpa.tcyr` (211), `triangulate.tcyr` (104), `mesh.tcyr` (476) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
 runs out, `json.fcyr` damages 105,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition. `grid_theta.fcyr` does the same for sight, legs and the paths at any angle over 4,000 more. `grid_flow.fcyr` holds the fields over 6,000 grids to least costs found by trying every step, and `influence.fcyr` keeps 3,000 maps
 beside a plain list of their values. `dstar.fcyr` changes 3,000 grids under an agent that moves, and holds each path and step to a plain solver. `batch.fcyr` runs 900 rounds of searches and batches over maps that change,
 with memory that runs out, and holds each answer to a plain solver. `hpa.fcyr` asks for paths over 1,300 graphs while their maps change, and holds each to what can be walked now. `triangulate.fcyr` cuts 12,000 outlines, simple and tangled, and joins
-heaps of triangles, with memory that runs out, and holds the areas and the convexity to whole numbers.
-`raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr`, `hpa.bcyr` and `triangulate.bcyr` hold the bench twins.
+heaps of triangles, with memory that runs out, and holds the areas and the convexity to whole numbers. `mesh.fcyr` asks 4,000 meshes of rectangles for points and rays that whole numbers know, bakes
+2,000 stars, and writes, damages and reads every mesh as bytes or as a document, with memory that runs out.
+`raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr`, `hpa.bcyr`, `triangulate.bcyr` and `mesh.bcyr` hold the bench twins.
 
-The Rust test ledger stands at 264 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 27 have their twins.
+The Rust test ledger stands at 317 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 32 have their twins.
 
 ## Dependencies
 
@@ -438,4 +456,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M4 part 2, `mesh`: its polygons, baking, queries and formats.
+M4 part 3, `offmesh` and the mesh's searches.

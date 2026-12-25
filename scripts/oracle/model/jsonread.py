@@ -3,7 +3,7 @@
 Transcribed from serde_json's src/de.rs and src/read.rs, serde_derive 1.0.230's visitors and glam 0.29.3's, the versions 1.1.0's Cargo.lock
 pins. Values are jsontext.py's: `text(ty, read(ty, doc)[0])` is the document 1.1.0 would write back. Two differences are meant.
 One is ADR 005 row 107: an f32 is the correctly rounded value of its text, where 1.1.0 rounds it to an f64 first, and that not always
-correctly, since serde_json is built without `float_roundtrip`. The other is a `null` among a grid's costs, which is infinity (row 24) and which
+correctly, since serde_json is built without `float_roundtrip`. The other is a `null` for a cost, which is infinity (row 24) and which
 1.1.0 writes and refuses: `Reader.wider` notes it. (falak 2.1.1's scripts/oracle/emit/jsonread.py, given f32s, vectors, tuple structs and
 variants with fields. Maps join with the modules that have them, and so do the checks some types make on loading: `CHECKS`.)
 """
@@ -280,7 +280,7 @@ class Reader:
         if ty in J.NEWTYPES:
             return self.read(J.NEWTYPES[ty])
         if ty in J.STRUCTS:
-            value = self.struct([(n, "Vec<cost>" if (ty, n) in J.COSTS else t) for n, t in J.STRUCTS[ty]])
+            value = self.struct([(n, J.COSTS.get((ty, n), t)) for n, t in J.STRUCTS[ty]])
             return CHECKS[ty](self, value) if ty in CHECKS else value
         if ty in J.ENUMS:
             return self.enum(ty)

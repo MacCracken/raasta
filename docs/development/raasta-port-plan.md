@@ -583,6 +583,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-25**: M4's second part is done: the mesh, with its polygons, baking, queries and formats. It brought up no choice. Its
+  differences from 1.1.0 are ADR 005 rows 125 to 130.
 - **2026-12-25**: M4's first part is done: triangulation, and the exact sign that the mesh modules share. It brought up no choice. Its
   differences from 1.1.0 are ADR 005 rows 122 to 124.
 - **2026-12-25**: M4 is taken in five parts: `triangulate`; `mesh`, with its polygons, baking, queries and formats; `offmesh` and the searches; erosion

@@ -1,0 +1,408 @@
+# parity_mesh.cyr — the replay of the golden module `mesh`, for tests/parity.tcyr. scripts/oracle/emit/mesh.py says how
+# a row is written. It needs tests/parity_triangulate.cyr for points.
+#
+# A mesh is given as its bytes. What is asked of it is asked of three: the one that is read from them, a copy of that,
+# and one to which its polygons were added one by one.
+
+# The value of the hexadecimal digit d, or -1.
+#must_use
+fn _par_digit(d): i64 {
+    if (d >= 48 && d <= 57) { return d - 48; }
+    if (d >= 97 && d <= 102) { return d - 87; }
+    return -1;
+}
+
+# The bytes that input k spells, two hexadecimal digits for each, in `out`. Returns their number, or -1 when it is no
+# text of that kind.
+#must_use
+fn _par_hex(k, out: *RaastaBuf): i64 {
+    var len = 0;
+    var text = _par_in_text(k, &len);
+    if (text == 0 || len % 2 != 0) { return -1; }
+    if (_raasta_buf_reserve(out, len / 2 + 1, 1) != RAASTA_ERR_NONE) { return -1; }
+    for (var i = 0; i < len / 2; i += 1) {
+        var high = _par_digit(load8(text + 2 * i));
+        var low = _par_digit(load8(text + 2 * i + 1));
+        if (high < 0 || low < 0) { return -1; }
+        store8(out.ptr + i, high << 4 | low);
+    }
+    out.len = len / 2;
+    return out.len;
+}
+
+# Appends the lowest `digits` hexadecimal digits of w to `out`, which has room for them.
+fn _par_put_hex(out: *RaastaBuf, w, digits): i64 {
+    for (var i = digits - 1; i >= 0; i -= 1) {
+        var d = (w >> (4 * i)) & 15;
+        if (d < 10) { store8(out.ptr + out.len, d + 48); } else { store8(out.ptr + out.len, d + 87); }
+        out.len = out.len + 1;
+    }
+    return 0;
+}
+
+# Appends the eight digits of an f32.
+fn _par_put_h(out: *RaastaBuf, x: f32): i64 {
+    if (_raasta_buf_reserve(out, out.len + 8, 1) != RAASTA_ERR_NONE) { return 0; }
+    return _par_put_hex(out, load32(&x), 8);
+}
+
+# Appends the answer to one of several questions, behind a comma unless it is the first: the point p, or `-` when
+# `found` is 0.
+fn _par_put_place(out: *RaastaBuf, found, p: *HVec2f): i64 {
+    if (out.len > 0 && _raasta_buf_cstr(out, ",") != RAASTA_ERR_NONE) { return 0; }
+    if (found == 0) { return _raasta_buf_cstr(out, "-"); }
+    _par_put_h(out, p.x);
+    return _par_put_h(out, p.y);
+}
+
+# Records a mesh as its bytes, two hexadecimal digits for each.
+fn _par_got_mesh(m: *RaastaNavMesh): i64 {
+    var bytes: RaastaBuf;
+    var text: RaastaBuf;
+    raasta_buf_init(&bytes, 0);
+    raasta_buf_init(&text, bump_allocator());
+    var e = raasta_nav_mesh_to_bytes(m, &bytes);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(&text, 2 * bytes.len + 1, 1); }
+    if (e == RAASTA_ERR_NONE) {
+        for (var i = 0; i < bytes.len; i += 1) { _par_put_hex(&text, load8(bytes.ptr + i), 2); }
+        _par_got_bytes(115, text.ptr, text.len);
+    }
+    raasta_buf_drop(&bytes);
+    return 0;
+}
+
+# Takes the next `id:cost` off the text of `len` bytes at `text`, from the place `at` on: returns the place behind it
+# and its comma, and puts the id and the cost's bits at `id` and `bits`. -1 when it is no text of that kind.
+#must_use
+fn _par_priced(text, len, at, id, bits): i64 {
+    var i = at;
+    var n = 0;
+    while (i < len && load8(text + i) != 58) {
+        n = 10 * n + load8(text + i) - 48;
+        i = i + 1;
+    }
+    if (i + 9 > len) { return -1; }
+    var w = 0;
+    for (var k = 1; k <= 8; k += 1) { w = w << 4 | _par_digit(load8(text + i + k)); }
+    store64(id, n);
+    store64(bits, w);
+    return i + 10;
+}
+
+# Appends the answers of `m` to the questions of the row, whose points or numbers are at `p`, `n` f32s.
+fn _par_ask(fp, fn_len, m: *RaastaNavMesh, p, n, text: *RaastaBuf): i64 {
+    var out: HVec2f;
+    if (_par_eq(fp, fn_len, "NavMesh::find_poly_at") == 1) {
+        for (var i = 0; i < n / 2; i += 1) {
+            var id = raasta_nav_mesh_find_poly_at(m, _raasta_vec2_at(p + 8 * i));
+            if (i > 0 && _raasta_buf_cstr(text, ",") != RAASTA_ERR_NONE) { return 0; }
+            var e = RAASTA_ERR_NONE;
+            if (id < 0) { e = _raasta_buf_cstr(text, "-"); } else { e = _raasta_buf_int(text, id); }
+            if (e != RAASTA_ERR_NONE) { return 0; }
+        }
+    } elif (_par_eq(fp, fn_len, "NavMesh::closest_point") == 1) {
+        for (var j = 0; j < n / 2; j += 1) {
+            var near = raasta_nav_mesh_closest_point(m, _raasta_vec2_at(p + 8 * j), &out);
+            _par_put_place(text, near, &out);
+        }
+    } elif (_par_eq(fp, fn_len, "NavMesh::raycast") == 1) {
+        for (var k = 0; k < n / 4; k += 1) {
+            var hit = raasta_nav_mesh_raycast(m, _raasta_vec2_at(p + 16 * k), _raasta_vec2_at(p + 16 * k + 8), &out);
+            _par_put_place(text, hit, &out);
+        }
+    } else {
+        for (var r = 0; r < n / 3; r += 1) {
+            var pick: f32 = load32(p + 12 * r);
+            var u: f32 = load32(p + 12 * r + 4);
+            var v: f32 = load32(p + 12 * r + 8);
+            _par_put_place(text, raasta_nav_mesh_random_point(m, pick, u, v, &out), &out);
+        }
+    }
+    return 0;
+}
+
+# The f32s that input k spells, eight digits for each, in `out`. Returns their number, or -1.
+#must_use
+fn _par_f32s(k, out: *RaastaBuf): i64 {
+    var n = _par_hex(k, out);                  # the highest digit first, so each has its bytes turned round
+    if (n % 4 != 0) { return -1; }
+    for (var i = 0; i < n / 4; i += 1) {
+        var at = out.ptr + 4 * i;
+        store32(at, load8(at) << 24 | load8(at + 1) << 16 | load8(at + 2) << 8 | load8(at + 3));
+    }
+    return n / 4;
+}
+
+# Adds the polygons of `m` to `one`, each from a record of its own, and every second one from the mesh's.
+#must_use
+fn _par_added(one: *RaastaNavMesh, m: *RaastaNavMesh): i64 {
+    var at, n = raasta_nav_mesh_polys(m);
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < n && e == RAASTA_ERR_NONE; k += 1) {
+        var p: *RaastaNavPoly = _raasta_nav_poly_at(at + k * sizeof(RaastaNavPoly));
+        if (k % 2 == 0) {
+            e = raasta_nav_mesh_add_poly(one, p, 0);
+        } else {
+            var own: RaastaNavPoly;
+            e = raasta_nav_poly_clone(&own, p);
+            if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_add_poly(one, &own, 0); }
+            raasta_nav_poly_drop(&own);
+        }
+    }
+    return e;
+}
+
+# What `m`, a copy of it and one made of its polygons answer to the row's questions, once when they agree.
+fn _par_asked(fp, n, m: *RaastaNavMesh): i64 {
+    var asked: RaastaBuf;
+    var first: RaastaBuf;
+    var text: RaastaBuf;
+    var other: RaastaNavMesh;
+    raasta_buf_init(&asked, 0);
+    raasta_buf_init(&first, bump_allocator());
+    raasta_buf_init(&text, bump_allocator());
+    var many = _par_f32s(1, &asked);
+    _par_ask(fp, n, m, asked.ptr, many, &first);
+    var e = raasta_nav_mesh_clone(&other, m);
+    _par_ask(fp, n, &other, asked.ptr, many, &text);
+    raasta_nav_mesh_drop(&other);
+    _par_got_bytes(115, first.ptr, first.len);
+    if (e != RAASTA_ERR_NONE || text.len != first.len || memeq(text.ptr, first.ptr, text.len) == 0) {
+        _par_got_bytes(115, text.ptr, text.len);
+    }
+    text.len = 0;
+    raasta_nav_mesh_init(&other, 0);
+    e = _par_added(&other, m);
+    _par_ask(fp, n, &other, asked.ptr, many, &text);
+    raasta_nav_mesh_drop(&other);
+    if (e != RAASTA_ERR_NONE || text.len != first.len || memeq(text.ptr, first.ptr, text.len) == 0) {
+        _par_got_bytes(115, text.ptr, text.len);
+    }
+    raasta_buf_drop(&asked);
+    return 0;
+}
+
+# NavMesh::*: a mesh from its bytes, and what it is asked.
+fn _par_mesh_rows(fp, n): i64 {
+    var bytes: RaastaBuf;
+    var m: RaastaNavMesh;
+    raasta_buf_init(&bytes, 0);
+    raasta_nav_mesh_init(&m, 0);
+    if (_par_eq(fp, n, "NavMesh::bake") == 1) {
+        var many = _par_vectors(0, &bytes);
+        if (many >= 0 && _par_got_refusal(raasta_nav_mesh_bake(&m, bytes.ptr, many, 0)) == 0) { _par_got_mesh(&m); }
+    } else {
+        var len = _par_hex(0, &bytes);
+        var e = raasta_nav_mesh_from_bytes(&m, bytes.ptr, len, 0);
+        if (_par_got_refusal(e) == 1) {
+            raasta_buf_drop(&bytes);
+            return 1;
+        }
+        if (_par_eq(fp, n, "NavMesh::from_bytes") == 1) {
+            _par_got_mesh(&m);
+        } elif (_par_eq(fp, n, "NavMesh::set_poly_cost") == 1) {
+            var size = 0;
+            var text = _par_in_text(1, &size);
+            var id = 0;
+            var bits = 0;
+            var at = 0;
+            while (at >= 0 && at < size) {
+                at = _par_priced(text, size, at, &id, &bits);
+                var cost: f32 = load32(&bits);
+                raasta_nav_mesh_set_poly_cost(&m, id, cost);
+            }
+            _par_got_mesh(&m);
+            var least: f32 = m.min_cost;
+            _par_got(104, load32(&least));
+        } else {
+            _par_asked(fp, n, &m);
+        }
+    }
+    raasta_buf_drop(&bytes);
+    raasta_nav_mesh_drop(&m);
+    return 1;
+}
+
+# NavPoly::*: a polygon from its corners.
+fn _par_polygon(fp, n): i64 {
+    var points: RaastaBuf;
+    var asked: RaastaBuf;
+    var text: RaastaBuf;
+    var p: RaastaNavPoly;
+    var beside: i64[1];
+    raasta_buf_init(&points, 0);
+    raasta_buf_init(&asked, 0);
+    raasta_buf_init(&text, bump_allocator());
+    raasta_nav_poly_init(&p, 0);
+    var many = _par_vectors(0, &points);
+    if (many < 0 || raasta_nav_poly_set(&p, points.ptr, many, &beside, 0) != RAASTA_ERR_NONE) { return 1; }
+    if (_par_eq(fp, n, "NavPoly::centroid") == 1) {
+        var middle: HVec2f;
+        raasta_nav_poly_centroid(&p, &middle);
+        var x: f32 = middle.x;
+        var y: f32 = middle.y;
+        _par_got(104, load32(&x));
+        _par_got(104, load32(&y));
+    } else {
+        var questions = _par_vectors(1, &asked);
+        for (var k = 0; k < questions; k += 1) {
+            var at: *HVec2f = _raasta_vec2_at(asked.ptr + 8 * k);
+            var held = raasta_nav_poly_contains_point(&p, at);
+            var x: f64 = at.x;
+            var y: f64 = at.y;
+            if (held == 1) { held = 2 - (_raasta_poly_where(points.ptr, many, x, y) == 1); }     # which knows a border
+            if (_raasta_buf_int(&text, held) != RAASTA_ERR_NONE) { return 1; }
+        }
+        _par_got_bytes(115, text.ptr, text.len);
+    }
+    raasta_buf_drop(&points);
+    raasta_buf_drop(&asked);
+    raasta_nav_poly_drop(&p);
+    return 1;
+}
+
+# AreaCostMultiplier: a document, and factors that are set.
+fn _par_factors(): i64 {
+    var c: RaastaAreaCostMultiplier;
+    var text: RaastaBuf;
+    var size = 0;
+    var id = 0;
+    var bits = 0;
+    raasta_area_cost_multiplier_init(&c, 0);
+    raasta_buf_init(&text, bump_allocator());
+    var doc = _par_in_text(0, &size);
+    if (_par_got_refusal(raasta_area_cost_multiplier_from_json(&c, doc, size, 0)) == 1) { return 1; }
+    var sets = _par_in_text(1, &size);
+    var at = 0;
+    while (at >= 0 && at < size) {
+        at = _par_priced(sets, size, at, &id, &bits);
+        var factor: f32 = load32(&bits);
+        var wide: f64 = factor;
+        var refused = raasta_area_cost_multiplier_set(&c, id, factor) == RAASTA_ERR_INVALID_PARAMETER;
+        if (refused != (wide != wide)) { _par_got(105, refused); }
+    }
+    if (_par_got_refusal(raasta_area_cost_multiplier_to_json(&c, &text)) == 1) { return 1; }
+    _par_got_bytes(115, text.ptr, text.len);
+    raasta_buf_init(&text, bump_allocator());
+    for (var k = 0; k < 10; k += 1) { _par_put_h(&text, raasta_area_cost_multiplier_get(&c, k)); }
+    _par_got_bytes(115, text.ptr, text.len);
+    raasta_area_cost_multiplier_drop(&c);
+    return 1;
+}
+
+# NavQueryFilter: a document, and changes to it.
+fn _par_filter(): i64 {
+    var f: RaastaNavQueryFilter;
+    var text: RaastaBuf;
+    var ids: i64[8];
+    var size = 0;
+    raasta_nav_query_filter_init(&f, 0);
+    raasta_buf_init(&text, bump_allocator());
+    var doc = _par_in_text(0, &size);
+    if (_par_got_refusal(raasta_nav_query_filter_from_json(&f, doc, size, 0)) == 1) { return 1; }
+    var changes = _par_in_text(1, &size);
+    var i = 0;
+    while (i < size) {
+        var way = load8(changes + i);
+        i = i + 1;
+        var n = 0;
+        while (i < size && load8(changes + i) != 32) {
+            var id = 0;
+            while (i < size && load8(changes + i) >= 48) {
+                id = 10 * id + load8(changes + i) - 48;
+                i = i + 1;
+            }
+            store64(&ids + 8 * n, id);
+            n = n + 1;
+            if (i < size && load8(changes + i) == 44) { i = i + 1; }
+        }
+        i = i + 1;
+        var e = RAASTA_ERR_NONE;
+        if (way == 43) { e = raasta_nav_query_filter_exclude(&f, load64(&ids)); }
+        if (way == 45) { raasta_nav_query_filter_remove_exclude(&f, load64(&ids)); }
+        if (way == 61) { e = raasta_nav_query_filter_set_include_only(&f, &ids, n); }
+        if (way == 126) { raasta_nav_query_filter_clear_include_only(&f); }
+        if (way == 33) { raasta_nav_query_filter_clear(&f); }
+        if (_par_got_refusal(e) == 1) { return 1; }
+    }
+    if (_par_got_refusal(raasta_nav_query_filter_to_json(&f, &text)) == 1) { return 1; }
+    _par_got_bytes(115, text.ptr, text.len);
+    raasta_buf_init(&text, bump_allocator());
+    for (var k = 0; k < 10; k += 1) {
+        if (_raasta_buf_int(&text, raasta_nav_query_filter_allows(&f, k)) != RAASTA_ERR_NONE) { return 1; }
+    }
+    _par_got_bytes(115, text.ptr, text.len);
+    raasta_nav_query_filter_drop(&f);
+    return 1;
+}
+
+# A document of one of the mesh's types, for _par_through.
+fn _par_mesh_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
+    if (_par_eq(fp, fn_len, "serde_json::from_str<NavPoly>") == 1) {
+        var poly: RaastaNavPoly;
+        raasta_nav_poly_init(&poly, 0);
+        var e = raasta_nav_poly_from_json(&poly, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_nav_poly_to_json(&poly, out); }
+        raasta_nav_poly_drop(&poly);
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<NavMesh>") == 1) {
+        var m: RaastaNavMesh;
+        raasta_nav_mesh_init(&m, 0);
+        var e2 = raasta_nav_mesh_from_json(&m, p, n, 0);
+        if (e2 == RAASTA_ERR_NONE) { e2 = raasta_nav_mesh_to_json(&m, out); }
+        raasta_nav_mesh_drop(&m);
+        return e2;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<AreaCostMultiplier>") == 1) {
+        var c: RaastaAreaCostMultiplier;
+        raasta_area_cost_multiplier_init(&c, 0);
+        var e3 = raasta_area_cost_multiplier_from_json(&c, p, n, 0);
+        if (e3 == RAASTA_ERR_NONE) { e3 = raasta_area_cost_multiplier_to_json(&c, out); }
+        raasta_area_cost_multiplier_drop(&c);
+        return e3;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<NavQueryFilter>") == 1) {
+        var f: RaastaNavQueryFilter;
+        raasta_nav_query_filter_init(&f, 0);
+        var e4 = raasta_nav_query_filter_from_json(&f, p, n, 0);
+        if (e4 == RAASTA_ERR_NONE) { e4 = raasta_nav_query_filter_to_json(&f, out); }
+        raasta_nav_query_filter_drop(&f);
+        return e4;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<NavPolyId>") == 1) {
+        var r: RaastaJson;
+        var id = _raasta_json_u32(&r, _raasta_json_open(&r, p, n, 0));
+        var e5 = _raasta_json_close(&r);
+        if (e5 != RAASTA_ERR_NONE) { return e5; }
+        return _raasta_buf_int(out, id);
+    }
+    return -1;
+}
+
+# serde_json::to_string<NavMesh>: a mesh from its bytes as a document.
+fn _par_mesh_written(): i64 {
+    var bytes: RaastaBuf;
+    var out: RaastaBuf;
+    var m: RaastaNavMesh;
+    raasta_buf_init(&bytes, 0);
+    raasta_buf_init(&out, bump_allocator());
+    raasta_nav_mesh_init(&m, 0);
+    var len = _par_hex(0, &bytes);
+    var e = raasta_nav_mesh_from_bytes(&m, bytes.ptr, len, 0);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_cstr(&out, ":"); }
+    if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_to_json(&m, &out); }
+    raasta_nav_mesh_drop(&m);
+    raasta_buf_drop(&bytes);
+    return _par_document(e, &out);
+}
+
+# mesh: polygons, meshes, factors and filters.
+fn _par_mesh(fp, n): i64 {
+    if (n > 9 && memeq(fp, "NavMesh::", 9) == 1) { return _par_mesh_rows(fp, n); }
+    if (n > 9 && memeq(fp, "NavPoly::", 9) == 1) { return _par_polygon(fp, n); }
+    if (_par_eq(fp, n, "AreaCostMultiplier") == 1) { return _par_factors(); }
+    if (_par_eq(fp, n, "NavQueryFilter") == 1) { return _par_filter(); }
+    if (_par_eq(fp, n, "serde_json::to_string<NavMesh>") == 1) { return _par_mesh_written(); }
+    return 0;
+}

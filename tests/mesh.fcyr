@@ -1,0 +1,475 @@
+# mesh.fcyr — random meshes asked, baked, written, damaged and read, under `cyrius fuzz --poison=ab --bounds`.
+#
+# The polygons are rectangles and stars whose corners are whole numbers, scaled by a power of two, so whole numbers
+# judge the answers exactly: which polygon holds a point, which point is nearest, where a ray ends, and what a bake
+# covers. Bytes and documents that were damaged are refused or read, and what was read is written and read again
+# unchanged. Memory that runs out changes nothing. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/mesh.cyr"
+
+const ROUNDS = 6000;
+const MOST = 40;                   # corners of a star, or rectangles
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # calls that memory was refused to
+var held = 0;                      # points on a mesh
+var beside = 0;                    # and beside one
+var met = 0;                       # rays that end
+var parts = 0;                     # polygons that were baked
+var read = 0;                      # damaged files that could be read
+var broken = 0;                    # and those that could not
+
+var xs: i64[MOST];                 # a rectangle's least x, or a corner's
+var ys: i64[MOST];
+var us: i64[MOST];                 # and its greatest
+var vs: i64[MOST];
+var n = 0;
+var scale: f64 = 1.0;
+var outline: i64[MOST];            # HVec2f records
+var mesh: *RaastaNavMesh = 0;
+var other: *RaastaNavMesh = 0;
+var bytes: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var again_bytes: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Lets memory run out at some point of the next call, one time in four.
+fn starve(): i64 {
+    if (below(4) == 0) { fl_fail_after(below(6)); }
+    return 0;
+}
+
+# Memory is back. 1 when the call with the code `e` had too little and has to be made again.
+fn again(e): i64 {
+    fl_fail_after(0 - 1);
+    if (e != RAASTA_ERR_OUT_OF_MEMORY) { return 0; }
+    refusals = refusals + 1;
+    return 1;
+}
+
+# Puts the point (x, y), whole numbers, at p.
+fn put(p: *HVec2f, x, y): i64 {
+    p.x = f64_from(x) * scale;
+    p.y = f64_from(y) * scale;
+    return 0;
+}
+
+# 1 when p is the point (x, y).
+fn is(p: *HVec2f, x, y): i64 {
+    var a: f64 = p.x;
+    var b: f64 = p.y;
+    return a == f64_from(x) * scale && b == f64_from(y) * scale;
+}
+
+# Another size, a power of two.
+fn resize(): i64 {
+    scale = 1.0;
+    for (var k = below(30); k > 0; k -= 1) { scale = scale * 0.5; }
+    if (below(3) == 0) { scale = 65536.0; }
+    return 0;
+}
+
+# Adds a rectangle of either winding, from any corner on, with some corners twice, as the polygon `id`.
+fn rectangle(id): i64 {
+    var p: RaastaNavPoly;
+    var corner: i64[4];
+    var points: i64[8];
+    var ids: i64[4];
+    put(&corner, xs[n], ys[n]);
+    put(&corner + 8, us[n], ys[n]);
+    put(&corner + 16, us[n], vs[n]);
+    put(&corner + 24, xs[n], vs[n]);
+    var from = below(4);
+    var way = 1 + 2 * below(2);
+    var m = 0;
+    for (var i = 0; i < 4; i += 1) {
+        points[m] = corner[(from + way * i) % 4];
+        m = m + 1;
+        if (below(9) == 0) {
+            points[m] = points[m - 1];
+            m = m + 1;
+        }
+    }
+    var links = below(5);
+    for (var i = 0; i < links; i += 1) { ids[i] = below(MOST); }
+    raasta_nav_poly_init(&p, 0);
+    p.id = id;
+    p.layer = below(4);
+    p.cost = f64_from(1 + below(9)) * 0.5;
+    expect(raasta_nav_poly_set(&p, &points, m, &ids, links) == RAASTA_ERR_NONE, "a polygon");
+    var had = mesh.points.len;
+    var e = RAASTA_ERR_OUT_OF_MEMORY;
+    starve();
+    e = raasta_nav_mesh_add_poly(mesh, &p, 0);
+    if (again(e) == 1) {
+        expect(mesh.polys.len == n && mesh.points.len == had, "a polygon without memory is not added");
+        e = raasta_nav_mesh_add_poly(mesh, &p, 0);
+    }
+    expect(e == RAASTA_ERR_NONE && mesh.polys.len == n + 1, "a polygon is added");
+    raasta_nav_poly_drop(&p);
+    n = n + 1;
+    return 0;
+}
+
+# Adds one of the mesh's own polygons to it once more; it has its id already.
+fn double(): i64 {
+    var k = below(n);
+    xs[n] = xs[k];
+    ys[n] = ys[k];
+    us[n] = us[k];
+    vs[n] = vs[k];
+    var poly: *RaastaNavPoly = _raasta_mesh_poly(mesh, k);
+    var had: RaastaNavPoly = *poly;
+    var e = raasta_nav_mesh_add_poly(mesh, poly, 0);
+    poly = _raasta_mesh_poly(mesh, n);
+    var a: f64 = had.cost;
+    var b: f64 = poly.cost;
+    expect(e == RAASTA_ERR_NONE && poly.id == had.id && poly.layer == had.layer && a == b, "one of its own");
+    n = n + 1;
+    return 0;
+}
+
+# Makes the mesh a heap of rectangles, some of which overlap.
+fn heap(): i64 {
+    raasta_nav_mesh_new(mesh);
+    n = 0;
+    for (var more = 1 + below(12); more > 0; more -= 1) {
+        xs[n] = below(40) - 20;
+        ys[n] = below(40) - 20;
+        us[n] = xs[n] + 1 + below(12);
+        vs[n] = ys[n] + 1 + below(12);
+        rectangle(n);
+        if (below(6) == 0) { double(); }
+    }
+    return 0;
+}
+
+# x, or the nearest number from `low` to `high`.
+fn within(x, low, high): i64 {
+    if (x < low) { return low; }
+    if (x > high) { return high; }
+    return x;
+}
+
+# Asks for the polygon of a point, for the nearest point, and for a random one.
+fn points(): i64 {
+    var p: HVec2f;
+    var near: HVec2f;
+    var wide = 40 + 40 * below(2);                         # half of them are among the polygons
+    var x = below(wide) - wide / 2;
+    var y = below(wide) - wide / 2;
+    put(&p, x, y);
+    var first = -1;
+    var best = -1;
+    var least = 1000000;
+    for (var k = 0; k < n; k += 1) {
+        var dx = within(x, xs[k], us[k]) - x;
+        var dy = within(y, ys[k], vs[k]) - y;
+        var gap = dx * dx + dy * dy;
+        if (gap == 0 && first < 0) { first = k; }
+        if (gap < least) {
+            least = gap;
+            best = k;
+        }
+    }
+    var whose = first;
+    if (first >= 0) {
+        var one: *RaastaNavPoly = _raasta_mesh_poly(mesh, first);
+        whose = one.id;
+    }
+    expect(raasta_nav_mesh_find_poly_at(mesh, &p) == whose, "the first polygon that holds a point");
+    expect(raasta_nav_mesh_closest_point(mesh, &p, &near) == 1, "there is a nearest point");
+    expect(is(&near, within(x, xs[best], us[best]), within(y, ys[best], vs[best])), "... and it is that one");
+    if (first < 0) { beside = beside + 1; } else { held = held + 1; }
+    var pick: f32 = f64_from(below(1001)) / 1000.0;
+    var u: f32 = f64_from(below(1001)) / 1000.0;
+    var v: f32 = f64_from(below(1001)) / 1000.0;
+    expect(raasta_nav_mesh_random_point(mesh, pick, u, v, &near) == 1, "there is a random point");
+    expect(raasta_nav_mesh_find_poly_at(mesh, &near) >= 0, "... on the mesh");
+    return 0;
+}
+
+# Casts a ray along an axis and asks where it ends. A side along the ray counts by its ends.
+fn rays(): i64 {
+    var o: HVec2f;
+    var d: HVec2f;
+    var end: HVec2f;
+    var x = below(60) - 30;
+    var y = below(60) - 30;
+    var level = below(2);
+    var sign = 1 - 2 * below(2);
+    put(&o, x, y);
+    put(&d, level * sign, (1 - level) * sign);
+    var least = 1000000;
+    for (var k = 0; k < n; k += 1) {
+        var side = level * y + (1 - level) * x;                        # what stays the same along the ray
+        var low = level * ys[k] + (1 - level) * xs[k];
+        var high = level * vs[k] + (1 - level) * us[k];
+        if (side < low || side > high) { continue; }
+        var from = level * x + (1 - level) * y;
+        for (var j = 0; j < 2; j += 1) {
+            var to = level * xs[k] + (1 - level) * ys[k];
+            if (j == 1) { to = level * us[k] + (1 - level) * vs[k]; }
+            var along = (to - from) * sign;
+            if (along > 0 && along < least) { least = along; }
+        }
+    }
+    var hit = raasta_nav_mesh_raycast(mesh, &o, &d, &end);
+    expect(hit == (least < 1000000), "whether a ray meets a side");
+    if (hit == 0) { return 0; }
+    met = met + 1;
+    expect(is(&end, x + level * sign * least, y + (1 - level) * sign * least), "... and where");
+    return 0;
+}
+
+# 1 when both meshes have the same bytes, NaNs and all.
+fn same(a: *RaastaNavMesh, b: *RaastaNavMesh): i64 {
+    bytes.len = 0;
+    again_bytes.len = 0;
+    if (raasta_nav_mesh_to_bytes(a, &bytes) != RAASTA_ERR_NONE) { return 0; }
+    if (raasta_nav_mesh_to_bytes(b, &again_bytes) != RAASTA_ERR_NONE) { return 0; }
+    return bytes.len == again_bytes.len && memeq(bytes.ptr, again_bytes.ptr, bytes.len) == 1;
+}
+
+# Changes, drops or doubles a few bytes of `b`.
+fn damage(b: *RaastaBuf, text): i64 {
+    for (var more = 1 + below(3); more > 0 && b.len > 1; more -= 1) {
+        var i = below(b.len);
+        var way = below(4);
+        if (way == 0 || text == 0) {
+            var with = below(256);
+            if (text == 1) { with = load8("[]{},:\"-0123456789.eE+nul " + below(26)); }
+            if (text == 0 && below(2) == 0) { with = 255 * below(2); }
+            store8(b.ptr + i, with);
+            if (text == 0 && below(12) == 0) { b.len = i; }
+        } elif (way == 1) {
+            for (var k = i; k + 1 < b.len; k += 1) { store8(b.ptr + k, load8(b.ptr + k + 1)); }
+            b.len = b.len - 1;
+        } else {
+            store8(b.ptr + i, load8(b.ptr + below(b.len)));
+        }
+    }
+    return 0;
+}
+
+# Reads `file`, which is a document when `text` is 1, into the other mesh. Returns the code.
+fn load(file: *RaastaBuf, text): i64 {
+    if (text == 1) { return raasta_nav_mesh_from_json(other, file.ptr, file.len, 0); }
+    return raasta_nav_mesh_from_bytes(other, file.ptr, file.len, 0);
+}
+
+# Writes the mesh, reads it, and reads it once more with bytes that were changed.
+fn files(): i64 {
+    var file: RaastaBuf;
+    raasta_buf_init(&file, 0);
+    var text = below(2);
+    var e = RAASTA_ERR_NONE;
+    starve();
+    for (var turn = 0; turn < 2; turn += 1) {
+        if (text == 1) { e = raasta_nav_mesh_to_json(mesh, &file); } else { e = raasta_nav_mesh_to_bytes(mesh, &file); }
+        if (again(e) == 0) { break; }
+        expect(file.len == 0, "a file without memory is empty");
+    }
+    expect(e == RAASTA_ERR_NONE, "a file");
+    raasta_nav_mesh_new(other);
+    starve();
+    e = load(&file, text);
+    if (again(e) == 1) {
+        expect(other.polys.len == 0 && other.polys.ptr == 0, "a file that is read without memory changes nothing");
+        e = load(&file, text);
+    }
+    expect(e == RAASTA_ERR_NONE && same(mesh, other) == 1, "a file is read as it was written");
+    damage(&file, text);
+    e = load(&file, text);
+    if (e == RAASTA_ERR_NONE) {
+        read = read + 1;
+        var kept: RaastaNavMesh;
+        raasta_nav_mesh_init(&kept, 0);
+        expect(raasta_nav_mesh_clone(&kept, other) == RAASTA_ERR_NONE, "a copy");
+        file.len = 0;
+        e = raasta_nav_mesh_to_bytes(&kept, &file) | raasta_nav_mesh_from_bytes(other, file.ptr, file.len, 0);
+        expect(e == RAASTA_ERR_NONE && same(&kept, other) == 1, "what can be read is written and read again");
+        any_point(&kept);
+        raasta_nav_mesh_drop(&kept);
+    } else {
+        broken = broken + 1;
+        expect(e == RAASTA_ERR_DESERIALIZE && same(mesh, other) == 1, "what cannot changes nothing");
+    }
+    raasta_buf_drop(&file);
+    return 0;
+}
+
+# Asks a mesh that may hold any numbers. Only that every answer is one is known.
+fn any_point(m: *RaastaNavMesh): i64 {
+    var p: HVec2f;
+    var q: HVec2f;
+    var d: HVec2f;
+    put(&p, below(40) - 20, below(40) - 20);
+    put(&d, below(5) - 2, below(5) - 2);
+    var half: f32 = 0.5;
+    if (raasta_nav_mesh_closest_point(m, &p, &q) == 1) { expect(_raasta_all_finite(&q, 1), "a nearest point"); }
+    if (raasta_nav_mesh_random_point(m, half, half, half, &q) == 1) { expect(_raasta_all_finite(&q, 1), "a random"); }
+    if (raasta_nav_mesh_raycast(m, &p, &d, &q) == 1) { expect(_raasta_all_finite(&q, 1), "a ray's end"); }
+    raasta_nav_mesh_set_poly_cost(m, below(12), half);
+    return 0;
+}
+
+# Twice the area of the triangle of three corners, below 0 when it runs clockwise.
+fn turn(a, b, c): i64 {
+    return (xs[b] - xs[a]) * (ys[c] - ys[a]) - (xs[c] - xs[a]) * (ys[b] - ys[a]);
+}
+
+# Makes the outline a star about the origin, a corner on each of some spokes that go round once.
+fn star(): i64 {
+    n = 0;
+    for (var side = 0; side < 4; side += 1) {
+        for (var k = 0; k < 8; k += 1) {
+            if (k > 0 && below(2) == 0) { continue; }
+            var far = 1 + below(12);
+            var a = (8 - k) * far;                             # from one axis to the next, on a side of a square
+            var b = k * far;
+            if (side == 0) { corner(a, b); }
+            if (side == 1) { corner(0 - b, a); }
+            if (side == 2) { corner(0 - a, 0 - b); }
+            if (side == 3) { corner(b, 0 - a); }
+        }
+    }
+    return 0;
+}
+
+# Adds a corner.
+fn corner(x, y): i64 {
+    xs[n] = x;
+    ys[n] = y;
+    put(&outline + 8 * n, x, y);
+    n = n + 1;
+    return 0;
+}
+
+# The corner that p is, or -1.
+fn which(p): i64 {
+    for (var k = 0; k < n; k += 1) {
+        if (load64(p) == outline[k]) { return k; }
+    }
+    return -1;
+}
+
+# Whether the polygon p has the side from b to a.
+fn has_side(p: *RaastaNavPoly, a, b): i64 {
+    for (var k = 0; k < p.vertices.len; k += 1) {
+        var c = which(p.vertices.ptr + 8 * k);
+        var d = which(p.vertices.ptr + 8 * ((k + 1) % p.vertices.len));
+        if (c == b && d == a) { return 1; }
+    }
+    return 0;
+}
+
+# Bakes a star: its polygons are convex, cover it, and know each other by the sides that they share.
+fn bakes(): i64 {
+    star();
+    raasta_nav_mesh_new(other);
+    starve();
+    var e = raasta_nav_mesh_bake(other, &outline, n, 0);
+    if (again(e) == 1) {
+        expect(other.polys.len == 0 && other.polys.ptr == 0, "a bake without memory changes nothing");
+        e = raasta_nav_mesh_bake(other, &outline, n, 0);
+    }
+    expect(e == RAASTA_ERR_NONE, "a star is baked");
+    var left = 0;
+    for (var i = 1; i + 1 < n; i += 1) { left = left + turn(0, i, i + 1); }
+    for (var k = 0; k < other.polys.len; k += 1) {
+        var p: *RaastaNavPoly = raasta_nav_mesh_get_poly(other, k);
+        var m = p.vertices.len;
+        var links = 0;
+        for (var i = 0; i < m; i += 1) {
+            var a = which(p.vertices.ptr + 8 * i);
+            var b = which(p.vertices.ptr + 8 * ((i + 1) % m));
+            expect(a >= 0 && b >= 0, "a corner is one of the outline's");
+            for (var j = 0; j < m; j += 1) {
+                if (turn(a, b, which(p.vertices.ptr + 8 * j)) < 0) { expect(0, "a polygon is convex"); }
+            }
+            if (i > 0 && i + 1 < m) { left = left - turn(which(p.vertices.ptr), a, b); }
+            for (var j = 0; j < other.polys.len; j += 1) {
+                if (has_side(raasta_nav_mesh_get_poly(other, j), a, b) == 1) {
+                    links = links + 1;
+                    expect(_raasta_ids_have(_raasta_nav_poly_beside(p), j) == 1, "who shares a side is a neighbour");
+                }
+            }
+        }
+        # Two convex polygons share one side at most, or some in a row, and no neighbour is there twice.
+        expect(p.neighbors.len <= links, "and nobody else is");
+        for (var i = 1; i < p.neighbors.len; i += 1) {
+            var at = p.neighbors.ptr + 8 * i;
+            expect(load64(at - 8) < load64(at), "neighbours are in order");
+        }
+        parts = parts + 1;
+    }
+    expect(left == 0, "the polygons cover the star");
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var a: RaastaNavMesh;
+    var b: RaastaNavMesh;
+    mesh = &a;
+    other = &b;
+    raasta_nav_mesh_init(mesh, 0);
+    raasta_nav_mesh_init(other, 0);
+    for (var i = 0; i < ROUNDS; i += 1) {
+        resize();
+        if (i % 3 == 2) {
+            bakes();
+        } else {
+            heap();
+            for (var k = 0; k < 6; k += 1) {
+                points();
+                rays();
+            }
+            files();
+        }
+    }
+    raasta_nav_mesh_drop(mesh);
+    raasta_nav_mesh_drop(other);
+    raasta_buf_drop(&bytes);
+    raasta_buf_drop(&again_bytes);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(held > ROUNDS / 4 && beside > ROUNDS / 2 && met > ROUNDS / 2, "every kind of answer is among them");
+    expect(refusals > ROUNDS / 4 && parts > ROUNDS && read > ROUNDS / 20 && broken > ROUNDS / 20, "... and of file");
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

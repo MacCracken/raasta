@@ -277,6 +277,10 @@ class NavMesh:
 
     # ── points ──
 
+    def _whole(self):
+        """The polygons whose corners are all finite. Another holds no point, and none is given on it."""
+        return [q for q in self.polys if not self.rules.finite_only or finite(*q.vertices)]
+
     def find_poly_at(self, p):
         return next((q.id for q in self.polys if holds(q.vertices, p, self.rules)), None)
 
@@ -289,7 +293,7 @@ class NavMesh:
         if self.find_poly_at(p) is not None:
             return p
         found = None
-        for poly in self.polys:
+        for poly in self._whole():
             near = nearest_on_polygon(p, poly.vertices, rules)
             if near is None or not rules.finite_only and not distance(p, near, rules.e) < inf:
                 continue
@@ -307,7 +311,7 @@ class NavMesh:
         if d == (0.0, 0.0) or not finite(o, d):
             return None
         best, found = inf, None
-        for poly in self.polys:
+        for poly in self._whole():
             v = poly.vertices
             # Which side of the ray a vertex lies on is asked of the vertex, so that both its edges have the same answer.
             sides = [d[0] * (y - o[1]) - d[1] * (x - o[0]) for x, y in v]
@@ -349,9 +353,11 @@ class NavMesh:
 
     def random_point(self, pick, u, v):
         """A point of the mesh for three numbers of [0, 1): evenly spread over its area when they are."""
-        rules = self.rules
+        rules, whole = self.rules, self._whole()
+        if rules.chances_held:
+            pick, u, v = (0.0 if isnan(r) else min(max(r, 0.0), 1.0) for r in (pick, u, v))
         e, least = rules.e, 0.0 if rules.zero_tests else EPSILON
-        areas = [e(abs(area2(p.vertices, rules)) * 0.5) if len(p.vertices) > 2 else 0.0 for p in self.polys]
+        areas = [e(abs(area2(p.vertices, rules)) * 0.5) if len(p.vertices) > 2 and p in whole else 0.0 for p in self.polys]
         total = 0.0
         for a in areas:
             total = e(total + a)
