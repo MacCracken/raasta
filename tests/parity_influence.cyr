@@ -1,0 +1,96 @@
+# parity_influence.cyr — the replay of the golden module `influence`, for tests/parity.tcyr. Its documents are
+# parity_json.cyr's.
+
+# One change of the map, or one question, its name at input k and its arguments behind it. Returns the input after them,
+# or a number past them all for a name this suite does not know.
+fn _par_influence_edit(m: *RaastaInfluenceMap, k): i64 {
+    var p = _par_i(k);
+    var n = load64(&_par_in_len + 8 * k);
+    var a = _par_i(k + 1);
+    var b = _par_i(k + 2);
+    if (_par_eq(p, n, "set") == 1) {
+        raasta_influence_map_set(m, a, b, _par_h(k + 3));
+        return k + 4;
+    }
+    if (_par_eq(p, n, "add") == 1) {
+        raasta_influence_map_add(m, a, b, _par_h(k + 3));
+        return k + 4;
+    }
+    if (_par_eq(p, n, "get") == 1) {
+        _par_got_h(raasta_influence_map_get(m, a, b));
+        return k + 3;
+    }
+    if (_par_eq(p, n, "decay") == 1) {
+        raasta_influence_map_decay(m, _par_h(k + 1));
+        return k + 2;
+    }
+    if (_par_eq(p, n, "clear") == 1) {
+        raasta_influence_map_clear(m);
+        return k + 1;
+    }
+    if (_par_eq(p, n, "max_value") == 1) {
+        _par_got_h(raasta_influence_map_max_value(m));
+        return k + 1;
+    }
+    if (_par_eq(p, n, "min_value") == 1) {
+        _par_got_h(raasta_influence_map_min_value(m));
+        return k + 1;
+    }
+    var at: HVec2f;
+    store32(&at, a);
+    store32(&at + 4, b);
+    if (_par_eq(p, n, "sample") == 1) {
+        _par_got_h(raasta_influence_map_sample(m, &at));
+        return k + 3;
+    }
+    if (_par_eq(p, n, "stamp_circle") == 1) {
+        raasta_influence_map_stamp_circle(m, &at, _par_h(k + 3), _par_h(k + 4));
+        return k + 5;
+    }
+    return PAR_MAX + 1;
+}
+
+# Records the bits of the values as text, 8 hex digits for each, or `nan`.
+fn _par_got_values(m: *RaastaInfluenceMap): i64 {
+    var text = alloc(9 * m.values.len + 1);
+    if (text == 0) { return 0; }
+    var n = 0;
+    for (var k = 0; k < m.values.len; k += 1) {
+        var bits = load32(raasta_influence_map_values(m) + 4 * k);
+        if (k > 0) {
+            store8(text + n, 44);
+            n = n + 1;
+        }
+        if ((bits & 0x7FFFFFFF) > 0x7F800000) {
+            memcpy(text + n, "nan", 3);
+            n = n + 3;
+            continue;
+        }
+        for (var shift = 28; shift >= 0; shift -= 4) {
+            store8(text + n, load8("0123456789abcdef" + ((bits >> shift) & 15)));
+            n = n + 1;
+        }
+    }
+    return _par_got_bytes(115, text, n);
+}
+
+# influence: a map made, or one made, changed and asked.
+fn _par_influence(fp, n): i64 {
+    var edit = _par_eq(fp, n, "InfluenceMap::edit");
+    if (edit == 0 && _par_eq(fp, n, "InfluenceMap::new") == 0) { return 0; }
+    var m: RaastaInfluenceMap;
+    raasta_influence_map_init(&m, 0);
+    if (raasta_influence_map_new(&m, _par_i(0), _par_i(1), _par_h(2)) != RAASTA_ERR_NONE) { return 1; }
+    if (edit == 1) {
+        var k = 3;
+        while (k < _par_in_n) { k = _par_influence_edit(&m, k); }
+        if (k == _par_in_n) { _par_got_values(&m); }
+    } else {
+        _par_got(105, raasta_influence_map_width(&m));
+        _par_got(105, raasta_influence_map_height(&m));
+        _par_got_h(raasta_influence_map_cell_size(&m));
+        _par_got(118, m.values.len);
+    }
+    raasta_influence_map_drop(&m);
+    return 1;
+}

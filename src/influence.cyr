@@ -1,0 +1,304 @@
+# influence.cyr — influence maps: a number for each cell of a grid of its own, such as danger, a scent that fades or the
+# value of a place. Its values are changed and read here; what they mean is the caller's.
+# spec: influence.rs
+#
+# A cell is (x, y), and its value the one at y·width + x. Places are worked out in f64, and each change of a value
+# rounds it once to an f32 (ADR 007). Outside the map every value is 0, and every change is passed over.
+
+# A map of `width` by `height` cells, whose side is `cell_size` in the world's units; `values` has an f32 for each.
+#
+# Call raasta_influence_map_init on a new record before anything else, and raasta_influence_map_drop when done with it.
+struct RaastaInfluenceMap {
+    width;
+    height;
+    cell_size: f32;
+    values: RaastaBuf;
+}
+
+# The values' buffer inside `m`.
+#must_use
+#inline
+fn _raasta_influence_map_buf(m: *RaastaInfluenceMap): *RaastaBuf {
+    var p = m;
+    return p + offsetof(RaastaInfluenceMap, values);
+}
+
+# Makes `m` a map without cells, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_influence_map_init(m: *RaastaInfluenceMap, owner): i64 {
+    m.width = 0;
+    m.height = 0;
+    m.cell_size = 1.0;                                                  # lit: a grid's
+    return raasta_buf_init(_raasta_influence_map_buf(m), owner);
+}
+
+# Frees the cells and leaves `m` as raasta_influence_map_init does, with the same owner.
+fn raasta_influence_map_drop(m: *RaastaInfluenceMap): i64 {
+    raasta_buf_drop(_raasta_influence_map_buf(m));
+    return raasta_influence_map_init(m, m.values.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_influence_map_init does.
+#must_use
+fn raasta_influence_map_clone(dst: *RaastaInfluenceMap, src: *RaastaInfluenceMap): i64 {
+    raasta_influence_map_init(dst, src.values.owner);
+    var e = _raasta_buf_clone(_raasta_influence_map_buf(dst), _raasta_influence_map_buf(src), 4);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    dst.width = src.width;
+    dst.height = src.height;
+    dst.cell_size = src.cell_size;
+    return e;
+}
+
+# How many cells `width` by `height` are, or -1 when that is no i64.
+#must_use
+fn _raasta_influence_cells(width, height): i64 {
+    if (height > 0 && width > 0x7FFFFFFFFFFFFFFF / height) { return 0 - 1; }
+    return width * height;
+}
+
+# Makes `m` a map of `width` by `height` cells whose values are 0, in place of what it was. A cell size below 2⁻²³, or a
+# NaN, counts as 2⁻²³, and infinity as the largest f32. Sides whose product is no i64 give a map without cells, of sides
+# 0. RAASTA_ERR_INVALID_PARAMETER for a negative side, and RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
+#must_use
+fn raasta_influence_map_new(m: *RaastaInfluenceMap, width, height, cell_size: f32): i64 {
+    if (width < 0 || height < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var cells = _raasta_influence_cells(width, height);
+    if (cells < 0) {
+        width = 0;
+        height = 0;
+        cells = 0;
+    }
+    var e = _raasta_buf_reserve(_raasta_influence_map_buf(m), cells, 4);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    m.width = width;
+    m.height = height;
+    m.cell_size = _raasta_cell_size(cell_size);
+    m.values.len = cells;
+    _raasta_influence_map_zero(m);
+    return e;
+}
+
+# The cells in a row.
+#must_use
+fn raasta_influence_map_width(m: *RaastaInfluenceMap): i64 { return m.width; }
+
+# The rows.
+#must_use
+fn raasta_influence_map_height(m: *RaastaInfluenceMap): i64 { return m.height; }
+
+# The side of a cell, in the world's units.
+#must_use
+fn raasta_influence_map_cell_size(m: *RaastaInfluenceMap): f32 { return m.cell_size; }
+
+# The address of the values, f32s row by row, width times height of them; 0 when there is none. It holds until the map
+# is made anew, read from a document or dropped.
+#must_use
+fn raasta_influence_map_values(m: *RaastaInfluenceMap): i64 {
+    if (m.values.len == 0) { return 0; }
+    return m.values.ptr;
+}
+
+# The address of the value of the cell (x, y), or 0 outside the map.
+#must_use
+#inline
+fn _raasta_influence_map_at(m: *RaastaInfluenceMap, x, y): i64 {
+    if (x < 0 || y < 0 || x >= m.width || y >= m.height) { return 0; }
+    return m.values.ptr + 4 * (y * m.width + x);
+}
+
+# ── values ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The value of the cell (x, y), 0 outside the map.
+#must_use
+fn raasta_influence_map_get(m: *RaastaInfluenceMap, x, y): f32 {
+    var at = _raasta_influence_map_at(m, x, y);
+    var value: f32 = 0.0;
+    if (at != 0) { value = load32(at); }
+    return value;
+}
+
+# Gives the cell (x, y) a value, any f32.
+fn raasta_influence_map_set(m: *RaastaInfluenceMap, x, y, value: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::influence::set");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var at = _raasta_influence_map_at(m, x, y);
+    if (at != 0) { store32(at, load32(&value)); }
+    return 0;
+}
+
+# Adds `delta` to the value of the cell (x, y).
+fn raasta_influence_map_add(m: *RaastaInfluenceMap, x, y, delta: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::influence::add");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var at = _raasta_influence_map_at(m, x, y);
+    if (at != 0) { _raasta_influence_raise(at, 1, delta); }
+    return 0;
+}
+
+# Adds `delta` to the `n` f32s at p. The f64 sum of two f32s, rounded to an f32, is their exact sum rounded once.
+fn _raasta_influence_raise(p, n, delta: f32): i64 {
+    var more: f64 = delta;
+    for (var end = p + 4 * n; p < end; p += 4) {
+        var held: f32 = load32(p);
+        var sum: f64 = held;
+        var once: f32 = sum + more;
+        store32(p, load32(&once));
+    }
+    return 0;
+}
+
+# The value at the position `pos` in the world: that of the cell it lies in, a position on the edge of two being in the
+# later one. It is 0 outside the map, and for a coordinate that is a NaN.
+#must_use
+fn raasta_influence_map_sample(m: *RaastaInfluenceMap, pos: *HVec2f): f32 {
+    var x: f64 = pos.x;
+    var y: f64 = pos.y;
+    var size: f64 = m.cell_size;
+    var nothing: f32 = 0.0;
+    if (x != x || y != y) { return nothing; }
+    return raasta_influence_map_get(m, _raasta_cell_number(x, size), _raasta_cell_number(y, size));
+}
+
+# Adds `value` to every cell whose centre is within `radius` of `center`, both in the world's units. A radius that is
+# negative or a NaN reaches no cell, and neither does a centre that is not finite.
+fn raasta_influence_map_stamp_circle(m: *RaastaInfluenceMap, center: *HVec2f, radius: f32, value: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::influence::stamp_circle");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var c: RaastaCells;
+    var size: f64 = m.cell_size;
+    if (_raasta_circle_cells(&c, center, radius, size) == 0) { return 0; }
+    if (_raasta_cells_clip(&c, m.width, m.height) == 0) { return 0; }
+    for (var y = c.y0; y <= c.y1; y += 1) {
+        var first, last = _raasta_circle_row(&c, y, center, radius, size);
+        _raasta_influence_raise(m.values.ptr + 4 * (y * m.width + first), last - first + 1, value);
+    }
+    return 0;
+}
+
+# Multiplies every value by `factor`, held to 0 to 1. A NaN leaves the map as it is.
+#
+# The lanes multiply f32s in one rounding, which is what an f64 product stored in an f32 has.
+fn raasta_influence_map_decay(m: *RaastaInfluenceMap, factor: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::influence::decay");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var asked: f64 = factor;
+    if (asked != asked) { return 0; }
+    var held: f32 = _raasta_clamp(asked, 0.0, 1.0);
+    var row: f32[64];
+    for (var k = 0; k < 64; k += 1) { store32(&row + 4 * k, load32(&held)); }
+    var p = m.values.ptr;
+    var left = m.values.len;
+    while (left >= 64) {
+        f32v_mul(p, p, &row, 64);
+        p = p + 256;
+        left = left - 64;
+    }
+    f32v_mul(p, p, &row, left);
+    return 0;
+}
+
+# Makes every value 0.
+fn raasta_influence_map_clear(m: *RaastaInfluenceMap): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::influence::clear");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_influence_map_zero(m);
+}
+
+# The same without a span. Two values are a word, and an odd last one is written alone.
+fn _raasta_influence_map_zero(m: *RaastaInfluenceMap): i64 {
+    var n = m.values.len;
+    _raasta_fill_words(m.values.ptr, 0, n >> 1);
+    if ((n & 1) == 1) { store32(m.values.ptr + 4 * (n - 1), 0); }
+    return 0;
+}
+
+# The largest value, 0 for a map without cells. A NaN counts for nothing: where there is nothing else it is -infinity.
+#must_use
+fn raasta_influence_map_max_value(m: *RaastaInfluenceMap): f32 {
+    var top: f64 = -F64_INFINITY;
+    if (m.values.len == 0) { top = 0.0; }
+    for (var k = 0; k < m.values.len; k += 1) {
+        var held: f32 = load32(m.values.ptr + 4 * k);
+        var v: f64 = held;
+        top = _raasta_max(top, v);
+    }
+    var once: f32 = top;
+    return once;
+}
+
+# The smallest value, 0 for a map without cells. A NaN counts for nothing: where there is nothing else it is infinity.
+#must_use
+fn raasta_influence_map_min_value(m: *RaastaInfluenceMap): f32 {
+    var low: f64 = F64_INFINITY;
+    if (m.values.len == 0) { low = 0.0; }
+    for (var k = 0; k < m.values.len; k += 1) {
+        var held: f32 = load32(m.values.ptr + 4 * k);
+        var v: f64 = held;
+        low = _raasta_min(low, v);
+    }
+    var once: f32 = low;
+    return once;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the map as serde writes it. A value that is not finite is `null`, which neither 1.1.0 nor this library reads.
+#must_use
+fn raasta_influence_map_to_json(m: *RaastaInfluenceMap, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "width") | _raasta_buf_int(out, m.width);
+    e = e | _raasta_json_put_key(out, "height") | _raasta_buf_int(out, m.height);
+    e = e | _raasta_json_put_key(out, "cell_size") | _raasta_json_put_f32(out, m.cell_size);
+    e = e | _raasta_json_put_key(out, "values") | _raasta_json_put_f32s(out, m.values.ptr, m.values.len);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads an `InfluenceMap`, into the record at `out`, and refuses what does not fit
+# together as 1.1.0 does. A cell size past the f32s is the largest of them, as raasta_influence_map_new has it.
+#must_use
+fn raasta_influence_map_from_json(out: *RaastaInfluenceMap, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var values: RaastaBuf;
+    raasta_buf_init(&values, out.values.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 4);
+    var width = _raasta_json_count(&r, _raasta_json_field(&r, v, 0, "width"));
+    var height = _raasta_json_count(&r, _raasta_json_field(&r, v, 1, "height"));
+    var cell_size: f32 = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "cell_size"));
+    _raasta_json_numbers(&r, _raasta_json_field(&r, v, 3, "values"), &values, 0);
+    var size: f64 = cell_size;
+    var top: f64 = F32_MAX;
+    if (r.code == RAASTA_ERR_NONE) {
+        r.name = "InfluenceMap";
+        if (size <= 0.0) {                                              # no number of a document is a NaN
+            _raasta_json_refuse(&r, "the cell size must be positive");
+        } elif (values.len != _raasta_influence_cells(width, height)) {
+            _raasta_json_refuse(&r, "values has not one for every cell");
+        }
+    }
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&values);
+        return e;
+    }
+    raasta_influence_map_drop(out);
+    out.width = width;
+    out.height = height;
+    if (size > top) { size = top; }
+    out.cell_size = size;
+    out.values = values;
+    return e;
+}

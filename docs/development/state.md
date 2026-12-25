@@ -33,7 +33,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M2 part 2: `grid_search`: A\* and its variants, components, `RectSearch`; the bench twins of all of these | done 2026-12-24 |
 | M2 part 3: `grid_jps` and `query` | done 2026-12-24 |
 | M2 part 4: `grid_theta`, with line of sight | done 2026-12-24 |
-| M2 part 5: `grid_flow` and `influence`, and the close of M2 | — |
+| M2 part 5: `grid_flow` and `influence`, and the close of M2 | done 2026-12-24 |
 | M3–M9 | — |
 
 The split of M0, M1 and M2 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
@@ -266,7 +266,7 @@ written** (plan §5).
   already, and 17 of 18 faults in the model are found by them; the other changes no answer.
 - **`query`**: `GridPathQuery`, a record that a caller keeps, over the search that all of A\*'s variants share. The module is complete, so the gate now
   asks for its whole surface and all its tests.
-- **One small difference** is new (ADR 005 row 116), and **one choice came up**: which searches get a form that takes the caller's record (E29).
+- **One small difference** is new (ADR 005 row 116), and **one choice came up**: which searches get a form that takes the caller's record (E29: A\* alone, as in 1.1.0).
 - **Golden rows**: 854 of jump points in `grid_search`, and the module `query` with 158, whose rows are several searches with one record; 14,436 in
   eleven modules.
 - **17 more of `grid.rs`'s tests** are ported, all 9 of `query.rs`'s, and 4 bench twins.
@@ -288,11 +288,29 @@ written** (plan §5).
   walls 2.0; in Rust's record that is 7.9, 2.1 and 3.5.
 - **Planted faults**: 96 of 104 in the module; the other eight change no answer. In the gate 46 of 46. See [`port-parity.md`](port-parity.md).
 
+### M2 part 5, 2026-12-24
+
+- **`grid_flow`**: flow fields. The search that A\* uses runs backwards from the goal over the whole grid, and each cell gets the step to the cell
+  before it. The field is a buffer that the caller keeps; memory that is refused leaves it as it was.
+- **`influence`**: `InfluenceMap`, whole. A place's cell and a circle's cells come from `grid`'s own functions, so both modules agree on them, and decay
+  runs in vector lanes, as P6 decided.
+- **One choice was settled**: E29, A\* alone has a form that takes the caller's record. **No new difference**: ADR 005 row 37, on infinite cell sizes,
+  covers an influence map's document too.
+- **The truth has influence maps now**, in rationals, with a sweep of their own: 9,189 cases, 0 wrong; 506,350 in all. 33 faults planted in the model:
+  32 are found, and the other changes no answer.
+- **Golden rows**: 482 flow fields in `grid_search`, and the module `influence` with 896; 17,298 in twelve modules.
+- **The last 7 of `grid.rs`'s tests** are ported, all 17 of `influence.rs`'s, and 4 bench twins. The suites `grid_flow.tcyr` and `influence.tcyr`, a sixth
+  and a seventh fuzzer, and influence maps among the documents that `json.fcyr` damages.
+- **Speed**: not in the record yet. The host is still busy, so these four twins wait beside Theta\*'s three. Within one run a flow field over 50 × 50
+  cells takes 24 times what A\* takes across them; in Rust's record that is 30.
+- **Planted faults**: 141 of 146 in the two modules and in what `grid` and `json` gained; the other five change no answer. In the gate 46 of 46. See
+  [`port-parity.md`](port-parity.md). The gate's run with the spans caught `influence.tcyr` without the logging module, as it did two suites in part 2.
+- **M2 is complete**: 89 of 89 items of its surface, 156 of 156 of its tests, and 22 of 22 of its benches.
+
 ## Open questions
 
 - **For M8**: sakshi keeps one stack of spans for the whole process, so `parallel`'s workers must open none.
 
-- **E29**, needed by the close of M2 (plan §3.4): which searches get a form that takes the caller's query record? Proposed: A\* alone, as in 1.1.0.
 - **E20 to E23**, needed by M4 (plan §3.4): an eroded polygon can become several; "too narrow" is reported as the clearance that is kept;
   `smooth_path` uses the mesh's real walls; arcs in steps of 22.5°.
 - **E9**, needed by M7: does `separation` push harder when a neighbour is closer? Proposed: as it is, with the sentence
@@ -311,16 +329,17 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `query` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Ten suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (15,370 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `query.tcyr` (171) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
-runs out, `json.fcyr` damages 90,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition. `grid_theta.fcyr` does the same for sight, legs and the paths at any angle over 4,000 more.
-`raasta.bcyr` times the heap and a buffer, and `grid.bcyr` holds the bench twins.
+Twelve suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (16,748 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+runs out, `json.fcyr` damages 105,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition. `grid_theta.fcyr` does the same for sight, legs and the paths at any angle over 4,000 more. `grid_flow.fcyr` holds the fields over 6,000 grids to least costs found by trying every step, and `influence.fcyr` keeps 3,000 maps
+beside a plain list of their values.
+`raasta.bcyr` times the heap and a buffer, and `grid.bcyr` and `influence.bcyr` hold the bench twins.
 
-The Rust test ledger stands at 146 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 18 have their twins.
+The Rust test ledger stands at 170 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 22 have their twins.
 
 ## Dependencies
 
@@ -337,4 +356,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M2 part 5, `grid_flow` and `influence` and the close of M2, on the maintainer's word. It needs an answer to E29.
+M3, dynamic grids: `dstar`, `incremental`, `hpa` and `batch`, on the maintainer's word. The seven bench twins that wait for a quiet host are owed.

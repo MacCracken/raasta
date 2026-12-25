@@ -416,28 +416,6 @@ fn ported_jumps() {
     return 0;
 }
 
-var rolls = 0;
-var some_costs: f32[7] = { 0.25, 0.5, 1.0, 1.0, 1.0, 2.0, 5.0 };
-
-# The next number of 1.1.0's generator for its random grids, below n.
-fn rolled(n): i64 {
-    rolls = rolls * 6364136223846793005 + 1442695040888963407;
-    return (rolls >> 33) % n;
-}
-
-# 1.1.0's random grid: 3 to 14 cells a side, a tenth to four tenths of them closed, and cells of several costs if asked.
-fn rolled_grid(g: *RaastaNavGrid, with_costs): i64 {
-    var w = 3 + rolled(12);
-    var h = 3 + rolled(12);
-    remade(g, w, h);
-    var closed = 10 + rolled(30);
-    for (var i = 0; i < w * h; i += 1) {
-        if (rolled(100) < closed) { raasta_nav_grid_set_walkable(g, i % w, i / w, 0); }
-        if (with_costs == 1) { raasta_nav_grid_set_cost(g, i % w, i / w, some_costs[rolled(7)]); }
-    }
-    return 0;
-}
-
 # 1 when each search that promises a cheapest path has one between two random cells, or none when there is none.
 fn all_cheapest(g: *RaastaNavGrid, first): i64 {
     var x = rolled(g.width);
@@ -478,7 +456,7 @@ fn ported_together() {
     rolls = 0x00a57a25;
     var right = 0;
     for (var i = 0; i < 400; i += 1) {
-        rolled_grid(&g, 0);
+        assert_eq(rolled_grid(&g, 0), RAASTA_ERR_NONE, "a random grid");
         right = right + all_cheapest(&g, JUMPS);
     }
     assert_eq(right, 400, "jump points on 400 random grids");
@@ -486,7 +464,7 @@ fn ported_together() {
     rolls = 0x0b713a1e;
     right = 0;
     for (var i = 0; i < 400; i += 1) {
-        rolled_grid(&g, i % 2);
+        assert_eq(rolled_grid(&g, i % 2), RAASTA_ERR_NONE, "a random grid");
         g.allow_diagonal = i % 4 != 0;
         right = right + all_cheapest(&g, ASTAR);
     }

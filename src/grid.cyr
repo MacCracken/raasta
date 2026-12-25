@@ -207,12 +207,20 @@ fn raasta_nav_grid_try_new(g: *RaastaNavGrid, width, height, cell_size: f32, err
 fn raasta_nav_grid_new(g: *RaastaNavGrid, width, height, cell_size: f32): i64 {
     var e = raasta_nav_grid_try_new(g, width, height, cell_size, 0);
     if (e != RAASTA_ERR_GRID_OVERFLOW && e != RAASTA_ERR_INVALID_CELL_SIZE) { return e; }
+    return raasta_nav_grid_try_new(g, 1, 1, _raasta_cell_size(cell_size), 0);
+}
+
+# The cell size to take for `cell_size`: itself from 2⁻²³ on, the largest f32 for infinity, and 2⁻²³ for the rest, a NaN
+# among them.
+#must_use
+fn _raasta_cell_size(cell_size: f32): f32 {
     var size: f64 = cell_size;
     var top: f64 = F32_MAX;
     var least: f64 = _RAASTA_F32_EPSILON;
-    if (size > top) { size = top; } elif (f64_is_finite(size) == 0 || size < least) { size = least; }
+    if (size > top) { size = top; }
+    if (size != size || size < least) { size = least; }
     var once: f32 = size;
-    return raasta_nav_grid_try_new(g, 1, 1, once, 0);
+    return once;
 }
 
 # The cells in a row.
@@ -355,10 +363,16 @@ struct RaastaCells { x0; y0; x1; y1; }
 # Takes from `c` what lies off the grid. Returns 1 when a cell is left.
 #must_use
 fn _raasta_nav_grid_clip(g: *RaastaNavGrid, c: *RaastaCells): i64 {
+    return _raasta_cells_clip(c, g.width, g.height);
+}
+
+# Takes from `c` what lies outside `width` by `height` cells. Returns 1 when a cell is left.
+#must_use
+fn _raasta_cells_clip(c: *RaastaCells, width, height): i64 {
     if (c.x0 < 0) { c.x0 = 0; }
     if (c.y0 < 0) { c.y0 = 0; }
-    if (c.x1 >= g.width) { c.x1 = g.width - 1; }
-    if (c.y1 >= g.height) { c.y1 = g.height - 1; }
+    if (c.x1 >= width) { c.x1 = width - 1; }
+    if (c.y1 >= height) { c.y1 = height - 1; }
     return c.x0 <= c.x1 && c.y0 <= c.y1;
 }
 
@@ -389,11 +403,8 @@ fn _raasta_nav_grid_fill_circle(g: *RaastaNavGrid, center: *HVec2f, radius: f32,
     if (_raasta_circle_cells(&c, center, radius, size) == 0) { return 0; }
     if (_raasta_nav_grid_clip(g, &c) == 0) { return 0; }
     for (var y = c.y0; y <= c.y1; y += 1) {
-        for (var x = c.x0; x <= c.x1; x += 1) {
-            if (_raasta_circle_holds(x, y, center, radius, size) == 1) {
-                _raasta_nav_grid_write_walkable(g, y * g.width + x, on);
-            }
-        }
+        var first, last = _raasta_circle_row(&c, y, center, radius, size);
+        for (var x = first; x <= last; x += 1) { _raasta_nav_grid_write_walkable(g, y * g.width + x, on); }
     }
     return 0;
 }
@@ -406,24 +417,39 @@ fn _raasta_circle_cells(out: *RaastaCells, center: *HVec2f, radius: f32, size: f
     var cy: f64 = center.y;
     var r: f64 = radius;
     if (f64_is_finite(cx) == 0 || f64_is_finite(cy) == 0 || r != r || r < 0.0) { return 0; }
-    out.x0 = _raasta_cell_along(cx - r, size);
-    out.y0 = _raasta_cell_along(cy - r, size);
-    out.x1 = _raasta_cell_along(cx + r, size);
-    out.y1 = _raasta_cell_along(cy + r, size);
+    out.x0 = _raasta_cell_number(cx - r, size);
+    out.y0 = _raasta_cell_number(cy - r, size);
+    out.x1 = _raasta_cell_number(cx + r, size);
+    out.y1 = _raasta_cell_number(cy + r, size);
     return 1;
 }
 
-# 1 when the centre of the cell (x, y) of `size` lies in the circle or on it.
+# The cells of row y, from c.x0 to c.x1, whose centres lie in the circle or on it: the first and the last, which comes
+# before the first where there is none. Along a row the distance falls and then rises, and rounding keeps that, so no
+# cell between the two is outside.
 #must_use
-fn _raasta_circle_holds(x, y, center: *HVec2f, radius: f32, size: f64): i64 {
+fn _raasta_circle_row(c: *RaastaCells, y, center: *HVec2f, radius: f32, size: f64): (i64, i64) {
     var cx: f64 = center.x;
     var cy: f64 = center.y;
     var r: f64 = radius;
-    var dx: f64 = _raasta_cell_centre(x, size);
     var dy: f64 = _raasta_cell_centre(y, size);
-    dx = dx - cx;
     dy = dy - cy;
-    return dx * dx + dy * dy <= r * r;
+    var reach: f64 = r * r;
+    var first = c.x0;
+    var last = c.x1;
+    while (first <= last) {
+        var dx: f64 = _raasta_cell_centre(first, size);
+        dx = dx - cx;
+        if (dx * dx + dy * dy <= reach) { break; }
+        first = first + 1;
+    }
+    while (last > first) {
+        var ex: f64 = _raasta_cell_centre(last, size);
+        ex = ex - cx;
+        if (ex * ex + dy * dy <= reach) { break; }
+        last = last - 1;
+    }
+    return (first, last);
 }
 
 # Closes every cell whose centre is within `radius` of `center`, both in the world's units. A radius that is negative or
@@ -536,20 +562,36 @@ fn raasta_nav_grid_nearest_walkable(g: *RaastaNavGrid, pos: *RaastaGridPos, out:
 
 # ── places in the world ─────────────────────────────────────────────────────────────────────────────────────────────
 
-# The k with k·size ≤ x < (k + 1)·size, held to the i32s, for an f32 x that is no NaN and an f32 size above 0.
+# The k with k·size ≤ x < (k + 1)·size, for an f32 x that is no NaN and an f32 size above 0.
 #
 # The f64 quotient never falls short of a whole number that x ÷ size reaches, but it can reach one that x ÷ size falls
 # short of. k·size − x is 0 or a whole number of 2⁻²⁵ths of the size, both being f32s, so that takes a k past 2²⁸. There
 # the sign of x − k·size decides, which one rounding keeps.
 #must_use
-fn _raasta_cell_along(x: f64, size: f64): i64 {
+fn _raasta_cell_whole(x: f64, size: f64): f64 {
     var k: f64 = f64_floor(x / size);
     var far: f64 = f64_abs(k);
     if (far >= 268435456.0) {                                               # lit: 2²⁸
         var past: f64 = f64_fma(-k, size, x);
         if (past < 0.0) { k = k - 1.0; }
     }
+    return k;
+}
+
+# That k as a cell's coordinate, held to the i32s.
+#must_use
+fn _raasta_cell_along(x: f64, size: f64): i64 {
+    var k: f64 = _raasta_cell_whole(x, size);
     return _raasta_as_i32(k);
+}
+
+# That k as a number, held to ±2⁶²: past every cell there is memory for.
+#must_use
+fn _raasta_cell_number(x: f64, size: f64): i64 {
+    var k: f64 = _raasta_cell_whole(x, size);
+    var most: f64 = 4611686018427387904.0;                                  # lit: 2⁶²
+    k = _raasta_clamp(k, -most, most);
+    return f64_to(k);
 }
 
 # The middle of cell k of `size`, along one side.
@@ -614,7 +656,7 @@ fn raasta_nav_grid_from_json(out: *RaastaNavGrid, p, n, err: *RaastaError): i64 
     var height = _raasta_json_count(&r, _raasta_json_field(&r, v, 1, "height"));
     var cell_size: f32 = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "cell_size"));
     _raasta_json_u64s(&r, _raasta_json_field(&r, v, 3, "walkable"), &words);
-    _raasta_json_costs(&r, _raasta_json_field(&r, v, 4, "costs"), &costs);
+    _raasta_json_numbers(&r, _raasta_json_field(&r, v, 4, "costs"), &costs, 1);
     var diagonal = _raasta_json_bool(&r, _raasta_json_field(&r, v, 5, "allow_diagonal"));
     var cells = width * height;                # it can wrap round only where the check below refuses the sides
     if (r.code == RAASTA_ERR_NONE) {

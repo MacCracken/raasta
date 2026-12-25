@@ -333,6 +333,46 @@ def cells_in_circle(width, height, size, centre, radius):
             if sum((a - b) ** 2 for a, b in zip(centre_of(c, size), (cx, cy))) <= r * r}
 
 
+class Influence:
+    """An influence map as it is documented: rationals, each rounded once to an f32 where it is stored. `round32` does that."""
+
+    def __init__(self, width, height, size, round32):
+        self.width, self.height, self.size, self.round32 = width, height, size, round32
+        self.values = dict.fromkeys(product(range(width), range(height)), Fraction(0))
+
+    def store(self, cell, exact):
+        self.values[cell] = q(self.round32(exact))
+
+    def set(self, cell, value):
+        if cell in self.values:
+            self.values[cell] = q(value)
+
+    def add(self, cell, delta):
+        if cell in self.values:
+            self.store(cell, self.values[cell] + q(delta))
+
+    def stamp(self, centre, radius, value):
+        for cell in cells_in_circle(self.width, self.height, self.size, centre, radius):
+            self.add(cell, value)
+
+    def decay(self, factor):
+        for cell, v in self.values.items():
+            self.store(cell, v * min(max(q(factor), Fraction(0)), Fraction(1)))
+
+    def sample(self, position):
+        return self.values.get(cell_of(position, self.size), Fraction(0))
+
+    def judge(self, values, top, low):
+        """The port's values row by row, and the greatest and the least it finds; 0 for both of a map without cells."""
+        for (x, y), v in self.values.items():
+            if q(values[y * self.width + x]) != v:
+                raise Wrong(f"({x}, {y}) holds {values[y * self.width + x]!r}, where {float(v)!r} is right")
+        for got, pick in ((top, max), (low, min)):
+            if q(got) != pick(self.values.values(), default=0):
+                raise Wrong(f"{pick.__name__}: {got!r}")
+        return 0
+
+
 def cluster(cell, size):
     """The test for the cells of the HPA* cluster that holds a cell."""
     home = tuple(c // size for c in cell)

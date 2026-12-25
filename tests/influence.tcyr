@@ -1,0 +1,319 @@
+# influence.tcyr — influence maps: 1.1.0's tests of them, and what the port adds, which is a cell size without an end,
+# places past the i32s, documents that say why they are refused, and memory that is owned, can run out, and is given
+# back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/influence.cyr"
+
+# Makes `m` another map, which has to be there.
+fn remade(m: *RaastaInfluenceMap, width, height, cell_size: f32): i64 {
+    assert_eq(raasta_influence_map_new(m, width, height, cell_size), RAASTA_ERR_NONE, "a new map");
+    return 0;
+}
+
+# 1 when the cell (x, y) holds exactly `want`.
+fn holds(m: *RaastaInfluenceMap, x, y, want: f64): i64 {
+    var v: f64 = raasta_influence_map_get(m, x, y);
+    return v == want;
+}
+
+# 1 when the value at (x, y) in the world is exactly `want`.
+fn sampled(m: *RaastaInfluenceMap, x: f64, y: f64, want: f64): i64 {
+    var at: HVec2f;
+    hvec2f_set(&at, x, y);
+    var v: f64 = raasta_influence_map_sample(m, &at);
+    return v == want;
+}
+
+# 1 when the greatest value is `top` and the least is `low`.
+fn between(m: *RaastaInfluenceMap, low: f64, top: f64): i64 {
+    var a: f64 = raasta_influence_map_min_value(m);
+    var b: f64 = raasta_influence_map_max_value(m);
+    return a == low && b == top;
+}
+
+# 1 when each of the map's `n` values is 0.
+fn blank(m: *RaastaInfluenceMap, n): i64 {
+    var p = raasta_influence_map_values(m);
+    var none = m.values.len == n;
+    for (var k = 0; k < n; k += 1) { none = none && load32(p + 4 * k) == 0; }
+    return none;
+}
+
+# influence.rs: values set, changed and read.
+fn ported_values() {
+    test_group("1.1.0's tests: values");
+    var m: RaastaInfluenceMap;
+    var at: HVec2f;
+    raasta_influence_map_init(&m, 0);
+    # rust src/influence.rs: new_initializes_to_zero
+    remade(&m, 4, 4, 1.0);
+    assert_eq(blank(&m, 16), 1, "16 values of 0");
+    # rust src/influence.rs: get_set
+    raasta_influence_map_set(&m, 2, 3, 5.0);
+    assert(holds(&m, 2, 3, 5.0) == 1 && holds(&m, 0, 0, 0.0) == 1, "one that is set, and no other");
+    # rust src/influence.rs: add_accumulates
+    raasta_influence_map_add(&m, 1, 1, 3.0);
+    raasta_influence_map_add(&m, 1, 1, 2.0);
+    assert_eq(holds(&m, 1, 1, 5.0), 1, "two that add up");
+    # rust src/influence.rs: sample_world_position
+    remade(&m, 10, 10, 2.0);
+    raasta_influence_map_set(&m, 1, 1, 7.0);
+    assert_eq(sampled(&m, 2.5, 2.5, 7.0), 1, "the value of the cell around a position");
+    # rust src/influence.rs: stamp_circle_affects_nearby_cells
+    remade(&m, 10, 10, 1.0);
+    hvec2f_set(&at, 5.0, 5.0);
+    raasta_influence_map_stamp_circle(&m, &at, 1.5, 1.0);
+    assert(holds(&m, 5, 5, 1.0) == 1 && holds(&m, 0, 0, 0.0) == 1, "a circle reaches its middle and not the corner");
+    # Right after it, so that nothing is left over from the circle before.
+    raasta_influence_map_stamp_circle(&m, &at, 1.5, 1.0);
+    raasta_influence_map_stamp_circle(&m, &at, -1.5, 8.0);
+    raasta_influence_map_stamp_circle(&m, &at, F32_NAN, 8.0);
+    assert_eq(between(&m, 0.0, 2.0), 1, "none of a negative radius, or of a NaN, reaches a cell");
+    # rust src/influence.rs: decay_reduces_values
+    remade(&m, 4, 4, 1.0);
+    raasta_influence_map_set(&m, 0, 0, 10.0);
+    raasta_influence_map_decay(&m, 0.5);
+    assert_eq(holds(&m, 0, 0, 5.0), 1, "half of what it was");
+    # rust src/influence.rs: clear_resets_all
+    raasta_influence_map_set(&m, 0, 0, 10.0);
+    raasta_influence_map_set(&m, 3, 3, 20.0);
+    raasta_influence_map_clear(&m);
+    assert_eq(blank(&m, 16), 1, "a cleared map is as new");
+    # rust src/influence.rs: max_min_values
+    raasta_influence_map_set(&m, 0, 0, -5.0);
+    raasta_influence_map_set(&m, 1, 1, 10.0);
+    raasta_influence_map_set(&m, 2, 2, 3.0);
+    assert_eq(between(&m, -5.0, 10.0), 1, "the least and the greatest");
+    # rust src/influence.rs: decay_ignores_invalid_factor
+    raasta_influence_map_decay(&m, F32_NAN);
+    assert_eq(between(&m, -5.0, 10.0), 1, "a factor that is a NaN changes nothing");
+    raasta_influence_map_decay(&m, -1.0);
+    assert_eq(between(&m, 0.0, 0.0), 1, "one below 0 counts as 0");
+    raasta_influence_map_set(&m, 0, 0, 10.0);
+    raasta_influence_map_decay(&m, 2.0);
+    assert_eq(holds(&m, 0, 0, 10.0), 1, "... and one above 1 as 1");
+    raasta_influence_map_drop(&m);
+    return 0;
+}
+
+# influence.rs: outside, and maps without cells.
+fn ported_edges() {
+    test_group("1.1.0's tests: outside");
+    var m: RaastaInfluenceMap;
+    raasta_influence_map_init(&m, 0);
+    # rust src/influence.rs: out_of_bounds_returns_zero
+    remade(&m, 4, 4, 1.0);
+    for (var k = 0; k < 16; k += 1) { raasta_influence_map_set(&m, k % 4, k / 4, 7.0); }
+    var past = holds(&m, 10, 10, 0.0) + holds(&m, 4, 0, 0.0) + holds(&m, 0, 4, 0.0);
+    var before = holds(&m, -1, 0, 0.0) + holds(&m, 0, -1, 0.0) + holds(&m, -1, 1, 0.0);
+    assert(past == 3 && before == 3, "0 past the last cell, and before the first");
+    # rust src/influence.rs: sample_outside_map_returns_zero
+    assert(sampled(&m, -3.0, -3.0, 0.0) == 1 && sampled(&m, -0.5, 0.5, 0.0) == 1, "0 left of the map");
+    assert(sampled(&m, 0.5, -0.5, 0.0) == 1 && sampled(&m, -F64_INFINITY, 0.5, 0.0) == 1, "... and above it");
+    assert(sampled(&m, F64_NAN, 0.5, 0.0) == 1 && sampled(&m, 0.5, F64_NAN, 0.0) == 1, "... and at no place");
+    assert(sampled(&m, 4.5, 0.5, 0.0) == 1 && sampled(&m, 0.5, 0.5, 7.0) == 1, "... and to the right, but not inside");
+    # rust src/influence.rs: new_overflowing_dimensions_gives_empty_map
+    remade(&m, 0x7FFFFFFFFFFFFFFF, 2, 1.0);                     # Rust's test has usize::MAX
+    var none = raasta_influence_map_width(&m) == 0 && raasta_influence_map_height(&m) == 0;
+    assert(none == 1 && raasta_influence_map_values(&m) == 0, "a map past every count has no cells");
+    assert(holds(&m, 0, 0, 0.0) == 1 && sampled(&m, 0.5, 0.5, 0.0) == 1, "... and is 0 everywhere");
+    # rust src/influence.rs: max_min_on_empty_map_are_zero
+    remade(&m, 0, 0, 1.0);
+    assert_eq(between(&m, 0.0, 0.0), 1, "nothing is the greatest, and 0 stands for it");
+    raasta_influence_map_drop(&m);
+    return 0;
+}
+
+# Makes `b` the text `doc`.
+fn document(b: *RaastaBuf, doc: cstring): i64 {
+    b.len = 0;
+    assert_eq(_raasta_buf_cstr(b, doc), RAASTA_ERR_NONE, "a document");
+    return 0;
+}
+
+# The document `doc` is refused with the text `why`.
+fn refused(m: *RaastaInfluenceMap, doc: cstring, why: cstring): i64 {
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    assert_eq(raasta_influence_map_from_json(m, doc, strlen(doc), &err), RAASTA_ERR_DESERIALIZE, why);
+    assert_eq(err.msg.len == strlen(why) && memeq(err.msg.ptr, why, err.msg.len) == 1, 1, "... and says so");
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# influence.rs: a map's JSON.
+fn ported_json() {
+    test_group("1.1.0's tests: JSON");
+    var m: RaastaInfluenceMap;
+    var back: RaastaInfluenceMap;
+    var b: RaastaBuf;
+    raasta_influence_map_init(&m, 0);
+    raasta_influence_map_init(&back, 0);
+    raasta_buf_init(&b, 0);
+    # rust src/influence.rs: serde_roundtrip
+    remade(&m, 3, 3, 2.0);
+    raasta_influence_map_set(&m, 1, 1, 42.0);
+    assert_eq(raasta_influence_map_to_json(&m, &b), RAASTA_ERR_NONE, "a map is written");
+    assert_eq(raasta_influence_map_from_json(&back, b.ptr, b.len, 0), RAASTA_ERR_NONE, "... and read");
+    var size: f64 = raasta_influence_map_cell_size(&back);
+    assert(back.width == 3 && back.height == 3 && size == 2.0 && holds(&back, 1, 1, 42.0) == 1, "... as it was");
+    # rust src/influence.rs: deserialize_rejects_mismatched_values_len
+    var few = "InfluenceMap: values has not one for every cell";
+    refused(&back, "{\"width\":4,\"height\":4,\"cell_size\":1.0,\"values\":[]}", few);
+    refused(&back, "{\"width\":9223372036854775807,\"height\":2,\"cell_size\":1.0,\"values\":[]}", few);
+    refused(&back, "[4294967296,4294967296,1.0,[]]", few);      # whose product wraps round to 0
+    # rust src/influence.rs: deserialize_rejects_bad_cell_size
+    var flat = "InfluenceMap: the cell size must be positive";
+    refused(&back, "{\"width\":1,\"height\":1,\"cell_size\":0.0,\"values\":[0.0]}", flat);
+    refused(&back, "{\"width\":1,\"height\":1,\"cell_size\":-1.0,\"values\":[0.0]}", flat);
+    refused(&back, "[1,1,1.0,[null]]", "values: expected a number");
+    refused(&back, "[1,1,1.0,7]", "values: expected an array");
+    assert(back.width == 3 && holds(&back, 1, 1, 42.0) == 1, "the map stands through all of them");
+    document(&b, "{\"width\":1,\"height\":2,\"cell_size\":0.5,\"values\":[1.0,2.0]}");
+    assert_eq(raasta_influence_map_from_json(&back, b.ptr, b.len, 0), RAASTA_ERR_NONE, "one that fits together");
+    assert(holds(&back, 0, 1, 2.0) == 1 && back.values.len == 2, "... has its values");
+    # rust src/influence.rs: new_sanitizes_cell_size_and_roundtrips
+    for (var k = 0; k < 4; k += 1) {
+        var bad: f32 = 0.0;
+        if (k == 1) { bad = -2.0; }
+        if (k == 2) { bad = F32_NAN; }
+        if (k == 3) { bad = F32_INFINITY; }                     # which 1.1.0 keeps, and cannot read again
+        remade(&m, 2, 2, bad);
+        size = raasta_influence_map_cell_size(&m);
+        assert(size > 0.0 && f64_is_finite(size) == 1, "a map's cells have a size, whatever is asked");
+        b.len = 0;
+        assert_eq(raasta_influence_map_to_json(&m, &b), RAASTA_ERR_NONE, "... and it is written");
+        assert_eq(raasta_influence_map_from_json(&back, b.ptr, b.len, 0), RAASTA_ERR_NONE, "... and read");
+    }
+    # A buffer that cannot grow is left as it was.
+    var tight: RaastaBuf;
+    raasta_buf_init(&tight, 0);
+    document(&tight, "kept");
+    fl_fail_after(0);
+    var e = raasta_influence_map_to_json(&m, &tight);
+    fl_fail_after(0 - 1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && tight.len == 4, "a map that finds no room is not written in part");
+    raasta_buf_drop(&tight);
+    raasta_influence_map_drop(&m);
+    raasta_influence_map_drop(&back);
+    raasta_buf_drop(&b);
+    return 0;
+}
+
+var last: f32[2] = { 5.0, 7.0 };
+
+# Places so far off that an i32 does not count their cells, which a map may still have.
+fn far() {
+    test_group("places far off");
+    var c: RaastaCells;
+    var at: HVec2f;
+    hvec2f_set(&at, 1099511627776.0, -1099511627776.0);         # 2⁴⁰
+    assert_eq(_raasta_circle_cells(&c, &at, 0.0, 1.0), 1, "a circle around one");
+    assert(c.x0 == 1099511627776 && c.x1 == c.x0 && c.y0 == 0 - c.x0 && c.y1 == c.y0, "... reaches its cell");
+    hvec2f_set(&at, F32_MAX, F32_MAX);
+    assert_eq(_raasta_circle_cells(&c, &at, F32_MAX, 0.5), 1, "a circle to the end of the f32s");
+    assert(c.x0 == 0 && c.x1 == 4611686018427387904 && c.y1 == c.x1, "... past every cell");
+    assert_eq(_raasta_circle_cells(&c, &at, F32_INFINITY, 1.0), 1, "... and one without an end");
+    assert(c.x0 == 0 - 4611686018427387904 && c.y0 == c.x0 && c.x1 == 0 - c.x0, "... both ways");
+    # A map wider than the i32s: only its record and its last two values, for no other is read.
+    var m: RaastaInfluenceMap;
+    var end = 4294967040;                                       # 2³² - 256, which is an f32
+    raasta_influence_map_init(&m, 0);
+    m.width = end + 1;
+    m.height = 1;
+    m.values.ptr = &last - 4 * (end - 1);
+    m.values.len = end + 1;
+    assert(holds(&m, end, 0, 7.0) == 1 && holds(&m, end - 1, 0, 5.0) == 1, "the last cells of a very wide map");
+    assert_eq(sampled(&m, 4294967040.0, 0.5, 7.0), 1, "... at their place in the world");
+    assert_eq(sampled(&m, 4294967296.0, 0.5, 0.0), 1, "... and nothing past them");
+    hvec2f_set(&at, 4294967040.0, 0.5);
+    raasta_influence_map_stamp_circle(&m, &at, 0.5, 1.0);
+    assert(holds(&m, end, 0, 8.0) == 1 && holds(&m, end - 1, 0, 6.0) == 1, "a circle there reaches both");
+    return 0;
+}
+
+# A map owns its values, can be made again and again, and gives everything back.
+fn owned() {
+    test_group("a map's memory");
+    var m: RaastaInfluenceMap;
+    var twin: RaastaInfluenceMap;
+    memset(&m, 7, sizeof(RaastaInfluenceMap));
+    raasta_influence_map_init(&m, 0);
+    var size: f64 = m.cell_size;
+    assert(m.width == 0 && m.height == 0 && m.values.len == 0 && size == 1.0, "no cells, whatever the record held");
+    remade(&m, 5, 3, 0.25);
+    raasta_influence_map_set(&m, 4, 2, 9.0);
+    assert_eq(raasta_influence_map_clone(&twin, &m), RAASTA_ERR_NONE, "a clone");
+    raasta_influence_map_set(&m, 4, 2, 1.0);
+    size = twin.cell_size;
+    assert(twin.width == 5 && twin.height == 3 && size == 0.25, "... has the same shape");
+    assert_eq(holds(&twin, 4, 2, 9.0), 1, "... has its own values");
+    assert_eq(raasta_influence_map_values(&twin), twin.values.ptr, "their address");
+    # A smaller one in the place of a larger, and one that finds no memory.
+    var held = twin.values.ptr;
+    for (var k = 0; k < 15; k += 1) { raasta_influence_map_set(&twin, k % 5, k / 5, 3.0); }
+    remade(&twin, 3, 3, 1.0);
+    assert(twin.values.ptr == held && blank(&twin, 9) == 1, "another in its place takes no memory, and is new");
+    raasta_influence_map_set(&twin, 2, 2, 3.0);
+    var e = raasta_influence_map_new(&twin, 1000000000, 1000000000, 1.0);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && twin.width == 3 && holds(&twin, 2, 2, 3.0) == 1, "more than memory holds");
+    e = raasta_influence_map_new(&twin, 9223372036854775807, 1, 1.0);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && twin.width == 3, "... up to the last count");
+    e = raasta_influence_map_new(&twin, 0 - 1, 3, 1.0);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && twin.width == 3, "a negative width");
+    e = raasta_influence_map_new(&twin, 3, 0 - 1, 1.0);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && twin.width == 3, "... or height");
+    raasta_influence_map_drop(&twin);
+    assert(twin.width == 0 && twin.height == 0 && twin.values.ptr == 0, "a dropped map has no cells");
+    for (var k = 0; k <= 1; k += 1) {
+        fl_fail_after(k);
+        e = raasta_influence_map_clone(&twin, &m);
+        fl_fail_after(0 - 1);
+        assert_eq(e == RAASTA_ERR_NONE, k == 1, "a clone takes one block");
+        assert_eq(twin.width == 5 && twin.height == 3, k == 1, "... and has no cells without it");
+        raasta_influence_map_drop(&twin);
+    }
+    raasta_influence_map_drop(&m);
+    # It keeps the Allocator it was given, whatever is read into it.
+    var a = fail_after_n_allocs(2);
+    raasta_influence_map_init(&m, a);
+    var doc = "[1,1,1,[2]]";
+    assert_eq(raasta_influence_map_from_json(&m, doc, strlen(doc), 0), RAASTA_ERR_NONE, "a map is read");
+    assert(m.values.owner == a && test_allocator_alloc_count(a) == 1, "... into its Allocator's memory");
+    assert_eq(raasta_influence_map_clone(&twin, &m), RAASTA_ERR_NONE, "and copied into the same");
+    assert(twin.values.owner == a && test_allocator_alloc_count(a) == 2, "... which has no more");
+    assert_eq(raasta_influence_map_from_json(&m, doc, strlen(doc), 0), RAASTA_ERR_OUT_OF_MEMORY, "... for another");
+    assert_eq(holds(&m, 0, 0, 2.0), 1, "... and the first stands");
+    raasta_influence_map_drop(&twin);
+    raasta_influence_map_drop(&m);
+    assert_eq(m.values.owner, a, "a dropped map has it still");
+    return 0;
+}
+
+# Runs the groups with poisoned memory, which is what counts live blocks and finds stray writes.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    ported_values();
+    ported_edges();
+    ported_json();
+    far();
+    owned();
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

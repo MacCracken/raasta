@@ -1,0 +1,58 @@
+# grid_flow.cyr — the flow field over a grid: from every cell the first step of a cheapest path to one goal.
+# spec: grid.rs
+#
+# It is one search from the goal that runs backwards over all cells, so it costs about what one long path does, and
+# answers for any number of agents.
+
+# Makes `field`, a buffer of RaastaGridPos, a flow field towards `goal`: for each cell, row by row, the step (dx, dy)
+# from it to the next cell of a cheapest path, both of them -1, 0 or 1. It is (0, 0) in the goal and wherever there is
+# no path, so everywhere when the goal is closed or off the grid. RAASTA_ERR_OUT_OF_MEMORY leaves `field` as it was.
+# The goal may lie in `field`.
+#must_use
+fn raasta_nav_grid_flow_field(g: *RaastaNavGrid, goal: *RaastaGridPos, field: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::grid::flow_field");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var n = g.width * g.height;
+    var q: RaastaSearch;
+    _raasta_search_init(&q, 0);
+    var e = RAASTA_ERR_NONE;
+    if (raasta_nav_grid_is_walkable(g, goal.x, goal.y) == 1) {
+        var all: RaastaCells;
+        _raasta_nav_grid_all(g, &all);
+        e = _raasta_search_reset(&q, g, &all);
+        q.backwards = 1;
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(&q, g, goal.x, goal.y); }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_run(&q, g); }
+    }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(field, n, sizeof(RaastaGridPos)); }
+    if (e == RAASTA_ERR_NONE) {
+        _raasta_fill_words(field.ptr, 0, n);
+        _raasta_search_arrows(&q, field.ptr);
+        field.len = n;
+    }
+    _raasta_search_drop(&q);
+    return _raasta_search_end(e, err);
+}
+
+# Writes for each cell of `q`, whose rectangle is a whole grid, the step to the cell before it at p, which holds zeros:
+# none for the start and for what was not reached. A search that was never made ready has no cells.
+fn _raasta_search_arrows(q: *RaastaSearch, p): i64 {
+    var w = q.width;
+    var i = 0;
+    for (var row = 0; row < q.cost.len; row += w) {
+        for (var x = 0; x < w; x += 1) {
+            var c: f64 = _raasta_search_cost(q, i);
+            var next = load64(q.from.ptr + 8 * i) - 1;
+            if (f64_is_finite(c) == 1 && next >= 0) {
+                var at: *RaastaGridPos = _raasta_grid_pos_at(p + i * sizeof(RaastaGridPos));
+                var dy = (next >= row + w) - (next < row);
+                at.x = next - row - dy * w - x;
+                at.y = dy;
+            }
+            i = i + 1;
+        }
+    }
+    return 0;
+}

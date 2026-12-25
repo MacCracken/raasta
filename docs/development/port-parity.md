@@ -580,6 +580,32 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Flow fields and influence maps, M2 part 5
+
+**Do the sweeps see a field or a map that is wrong?** 33 faults, one at a time, in the model: 32 are found. The other opens a closed cell again, which
+changes no answer. Influence maps had no truth of their own before this part. It keeps each value as a rational and rounds it once where it is
+stored; the new sweep `influence` holds the model to it.
+
+**Planted faults: 141 of 146 are caught** in `grid_flow`, `influence` and what `grid` and `json` gained for them: 115 by the suites, 26 by the golden
+rows. A copy with a comment changed passes. The five that are left change no answer:
+
+- a clone that starts without its owner, which the copy of the values sets again;
+- no question whether two rows of cells overflow: twice any width past the i64s is negative, and is refused as such;
+- the last 64 values decayed as a remainder, by the same product;
+- the greatest value found with `>` in place of `_raasta_max`, which keeps the first of two zeros too;
+- a cell size that is the least one replaced by the least one.
+
+The first round caught 139 and showed **one gap in the suite**: a circle of a negative radius was stamped only where nothing was left over from a
+circle before it. It also showed **two checks that did nothing**, which are gone: whether the goal was reached before the arrows are written, and
+whether a document's cell size is a NaN, which no document can say.
+
+**A search without an estimate still works one out**, times 0. Skipping it takes 7 to 9 % off a flow field and puts 3 % on A\* over 50 × 50 cells, in six
+runs of each version in turn on a busy host. So it stays.
+
+**Not timed for the record yet**: the host was busy, with a load of 12 to 130. Within the same runs `flow_field_50x50` takes 24 times what
+`grid_astar_50x50` does, where Rust's record has 30. Beside P6's loops the flow fields take 1.35 and 1.38 times as long, since they run the search
+that all share and P6 had one of their own; a circle takes 0.86 times and decay 0.97.
+
 ## Paths at any angle, M2 part 4
 
 **Do the sweeps see a Theta\* that is wrong?** 42 faults, one at a time, in the model's sight, its cost of a leg and its two searches: 32 are found as

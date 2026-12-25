@@ -25,7 +25,7 @@ nor a row fails the surface gate. `docs/guides/migration-2.0.md` (M9) is written
 | 4 | f32 arithmetic | f64, rounded once where a value is stored or returned ([ADR 007](007-f32-data-f64-evaluation.md)) | class B |
 | 5 | closures, and generics over them | `cb(ctx, …)` called through `callptr` (D10) | class S |
 | 6 | `Vec` and `String` fields, builders | owned arrays with `_init`, `_drop` and `_clone`; a refused allocation returns `RAASTA_ERR_OUT_OF_MEMORY` where Rust aborts | element-wise |
-| 7 | searches that allocate their scratch on each call | the same, and a form that takes the caller's query record (D11) | class S |
+| 7 | searches that allocate their scratch on each call, and `GridPathQuery` for A\* | the same: A\* alone has a form that takes the caller's query record, `RaastaGridPathQuery` (D11, E29) | class S |
 | 8 | the order of a `HashMap`, and of ties in a `BinaryHeap` | specified ([ADR 008](008-specified-orders.md)) | class S |
 | 9 | `#[non_exhaustive]` enums | integer `RAASTA_*` members, append-only, with the `_ =>` arm. A number that is no member is refused | class A |
 | 10 | counts, sizes and ids as `usize` or `u32` | a negative one, or one past the Rust type's range, is `RAASTA_ERR_INVALID_PARAMETER` | tests |
@@ -92,7 +92,7 @@ and rules, but in rows 32, 33 and 35 with only that repair undone.
 | 34 | G3 | HPA\* crosses an entrance in its middle, whatever that costs | where crossing costs least; a cell of infinite cost ends an entrance, and no route enters one | no path beside an infinite cost; past a cell of cost 1,000, a route of 1,016.9 where 17.9 is best |
 | 35 | G18 | HPA\* walks a cluster's path backwards for the other direction | on weighted ground each direction has its own | 10 of 797 routes dearer than its own graph allows, by up to 5.5 % |
 | 36 | ADR 008 | `PathBatcher` moves its last request into a gap | the active requests stay in order of priority, then of arrival | out of order after 236 of 3,223 frames |
-| 37 | P4 | `find_path_weighted` with an infinite weight multiplies it by an estimate of 0; `InfluenceMap::new` keeps an infinite cell size | the largest f32 stands for infinity in both, as `NavGrid::new`'s fallback has it | a NaN key at the goal |
+| 37 | P4 | `find_path_weighted` with an infinite weight multiplies it by an estimate of 0; `InfluenceMap::new` keeps an infinite cell size, and so does its JSON (`1e39`) | the largest f32 stands for infinity in all three, as `NavGrid::new`'s fallback has it | a NaN key at the goal |
 | 113 | M2 | a circle whose centre is infinite closes every cell when its radius is infinite too, and none otherwise | a centre that is not finite is no place, as in row 28: such a circle holds no cell, whatever its radius | always |
 
 **Choices the sweep of the grids raised**, accepted by the maintainer on 2026-12-22 (plan §3.4, E10 to E14):

@@ -29,8 +29,8 @@ Figures are ns per call. "—" is a twin not yet landed, and "— ³" one that h
 | `jps_50x50_obstacles` | 10,278 | 26,402 |
 | `theta_50x50` | 44,595 | — ³ |
 | `theta_50x50_obstacles` | 121,440 | — ³ |
-| `flow_field_20x20` | 21,078 | — |
-| `flow_field_50x50` | 168,580 | — |
+| `flow_field_20x20` | 21,078 | — ³ |
+| `flow_field_50x50` | 168,580 | — ³ |
 | `navmesh_path_10_polys` | 424 | — |
 | `navmesh_path_100_polys` | 2,537 | — |
 | `navmesh_path_500_polys` | 13,131 | — |
@@ -67,8 +67,8 @@ Figures are ns per call. "—" is a twin not yet landed, and "— ³" one that h
 | `rvo_step_100_agents` | 126,070 | — |
 | `blend_weighted_8` | 8.2 | — |
 | `formation_slots_20` | 143 | — |
-| `influence_stamp_circle` ² | 610 | — |
-| `influence_decay_100x100` ² | 733 | — |
+| `influence_stamp_circle` ² | 610 | — ³ |
+| `influence_decay_100x100` ² | 733 | — ³ |
 | `collider_nav_20x20` | 28,682 | — |
 | `heightfield_bake_20x20` | 139,810 | — |
 | `heightfield_bake_obstacles` | 278,960 | — |

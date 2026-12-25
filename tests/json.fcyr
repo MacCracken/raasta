@@ -1,10 +1,9 @@
 # json.fcyr — damaged JSON through the codecs of 1.1.0's types, under `cyrius fuzz --poison=ab --bounds`.
 #
-# Each input is a document with a few bytes changed, cut short, or random bytes. A document that is read is written back
-# and read again to the same bytes, unless it holds a number past the f32s, which is written as `null` and which only a
-# grid's costs may be; a refused one
-# gives a reason and leaves the output as it was; and neither leaves a block behind. One input in four is read with
-# memory that runs out. Values are parity.tcyr's.
+# Each input is a document with a few bytes changed, cut short, or random bytes. A document that is read is written
+# back and read again to the same bytes, unless it holds a number past the f32s, which is written as `null` and which
+# only a grid's costs may be; a refused one gives a reason and leaves the output as it was; and neither leaves a block
+# behind. One input in four is read with memory that runs out. Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -13,11 +12,13 @@ include "src/heap.cyr"
 include "src/error.cyr"
 include "src/json.cyr"
 include "src/path.cyr"
+include "src/logging.cyr"
 include "src/grid.cyr"
+include "src/influence.cyr"
 
-const ROUNDS = 90000;
+const ROUNDS = 105000;
 const ROOM = 400;
-const FORMS = 6;
+const FORMS = 7;
 
 var state = 0x2545F4914F6CDD1D;
 var bad = 0;
@@ -62,6 +63,9 @@ fn seed(k): cstring {
         15 => { return "[2,2,0.5,[18446744073709551615],[1.0,null,1e39,0],false]"; }
         16 => { return "{\"width\":0,\"height\":3,\"cell_size\":1,\"walkable\":[],\"costs\":[]," +
                 "\"allow_diagonal\":true}"; }
+        18 => { return "{\"width\":2,\"height\":1,\"cell_size\":0.5,\"values\":[1.5,-0.0]}"; }
+        19 => { return "[1,3,1e39,[-1e39,1e-45,7]]"; }
+        20 => { return "{\"values\":[],\"cell_size\":1,\"height\":0,\"width\":9223372036854775807}"; }
         _ => { return "[7,10,1,[1,9223372036854775808],[1,1,1,1,1,1,1,2,2,2,2,2,2,2,1,1,1,1,1,1,1,3,3,3,3,3,3,3,1,1,1" +
                 ",1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],true]"; }
     }
@@ -148,6 +152,15 @@ fn through(form, p, n, err: *RaastaError, out: *RaastaBuf): i64 {
         expect(g.costs.len == g.width * g.height, "a grid has a cost for each cell");
         if (e == RAASTA_ERR_NONE) { e = raasta_nav_grid_to_json(&g, out); }
         raasta_nav_grid_drop(&g);
+    } elif (form == 6) {
+        var m: RaastaInfluenceMap;
+        raasta_influence_map_init(&m, 0);
+        e = raasta_influence_map_from_json(&m, p, n, err);
+        expect(e == RAASTA_ERR_NONE || (m.values.ptr == 0 && m.width == 0), "a refused map is as it was");
+        expect(m.values.len == m.width * m.height, "a map has a value for each cell");
+        whole = finite(m.values.ptr, m.values.len);
+        if (e == RAASTA_ERR_NONE) { e = raasta_influence_map_to_json(&m, out); }
+        raasta_influence_map_drop(&m);
     } else {
         var r: RaastaPathResult;
         raasta_path_result_init(&r, 0);

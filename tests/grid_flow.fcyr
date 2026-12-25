@@ -1,0 +1,149 @@
+# grid_flow.fcyr — flow fields over random grids, under `cyrius fuzz --poison=ab --bounds`.
+#
+# The least cost from every cell to the goal is found by trying each step again and again. An arrow is a step that may
+# be made and that keeps to it; there is none in the goal, and none where no way is. Memory that runs out leaves a field
+# as it was. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/grid_flow.cyr"
+include "tests/walks.cyr"
+
+const GRIDS = 6000;
+const SIDE = 11;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# A random grid: more or fewer cells closed, all of one cost, of a few, or of any, and now and then an infinite one.
+fn some_grid(g: *RaastaNavGrid): i64 {
+    raasta_nav_grid_init(g, 0);
+    if (raasta_nav_grid_try_new(g, 1 + below(SIDE), 1 + below(SIDE), 1.0, 0) != RAASTA_ERR_NONE) {
+        return expect(0, "a small grid");
+    }
+    g.allow_diagonal = below(3) > 0;
+    var closed = below(40);
+    var kind = below(4);
+    for (var i = 0; i < g.width * g.height; i += 1) {
+        var x = i % g.width;
+        var y = i / g.width;
+        if (below(100) < closed) { raasta_nav_grid_set_walkable(g, x, y, 0); }
+        if (kind == 1) { raasta_nav_grid_set_cost(g, x, y, f64_from(1 + below(8)) / 4.0); }
+        if (kind == 2) { raasta_nav_grid_set_cost(g, x, y, f64_from(1 + below(1000000)) / 1000.0); }
+        if (kind == 3 && below(5) == 0) { raasta_nav_grid_set_cost(g, x, y, 5.0); }
+        if (kind == 3 && below(20) == 0) { raasta_nav_grid_set_cost(g, x, y, F32_INFINITY); }
+    }
+    return 0;
+}
+
+# Fills walk_cost with the least cost from each cell to `goal`, infinity where no way leads there.
+fn costs_to(g: *RaastaNavGrid, goal: *RaastaGridPos): i64 {
+    var n = g.width * g.height;
+    for (var i = 0; i < n; i += 1) { walk_cost[i] = F64_INFINITY; }
+    if (raasta_nav_grid_is_walkable(g, goal.x, goal.y) == 0) { return 0; }
+    walk_cost[goal.y * g.width + goal.x] = 0.0;
+    var changed = 1;
+    while (changed == 1) {
+        changed = 0;
+        for (var i = 0; i < n; i += 1) {
+            for (var k = 0; k < 9; k += 1) {
+                var there: f64 = by_step(g, i, k % 3 - 1, k / 3 - 1);
+                var old: f64 = walk_cost[i];
+                if (there < old) {
+                    walk_cost[i] = there;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+# What the way from the cell with index i costs that begins with the step (dx, dy), infinity where that is none.
+fn by_step(g: *RaastaNavGrid, i, dx, dy): f64 {
+    var x = i % g.width;
+    var y = i / g.width;
+    var cost: f64 = F64_INFINITY;
+    if (walk_may_step(g, x, y, x + dx, y + dy) == 0) { return cost; }
+    var step: f64 = walk_step(g, x, y, x + dx, y + dy);
+    var rest: f64 = walk_cost[(y + dy) * g.width + x + dx];
+    cost = step + rest;
+    return cost;
+}
+
+# One grid and a field over it. With `starve` memory runs out at some point.
+fn one_field(starve): i64 {
+    var g: RaastaNavGrid;
+    var field: RaastaBuf;
+    some_grid(&g);
+    var goal: RaastaGridPos = RaastaGridPos { 0, 0 };
+    goal.x = below(g.width);
+    goal.y = below(g.height);
+    if (below(20) == 0) { goal.x = goal.x - g.width; }
+    if (below(20) == 0) { goal.y = goal.y + g.height; }
+    raasta_buf_init(&field, 0);
+    if (_raasta_buf_append(&field, &goal, 1, sizeof(RaastaGridPos)) != RAASTA_ERR_NONE) { expect(0, "a field"); }
+    if (starve == 1) { fl_fail_after(below(10)); }
+    var e = raasta_nav_grid_flow_field(&g, field.ptr, &field, 0);           # the goal lies in the field
+    fl_fail_after(0 - 1);
+    if (e != RAASTA_ERR_NONE) {
+        var same = field.len == 1 && raasta_grid_pos_eq(walk_at(&field, 0), &goal) == 1;
+        expect(starve == 1 && e == RAASTA_ERR_OUT_OF_MEMORY && same, "a field stays when memory runs out");
+    } else {
+        expect(field.len == g.width * g.height, "an arrow for each cell");
+        costs_to(&g, &goal);
+        for (var i = 0; i < field.len; i += 1) {
+            var d: *RaastaGridPos = walk_at(&field, i);
+            var least: f64 = walk_cost[i];
+            if (least == 0.0 || f64_is_finite(least) == 0) {
+                expect(d.x == 0 && d.y == 0, "no arrow in the goal, or without a way");
+            } else {
+                var own: f64 = by_step(&g, i, d.x, d.y);
+                expect(walk_same(own, least), "an arrow begins a cheapest path");
+            }
+        }
+    }
+    raasta_buf_drop(&field);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    for (var i = 0; i < GRIDS; i += 1) { one_field(i & 1); }
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

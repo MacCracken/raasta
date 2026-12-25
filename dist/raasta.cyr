@@ -821,16 +821,16 @@ fn _raasta_json_u64s(r: *RaastaJson, v, b: *RaastaBuf): i64 {
     return 0;
 }
 
-# Appends the costs of the array node `v` to `b`, whose elements they are: f32s, and infinity for `null`, as it is
-# written.
-fn _raasta_json_costs(r: *RaastaJson, v, b: *RaastaBuf): i64 {
+# Appends the f32s of the array node `v` to `b`, whose elements they are. With `costs` a `null` is infinity, as it is
+# written; else it is refused.
+fn _raasta_json_numbers(r: *RaastaJson, v, b: *RaastaBuf, costs): i64 {
     if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
     var n = bayan_json_v_arr_len(v);
     if (_raasta_buf_reserve(b, b.len + n, 4) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
     for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
         var c = bayan_json_v_arr_get(v, k);
         var x: f32 = F32_INFINITY;
-        if (bayan_json_v_is_null(c) == 0) { x = _raasta_json_f32(r, c); }
+        if (costs == 0 || bayan_json_v_is_null(c) == 0) { x = _raasta_json_f32(r, c); }
         store32(b.ptr + 4 * b.len, load32(&x));
         b.len = b.len + 1;
     }
@@ -1573,12 +1573,20 @@ fn raasta_nav_grid_try_new(g: *RaastaNavGrid, width, height, cell_size: f32, err
 fn raasta_nav_grid_new(g: *RaastaNavGrid, width, height, cell_size: f32): i64 {
     var e = raasta_nav_grid_try_new(g, width, height, cell_size, 0);
     if (e != RAASTA_ERR_GRID_OVERFLOW && e != RAASTA_ERR_INVALID_CELL_SIZE) { return e; }
+    return raasta_nav_grid_try_new(g, 1, 1, _raasta_cell_size(cell_size), 0);
+}
+
+# The cell size to take for `cell_size`: itself from 2⁻²³ on, the largest f32 for infinity, and 2⁻²³ for the rest, a NaN
+# among them.
+#must_use
+fn _raasta_cell_size(cell_size: f32): f32 {
     var size: f64 = cell_size;
     var top: f64 = F32_MAX;
     var least: f64 = _RAASTA_F32_EPSILON;
-    if (size > top) { size = top; } elif (f64_is_finite(size) == 0 || size < least) { size = least; }
+    if (size > top) { size = top; }
+    if (size != size || size < least) { size = least; }
     var once: f32 = size;
-    return raasta_nav_grid_try_new(g, 1, 1, once, 0);
+    return once;
 }
 
 # The cells in a row.
@@ -1721,10 +1729,16 @@ struct RaastaCells { x0; y0; x1; y1; }
 # Takes from `c` what lies off the grid. Returns 1 when a cell is left.
 #must_use
 fn _raasta_nav_grid_clip(g: *RaastaNavGrid, c: *RaastaCells): i64 {
+    return _raasta_cells_clip(c, g.width, g.height);
+}
+
+# Takes from `c` what lies outside `width` by `height` cells. Returns 1 when a cell is left.
+#must_use
+fn _raasta_cells_clip(c: *RaastaCells, width, height): i64 {
     if (c.x0 < 0) { c.x0 = 0; }
     if (c.y0 < 0) { c.y0 = 0; }
-    if (c.x1 >= g.width) { c.x1 = g.width - 1; }
-    if (c.y1 >= g.height) { c.y1 = g.height - 1; }
+    if (c.x1 >= width) { c.x1 = width - 1; }
+    if (c.y1 >= height) { c.y1 = height - 1; }
     return c.x0 <= c.x1 && c.y0 <= c.y1;
 }
 
@@ -1755,11 +1769,8 @@ fn _raasta_nav_grid_fill_circle(g: *RaastaNavGrid, center: *HVec2f, radius: f32,
     if (_raasta_circle_cells(&c, center, radius, size) == 0) { return 0; }
     if (_raasta_nav_grid_clip(g, &c) == 0) { return 0; }
     for (var y = c.y0; y <= c.y1; y += 1) {
-        for (var x = c.x0; x <= c.x1; x += 1) {
-            if (_raasta_circle_holds(x, y, center, radius, size) == 1) {
-                _raasta_nav_grid_write_walkable(g, y * g.width + x, on);
-            }
-        }
+        var first, last = _raasta_circle_row(&c, y, center, radius, size);
+        for (var x = first; x <= last; x += 1) { _raasta_nav_grid_write_walkable(g, y * g.width + x, on); }
     }
     return 0;
 }
@@ -1772,24 +1783,39 @@ fn _raasta_circle_cells(out: *RaastaCells, center: *HVec2f, radius: f32, size: f
     var cy: f64 = center.y;
     var r: f64 = radius;
     if (f64_is_finite(cx) == 0 || f64_is_finite(cy) == 0 || r != r || r < 0.0) { return 0; }
-    out.x0 = _raasta_cell_along(cx - r, size);
-    out.y0 = _raasta_cell_along(cy - r, size);
-    out.x1 = _raasta_cell_along(cx + r, size);
-    out.y1 = _raasta_cell_along(cy + r, size);
+    out.x0 = _raasta_cell_number(cx - r, size);
+    out.y0 = _raasta_cell_number(cy - r, size);
+    out.x1 = _raasta_cell_number(cx + r, size);
+    out.y1 = _raasta_cell_number(cy + r, size);
     return 1;
 }
 
-# 1 when the centre of the cell (x, y) of `size` lies in the circle or on it.
+# The cells of row y, from c.x0 to c.x1, whose centres lie in the circle or on it: the first and the last, which comes
+# before the first where there is none. Along a row the distance falls and then rises, and rounding keeps that, so no
+# cell between the two is outside.
 #must_use
-fn _raasta_circle_holds(x, y, center: *HVec2f, radius: f32, size: f64): i64 {
+fn _raasta_circle_row(c: *RaastaCells, y, center: *HVec2f, radius: f32, size: f64): (i64, i64) {
     var cx: f64 = center.x;
     var cy: f64 = center.y;
     var r: f64 = radius;
-    var dx: f64 = _raasta_cell_centre(x, size);
     var dy: f64 = _raasta_cell_centre(y, size);
-    dx = dx - cx;
     dy = dy - cy;
-    return dx * dx + dy * dy <= r * r;
+    var reach: f64 = r * r;
+    var first = c.x0;
+    var last = c.x1;
+    while (first <= last) {
+        var dx: f64 = _raasta_cell_centre(first, size);
+        dx = dx - cx;
+        if (dx * dx + dy * dy <= reach) { break; }
+        first = first + 1;
+    }
+    while (last > first) {
+        var ex: f64 = _raasta_cell_centre(last, size);
+        ex = ex - cx;
+        if (ex * ex + dy * dy <= reach) { break; }
+        last = last - 1;
+    }
+    return (first, last);
 }
 
 # Closes every cell whose centre is within `radius` of `center`, both in the world's units. A radius that is negative or
@@ -1902,20 +1928,36 @@ fn raasta_nav_grid_nearest_walkable(g: *RaastaNavGrid, pos: *RaastaGridPos, out:
 
 # ── places in the world ─────────────────────────────────────────────────────────────────────────────────────────────
 
-# The k with k·size ≤ x < (k + 1)·size, held to the i32s, for an f32 x that is no NaN and an f32 size above 0.
+# The k with k·size ≤ x < (k + 1)·size, for an f32 x that is no NaN and an f32 size above 0.
 #
 # The f64 quotient never falls short of a whole number that x ÷ size reaches, but it can reach one that x ÷ size falls
 # short of. k·size − x is 0 or a whole number of 2⁻²⁵ths of the size, both being f32s, so that takes a k past 2²⁸. There
 # the sign of x − k·size decides, which one rounding keeps.
 #must_use
-fn _raasta_cell_along(x: f64, size: f64): i64 {
+fn _raasta_cell_whole(x: f64, size: f64): f64 {
     var k: f64 = f64_floor(x / size);
     var far: f64 = f64_abs(k);
     if (far >= 268435456.0) {                                               # lit: 2²⁸
         var past: f64 = f64_fma(-k, size, x);
         if (past < 0.0) { k = k - 1.0; }
     }
+    return k;
+}
+
+# That k as a cell's coordinate, held to the i32s.
+#must_use
+fn _raasta_cell_along(x: f64, size: f64): i64 {
+    var k: f64 = _raasta_cell_whole(x, size);
     return _raasta_as_i32(k);
+}
+
+# That k as a number, held to ±2⁶²: past every cell there is memory for.
+#must_use
+fn _raasta_cell_number(x: f64, size: f64): i64 {
+    var k: f64 = _raasta_cell_whole(x, size);
+    var most: f64 = 4611686018427387904.0;                                  # lit: 2⁶²
+    k = _raasta_clamp(k, -most, most);
+    return f64_to(k);
 }
 
 # The middle of cell k of `size`, along one side.
@@ -1980,7 +2022,7 @@ fn raasta_nav_grid_from_json(out: *RaastaNavGrid, p, n, err: *RaastaError): i64 
     var height = _raasta_json_count(&r, _raasta_json_field(&r, v, 1, "height"));
     var cell_size: f32 = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "cell_size"));
     _raasta_json_u64s(&r, _raasta_json_field(&r, v, 3, "walkable"), &words);
-    _raasta_json_costs(&r, _raasta_json_field(&r, v, 4, "costs"), &costs);
+    _raasta_json_numbers(&r, _raasta_json_field(&r, v, 4, "costs"), &costs, 1);
     var diagonal = _raasta_json_bool(&r, _raasta_json_field(&r, v, 5, "allow_diagonal"));
     var cells = width * height;                # it can wrap round only where the check below refuses the sides
     if (r.code == RAASTA_ERR_NONE) {
@@ -3254,6 +3296,67 @@ fn raasta_nav_grid_find_path_lazy_theta(g: *RaastaNavGrid, start: *RaastaGridPos
     return e;
 }
 
+# --- grid_flow.cyr ---
+
+# grid_flow.cyr — the flow field over a grid: from every cell the first step of a cheapest path to one goal.
+# spec: grid.rs
+#
+# It is one search from the goal that runs backwards over all cells, so it costs about what one long path does, and
+# answers for any number of agents.
+
+# Makes `field`, a buffer of RaastaGridPos, a flow field towards `goal`: for each cell, row by row, the step (dx, dy)
+# from it to the next cell of a cheapest path, both of them -1, 0 or 1. It is (0, 0) in the goal and wherever there is
+# no path, so everywhere when the goal is closed or off the grid. RAASTA_ERR_OUT_OF_MEMORY leaves `field` as it was.
+# The goal may lie in `field`.
+#must_use
+fn raasta_nav_grid_flow_field(g: *RaastaNavGrid, goal: *RaastaGridPos, field: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::grid::flow_field");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var n = g.width * g.height;
+    var q: RaastaSearch;
+    _raasta_search_init(&q, 0);
+    var e = RAASTA_ERR_NONE;
+    if (raasta_nav_grid_is_walkable(g, goal.x, goal.y) == 1) {
+        var all: RaastaCells;
+        _raasta_nav_grid_all(g, &all);
+        e = _raasta_search_reset(&q, g, &all);
+        q.backwards = 1;
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(&q, g, goal.x, goal.y); }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_run(&q, g); }
+    }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(field, n, sizeof(RaastaGridPos)); }
+    if (e == RAASTA_ERR_NONE) {
+        _raasta_fill_words(field.ptr, 0, n);
+        _raasta_search_arrows(&q, field.ptr);
+        field.len = n;
+    }
+    _raasta_search_drop(&q);
+    return _raasta_search_end(e, err);
+}
+
+# Writes for each cell of `q`, whose rectangle is a whole grid, the step to the cell before it at p, which holds zeros:
+# none for the start and for what was not reached. A search that was never made ready has no cells.
+fn _raasta_search_arrows(q: *RaastaSearch, p): i64 {
+    var w = q.width;
+    var i = 0;
+    for (var row = 0; row < q.cost.len; row += w) {
+        for (var x = 0; x < w; x += 1) {
+            var c: f64 = _raasta_search_cost(q, i);
+            var next = load64(q.from.ptr + 8 * i) - 1;
+            if (f64_is_finite(c) == 1 && next >= 0) {
+                var at: *RaastaGridPos = _raasta_grid_pos_at(p + i * sizeof(RaastaGridPos));
+                var dy = (next >= row + w) - (next < row);
+                at.x = next - row - dy * w - x;
+                at.y = dy;
+            }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
 # --- query.cyr ---
 
 # query.cyr — a path query that a caller keeps, so that search after search uses the same memory.
@@ -3308,4 +3411,311 @@ fn raasta_grid_path_query_find_path(q: *RaastaGridPathQuery, g: *RaastaNavGrid, 
     #endif
     var s: *RaastaSearch = _raasta_grid_path_query_search(q);
     return _raasta_search_astar(s, g, start, goal, 1.0, path, err);                  # lit: the weight of plain A*
+}
+
+# --- influence.cyr ---
+
+# influence.cyr — influence maps: a number for each cell of a grid of its own, such as danger, a scent that fades or the
+# value of a place. Its values are changed and read here; what they mean is the caller's.
+# spec: influence.rs
+#
+# A cell is (x, y), and its value the one at y·width + x. Places are worked out in f64, and each change of a value
+# rounds it once to an f32 (ADR 007). Outside the map every value is 0, and every change is passed over.
+
+# A map of `width` by `height` cells, whose side is `cell_size` in the world's units; `values` has an f32 for each.
+#
+# Call raasta_influence_map_init on a new record before anything else, and raasta_influence_map_drop when done with it.
+struct RaastaInfluenceMap {
+    width;
+    height;
+    cell_size: f32;
+    values: RaastaBuf;
+}
+
+# The values' buffer inside `m`.
+#must_use
+#inline
+fn _raasta_influence_map_buf(m: *RaastaInfluenceMap): *RaastaBuf {
+    var p = m;
+    return p + offsetof(RaastaInfluenceMap, values);
+}
+
+# Makes `m` a map without cells, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_influence_map_init(m: *RaastaInfluenceMap, owner): i64 {
+    m.width = 0;
+    m.height = 0;
+    m.cell_size = 1.0;                                                  # lit: a grid's
+    return raasta_buf_init(_raasta_influence_map_buf(m), owner);
+}
+
+# Frees the cells and leaves `m` as raasta_influence_map_init does, with the same owner.
+fn raasta_influence_map_drop(m: *RaastaInfluenceMap): i64 {
+    raasta_buf_drop(_raasta_influence_map_buf(m));
+    return raasta_influence_map_init(m, m.values.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_influence_map_init does.
+#must_use
+fn raasta_influence_map_clone(dst: *RaastaInfluenceMap, src: *RaastaInfluenceMap): i64 {
+    raasta_influence_map_init(dst, src.values.owner);
+    var e = _raasta_buf_clone(_raasta_influence_map_buf(dst), _raasta_influence_map_buf(src), 4);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    dst.width = src.width;
+    dst.height = src.height;
+    dst.cell_size = src.cell_size;
+    return e;
+}
+
+# How many cells `width` by `height` are, or -1 when that is no i64.
+#must_use
+fn _raasta_influence_cells(width, height): i64 {
+    if (height > 0 && width > 0x7FFFFFFFFFFFFFFF / height) { return 0 - 1; }
+    return width * height;
+}
+
+# Makes `m` a map of `width` by `height` cells whose values are 0, in place of what it was. A cell size below 2⁻²³, or a
+# NaN, counts as 2⁻²³, and infinity as the largest f32. Sides whose product is no i64 give a map without cells, of sides
+# 0. RAASTA_ERR_INVALID_PARAMETER for a negative side, and RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
+#must_use
+fn raasta_influence_map_new(m: *RaastaInfluenceMap, width, height, cell_size: f32): i64 {
+    if (width < 0 || height < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var cells = _raasta_influence_cells(width, height);
+    if (cells < 0) {
+        width = 0;
+        height = 0;
+        cells = 0;
+    }
+    var e = _raasta_buf_reserve(_raasta_influence_map_buf(m), cells, 4);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    m.width = width;
+    m.height = height;
+    m.cell_size = _raasta_cell_size(cell_size);
+    m.values.len = cells;
+    _raasta_influence_map_zero(m);
+    return e;
+}
+
+# The cells in a row.
+#must_use
+fn raasta_influence_map_width(m: *RaastaInfluenceMap): i64 { return m.width; }
+
+# The rows.
+#must_use
+fn raasta_influence_map_height(m: *RaastaInfluenceMap): i64 { return m.height; }
+
+# The side of a cell, in the world's units.
+#must_use
+fn raasta_influence_map_cell_size(m: *RaastaInfluenceMap): f32 { return m.cell_size; }
+
+# The address of the values, f32s row by row, width times height of them; 0 when there is none. It holds until the map
+# is made anew, read from a document or dropped.
+#must_use
+fn raasta_influence_map_values(m: *RaastaInfluenceMap): i64 {
+    if (m.values.len == 0) { return 0; }
+    return m.values.ptr;
+}
+
+# The address of the value of the cell (x, y), or 0 outside the map.
+#must_use
+#inline
+fn _raasta_influence_map_at(m: *RaastaInfluenceMap, x, y): i64 {
+    if (x < 0 || y < 0 || x >= m.width || y >= m.height) { return 0; }
+    return m.values.ptr + 4 * (y * m.width + x);
+}
+
+# ── values ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The value of the cell (x, y), 0 outside the map.
+#must_use
+fn raasta_influence_map_get(m: *RaastaInfluenceMap, x, y): f32 {
+    var at = _raasta_influence_map_at(m, x, y);
+    var value: f32 = 0.0;
+    if (at != 0) { value = load32(at); }
+    return value;
+}
+
+# Gives the cell (x, y) a value, any f32.
+fn raasta_influence_map_set(m: *RaastaInfluenceMap, x, y, value: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::influence::set");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var at = _raasta_influence_map_at(m, x, y);
+    if (at != 0) { store32(at, load32(&value)); }
+    return 0;
+}
+
+# Adds `delta` to the value of the cell (x, y).
+fn raasta_influence_map_add(m: *RaastaInfluenceMap, x, y, delta: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::influence::add");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var at = _raasta_influence_map_at(m, x, y);
+    if (at != 0) { _raasta_influence_raise(at, 1, delta); }
+    return 0;
+}
+
+# Adds `delta` to the `n` f32s at p. The f64 sum of two f32s, rounded to an f32, is their exact sum rounded once.
+fn _raasta_influence_raise(p, n, delta: f32): i64 {
+    var more: f64 = delta;
+    for (var end = p + 4 * n; p < end; p += 4) {
+        var held: f32 = load32(p);
+        var sum: f64 = held;
+        var once: f32 = sum + more;
+        store32(p, load32(&once));
+    }
+    return 0;
+}
+
+# The value at the position `pos` in the world: that of the cell it lies in, a position on the edge of two being in the
+# later one. It is 0 outside the map, and for a coordinate that is a NaN.
+#must_use
+fn raasta_influence_map_sample(m: *RaastaInfluenceMap, pos: *HVec2f): f32 {
+    var x: f64 = pos.x;
+    var y: f64 = pos.y;
+    var size: f64 = m.cell_size;
+    var nothing: f32 = 0.0;
+    if (x != x || y != y) { return nothing; }
+    return raasta_influence_map_get(m, _raasta_cell_number(x, size), _raasta_cell_number(y, size));
+}
+
+# Adds `value` to every cell whose centre is within `radius` of `center`, both in the world's units. A radius that is
+# negative or a NaN reaches no cell, and neither does a centre that is not finite.
+fn raasta_influence_map_stamp_circle(m: *RaastaInfluenceMap, center: *HVec2f, radius: f32, value: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::influence::stamp_circle");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var c: RaastaCells;
+    var size: f64 = m.cell_size;
+    if (_raasta_circle_cells(&c, center, radius, size) == 0) { return 0; }
+    if (_raasta_cells_clip(&c, m.width, m.height) == 0) { return 0; }
+    for (var y = c.y0; y <= c.y1; y += 1) {
+        var first, last = _raasta_circle_row(&c, y, center, radius, size);
+        _raasta_influence_raise(m.values.ptr + 4 * (y * m.width + first), last - first + 1, value);
+    }
+    return 0;
+}
+
+# Multiplies every value by `factor`, held to 0 to 1. A NaN leaves the map as it is.
+#
+# The lanes multiply f32s in one rounding, which is what an f64 product stored in an f32 has.
+fn raasta_influence_map_decay(m: *RaastaInfluenceMap, factor: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::influence::decay");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var asked: f64 = factor;
+    if (asked != asked) { return 0; }
+    var held: f32 = _raasta_clamp(asked, 0.0, 1.0);
+    var row: f32[64];
+    for (var k = 0; k < 64; k += 1) { store32(&row + 4 * k, load32(&held)); }
+    var p = m.values.ptr;
+    var left = m.values.len;
+    while (left >= 64) {
+        f32v_mul(p, p, &row, 64);
+        p = p + 256;
+        left = left - 64;
+    }
+    f32v_mul(p, p, &row, left);
+    return 0;
+}
+
+# Makes every value 0.
+fn raasta_influence_map_clear(m: *RaastaInfluenceMap): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::influence::clear");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_influence_map_zero(m);
+}
+
+# The same without a span. Two values are a word, and an odd last one is written alone.
+fn _raasta_influence_map_zero(m: *RaastaInfluenceMap): i64 {
+    var n = m.values.len;
+    _raasta_fill_words(m.values.ptr, 0, n >> 1);
+    if ((n & 1) == 1) { store32(m.values.ptr + 4 * (n - 1), 0); }
+    return 0;
+}
+
+# The largest value, 0 for a map without cells. A NaN counts for nothing: where there is nothing else it is -infinity.
+#must_use
+fn raasta_influence_map_max_value(m: *RaastaInfluenceMap): f32 {
+    var top: f64 = -F64_INFINITY;
+    if (m.values.len == 0) { top = 0.0; }
+    for (var k = 0; k < m.values.len; k += 1) {
+        var held: f32 = load32(m.values.ptr + 4 * k);
+        var v: f64 = held;
+        top = _raasta_max(top, v);
+    }
+    var once: f32 = top;
+    return once;
+}
+
+# The smallest value, 0 for a map without cells. A NaN counts for nothing: where there is nothing else it is infinity.
+#must_use
+fn raasta_influence_map_min_value(m: *RaastaInfluenceMap): f32 {
+    var low: f64 = F64_INFINITY;
+    if (m.values.len == 0) { low = 0.0; }
+    for (var k = 0; k < m.values.len; k += 1) {
+        var held: f32 = load32(m.values.ptr + 4 * k);
+        var v: f64 = held;
+        low = _raasta_min(low, v);
+    }
+    var once: f32 = low;
+    return once;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the map as serde writes it. A value that is not finite is `null`, which neither 1.1.0 nor this library reads.
+#must_use
+fn raasta_influence_map_to_json(m: *RaastaInfluenceMap, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "width") | _raasta_buf_int(out, m.width);
+    e = e | _raasta_json_put_key(out, "height") | _raasta_buf_int(out, m.height);
+    e = e | _raasta_json_put_key(out, "cell_size") | _raasta_json_put_f32(out, m.cell_size);
+    e = e | _raasta_json_put_key(out, "values") | _raasta_json_put_f32s(out, m.values.ptr, m.values.len);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads an `InfluenceMap`, into the record at `out`, and refuses what does not fit
+# together as 1.1.0 does. A cell size past the f32s is the largest of them, as raasta_influence_map_new has it.
+#must_use
+fn raasta_influence_map_from_json(out: *RaastaInfluenceMap, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var values: RaastaBuf;
+    raasta_buf_init(&values, out.values.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 4);
+    var width = _raasta_json_count(&r, _raasta_json_field(&r, v, 0, "width"));
+    var height = _raasta_json_count(&r, _raasta_json_field(&r, v, 1, "height"));
+    var cell_size: f32 = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "cell_size"));
+    _raasta_json_numbers(&r, _raasta_json_field(&r, v, 3, "values"), &values, 0);
+    var size: f64 = cell_size;
+    var top: f64 = F32_MAX;
+    if (r.code == RAASTA_ERR_NONE) {
+        r.name = "InfluenceMap";
+        if (size <= 0.0) {                                              # no number of a document is a NaN
+            _raasta_json_refuse(&r, "the cell size must be positive");
+        } elif (values.len != _raasta_influence_cells(width, height)) {
+            _raasta_json_refuse(&r, "values has not one for every cell");
+        }
+    }
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&values);
+        return e;
+    }
+    raasta_influence_map_drop(out);
+    out.width = width;
+    out.height = height;
+    if (size > top) { size = top; }
+    out.cell_size = size;
+    out.values = values;
+    return e;
 }

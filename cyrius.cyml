@@ -49,7 +49,9 @@ modules = [
     "src/grid_search.cyr",
     "src/grid_jps.cyr",
     "src/grid_theta.cyr",
+    "src/grid_flow.cyr",
     "src/query.cyr",
+    "src/influence.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

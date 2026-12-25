@@ -64,8 +64,9 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 | `path` | 192 | B, S | a path's four constructors, with its length |
 | `logging` | 550 | A | the level that each `RAASTA_LOG` and each default gives, by tracing-subscriber's rules |
 | `grid` | 2,617 | A, B, S | `GridPos` and `NavGrid` without the searches: distances, grids made and refused, scripts of edits with the costs that follow, places in the world, the nearest open cell, and documents, whole and damaged |
-| `grid_search` | 4,489 | A, S | the paths of A\*, of its partial, weighted, fringe and bidirectional variants, connected components, and the search inside a rectangle with its costs, 2,151 rows of which three in four have cells of several costs and one in six a cell of infinite cost; 854 of jump point search; and 1,484 of line of sight, what a leg costs, Theta\* and Lazy Theta\* |
+| `grid_search` | 4,971 | A, S | the paths of A\*, of its partial, weighted, fringe and bidirectional variants, connected components, and the search inside a rectangle with its costs, 2,151 rows of which three in four have cells of several costs and one in six a cell of infinite cost; 854 of jump point search; 1,484 of line of sight, what a leg costs, Theta\* and Lazy Theta\*; and 482 flow fields |
 | `query` | 158 | S | the paths of several searches that share one query record, over the same map and over others |
+| `influence` | 896 | A, B, S | influence maps made and refused; scripts of edits, circles and decays with the values that follow, the greatest and the least; places in the world; and documents, whole and damaged |
 
 `tests/parity.tcyr` replays every module that `modules.txt` lists but `logging`, which is `tests/logging.tcyr`'s, and fails on a row it does not know. `gen.py` also writes two files that are
 committed: `src/constants.cyr` and `tests/parity_const.cyr`.

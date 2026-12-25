@@ -57,6 +57,19 @@ fn _par_got_ids(ids: *RaastaBuf): i64 {
     return _par_got_bytes(115, text.ptr, text.len);
 }
 
+# Records a flow field as text: a digit for each arrow (dx, dy), (dy + 1)·3 + dx + 1, or `?` for one longer than a step.
+fn _par_got_arrows(field: *RaastaBuf): i64 {
+    var text = alloc(field.len + 1);
+    if (text == 0) { return 0; }
+    for (var k = 0; k < field.len; k += 1) {
+        var d: *RaastaGridPos = _raasta_grid_pos_at(field.ptr + k * sizeof(RaastaGridPos));
+        var c = 63;
+        if (d.x >= -1 && d.x <= 1 && d.y >= -1 && d.y <= 1) { c = 48 + (d.y + 1) * 3 + d.x + 1; }
+        store8(text + k, c);
+    }
+    return _par_got_bytes(115, text, field.len);
+}
+
 # RectSearch::run, whose inputs after the map start at k: the source, the target or two times None, the corners and the
 # direction, then the cells that are asked for.
 fn _par_rect(g: *RaastaNavGrid, k, path: *RaastaBuf): i64 {
@@ -121,11 +134,12 @@ fn _par_search(fp, n): i64 {
     var paths = n > 18 && memeq(fp, "NavGrid::find_path", 18) == 1;
     if (_par_eq(fp, n, "NavGrid::find_path") == 1) { paths = 1; }
     var ids = _par_eq(fp, n, "NavGrid::connected_components");
+    var flow = _par_eq(fp, n, "NavGrid::flow_field");
     var rect = _par_eq(fp, n, "RectSearch::run");
     var every = _par_eq(fp, n, "NavGrid::has_line_of_sight, every cell");
     var cost = _par_eq(fp, n, "NavGrid::line_cost");
     var lines = every | cost | _par_eq(fp, n, "NavGrid::has_line_of_sight");
-    if (paths == 0 && ids == 0 && rect == 0 && lines == 0) { return 0; }
+    if (paths == 0 && ids == 0 && flow == 0 && rect == 0 && lines == 0) { return 0; }
     var g: RaastaNavGrid;
     var out: RaastaBuf;
     raasta_buf_init(&out, 0);
@@ -135,6 +149,11 @@ fn _par_search(fp, n): i64 {
     if (k >= 0 && lines == 1) { _par_lines(&g, k, every, cost); }
     if (k >= 0 && ids == 1) {
         if (raasta_nav_grid_connected_components(&g, &out, 0) == RAASTA_ERR_NONE) { _par_got_ids(&out); }
+    }
+    if (k >= 0 && flow == 1) {
+        var goal: RaastaGridPos;
+        var e2 = _par_cell(&goal, k) | raasta_nav_grid_flow_field(&g, &goal, &out, 0);
+        if (e2 == RAASTA_ERR_NONE) { _par_got_arrows(&out); }
     }
     if (k >= 0 && paths == 1) {
         var a: RaastaGridPos;

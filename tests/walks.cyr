@@ -1,5 +1,6 @@
 # walks.cyr — what a path over a grid has to be, for the suites and the fuzzers of its searches: 1.1.0's test helpers
-# `is_legal_step`, `path_cost`, `assert_legal_path` and `reference_cost`, over the grid's public functions alone.
+# `is_legal_step`, `path_cost`, `assert_legal_path`, `reference_cost` and `follow_flow`, over the grid's public
+# functions alone; and its random grids, `Lcg` and `random_grid`.
 
 const WALK_CELLS = 4096;           # the largest grid that walk_costs takes
 var walk_cost: f64[WALK_CELLS];
@@ -92,4 +93,45 @@ fn walk_least(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos): f
 fn walk_same(a: f64, b: f64): i64 {
     if (a == b) { return 1; }
     return f64_abs(a - b) <= 0.000000000001 * f64_abs(b);
+}
+
+# What it costs to follow the arrows of `field` from (x, y) to `goal`, or -1 when one of them is no step that may be
+# made, or they do not lead there.
+fn walk_along(g: *RaastaNavGrid, field: *RaastaBuf, x, y, goal: *RaastaGridPos): f64 {
+    var none: f64 = -1.0;
+    var sum: f64 = 0.0;
+    for (var k = 0; k < field.len; k += 1) {
+        if (x == goal.x && y == goal.y) { return sum; }
+        var d: *RaastaGridPos = walk_at(field, y * g.width + x);
+        if (walk_may_step(g, x, y, x + d.x, y + d.y) == 0) { return none; }
+        var step: f64 = walk_step(g, x, y, x + d.x, y + d.y);
+        sum = sum + step;
+        x = x + d.x;
+        y = y + d.y;
+    }
+    return none;
+}
+
+var rolls = 0;
+var some_costs: f32[7] = { 0.25, 0.5, 1.0, 1.0, 1.0, 2.0, 5.0 };
+
+# The next number of 1.1.0's generator for its random grids, below n.
+fn rolled(n): i64 {
+    rolls = rolls * 6364136223846793005 + 1442695040888963407;
+    return (rolls >> 33) % n;
+}
+
+# 1.1.0's random grid: 3 to 14 cells a side, a tenth to four tenths of them closed, and cells of several costs if asked.
+# Returns the code of making it.
+fn rolled_grid(g: *RaastaNavGrid, with_costs): i64 {
+    var w = 3 + rolled(12);
+    var h = 3 + rolled(12);
+    var e = raasta_nav_grid_try_new(g, w, h, 1.0, 0);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var closed = 10 + rolled(30);
+    for (var i = 0; i < w * h; i += 1) {
+        if (rolled(100) < closed) { raasta_nav_grid_set_walkable(g, i % w, i / w, 0); }
+        if (with_costs == 1) { raasta_nav_grid_set_cost(g, i % w, i / w, some_costs[rolled(7)]); }
+    }
+    return e;
 }

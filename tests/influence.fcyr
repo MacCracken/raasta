@@ -1,0 +1,209 @@
+# influence.fcyr — an influence map under random changes beside a plain list of its values, under
+# `cyrius fuzz --poison=ab --bounds`.
+#
+# After each change every value has the bits the list has, and the greatest and the least are what looking gives; the
+# cells of a circle are found one by one, from every cell of the map. Memory that runs out leaves a map as it was.
+# Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/influence.cyr"
+
+const MAPS = 3000;                 # each of up to 200 cells, under up to 24 changes
+const CELLS = 200;
+
+var want: f32[CELLS];
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# A value: small ones most often, and what is no ordinary number.
+fn some_value(): f32 {
+    var k = below(40);
+    var v: f32 = f64_from(below(2001) - 1000) / 64.0;
+    if (k == 0) { v = F32_INFINITY; }
+    if (k == 1) { v = -F32_INFINITY; }
+    if (k == 2) { v = F32_NAN; }
+    if (k == 3) { v = F32_MAX; }
+    if (k == 4) { v = -0.0; }
+    if (k == 5) { store32(&v, below(4294967296)); }
+    return v;
+}
+
+# The value with index i in the list.
+fn listed(i): f64 {
+    var held: f32 = load32(&want + 4 * i);
+    var v: f64 = held;
+    return v;
+}
+
+# Puts `v` there, rounded once.
+fn list(i, v: f64): i64 {
+    var once: f32 = v;
+    store32(&want + 4 * i, load32(&once));
+    return 0;
+}
+
+# 1 when both are the same bits, or both are NaNs.
+fn alike(a, b): i64 {
+    if (a == b) { return 1; }
+    return (a & 0x7FFFFFFF) > 0x7F800000 && (b & 0x7FFFFFFF) > 0x7F800000;
+}
+
+# One random change of `m` and of the list.
+fn change(m: *RaastaInfluenceMap): i64 {
+    var w = m.width;
+    var n = m.values.len;
+    var x = below(w + 4) - 2;
+    var y = below(m.height + 4) - 2;
+    var what = below(10);
+    var v: f32 = some_value();
+    var wide: f64 = v;
+    var inside = x >= 0 && x < w && y >= 0 && y < m.height;
+    var i = y * w + x;
+    if (what == 0) {
+        raasta_influence_map_set(m, x, y, v);
+        if (inside == 1) { list(i, wide); }
+    }
+    if (what == 1) {
+        raasta_influence_map_add(m, x, y, v);
+        if (inside == 1) {
+            var held: f64 = listed(i);
+            list(i, held + wide);
+        }
+    }
+    if (what == 2 && below(6) == 0) {
+        raasta_influence_map_clear(m);
+        for (var k = 0; k < n; k += 1) { list(k, 0.0); }
+    }
+    if (what == 3 || what == 4) {
+        var factor: f32 = f64_from(below(260) - 2) / 256.0;
+        if (below(12) == 0) { factor = v; }
+        raasta_influence_map_decay(m, factor);
+        var f: f64 = factor;
+        if (f != f) { return 0; }
+        if (f < 0.0) { f = 0.0; }
+        if (f > 1.0) { f = 1.0; }
+        for (var k = 0; k < n; k += 1) {
+            var held: f64 = listed(k);
+            list(k, held * f);
+        }
+    }
+    if (what < 5) { return 0; }
+    # A circle, in quarters of a cell, so that nothing about it is rounded.
+    var at: HVec2f;
+    var size: f64 = m.cell_size;
+    var cx: f64 = f64_from(below(4 * w + 8) - 4) / 4.0;
+    var cy: f64 = f64_from(below(4 * m.height + 8) - 4) / 4.0;
+    var r: f64 = f64_from(below(30) - 2) / 4.0;
+    hvec2f_set(&at, cx * size, cy * size);
+    raasta_influence_map_stamp_circle(m, &at, r * size, v);
+    for (var k = 0; k < n; k += 1) {
+        var dx: f64 = f64_from(k % w) + 0.5 - cx;
+        var dy: f64 = f64_from(k / w) + 0.5 - cy;
+        if (r >= 0.0 && dx * dx + dy * dy <= r * r) {
+            var held: f64 = listed(k);
+            list(k, held + wide);
+        }
+    }
+    return 0;
+}
+
+# Compares the map with the list, and one place in it.
+fn compare(m: *RaastaInfluenceMap): i64 {
+    var same = 1;
+    var top: f64 = -F64_INFINITY;
+    var low: f64 = F64_INFINITY;
+    for (var i = 0; i < m.values.len; i += 1) {
+        var held: f32 = raasta_influence_map_get(m, i % m.width, i / m.width);
+        if (alike(load32(&held), load32(&want + 4 * i)) == 0) { same = 0; }
+        var v: f64 = held;
+        if (v > top) { top = v; }
+        if (v < low) { low = v; }
+    }
+    expect(same, "every value is as the list has it");
+    var a: f64 = raasta_influence_map_max_value(m);
+    var b: f64 = raasta_influence_map_min_value(m);
+    expect(a == top && b == low, "the greatest and the least");
+    var at: HVec2f;
+    var size: f64 = m.cell_size;
+    var x = below(8 * m.width + 16) - 8;                        # in eighths of a cell
+    var y = below(8 * m.height + 16) - 8;
+    hvec2f_set(&at, f64_from(x) / 8.0 * size, f64_from(y) / 8.0 * size);
+    var got: f32 = raasta_influence_map_sample(m, &at);
+    var there: f32 = 0.0;
+    if (x >= 0 && y >= 0 && x < 8 * m.width && y < 8 * m.height) {
+        there = load32(&want + 4 * ((y / 8) * m.width + x / 8));
+    }
+    expect(alike(load32(&got), load32(&there)), "a place has the value of its cell");
+    return 0;
+}
+
+# One map's life. With `starve` its copies run out of memory at some point.
+fn one_map(starve): i64 {
+    var m: RaastaInfluenceMap;
+    var twin: RaastaInfluenceMap;
+    var w = 1 + below(20);
+    var h = 1 + below(CELLS / w);
+    var size: f32 = 1.0;
+    if (below(2) == 0) { size = 0.25; }
+    if (below(4) == 0) { size = 1024.0; }
+    raasta_influence_map_init(&m, 0);
+    if (raasta_influence_map_new(&m, w, h, size) != RAASTA_ERR_NONE) { return expect(0, "a small map"); }
+    for (var i = 0; i < w * h; i += 1) { list(i, 0.0); }
+    for (var n = below(24); n >= 0; n -= 1) {
+        change(&m);
+        compare(&m);
+    }
+    if (starve == 1) { fl_fail_after(below(4)); }
+    var e = raasta_influence_map_clone(&twin, &m);
+    if (e == RAASTA_ERR_NONE) { compare(&twin); }
+    expect(e == RAASTA_ERR_NONE || (starve == 1 && twin.width == 0), "a clone, or none");
+    e = raasta_influence_map_new(&twin, 60, 60, 2.0);
+    expect(e == RAASTA_ERR_NONE || twin.width == 0 || twin.width == w, "a larger map, or the one that was");
+    if (e != RAASTA_ERR_NONE && twin.width == w) { compare(&twin); }
+    fl_fail_after(0 - 1);
+    compare(&m);
+    raasta_influence_map_drop(&m);
+    raasta_influence_map_drop(&twin);
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    for (var i = 0; i < MAPS; i += 1) { one_map(i & 1); }
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

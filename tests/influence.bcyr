@@ -1,0 +1,67 @@
+# influence.bcyr — the twins of 1.1.0's benches of an influence map.
+#
+# Its two share one map that is never made anew, so what they time is mostly values that have decayed to nothing. Here
+# each window starts from a map of ordinary values, and is short enough for them to stay so.
+#
+# The other half of a time in docs/benchmarks-rust-v-cyrius.md is the floor, a loop with nothing in it, which
+# grid.bcyr prints.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/influence.cyr"
+
+const SIDE = 100;
+
+var bad = 0;
+
+# Makes `m` a map whose values are 1 to 7.
+fn refill(m: *RaastaInfluenceMap): i64 {
+    if (raasta_influence_map_new(m, SIDE, SIDE, 1.0) != RAASTA_ERR_NONE) { bad = bad + 1; }
+    for (var k = 0; k < SIDE * SIDE; k += 1) { raasta_influence_map_set(m, k % SIDE, k / SIDE, f64_from(1 + k % 7)); }
+    return 0;
+}
+
+# Times both twins, in windows of 20 calls.
+fn main(): i64 {
+    alloc_init();
+    var m: RaastaInfluenceMap;
+    var at: HVec2f;
+    raasta_influence_map_init(&m, 0);
+    hvec2f_set(&at, 50.0, 50.0);
+
+    # rust benches/benchmarks.rs: influence_stamp_circle
+    var b = bench_new("influence_stamp_circle");
+    for (var w = 0; w < 100; w += 1) {
+        refill(&m);
+        bench_batch_start(b);
+        for (var k = 0; k < 20; k += 1) { raasta_influence_map_stamp_circle(&m, &at, 10.0, 1.0); }
+        bench_batch_stop(b, 20);
+    }
+    bench_report(b);
+    var middle: f64 = raasta_influence_map_get(&m, 50, 50);
+    if (middle < 21.0) { bad = bad + 1; }
+
+    # rust benches/benchmarks.rs: influence_decay_100x100
+    b = bench_new("influence_decay_100x100");
+    for (var w = 0; w < 100; w += 1) {
+        refill(&m);
+        bench_batch_start(b);
+        for (var k = 0; k < 20; k += 1) { raasta_influence_map_decay(&m, 0.95); }
+        bench_batch_stop(b, 20);
+    }
+    bench_report(b);
+    var top: f64 = raasta_influence_map_max_value(&m);
+    if (top < 2.0 || top > 3.0) { bad = bad + 1; }              # 7 times 0.95 to the 20th
+    raasta_influence_map_drop(&m);
+    return bad > 0;
+}
+
+var r = main();
+sys_exit_group(r);

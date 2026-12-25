@@ -84,14 +84,6 @@ fn wall(g: *RaastaNavGrid, x, from, to): i64 {
     return raasta_nav_grid_block_rect(g, x, from, x, to);
 }
 
-var rolls = 0;
-
-# The next number of 1.1.0's generator for its random grids, below n.
-fn rolled(n): i64 {
-    rolls = rolls * 6364136223846793005 + 1442695040888963407;
-    return (rolls >> 33) % n;
-}
-
 # grid.rs: line of sight.
 fn ported_sight() {
     test_group("1.1.0's tests: line of sight");

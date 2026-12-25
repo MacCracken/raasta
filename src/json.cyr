@@ -252,16 +252,16 @@ fn _raasta_json_u64s(r: *RaastaJson, v, b: *RaastaBuf): i64 {
     return 0;
 }
 
-# Appends the costs of the array node `v` to `b`, whose elements they are: f32s, and infinity for `null`, as it is
-# written.
-fn _raasta_json_costs(r: *RaastaJson, v, b: *RaastaBuf): i64 {
+# Appends the f32s of the array node `v` to `b`, whose elements they are. With `costs` a `null` is infinity, as it is
+# written; else it is refused.
+fn _raasta_json_numbers(r: *RaastaJson, v, b: *RaastaBuf, costs): i64 {
     if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
     var n = bayan_json_v_arr_len(v);
     if (_raasta_buf_reserve(b, b.len + n, 4) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
     for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
         var c = bayan_json_v_arr_get(v, k);
         var x: f32 = F32_INFINITY;
-        if (bayan_json_v_is_null(c) == 0) { x = _raasta_json_f32(r, c); }
+        if (costs == 0 || bayan_json_v_is_null(c) == 0) { x = _raasta_json_f32(r, c); }
         store32(b.ptr + 4 * b.len, load32(&x));
         b.len = b.len + 1;
     }

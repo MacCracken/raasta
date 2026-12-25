@@ -59,6 +59,14 @@ fn _par_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
         raasta_nav_grid_drop(&g);
         return e7;
     }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<InfluenceMap>") == 1) {
+        var m: RaastaInfluenceMap;
+        raasta_influence_map_init(&m, 0);
+        var e8 = raasta_influence_map_from_json(&m, p, n, 0);
+        if (e8 == RAASTA_ERR_NONE) { e8 = raasta_influence_map_to_json(&m, out); }
+        raasta_influence_map_drop(&m);
+        return e8;
+    }
     if (_par_eq(fp, fn_len, "serde_json::from_str<Vec<Vec2>>") == 1) {
         var j: RaastaJson;
         var b: RaastaBuf;
@@ -90,6 +98,17 @@ fn _par_json(fp, n): i64 {
         _par_make_result(&r);
         _par_document(raasta_path_result_to_json(&r, &out), &out);
         raasta_path_result_drop(&r);
+        return 1;
+    }
+    if (_par_eq(fp, n, "serde_json::to_string<InfluenceMap>") == 1) {
+        var m: RaastaInfluenceMap;
+        raasta_influence_map_init(&m, 0);
+        if (raasta_influence_map_new(&m, _par_i(0), _par_i(1), _par_h(2)) != RAASTA_ERR_NONE) { return 1; }
+        for (var k = 0; k < m.values.len; k += 1) {
+            raasta_influence_map_set(&m, k % m.width, k / m.width, _par_h(3 + k));
+        }
+        _par_document(raasta_influence_map_to_json(&m, &out), &out);
+        raasta_influence_map_drop(&m);
         return 1;
     }
     var len = 0;

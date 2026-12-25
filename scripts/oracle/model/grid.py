@@ -18,22 +18,27 @@ def to_i32(x):
     return 0 if isnan(x) else max(I32_MIN, min(I32_MAX, x if isinf(x) else int(x)))
 
 
-def cell_along(x, size, rules=PORT):
-    """The k with k·size ≤ x < (k + 1)·size, for f32 x and size; None for a NaN. Saturates as an i32.
+def whole_along(x, size, rules=PORT):
+    """The k with k·size ≤ x < (k + 1)·size, for f32 x and size, as a float; x is no NaN.
 
     The f64 quotient never falls short of a whole number that x/size reaches, but it can reach one that x/size falls short of. k·size − x
     is 0 or a whole number of 2⁻²⁵ths of the size, as both are f32s, so that takes a k past 2²⁸. There the sign of x − k·size decides,
     which one rounding keeps."""
-    if isnan(x):
-        return None if rules.nan_refused else 0
     k = rules.e(x / size)
     if isinf(k):
-        return to_i32(k)
+        return k
     k = float(floor(k))
     if rules.whole_cells and abs(k) >= 2.0 ** 28:
         if fma(-k, size, x) < 0.0:
             k -= 1.0
-    return to_i32(k)
+    return k
+
+
+def cell_along(x, size, rules=PORT):
+    """The same as a cell's coordinate: held to the i32s, and None for a NaN."""
+    if isnan(x):
+        return None if rules.nan_refused else 0
+    return to_i32(whole_along(x, size, rules))
 
 
 def centre_along(k, size, rules=PORT):
@@ -49,8 +54,8 @@ def cells_in_circle(width, height, size, centre, radius, rules=PORT):
         return []
     spans = []
     for c, n in ((cx, width), (cy, height)):
-        lo, hi = cell_along(e(c - radius), size, rules), cell_along(e(c + radius), size, rules)
-        spans.append(range(max(lo, 0), min(hi, n - 1) + 1))
+        lo, hi = whole_along(e(c - radius), size, rules), whole_along(e(c + radius), size, rules)
+        spans.append(range(int(min(max(lo, 0), n)), int(max(min(hi, n - 1), -1)) + 1))
     reach, out = e(radius * radius), []
     for y in spans[1]:
         dy = e(centre_along(y, size, rules) - cy)

@@ -609,6 +609,45 @@ def areas(rng, rules, t):
         t.add("sample", wrong="" if m.sample(p) == want else f"{m.sample(p)}, where {want} is right", says=f"{p} by {size!r}")
 
 
+@sweep(2)
+def influence(rng, rules, t):
+    """Influence maps that are changed step by step: each value, and the greatest and the least, after every step."""
+    for _ in range(120):
+        w, h, size = rng.randint(0, 9), rng.randint(1, 9), M.f32(rng.choice((1, .1, .3, 2, 1e-3, 1e5)))
+        m, exact = paths.InfluenceMap(w, h, size, rules), truth.Influence(w, h, size, M.round_exact32)
+        told, scale = [], rng.choice((1.0, 1.0, 1e-38, 1e30))
+        few = [M.f32(scale * rng.uniform(-9, 9)) for _ in range(3)] + [1.0, 16777216.0, M.f32(.1), -1.0, 2.0 ** -149]
+        for _ in range(rng.randint(1, 25)):
+            cell, value, act = (rng.randint(-1, w), rng.randint(-1, h)), rng.choice(few), rng.randrange(12)
+            where = [M.f32(rng.choice((rng.uniform(-1, 10), rng.randint(0, 18) / 2)) * size) for _ in "xy"]
+            if act < 4:
+                radius = M.f32(rng.choice((0, .5, 1, 2.5, -1, rng.uniform(0, 6))) * size)
+                told.append(("stamp", where, radius, value))
+                m.stamp_circle(where, radius, value)
+                exact.stamp(where, radius, value)
+            elif act < 6:
+                told.append(("set", cell, value))
+                m.set(*cell, value)
+                exact.set(cell, value)
+            elif act < 8:
+                told.append(("add", cell, value))
+                m.add(*cell, value)
+                exact.add(cell, value)
+            elif act < 11:
+                factor = M.f32(rng.choice((rng.random(), .95, .5, 0.0, 1.0, 1.5, -.5, 1e-30, NAN)))
+                told.append(("decay", factor))
+                m.decay(factor)
+                exact.decay(1.0 if math.isnan(factor) else factor)       # a NaN leaves the map as it is
+            else:
+                told.append(("clear",))
+                m.clear()
+                exact.decay(0.0)
+            says = f"{w}×{h} by {size!r}: {told[-3:]}"
+            t.judge("influence map", says, exact.judge, m.values, m.max_value(), m.min_value())
+            t.add("influence, get", wrong="" if q(m.get(*cell)) == exact.values.get(cell, 0) else f"{m.get(*cell)!r}", says=f"{cell} of {says}")
+            t.add("influence, sample", wrong="" if q(m.sample(where)) == exact.sample(where) else f"{m.sample(where)!r}", says=f"{where} of {says}")
+
+
 @sweep(4)
 def sight(rng, rules, t):
     """has_line_of_sight, whole numbers in both: every pair of a map's cells, and cells off it."""

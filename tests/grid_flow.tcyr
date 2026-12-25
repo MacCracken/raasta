@@ -1,0 +1,242 @@
+# grid_flow.tcyr — flow fields: 1.1.0's tests of them, and what the port adds, which is a cell of infinite cost, a goal
+# that lies in the field, a buffer that is used again, and memory that can run out. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/grid_flow.cyr"
+include "tests/walks.cyr"
+
+var at_goal: RaastaGridPos = RaastaGridPos { 0, 0 };
+var field: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };           # the last field that `flow` asked for
+
+# Makes `g` another grid with cells of 1, which has to be there.
+fn remade(g: *RaastaNavGrid, width, height): i64 {
+    assert_eq(raasta_nav_grid_try_new(g, width, height, 1.0, 0), RAASTA_ERR_NONE, "a new grid");
+    return 0;
+}
+
+# Asks for the field towards (x, y), which `field` then is. Returns how many cells it has.
+fn flow(g: *RaastaNavGrid, x, y): i64 {
+    assert_eq(raasta_grid_pos_new(&at_goal, x, y), RAASTA_ERR_NONE, "a goal");
+    assert_eq(raasta_nav_grid_flow_field(g, &at_goal, &field, 0), RAASTA_ERR_NONE, "a field is made");
+    return field.len;
+}
+
+# 1 when the arrow of the cell with index i is (dx, dy).
+fn arrow(i, dx, dy): i64 {
+    var d: *RaastaGridPos = walk_at(&field, i);
+    return d.x == dx && d.y == dy;
+}
+
+# How many cells of `field` have no arrow.
+fn still(): i64 {
+    var n = 0;
+    for (var i = 0; i < field.len; i += 1) { n = n + arrow(i, 0, 0); }
+    return n;
+}
+
+# 1 when each cell's arrows lead to the goal at the least cost there is, and a cell without a way has none.
+fn all_cheapest(g: *RaastaNavGrid): i64 {
+    var right = 1;
+    var from: RaastaGridPos;
+    for (var i = 0; i < g.width * g.height; i += 1) {
+        from.x = i % g.width;
+        from.y = i / g.width;
+        var least: f64 = walk_least(g, &from, &at_goal);
+        if (least < 0.0) {
+            right = right && arrow(i, 0, 0) == 1;
+        } else {
+            var cost: f64 = walk_along(g, &field, from.x, from.y, &at_goal);
+            right = right && walk_same(cost, least) == 1;
+        }
+    }
+    return right;
+}
+
+# grid.rs: flow fields.
+fn ported() {
+    test_group("1.1.0's tests: flow fields");
+    var g: RaastaNavGrid;
+    raasta_nav_grid_init(&g, 0);
+    # rust src/grid.rs: flow_field_basic
+    remade(&g, 5, 5);
+    assert_eq(flow(&g, 4, 4), 25, "an arrow for each cell");
+    assert_eq(arrow(0, 1, 1), 1, "the far corner's points to the goal");
+    assert_eq(arrow(24, 0, 0), 1, "the goal has none");
+    # rust src/grid.rs: flow_field_out_of_bounds_goal
+    assert(flow(&g, -1, -1) == 25 && still() == 25, "none towards a goal off the grid");
+    # rust src/grid.rs: flow_field_blocked
+    remade(&g, 3, 1);
+    raasta_nav_grid_set_walkable(&g, 1, 0, 0);
+    flow(&g, 2, 0);
+    assert_eq(arrow(0, 0, 0), 1, "none behind a wall");
+    # rust src/grid.rs: flow_field_with_costs
+    remade(&g, 5, 1);
+    g.allow_diagonal = 0;
+    raasta_nav_grid_set_cost(&g, 2, 0, 10.0);
+    flow(&g, 4, 0);
+    assert_eq(arrow(1, 1, 0), 1, "through a dear cell where nothing leads round it");
+    # rust src/grid.rs: flow_field_follows_cheapest_route
+    remade(&g, 3, 2);
+    raasta_nav_grid_set_cost(&g, 1, 0, 5.0);
+    raasta_nav_grid_set_cost(&g, 1, 1, 5.0);
+    flow(&g, 2, 0);
+    assert_eq(arrow(3, 1, 0), 1, "straight and then diagonally, for a dear cell charges the longer step more");
+    # rust src/grid.rs: flow_field_unwalkable_goal_is_all_zero
+    remade(&g, 4, 4);
+    raasta_nav_grid_set_walkable(&g, 2, 2, 0);
+    assert(flow(&g, 2, 2) == 16 && still() == 16, "none towards a closed goal");
+    # rust src/grid.rs: flow_field_matches_shortest_paths_on_random_grids
+    rolls = 0xf10f1e1d;
+    var right = 0;
+    for (var i = 0; i < 150; i += 1) {
+        assert_eq(rolled_grid(&g, i % 2), RAASTA_ERR_NONE, "a random grid");
+        g.allow_diagonal = i % 3 != 0;
+        var x = rolled(g.width);
+        var y = rolled(g.height);
+        flow(&g, x, y);
+        right = right + all_cheapest(&g);
+    }
+    assert_eq(right, 150, "from every cell of 150 random grids a cheapest path");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# What 1.1.0's tests leave out.
+fn more() {
+    test_group("arrows, and infinite costs");
+    var g: RaastaNavGrid;
+    raasta_nav_grid_init(&g, 0);
+    assert_eq(flow(&g, 0, 0), 0, "a grid without cells has a field without arrows");
+    remade(&g, 1, 1);
+    assert(flow(&g, 0, 0) == 1 && still() == 1, "a grid of one cell");
+    # Every direction, in the narrowest grids too, where a step down and one to the side change the index alike.
+    for (var w = 1; w <= 3; w += 1) {
+        remade(&g, w, 3);
+        for (var gx = 0; gx < w; gx += 1) {
+            flow(&g, gx, 1);
+            var good = 0;
+            for (var i = 0; i < 3 * w; i += 1) {
+                var x = i % w;
+                good = good + arrow(i, (gx > x) - (gx < x), 1 - i / w);
+            }
+            # Two columns away the straight step and the diagonal one come first in turn; the rest have one way.
+            assert(good >= 3 * w - 2 * (w == 3 && gx != 1), "each arrow points to the goal beside it");
+            assert_eq(all_cheapest(&g), 1, "... and all of them lead there");
+        }
+    }
+    remade(&g, 3, 1);
+    raasta_nav_grid_set_cost(&g, 1, 0, F32_INFINITY);
+    flow(&g, 2, 0);
+    assert(arrow(0, 0, 0) == 1 && arrow(1, 1, 0) == 1, "nothing enters a cell of infinite cost, but it can be left");
+    flow(&g, 1, 0);
+    assert_eq(still(), 3, "nor is there a way to one");
+    # The buffer is used again, and nothing of the field before stays in it.
+    remade(&g, 20, 20);
+    assert(flow(&g, 0, 0) == 400 && still() == 1, "a larger field");
+    var held = field.ptr;
+    raasta_nav_grid_block_rect(&g, 10, 0, 10, 19);
+    assert(flow(&g, 0, 0) == 400 && field.ptr == held && still() == 201, "... and in its place one with a wall");
+    remade(&g, 2, 2);
+    raasta_nav_grid_set_walkable(&g, 0, 0, 0);
+    assert(flow(&g, 0, 0) == 4 && field.ptr == held && still() == 4, "... and a small one without arrows");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# The code and the message of a search that memory ran out for.
+fn starved(err: *RaastaError): i64 {
+    var why = "a search over a grid";
+    return err.code == RAASTA_ERR_OUT_OF_MEMORY && err.msg.len == strlen(why) &&
+    memeq(err.msg.ptr, why, err.msg.len) == 1;
+}
+
+# Memory that runs out, and whose it is.
+fn memory() {
+    test_group("a field's memory");
+    var g: RaastaNavGrid;
+    var out: RaastaBuf;
+    var err: RaastaError;
+    raasta_nav_grid_init(&g, 0);
+    remade(&g, 30, 30);
+    raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
+    flow(&g, 3, 28);
+    var tries = 0;
+    var whole = 1;
+    for (var k = 0; k < 40; k += 1) {
+        raasta_buf_init(&out, 0);
+        assert_eq(_raasta_buf_append(&out, &at_goal, 1, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "a field of one cell");
+        fl_fail_after(k);
+        # The goal lies in the field that is to be written.
+        var e = raasta_nav_grid_flow_field(&g, out.ptr, &out, &err);
+        fl_fail_after(0 - 1);
+        if (e == RAASTA_ERR_NONE) {
+            whole = whole && out.len == 900 && memeq(out.ptr, field.ptr, 7200) == 1;
+        } else {
+            tries = tries + 1;
+            whole = whole && e == RAASTA_ERR_OUT_OF_MEMORY && starved(&err) == 1 && out.len == 1;
+            whole = whole && memeq(out.ptr, &at_goal, 8) == 1;
+        }
+        raasta_error_drop(&err);
+        raasta_buf_drop(&out);
+    }
+    assert_eq(whole, 1, "a field is made, or says why not and leaves the one that was");
+    assert(tries > 4 && tries < 40, "... at every point where memory can run out");
+    # With room for the answer beforehand no later refusal hides one that the search passed over.
+    raasta_buf_init(&out, 0);
+    assert_eq(_raasta_buf_reserve(&out, 900, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "a field with room");
+    whole = 1;
+    for (var k = 0; k < tries - 1; k += 1) {
+        out.len = 0;
+        fl_fail_after(k);
+        var e = raasta_nav_grid_flow_field(&g, &at_goal, &out, 0);
+        fl_fail_after(0 - 1);
+        whole = whole && e == RAASTA_ERR_OUT_OF_MEMORY && out.len == 0;
+    }
+    assert_eq(whole, 1, "a refusal in the middle of the search ends it");
+    raasta_buf_drop(&out);
+    # A goal that is closed needs no more than the field.
+    raasta_nav_grid_set_walkable(&g, 0, 0, 0);
+    var closed: RaastaGridPos = RaastaGridPos { 0, 0 };
+    raasta_buf_init(&out, 0);
+    fl_fail_after(1);
+    var e = raasta_nav_grid_flow_field(&g, &closed, &out, 0);
+    fl_fail_after(0 - 1);
+    assert(e == RAASTA_ERR_NONE && out.len == 900, "a field without arrows takes one block");
+    raasta_buf_drop(&out);
+    # The field is its Allocator's, and nothing else is.
+    var a = fail_after_n_allocs(1000);
+    raasta_buf_init(&out, a);
+    assert_eq(raasta_nav_grid_flow_field(&g, &at_goal, &out, 0), RAASTA_ERR_NONE, "a field");
+    assert_eq(test_allocator_alloc_count(a), 1, "... is the one block of its Allocator");
+    raasta_buf_drop(&out);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# Runs the groups with poisoned memory, which is what counts live blocks and finds stray writes.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&field, 0);
+    ported();
+    more();
+    memory();
+    raasta_buf_drop(&field);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

@@ -1,9 +1,9 @@
 """The port's path results, the search spread over frames, the batch of requests, and influence maps
 (path.rs, incremental.rs, batch.rs, influence.rs)."""
 from bisect import insort
-from math import isnan, sqrt
+from math import inf, isnan, sqrt
 
-from .grid import AStar, cell_along, cells_in_circle, legal_step
+from .grid import AStar, cells_in_circle, legal_step, whole_along
 from .rules import EPSILON, F32_MAX, M, PORT
 
 
@@ -125,29 +125,54 @@ class PathBatcher:
 
 class InfluenceMap:
     def __init__(self, width, height, cell_size, rules=PORT):
-        """A cell size that is NaN or below f32's epsilon is the epsilon; an infinite one the largest f32, as a grid's."""
+        """A cell size that is NaN or below f32's epsilon is the epsilon; an infinite one the largest f32, as a grid's. A map of more cells
+        than can be counted has none."""
         size = EPSILON if isnan(cell_size) else max(cell_size, EPSILON)
+        if width * height >= 2 ** 63:                           # 1.1.0: from 2⁶⁴ on, and below it there is no memory for them
+            width = height = 0
         self.width, self.height, self.rules = width, height, rules
         self.cell_size = min(size, F32_MAX) if rules.f64 else size
         self.values = [0.0] * (width * height)
 
+    def index(self, x, y):
+        return y * self.width + x if 0 <= x < self.width and 0 <= y < self.height else None
+
+    def get(self, x, y):
+        i = self.index(x, y)
+        return 0.0 if i is None else self.values[i]
+
+    def set(self, x, y, value):
+        if self.index(x, y) is not None:
+            self.values[self.index(x, y)] = value
+
+    def add(self, x, y, delta):
+        self.set(x, y, M.f32(self.get(x, y) + delta))
+
     def sample(self, position):
-        cells = [-1 if isnan(x) or x < 0.0 else cell_along(x, self.cell_size, self.rules) for x in position]
-        inside = all(0 <= c < n for c, n in zip(cells, (self.width, self.height)))
-        return self.values[cells[1] * self.width + cells[0]] if inside else 0.0
+        x, y = [-1 if isnan(x) or x < 0.0 else whole_along(x, self.cell_size, self.rules) for x in position]
+        return self.get(int(x), int(y)) if self.index(x, y) is not None else 0.0
 
     def stamp_circle(self, centre, radius, value):
         for x, y in cells_in_circle(self.width, self.height, self.cell_size, centre, radius, self.rules):
-            i = y * self.width + x
-            self.values[i] = M.f32(self.values[i] + value)
+            self.add(x, y, value)
 
     def decay(self, factor):
         if not isnan(factor):
             factor = min(max(factor, 0.0), 1.0)
             self.values = [M.f32(v * factor) for v in self.values]
 
+    def clear(self):
+        self.values = [0.0] * len(self.values)
+
     def max_value(self):
-        return max(self.values, default=0.0)
+        """Rust's fold from −infinity: a NaN counts for nothing, and of two zeros the first stays."""
+        top = -inf
+        for v in self.values:
+            top = v if v > top else top
+        return top if self.values else 0.0
 
     def min_value(self):
-        return min(self.values, default=0.0)
+        low = inf
+        for v in self.values:
+            low = v if v < low else low
+        return low if self.values else 0.0

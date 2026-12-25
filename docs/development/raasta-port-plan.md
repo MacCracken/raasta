@@ -3,8 +3,7 @@
 > **ACCEPTED, 2026-12-21**: the maintainer took D1–D21 (§0.2) and E1–E8 (§3.4) as proposed. Drafted 2026-12-20, and reviewed
 > 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). **M0 began on 2026-12-22**; [`state.md`](state.md) says how far it is.
 > Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it. E10–E14 were accepted on 2026-12-22, and E15–E19 on 2026-12-23. E20–E23
-> were found on 2026-12-23 and are open; M4 needs them. E24 to E27 were found and accepted on 2026-12-24. So was E28. E29 was found that day and is open;
-> the close of M2 needs it.
+> were found on 2026-12-23 and are open; M4 needs them. E24 to E27 were found and accepted on 2026-12-24. So were E28 and E29.
 >
 > **The goal**, in the maintainer's words (2026-12-20): "Rust is taken as functionality and features - accuracy is the
 > oracle. Moving away from Rust do not make oracles in that language. Bridges can be held until after primary port
@@ -345,9 +344,9 @@ It is row 105 of [ADR 005](../adr/005-port-api-divergences.md), and `surface_par
 |---|---|---|---|
 | E28 | What does `raasta_log_init()` show when `RAASTA_LOG` is unset? D14 kept 1.1.0's `info`, and 142 of the 144 spans are at info. 1.1.0 prints no line for a span: at `info` its user sees the one warning. sakshi prints two for each, so the port's user sees two lines a call: 21.5 MB for 200,000 calls, and 2.2 µs a call into `/dev/null` where a span that is filtered out takes 0.03 | **Start at `warn`.** The user then sees what 1.1.0's sees, and `RAASTA_LOG=info` asks for the spans | `info`, as D14 had it |
 
-**Found by writing `query`, 2026-12-24, and open.** The close of M2 needs it: `grid_theta` and `grid_flow` would get such forms too.
+**Found by writing `query`, and accepted by the maintainer, 2026-12-24.** Row 7 of [ADR 005](../adr/005-port-api-divergences.md) says it.
 
-| # | Question | Proposed | Otherwise |
+| # | Question | Accepted | Not chosen |
 |---|---|---|---|
 | E29 | Which searches get a form that takes the caller's query record? D11 and row 7 of ADR 005 read as if each did. 1.1.0 has it for A\* alone, `GridPathQuery::find_path`. Measured across a 50 × 50 grid, it saves 5 % of a call (19,994 ns against 21,085): most of what a search spends is not on memory | **A\* alone, as in 1.1.0**, and row 7 says so. Another form can be added later without breaking anything | one for each search over a grid that lands in M2, and for the meshes' in M4 |
 
@@ -584,6 +583,9 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-24**: M2 is done: its surface is carried whole, 89 items, its 156 tests are ported and its 22 benches have their twins. The fifth part, flow
+  fields and influence maps, brought up no choice.
+- **2026-12-24**: the maintainer took E29 as proposed: "A is fine".
 - **2026-12-24**: M2's fourth part is done: line of sight, Theta\* and Lazy Theta\*. It brought up no choice.
 - **2026-12-24**: M2's third part is done: jump point search, and `query`, which is the first module of M2 that is complete. It brought up one choice, put
   to the maintainer (E29).

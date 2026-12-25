@@ -1,13 +1,14 @@
 """The golden module `grid_search`: A* and its variants, jump point search, line of sight, Theta* and Lazy Theta*, connected components,
-and the search inside a rectangle (grid.rs; flow fields join with their part).
+the search inside a rectangle, and flow fields (grid.rs).
 
 The values are the model's (model/grid.py), which `sweep.py --only grid/` holds to the truth: `least_paths`, `larger_maps`, `long_walks`,
-`degenerate`, `rectangles` for `RectSearch`, and `sight`, `any_angle` and `weighted_legs` for the any-angle searches. Maps where every cell costs 1 and steps may be diagonal are few among those of the other
+`degenerate`, `rectangles` for `RectSearch`, `least_paths` and `long_walks` for flow fields, and `sight`, `any_angle` and `weighted_legs` for the any-angle searches. Maps where every cell costs 1 and steps may be diagonal are few among those of the other
 searches, and jump points need them, so they have maps of their own. A row starts with its map: the sides; the cells row by row, `#` closed and `.` open; the
 costs row by row, `.` for 1 and else a letter, or no text at all where every cell costs 1; how many letters there are, and the cost of
 each from `a` on; and whether steps may be diagonal. The ends of the path follow, and what else the search is given.
 
 A path is a text, `x,y;x,y;…`, so that one of any length fits a token. Components are a text too, an id for each cell, `-` for a closed one.
+So is a flow field: a digit for each cell, (dy + 1)·3 + dx + 1 of its arrow (dx, dy), which is 4 where it has none.
 """
 import math
 import random
@@ -242,6 +243,20 @@ def any_angles(m, rng, found):
             m.row(f"NavGrid::{name}", "S", map_tokens(g) + cells(a, b), [path_token(getattr(g, name)(a, b))])
 
 
+def flows(m, rng, found):
+    """Each map with the goal it has, then with others: closed cells, cells off the map and cells of infinite cost among them."""
+    from sweeps.grid import some_cell
+    more = [(open_map(20, 20), (19, 19)), (open_map(50, 50), (49, 49)), (maze(50, 4, 2), (49, 49)), (open_map(5, 5), (2, 2)), (open_map(5, 5, False), (2, 2))]
+    more += [(open_map(4, 4), c) for c in ((-1, 0), (0, -1), (4, 0), (0, 4), (LOW, LOW), (HIGH, HIGH))]
+    road = of_rows("#####", "#.hh#", "#...#", "#####", costs={"h": 9}, diagonal=False)
+    more += [(road, (x, y)) for x in range(5) for y in range(4)]
+    more += [(unit_map(rng, k), None) for k in range(120)]
+    for g, goal in [(g, b) for g, _, b in found] + more + [(g, None) for g, _, _ in found if INF in g.costs]:
+        goal = goal or some_cell(rng, g, .04)
+        field = "".join(str((dy + 1) * 3 + dx + 1) for dx, dy in g.flow_field(goal))
+        m.row("NavGrid::flow_field", "S", map_tokens(g) + cells(goal), [G.s(field)])
+
+
 def emit():
     m = G.Module("grid_search")
     rng = random.Random(1968)
@@ -253,4 +268,5 @@ def emit():
     sights(m, rng)
     legs(m, rng, found)
     any_angles(m, rng, found)
+    flows(m, random.Random(2012), found)
     return m

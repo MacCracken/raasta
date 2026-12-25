@@ -13,7 +13,7 @@ import re
 import mpfr_ref as M
 
 from . import jsontext as J
-from .rules import EPSILON
+from .rules import EPSILON, F32_MAX
 
 DEPTH = 128             # the open containers the port's parser allows (bayan's limit)
 ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
@@ -309,7 +309,17 @@ def nav_grid(r, value):
     return [width, height, size, words, [max(c, EPSILON) for c in costs], diagonal]
 
 
-CHECKS = {"NavGrid": nav_grid}
+def influence_map(r, value):
+    """`TryFrom<InfluenceMapData>`. An infinite cell size, which only a number past the f32s gives, is the largest f32 (ADR 005 row 37)."""
+    width, height, size, values = value
+    if math.isnan(size) or size <= 0.0:
+        raise Refused("invalid cell size")
+    if len(values) != width * height:                           # a product past a usize among them, since no document holds so many
+        raise Refused("a value for each cell")
+    return [width, height, min(size, F32_MAX), values]
+
+
+CHECKS = {"NavGrid": nav_grid, "InfluenceMap": influence_map}
 
 
 def read(ty, doc):
@@ -334,7 +344,8 @@ def self_checks():
                           ("PathResult", b'{"length":0,"waypoints":[],"status":"Found"}', '{"status":"Found","waypoints":[],"length":0.0}'),
                           ("GridPos", b"[-2147483648,7]", '{"x":-2147483648,"y":7}'),
                           ("NavGrid", b'[2,1,1,[18446744073709551615],[0,null],false]',
-                           '{"width":2,"height":1,"cell_size":1.0,"walkable":[18446744073709551615],"costs":[1.1920929e-7,null],"allow_diagonal":false}')):
+                           '{"width":2,"height":1,"cell_size":1.0,"walkable":[18446744073709551615],"costs":[1.1920929e-7,null],"allow_diagonal":false}'),
+                          ("InfluenceMap", b"[1,2,1e39,[1,-2]]", '{"width":1,"height":2,"cell_size":3.4028235e+38,"values":[1.0,-2.0]}')):
         v, *_ = read(ty, doc)
         assert J.text(ty, v)[0] == want, (ty, doc, v)
     for ty, doc in (("f32", b"01"), ("f32", b"1."), ("f32", b"1e400"), ("f32", b"null"), ("u32", b"-0"), ("u32", b"1.0"), ("u32", b"4294967296"),
@@ -344,7 +355,8 @@ def self_checks():
                     ("Vec2", b"[1]"), ("Vec2", b"[1,2,3]"), ("Vec2", b'{"x":1,"y":2}'), ("Vec2", b"[1,2,]"), ("PathRequest", b"{}"), ("PathRequest", b"[[1,2]]"),
                     ("f32", b"1 2"), ("f32", b""), ("GridPos", b"[2147483648,0]"), ("GridPos", b"[-0,0]"), ("NavGrid", b"[2,1,0,[1],[1,1],true]"),
                     ("NavGrid", b"[2,1,1,[1],[1],true]"), ("NavGrid", b"[2,1,1,[],[1,1],true]"), ("NavGrid", b"[2,1,1,[-1],[1,1],true]"),
-                    ("NavGrid", b"[4294967296,4294967296,1,[],[],true]"), ("NavGrid", b"[2,1,1,[1],[1,1],1]")):
+                    ("NavGrid", b"[4294967296,4294967296,1,[],[],true]"), ("NavGrid", b"[2,1,1,[1],[1,1],1]"),
+                    ("InfluenceMap", b"[2,1,0,[1,1]]"), ("InfluenceMap", b"[2,1,1,[1,null]]"), ("InfluenceMap", b"[4294967296,4294967296,1,[]]")):
         try:
             got = read(ty, doc)
         except Refused:
