@@ -1,0 +1,95 @@
+# walks.cyr — what a path over a grid has to be, for the suites and the fuzzers of its searches: 1.1.0's test helpers
+# `is_legal_step`, `path_cost`, `assert_legal_path` and `reference_cost`, over the grid's public functions alone.
+
+const WALK_CELLS = 4096;           # the largest grid that walk_costs takes
+var walk_cost: f64[WALK_CELLS];
+
+# The cell with number k of `path`.
+fn walk_at(path: *RaastaBuf, k): *RaastaGridPos {
+    return _raasta_grid_pos_at(path.ptr + k * sizeof(RaastaGridPos));
+}
+
+# 1 when a walk may go from (x, y) to (to_x, to_y) in one step: both open and beside each other, or at a corner of each
+# other with both cells between them open too.
+fn walk_may_step(g: *RaastaNavGrid, x, y, to_x, to_y): i64 {
+    var dx = to_x - x;
+    var dy = to_y - y;
+    if (dx < -1 || dx > 1 || dy < -1 || dy > 1 || (dx == 0 && dy == 0)) { return 0; }
+    if (raasta_nav_grid_is_walkable(g, x, y) == 0 || raasta_nav_grid_is_walkable(g, to_x, to_y) == 0) { return 0; }
+    if (dx == 0 || dy == 0) { return 1; }
+    if (g.allow_diagonal == 0) { return 0; }
+    return raasta_nav_grid_is_walkable(g, to_x, y) == 1 && raasta_nav_grid_is_walkable(g, x, to_y) == 1;
+}
+
+# What a step between those two cells costs.
+fn walk_step(g: *RaastaNavGrid, x, y, to_x, to_y): f64 {
+    var price: f64 = raasta_nav_grid_cost(g, to_x, to_y);
+    if (x != to_x && y != to_y) { price = _RAASTA_SQRT_2 * price; }
+    return price;
+}
+
+# What `path` costs to walk, or -1 when it does not lead from `start` to `goal` by steps that may be made.
+fn walk_price(g: *RaastaNavGrid, path: *RaastaBuf, start: *RaastaGridPos, goal: *RaastaGridPos): f64 {
+    var none: f64 = -1.0;
+    var sum: f64 = 0.0;
+    if (path.len == 0) { return none; }
+    var a: *RaastaGridPos = walk_at(path, 0);
+    if (raasta_grid_pos_eq(a, start) == 0) { return none; }
+    for (var k = 1; k < path.len; k += 1) {
+        var b: *RaastaGridPos = walk_at(path, k);
+        if (walk_may_step(g, a.x, a.y, b.x, b.y) == 0) { return none; }
+        var step: f64 = walk_step(g, a.x, a.y, b.x, b.y);
+        sum = sum + step;
+        a = b;
+    }
+    if (raasta_grid_pos_eq(a, goal) == 0) { return none; }
+    return sum;
+}
+
+# Fills walk_cost with the least cost from (x, y) to each cell between (x0, y0) and (x1, y1), infinity where none leads:
+# every step is tried again and again until none helps, with no order and no estimate to get wrong.
+fn walk_costs(g: *RaastaNavGrid, x, y, x0, y0, x1, y1): i64 {
+    var w = g.width;
+    for (var i = 0; i < w * g.height; i += 1) { walk_cost[i] = F64_INFINITY; }
+    if (x < x0 || x > x1 || y < y0 || y > y1 || raasta_nav_grid_is_walkable(g, x, y) == 0) { return 0; }
+    walk_cost[y * w + x] = 0.0;
+    var changed = 1;
+    while (changed == 1) {
+        changed = 0;
+        for (var i = 0; i < w * g.height; i += 1) {
+            var here: f64 = walk_cost[i];
+            var ix = i % w;
+            var iy = i / w;
+            if (f64_is_finite(here) == 0) { continue; }
+            for (var k = 0; k < 9; k += 1) {
+                var tx = ix + k % 3 - 1;
+                var ty = iy + k / 3 - 1;
+                if (tx < x0 || tx > x1 || ty < y0 || ty > y1 || walk_may_step(g, ix, iy, tx, ty) == 0) { continue; }
+                var step: f64 = walk_step(g, ix, iy, tx, ty);
+                var there: f64 = here + step;
+                var old: f64 = walk_cost[ty * w + tx];
+                if (there < old) {
+                    walk_cost[ty * w + tx] = there;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+# The least cost from one cell to another by walk_costs, or -1 when there is no way.
+fn walk_least(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos): f64 {
+    var least: f64 = -1.0;
+    walk_costs(g, start.x, start.y, 0, 0, g.width - 1, g.height - 1);
+    if (raasta_nav_grid_is_walkable(g, goal.x, goal.y) == 0) { return least; }
+    var c: f64 = walk_cost[goal.y * g.width + goal.x];
+    if (f64_is_finite(c) == 1) { least = c; }
+    return least;
+}
+
+# 1 when two costs are the same but for the rounding of their sums, which may run in another order.
+fn walk_same(a: f64, b: f64): i64 {
+    if (a == b) { return 1; }
+    return f64_abs(a - b) <= 0.000000000001 * f64_abs(b);
+}

@@ -1,0 +1,128 @@
+# parity_search.cyr — the replay of the golden module `grid_search`, for tests/parity.tcyr. A row starts with its map:
+# scripts/oracle/emit/grid_search.py says how it is written.
+
+# Makes `g` the row's map. Returns the input after it, or -1 for one that is not there.
+#must_use
+fn _par_ground(g: *RaastaNavGrid): i64 {
+    if (_par_map(g) == 0) { return 0 - 1; }
+    var letters = _par_i(4);
+    for (var i = 0; i < load64(&_par_in_len + 24); i += 1) {
+        var c = load8(_par_i(3) + i);
+        if (c >= 97 && c < 97 + letters) {
+            raasta_nav_grid_set_cost(g, i % g.width, i / g.width, _par_h(5 + c - 97));
+        } elif (c != 46) {
+            return 0 - 1;
+        }
+    }
+    g.allow_diagonal = _par_i(5 + letters);
+    return 6 + letters;
+}
+
+# Makes `p` the cell whose coordinates are inputs k and k + 1.
+#must_use
+fn _par_cell(p: *RaastaGridPos, k): i64 {
+    return raasta_grid_pos_new(p, _par_i(k), _par_i(k + 1));
+}
+
+# Records a path as text, `x,y;x,y;…`, or None for one without cells.
+fn _par_got_path(path: *RaastaBuf): i64 {
+    if (path.len == 0) { return _par_got(110, 0); }
+    var text: RaastaBuf;
+    raasta_buf_init(&text, bump_allocator());
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < path.len; k += 1) {
+        var p: *RaastaGridPos = _raasta_grid_pos_at(path.ptr + k * sizeof(RaastaGridPos));
+        if (k > 0) { e = e | _raasta_buf_cstr(&text, ";"); }
+        e = e | _raasta_buf_int(&text, p.x) | _raasta_buf_cstr(&text, ",") | _raasta_buf_int(&text, p.y);
+    }
+    if (e != RAASTA_ERR_NONE) { return 0; }
+    return _par_got_bytes(115, text.ptr, text.len);
+}
+
+# Records the numbers of the components as text, `-` for a closed cell.
+fn _par_got_ids(ids: *RaastaBuf): i64 {
+    var text: RaastaBuf;
+    raasta_buf_init(&text, bump_allocator());
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < ids.len; k += 1) {
+        var id = load32(ids.ptr + 4 * k);
+        if (k > 0) { e = e | _raasta_buf_cstr(&text, ","); }
+        if (id == RAASTA_NO_COMPONENT) {
+            e = e | _raasta_buf_cstr(&text, "-");
+        } else {
+            e = e | _raasta_buf_int(&text, id);
+        }
+    }
+    if (e != RAASTA_ERR_NONE) { return 0; }
+    return _par_got_bytes(115, text.ptr, text.len);
+}
+
+# RectSearch::run, whose inputs after the map start at k: the source, the target or two times None, the corners and the
+# direction, then the cells that are asked for.
+fn _par_rect(g: *RaastaNavGrid, k, path: *RaastaBuf): i64 {
+    var source: RaastaGridPos;
+    var target: RaastaGridPos;
+    var at: RaastaGridPos;
+    var q: RaastaSearch;
+    if (_par_cell(&source, k) != RAASTA_ERR_NONE) { return 1; }
+    var aim = 0;
+    if (load64(&_par_in_kind + 8 * (k + 2)) != 110) {
+        aim = &target;
+        if (_par_cell(&target, k + 2) != RAASTA_ERR_NONE) { return 1; }
+    }
+    var c = RaastaCells { _par_i(k + 4), _par_i(k + 5), _par_i(k + 6), _par_i(k + 7) };
+    _raasta_search_init(&q, 0);
+    var e = _raasta_search_rect(&q, g, &source, aim, &c, _par_i(k + 8));
+    _par_got(105, q.found);
+    k = k + 9;
+    while (k < _par_in_n && e == RAASTA_ERR_NONE) {
+        e = _par_cell(&at, k);
+        var cost: f64 = _raasta_search_cost_to(&q, &at);
+        if (f64_is_finite(cost) == 1) { _par_got(102, load64(&cost)); } else { _par_got(110, 0); }
+        e = e | _raasta_search_path_to(&q, &at, path);
+        _par_got_path(path);
+        k = k + 2;
+    }
+    _raasta_search_drop(&q);
+    return 1;
+}
+
+# grid_search: the function a row names, on the row's map.
+fn _par_search(fp, n): i64 {
+    var paths = n > 18 && memeq(fp, "NavGrid::find_path", 18) == 1;
+    if (_par_eq(fp, n, "NavGrid::find_path") == 1) { paths = 1; }
+    var ids = _par_eq(fp, n, "NavGrid::connected_components");
+    var rect = _par_eq(fp, n, "RectSearch::run");
+    if (paths == 0 && ids == 0 && rect == 0) { return 0; }
+    var g: RaastaNavGrid;
+    var out: RaastaBuf;
+    raasta_buf_init(&out, 0);
+    var k = _par_ground(&g);
+    var known = 1;
+    if (k >= 0 && rect == 1) { _par_rect(&g, k, &out); }
+    if (k >= 0 && ids == 1) {
+        if (raasta_nav_grid_connected_components(&g, &out, 0) == RAASTA_ERR_NONE) { _par_got_ids(&out); }
+    }
+    if (k >= 0 && paths == 1) {
+        var a: RaastaGridPos;
+        var b: RaastaGridPos;
+        var e = _par_cell(&a, k) | _par_cell(&b, k + 2);
+        if (_par_eq(fp, n, "NavGrid::find_path") == 1) {
+            e = e | raasta_nav_grid_find_path(&g, &a, &b, &out, 0);
+        } elif (_par_eq(fp, n, "NavGrid::find_path_weighted") == 1) {
+            e = e | raasta_nav_grid_find_path_weighted(&g, &a, &b, _par_h(k + 4), &out, 0);
+        } elif (_par_eq(fp, n, "NavGrid::find_path_partial") == 1) {
+            e = e | raasta_nav_grid_find_path_partial(&g, &a, &b, &out, 0);
+        } elif (_par_eq(fp, n, "NavGrid::find_path_fringe") == 1) {
+            e = e | raasta_nav_grid_find_path_fringe(&g, &a, &b, &out, 0);
+        } elif (_par_eq(fp, n, "NavGrid::find_path_bidirectional") == 1) {
+            e = e | raasta_nav_grid_find_path_bidirectional(&g, &a, &b, &out, 0);
+        } else {
+            known = 0;
+        }
+        if (e == RAASTA_ERR_NONE && known == 1) { _par_got_path(&out); }
+    }
+    raasta_buf_drop(&out);
+    raasta_nav_grid_drop(&g);
+    return known;
+}

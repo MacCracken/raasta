@@ -30,7 +30,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M1 part 2: `json`, the error's JSON, `path` | done 2026-12-24 |
 | M1 part 3: `logging` and spans, and the close of M1 | done 2026-12-24 |
 | M2 part 1: `grid`: cells, storage, costs, places, areas, the nearest open cell, JSON | done 2026-12-24 |
-| M2 part 2: `grid_search`: A\* and its variants, components, `RectSearch`; the bench twins of all of these | — |
+| M2 part 2: `grid_search`: A\* and its variants, components, `RectSearch`; the bench twins of all of these | done 2026-12-24 |
 | M2 part 3: `grid_jps` and `query` | — |
 | M2 part 4: `grid_theta`, with line of sight | — |
 | M2 part 5: `grid_flow` and `influence`, and the close of M2 | — |
@@ -242,6 +242,24 @@ written** (plan §5).
 - **Planted faults**: 148 of 152 in the module; the other four change no result. The first round caught 132 of 154, which showed gaps in the
   suite and three pieces of code that did nothing. In the gate 46 of 46. See [`port-parity.md`](port-parity.md).
 
+### M2 part 2, 2026-12-24
+
+- **`grid_search`**: A\*, the partial, the weighted, the fringe and the bidirectional search, connected components, and `RectSearch`, which is
+  private. **raasta finds its first paths.** All of them share one record, which `query`, the incremental search and HPA\* will use too.
+- **Two small differences** are new (ADR 005 rows 114 and 115): "no path" is no error but a path without cells; and the partial search runs once,
+  where 1.1.0 repeats its first search step for step. No new choice came up.
+- **The golden module `grid_search`**: 2,151 rows; 13,424 in ten modules. A new sweep, `rectangles`, judges the search inside a rectangle on its own:
+  23,261 cases, 0 wrong; 497,161 in all. Until now only HPA\*'s sweeps saw it.
+- **The first spans outside `logging`**: six, so `logging` now comes before `grid` in the bundle, and a suite of a module with spans includes
+  `src/logging.cyr`. The gate's run with the spans caught two suites that did not.
+- **50 more of `grid.rs`'s tests** are ported, and **the first 11 bench twins** (`tests/grid.bcyr`). `tests/walks.cyr` holds 1.1.0's test helpers, a
+  judge of steps and a solver without order or estimate, for the parts to come.
+- **Speed**: 2.2 to 4.5 times Rust's record for a path, and 1.2 times for connected components
+  ([`benchmarks-rust-v-cyrius.md`](../benchmarks-rust-v-cyrius.md)). That is above P6's forecast, and the host was busy, so the figures are to be taken
+  again. [`port-parity.md`](port-parity.md) has what was tried.
+- **Planted faults**: 151 of 155 in the module; the other four change no answer. The first round caught 143, which showed six gaps in the suite, one in
+  the golden rows, and a line that did nothing. In the gate 46 of 46. See [`port-parity.md`](port-parity.md).
+
 ## Open questions
 
 - **For M8**: sakshi keeps one stack of spans for the whole process, so `parallel`'s workers must open none.
@@ -264,15 +282,16 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Seven suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (10,723 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
-runs out, `json.fcyr` damages 90,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `raasta.bcyr` times the heap and a buffer.
+Eight suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (12,874 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (2,457) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+runs out, `json.fcyr` damages 90,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver.
+`raasta.bcyr` times the heap and a buffer, and `grid.bcyr` holds the bench twins.
 
-The Rust test ledger stands at 47 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19).
+The Rust test ledger stands at 97 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 11 have their twins.
 
 ## Dependencies
 
@@ -289,4 +308,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M2 part 2, the searches of `grid_search`, on the maintainer's word. It is the first part with benches: 1.1.0's own are its twins' yardstick.
+M2 part 3, `grid_jps` and `query`, on the maintainer's word.

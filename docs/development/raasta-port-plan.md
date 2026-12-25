@@ -577,6 +577,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-24**: M2's second part is done: A\* and its variants, connected components and the search inside a rectangle, with the first 11 bench
+  twins. It brought up no choice.
 - **2026-12-24**: M2 is taken in five parts: the grid itself; A\* and its variants, with the bench twins; JPS and `query`; Theta\*; flow fields and
   influence maps. The first is done, and brought up no choice.
 - **2026-12-24**: the maintainer: "Accept E28", as proposed.

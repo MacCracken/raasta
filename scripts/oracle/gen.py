@@ -18,7 +18,7 @@ The golden modules, one tests/golden/<name>.tsv each, replayed by tests/parity.t
 - `text`: Rust's `{}` of an f32, and serde_json's text of an f32 and an f64, from the exact value;
 - `heap`: the order in which a search's open entries leave, each found as the least of a plain list;
 - `error`: the texts of 1.1.0's errors, from the spec's own format strings;
-- `json`, `path`, `logging` and `grid`, and every module after them: emit/<name>.py.
+- `json`, `path`, `logging`, `grid` and `grid_search`, and every module after them: emit/<name>.py.
 """
 import hashlib
 import math
@@ -31,7 +31,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from emit import grid as emit_grid, json as emit_json, logging as emit_logging, path as emit_path  # noqa: E402
+from emit import grid as emit_grid, grid_search as emit_search, json as emit_json, logging as emit_logging, path as emit_path  # noqa: E402
 from model import num as N  # noqa: E402
 from model.grid import to_i32  # noqa: E402
 
@@ -203,7 +203,8 @@ def text_rows():
 
 # Every committed generated file: path → its text's maker. literals.py reads this table.
 COMMITTED = {"src/constants.cyr": constants_file, "tests/parity_const.cyr": parity_const}
-MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit, emit_logging.emit, emit_grid.emit)
+MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit, emit_logging.emit, emit_grid.emit,
+           emit_search.emit)
 
 
 def committed():

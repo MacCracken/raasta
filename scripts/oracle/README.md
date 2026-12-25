@@ -64,6 +64,7 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 | `path` | 192 | B, S | a path's four constructors, with its length |
 | `logging` | 550 | A | the level that each `RAASTA_LOG` and each default gives, by tracing-subscriber's rules |
 | `grid` | 2,617 | A, B, S | `GridPos` and `NavGrid` without the searches: distances, grids made and refused, scripts of edits with the costs that follow, places in the world, the nearest open cell, and documents, whole and damaged |
+| `grid_search` | 2,151 | A, S | the paths of A\*, of its partial, weighted, fringe and bidirectional variants, connected components, and the search inside a rectangle with its costs. Three rows in four have cells of several costs, and one in six a cell of infinite cost |
 
 `tests/parity.tcyr` replays every module that `modules.txt` lists but `logging`, which is `tests/logging.tcyr`'s, and fails on a row it does not know. `gen.py` also writes two files that are
 committed: `src/constants.cyr` and `tests/parity_const.cyr`.

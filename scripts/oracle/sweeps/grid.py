@@ -340,6 +340,47 @@ def arrivals(rng, rules, t):
         t.judge("next_step, until the goal", says, exact.judge, walk if walk[-1] == b else None, a, b)
 
 
+# ── rectangles ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+@sweep(6)
+def rectangles(rng, rules, t):
+    """The search inside a rectangle, which may reach past the grid, miss it or hold no cell: to one cell or to all, from the source or
+    back to it. What it reaches, at what cost and by which way, against the least costs of ways that stay inside."""
+    for _ in range(70):
+        g = ground(rng, rules)
+        exact = exactly(g)
+        low = tuple(rng.choice((rng.randint(-2, n), rng.randint(-1, n // 2))) for n in (g.width, g.height))
+        high = tuple(c + rng.choice((-1, 0, 2, 4, 6, 9, 30)) for c in low)
+
+        def inside(c):
+            return all(a <= x <= b for a, x, b in zip(low, c, high))
+        for _ in range(4):
+            a, b, back = some_cell(rng, g), some_cell(rng, g), rng.random() < .5
+            free = [c for c in map(exact.cell, range(exact.n)) if inside(c) and exact.walkable(c)]
+            if free and rng.random() < .8:
+                a, b = rng.choice(free), rng.choice(free)
+            ends = (b, a) if back else (a, b)
+            says = f"{low} to {high}{', backwards' if back else ''}: {drawn(g, *ends)}"
+            least = (exact.costs_to if back else exact.costs_from)(a, inside) if inside(a) else {}
+            for target in (b, None):
+                s = model.RectSearch(g, a, target, low, high, back)
+                want = bool(least) if target is None else inside(b) and exact.index(b) in least
+                t.add("reached", wrong="" if s.reached == want else f"{s.reached}", says=says)
+                cells = [b] if target else [b, a, *(exact.cell(i) for i in rng.sample(range(exact.n), min(exact.n, 5))), (-1, 0), (g.width, 0)]
+                for c in cells:
+                    best = least.get(exact.index(c)) if inside(c) and exact.index(c) is not None else None
+                    got, path = s.cost_to(c), s.path_to(c)
+                    if best is None or target and not want:
+                        t.add("a cell out of reach", wrong="" if best is not None or got is None and path is None else f"{c} costs {got}", says=says)
+                        continue
+                    if got is None or path is None:
+                        t.add("a cell in reach", wrong=f"{c} has no way", says=says)
+                        continue
+                    cost = exact.steps.ratio(best)
+                    t.add("its cost", abs(F(got) - cost) / (cost or 1), says=f"{c}: {says}")
+                    t.judge("its way", f"{c}: {says}", exact.judge, path, *((c, a) if back else (a, c)), inside)
+
+
 # ── clusters ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def graph_least(exact, clusters, graph, a, b):

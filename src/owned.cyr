@@ -115,6 +115,25 @@ fn _raasta_buf_clone(dst: *RaastaBuf, src: *RaastaBuf, esize): i64 {
     return RAASTA_ERR_NONE;
 }
 
+# Writes `n` words of the value v at p, which is 8-aligned: from 256 words on 64 at a time in vector lanes, which P6
+# found worth it.
+fn _raasta_fill_words(p, v, n): i64 {
+    var end = p + 8 * n;
+    if (n >= 256) {
+        var row: i64[64];
+        for (var k = 0; k < 64; k += 1) { row[k] = v; }
+        while (p + 512 <= end) {
+            iv_or(p, &row, &row, 64, 8);
+            p = p + 512;
+        }
+    }
+    while (p < end) {
+        store64(p, v);
+        p = p + 8;
+    }
+    return 0;
+}
+
 # ── regions ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 # An Allocator whose pieces are given back together: what a parser builds its tree in. Its first five words are the
 # stdlib's Allocator, so its address is one.

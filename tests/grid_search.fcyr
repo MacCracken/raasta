@@ -1,0 +1,243 @@
+# grid_search.fcyr — every search over random grids, against a solver without order or estimate, under
+# `cyrius fuzz --poison=ab --bounds`.
+#
+# Each path starts and ends where it should and makes only steps that may be made. A*, the fringe search, the one from
+# both ends and the one in a rectangle cost as little as any way can; the weighted one at most its weight times that;
+# and the partial one ends at the goal, or at the cell in reach nearest to it. There is a path exactly when there is a
+# way, which is what the components say too. Memory that runs out leaves a path as it was. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "tests/walks.cyr"
+
+const GRIDS = 4000;                # each of up to 144 cells, with one pair of ends for every search
+const SIDE = 12;
+const HOWS = 5;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# A random grid: mostly open or mostly closed, all of one cost, of a few, or of any, and now and then an infinite one.
+fn some_grid(g: *RaastaNavGrid): i64 {
+    raasta_nav_grid_init(g, 0);
+    if (raasta_nav_grid_try_new(g, 1 + below(SIDE), 1 + below(SIDE), 1.0, 0) != RAASTA_ERR_NONE) {
+        return expect(0, "a small grid");
+    }
+    g.allow_diagonal = below(3) > 0;
+    var closed = below(45);
+    var kind = below(4);
+    for (var i = 0; i < g.width * g.height; i += 1) {
+        var x = i % g.width;
+        var y = i / g.width;
+        if (below(100) < closed) { raasta_nav_grid_set_walkable(g, x, y, 0); }
+        if (kind == 1) { raasta_nav_grid_set_cost(g, x, y, f64_from(1 + below(8)) / 4.0); }
+        if (kind == 2) { raasta_nav_grid_set_cost(g, x, y, f64_from(1 + below(1000000)) / 1000.0); }
+        if (kind == 3 && below(5) == 0) { raasta_nav_grid_set_cost(g, x, y, 5.0); }
+        if (kind == 3 && below(30) == 0) { raasta_nav_grid_set_cost(g, x, y, F32_INFINITY); }
+    }
+    return 0;
+}
+
+# A cell of `g`, or now and then one just outside.
+fn some_cell(g: *RaastaNavGrid, p: *RaastaGridPos): i64 {
+    p.x = below(g.width);
+    p.y = below(g.height);
+    if (below(20) == 0) { p.x = p.x - g.width; }
+    if (below(20) == 0) { p.y = p.y + g.height; }
+    return 0;
+}
+
+# One of the searches, 0 to HOWS - 1.
+fn search(how, g: *RaastaNavGrid, a: *RaastaGridPos, b: *RaastaGridPos, weight: f32, path: *RaastaBuf): i64 {
+    if (how == 1) { return raasta_nav_grid_find_path_partial(g, a, b, path, 0); }
+    if (how == 2) { return raasta_nav_grid_find_path_weighted(g, a, b, weight, path, 0); }
+    if (how == 3) { return raasta_nav_grid_find_path_fringe(g, a, b, path, 0); }
+    if (how == 4) { return raasta_nav_grid_find_path_bidirectional(g, a, b, path, 0); }
+    return raasta_nav_grid_find_path(g, a, b, path, 0);
+}
+
+# Whether `path` ends at the cell in reach that is nearest to `b`, by the distance A* estimates with. walk_cost holds
+# the costs from its start.
+fn nearest(g: *RaastaNavGrid, path: *RaastaBuf, b: *RaastaGridPos): i64 {
+    var last: *RaastaGridPos = walk_at(path, path.len - 1);
+    var d: f64 = _raasta_nav_grid_distance(g, last.x, last.y, b.x, b.y);
+    for (var i = 0; i < g.width * g.height; i += 1) {
+        var c: f64 = walk_cost[i];
+        var other: f64 = _raasta_nav_grid_distance(g, i % g.width, i / g.width, b.x, b.y);
+        if (f64_is_finite(c) == 1 && other < d) { return 0; }
+    }
+    return 1;
+}
+
+# What the path of search `how` has to be, `least` being the least cost there is, or -1 without a way.
+fn judge(how, g: *RaastaNavGrid, a: *RaastaGridPos, b: *RaastaGridPos, weight: f32, path: *RaastaBuf, least: f64): i64 {
+    var c: f64 = walk_price(g, path, a, b);
+    var w: f64 = weight;
+    if (how == 1 && least < 0.0 && raasta_nav_grid_is_walkable(g, a.x, a.y) == 1) {
+        expect(path.len > 0 && nearest(g, path, b) == 1, "a partial path ends as near as one can");
+        if (path.len == 0) { return 0; }
+        var end: RaastaGridPos = *walk_at(path, path.len - 1);
+        c = walk_price(g, path, a, &end);
+        var its: f64 = walk_cost[end.y * g.width + end.x];
+        return expect(walk_same(c, its), "... by a cheapest way");
+    }
+    if (least < 0.0) { return expect(path.len == 0, "there is no path without a way"); }
+    if (how == 2) {
+        if (w < 1.0) { w = 1.0; }
+        expect(c >= least || walk_same(c, least) == 1, "no way is cheaper than the cheapest");
+        return expect(c <= w * least || walk_same(c, w * least) == 1, "a weight bounds the cost");
+    }
+    return expect(walk_same(c, least), "a path is a cheapest way");
+}
+
+# Every search between two cells of `g`. With `starve` memory runs out at some point.
+fn searches(g: *RaastaNavGrid, starve): i64 {
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    var path: RaastaBuf;
+    var weight: f32 = f64_from(below(40)) / 8.0;
+    some_cell(g, &a);
+    some_cell(g, &b);
+    if (below(30) == 0) { b = a; }
+    var least: f64 = walk_least(g, &a, &b);
+    for (var how = 0; how < HOWS; how += 1) {
+        raasta_buf_init(&path, 0);
+        if (_raasta_buf_append(&path, &b, 1, sizeof(RaastaGridPos)) != RAASTA_ERR_NONE) { expect(0, "a path"); }
+        if (starve == 1) { fl_fail_after(below(16)); }
+        # The goal lies in the path that the search is to write.
+        var e = search(how, g, &a, path.ptr, weight, &path);
+        fl_fail_after(0 - 1);
+        if (e == RAASTA_ERR_NONE) {
+            judge(how, g, &a, &b, weight, &path, least);
+        } else {
+            var same = path.len == 1 && raasta_grid_pos_eq(walk_at(&path, 0), &b) == 1;
+            expect(starve == 1 && e == RAASTA_ERR_OUT_OF_MEMORY && same, "a path stays when memory runs out");
+        }
+        raasta_buf_drop(&path);
+    }
+    return 0;
+}
+
+# The numbers of the components: two cells have the same one exactly when a way leads from one to the other, for which
+# one start is tried.
+fn components(g: *RaastaNavGrid): i64 {
+    var ids: RaastaBuf;
+    var a: RaastaGridPos;
+    raasta_buf_init(&ids, 0);
+    some_cell(g, &a);
+    expect(raasta_nav_grid_connected_components(g, &ids, 0) == RAASTA_ERR_NONE, "the numbers of the cells");
+    expect(ids.len == g.width * g.height, "... one for each");
+    if (raasta_nav_grid_is_walkable(g, a.x, a.y) == 1) {
+        var barred: f64 = raasta_nav_grid_cost(g, a.x, a.y);
+        var own = load32(ids.ptr + 4 * (a.y * g.width + a.x));
+        walk_costs(g, a.x, a.y, 0, 0, g.width - 1, g.height - 1);
+        for (var i = 0; i < ids.len; i += 1) {
+            var c: f64 = walk_cost[i];
+            var one = load32(ids.ptr + 4 * i) == own;
+            if (f64_is_infinite(barred) == 1) {                # nothing walks into it, so it is alone
+                expect(one == (i == a.y * g.width + a.x), "a cell of infinite cost has a number of its own");
+            } else {
+                expect(one == f64_is_finite(c), "a number for all that reach each other");
+            }
+        }
+    }
+    raasta_buf_drop(&ids);
+    return 0;
+}
+
+# The search inside a rectangle, forwards or backwards, with a target and without one. `q` is used again and again.
+fn rectangle(g: *RaastaNavGrid, q: *RaastaSearch, starve): i64 {
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    var path: RaastaBuf;
+    some_cell(g, &a);
+    some_cell(g, &b);
+    var x0 = below(g.width + 2) - 1;
+    var y0 = below(g.height + 2) - 1;
+    var c = RaastaCells { x0, y0, x0 + below(SIDE + 2) - 1, y0 + below(SIDE + 2) - 1 };
+    var back = below(2);
+    if (starve == 1) { fl_fail_after(below(8)); }
+    var e = _raasta_search_rect(q, g, &a, 0, &c, back);
+    fl_fail_after(0 - 1);
+    if (e != RAASTA_ERR_NONE) {
+        expect(starve == 1 && e == RAASTA_ERR_OUT_OF_MEMORY && q.found == 0, "a refused search has no answer");
+        _raasta_search_drop(q);
+        return 0;
+    }
+    var all: f64 = _raasta_search_cost_to(q, &b);
+    raasta_buf_init(&path, 0);
+    expect(_raasta_search_path_to(q, &b, &path) == RAASTA_ERR_NONE, "a path, or none");
+    # Backwards it is the way from b to a, whose costs are those from b.
+    var from: *RaastaGridPos = &a;
+    var to: *RaastaGridPos = &b;
+    if (back == 1) {
+        from = &b;
+        to = &a;
+    }
+    walk_costs(g, from.x, from.y, c.x0, c.y0, c.x1, c.y1);
+    var want: f64 = F64_INFINITY;
+    if (raasta_nav_grid_is_walkable(g, to.x, to.y) == 1) { want = walk_cost[to.y * g.width + to.x]; }
+    if (f64_is_finite(want) == 0) {
+        # A cell of infinite cost at the end of the way is not reached forwards, nor started from backwards.
+        expect(f64_is_finite(all) == 0 && path.len == 0, "there is no way inside the rectangle");
+    } else {
+        var price: f64 = walk_price(g, &path, from, to);
+        expect(walk_same(all, want) == 1 && walk_same(price, want) == 1, "the least cost inside it, and its way");
+    }
+    expect(_raasta_search_rect(q, g, &a, &b, &c, back) == RAASTA_ERR_NONE, "a search with a target");
+    var one: f64 = _raasta_search_cost_to(q, &b);
+    expect(q.found == f64_is_finite(want), "... finds it when there is a way");
+    if (q.found == 1) { expect(walk_same(one, all), "... for as much"); }
+    raasta_buf_drop(&path);
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var g: RaastaNavGrid;
+    var q: RaastaSearch;
+    _raasta_search_init(&q, 0);
+    for (var i = 0; i < GRIDS; i += 1) {
+        some_grid(&g);
+        searches(&g, i & 1);
+        components(&g);
+        rectangle(&g, &q, (i >> 1) & 1);
+        raasta_nav_grid_drop(&g);
+    }
+    _raasta_search_drop(&q);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

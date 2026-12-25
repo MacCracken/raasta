@@ -1,0 +1,180 @@
+"""The golden module `grid_search`: A* and its variants, connected components, and the search inside a rectangle (grid.rs; jump points,
+Theta* and flow fields join with their parts).
+
+The values are the model's (model/grid.py), which `sweep.py --only grid/` holds to the truth: `least_paths`, `larger_maps`, `long_walks`,
+`degenerate`, and `rectangles` for `RectSearch`. A row starts with its map: the sides; the cells row by row, `#` closed and `.` open; the
+costs row by row, `.` for 1 and else a letter, or no text at all where every cell costs 1; how many letters there are, and the cost of
+each from `a` on; and whether steps may be diagonal. The ends of the path follow, and what else the search is given.
+
+A path is a text, `x,y;x,y;…`, so that one of any length fits a token. Components are a text too, an id for each cell, `-` for a closed one.
+"""
+import math
+import random
+
+import golden as G
+import mpfr_ref as M
+from model import grid as model
+from model.rules import EPSILON, F32_MAX, PORT
+
+from .grid import drawn
+
+NAN, INF = math.nan, math.inf
+LOW, HIGH = -2 ** 31, 2 ** 31 - 1
+WEIGHTS = [1.0, 1.5, 2.0, 3.0, 100.0, .5, 0.0, -1.0, NAN, INF, -INF, M.f32(1e38), F32_MAX, M.from_bits32(0x3F800001), M.from_bits32(0x3F7FFFFF)]
+
+
+def map_tokens(g):
+    others = sorted({c for c in g.costs if c != 1.0})
+    letter = {c: chr(97 + k) for k, c in enumerate(others)}
+    assert len(others) <= 26
+    text = "".join(letter.get(c, ".") for c in g.costs) if others else ""
+    return [G.i(g.width), G.i(g.height), drawn(g), G.s(text), G.v(len(others)), *map(G.h, others), G.i(g.allow_diagonal)]
+
+
+def path_token(path):
+    return G.NONE if path is None else G.s(";".join(f"{x},{y}" for x, y in path))
+
+
+def cells(*points):
+    return [G.i(c) for p in points for c in p]
+
+
+# ── maps ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def of_rows(*rows, costs=None, diagonal=True):
+    """A map as it is drawn; `costs` gives what each letter of it costs."""
+    g = model.NavGrid(len(rows[0]) if rows else 0, len(rows))
+    g.allow_diagonal = diagonal
+    for y, row in enumerate(rows):
+        for x, c in enumerate(row):
+            g.set_walkable(x, y, c != "#")
+            if c not in "#.":
+                g.set_cost(x, y, M.f32(costs[c]))
+    return g
+
+
+def open_map(w, h, diagonal=True):
+    g = model.NavGrid(w, h)
+    g.allow_diagonal = diagonal
+    return g
+
+
+def maze(size, step, short):
+    """The benches' walls: from the left, then from the right, each leaving a way round its end."""
+    g = open_map(size, size)
+    for y in range(0, size, step):
+        g.fill_rect(0, y, size - short - 1, y, False)
+    for y in range(step // 2, size, step):
+        g.fill_rect(short, y, size - 1, y, False)
+    return g
+
+
+def rooms(rng, w, h):
+    g = open_map(w, h, rng.random() < .8)
+    for _ in range(rng.randint(2, 9)):
+        x, y, a, b = rng.randrange(w), rng.randrange(h), rng.randint(0, w // 2), rng.randint(0, 2)
+        g.fill_rect(x, y, x + (a if rng.random() < .5 else b), y + (b if rng.random() < .5 else a), rng.random() < .3)
+    if rng.random() < .6:
+        few = [M.f32(rng.uniform(.3, 6)) for _ in range(3)] + [1.0, 1.0, 1.0]
+        for x in range(w):
+            for y in range(h):
+                g.set_cost(x, y, rng.choice(few))
+    return g
+
+
+def cases(rng):
+    """(map, start, goal): what each branch of a search turns on, then random maps of every kind of cost."""
+    from sweeps.grid import COSTS, ground, some_cell
+    line, lone = open_map(700, 1), open_map(1, 1)
+    out = [(line, (0, 0), (699, 0)), (line, (699, 0), (3, 0)), (open_map(1, 70), (0, 69), (0, 0)), (lone, (0, 0), (0, 0)), (lone, (0, 0), (1, 0))]
+    out += [(open_map(w, h), a, b) for w, h in ((0, 0), (0, 3), (3, 0)) for a, b in (((0, 0), (0, 0)), ((0, 0), (1, 1)))]
+    for n in (10, 50):                                          # the open benches
+        out.append((open_map(n, n), (0, 0), (n - 1, n - 1)))
+    out += [(maze(50, 4, 2), (0, 1), (49, 49)), (maze(50, 4, 2), (0, 0), (49, 49))]
+    parted = open_map(50, 50)
+    parted.fill_rect(25, 0, 25, 49, False)
+    out.append((parted, (0, 0), (49, 49)))
+    corner = of_rows(".#", "..")                                # a corner is not cut, on any side of it
+    out += [(corner, a, b) for a, b in (((0, 0), (1, 1)), ((1, 1), (0, 0)))]
+    out += [(of_rows(*rows), a, b) for rows in ((".#", "#."), ("#.", ".#")) for a in ((0, 0), (1, 0)) for b in ((1, 1), (0, 1))]
+    for diagonal in (True, False):
+        out.append((open_map(5, 4, diagonal), (4, 0), (0, 3)))
+        road = of_rows("rrrrr", ".....", ".....", costs={"r": .1}, diagonal=diagonal)
+        out += [(road, (0, 1), (4, 1)), (road, (4, 2), (0, 2))]
+        wall = of_rows("..w..", "..w..", "..w..", costs={"w": INF}, diagonal=diagonal)      # a wall of cost, and cells inside it
+        out += [(wall, (0, 0), (4, 2)), (wall, (2, 0), (4, 2)), (wall, (0, 0), (2, 1)), (wall, (2, 0), (2, 2)), (wall, (2, 1), (2, 1))]
+    out.append((of_rows("...", "a#.", costs={"a": 3}), (0, 1), (2, 0)))                     # 1.1.0's two finds on the search from both ends
+    out.append((of_rows("....#.", "..#...", "......", "#.##.."), (5, 0), (0, 1)))
+    out.append((of_rows(".v.v.", costs={"v": 2e38}), (0, 0), (4, 0)))                       # past an f32, and as small as a cost gets
+    out.append((of_rows("..d..", "..#..", "..#..", costs={"d": 2e7}), (0, 2), (4, 2)))
+    out.append((of_rows("aba", "bab", "aba", costs={"a": EPSILON, "b": 3 * EPSILON}), (0, 0), (2, 2)))
+    for k in range(190):
+        g = ground(rng, PORT, rng.choice((4, 8, 11)), [c for c in COSTS if c != "any"])
+        if k % 6 == 5:
+            few = [M.f32(rng.uniform(.1, 10)) for _ in range(20)]
+            g.set_cost_rect(0, 0, g.width, g.height, 1.0)
+            for i in range(len(g.costs)):
+                g.set_cost(*g.cell(i), rng.choice(few))
+        out.append((g, some_cell(rng, g), some_cell(rng, g)))
+    for _ in range(24):
+        g = rooms(rng, rng.randint(12, 34), rng.randint(12, 34))
+        out += [(g, some_cell(rng, g, 0), some_cell(rng, g, 0)) for _ in range(2)]
+    return out
+
+
+# ── rows ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def searches(m, rng, found):
+    far = [(LOW, LOW), (HIGH, HIGH), (LOW, HIGH), (HIGH, 0), (0, LOW), (10 ** 8, 7), (-1, 3)]
+    weights = [w for w in WEIGHTS for _ in "ab"]                # each on two maps at least
+    seen = set()
+    for k, (g, a, b) in enumerate(found):
+        told = map_tokens(g)
+        for name in ("find_path", "find_path_fringe", "find_path_bidirectional", "find_path_partial"):
+            m.row(f"NavGrid::{name}", "S", told + cells(a, b), [path_token(getattr(g, name)(a, b))])
+        if k % 4 == 0:
+            goal = far[k // 4 % len(far)]
+            m.row("NavGrid::find_path_partial", "S", told + cells(a, goal), [path_token(g.find_path_partial(a, goal))])
+        w = weights[k % len(weights)]
+        m.row("NavGrid::find_path_weighted", "S", told + cells(a, b) + [G.h(w)], [path_token(g.find_path_weighted(a, b, w))])
+        if tuple(told) not in seen:
+            seen.add(tuple(told))
+            ids = ",".join("-" if i is None else str(i) for i in g.connected_components())
+            m.row("NavGrid::connected_components", "A", told, [G.s(ids)], "1.x joins infinite costs" if INF in g.costs else "")
+    # Two ways tie but for the last bit of the estimate, which is the weight times (the distance times the least cost).
+    fine = of_rows("bbbb", "bb#a", "aaba", costs={"a": .1, "b": .2})
+    m.row("NavGrid::find_path_weighted", "S", map_tokens(fine) + cells((3, 0), (0, 2)) + [G.h(3.0)], [path_token(fine.find_path_weighted((3, 0), (0, 2), 3.0))])
+
+
+def rectangles(m, rng, found):
+    """`RectSearch::run`: its source, its target or None, its corners and whether it runs backwards; then the cells that are asked for.
+    Whether it reached what it was to, and for each of those cells its cost and its path."""
+    small = [f for f in found if 0 < f[0].width * f[0].height <= 400]
+    for k in range(420):
+        g, a, b = small[k % len(small)]
+        w, h = g.width, g.height
+        low = (rng.randint(-2, w // 2), rng.randint(-2, h // 2)) if k % 9 else (rng.randint(-3, w + 1), rng.randint(-3, h + 1))
+        high = (low[0] + rng.choice((0, 2, 5, 9, 40)), low[1] + rng.choice((0, 2, 5, 9, 40))) if k % 17 else (low[0] - 1, low[1] + 2)
+        inside = [(x, y) for x, y in g.rect(*low, *high) if g.walkable(x, y)]
+        if inside and k % 5:
+            a, b = rng.choice(inside), rng.choice(inside)
+        target, back = None if k % 3 == 0 else b, k % 2 == 1
+        if k % 23 == 0:
+            low, high = (LOW, LOW), (HIGH, HIGH)
+        s = model.RectSearch(g, a, target, low, high, back)
+        asked = [b, a, *(rng.sample(inside, min(2, len(inside)))), (w, 0), (-1, h - 1)]
+        out = [G.i(s.reached)]
+        for c in asked:
+            cost = s.cost_to(c)
+            out += [G.NONE if cost is None else G.f(cost), path_token(s.path_to(c))]
+        m.row("RectSearch::run", "S", map_tokens(g) + cells(a) + ([G.NONE, G.NONE] if target is None else cells(target)) + cells(low, high)
+              + [G.i(back)] + cells(*asked), out)
+
+
+def emit():
+    m = G.Module("grid_search")
+    rng = random.Random(1968)
+    found = cases(rng)
+    searches(m, rng, found)
+    rectangles(m, rng, found)
+    return m

@@ -580,6 +580,39 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Planted faults, M2 part 2
+
+**`grid_search`, and what it added to `owned`: 151 of 155 are caught**, each planted alone in a copy: 123 by the suite, 26 by the golden rows, and two
+only by the fuzzer. A copy with a comment changed passes all three. The four that are left change no answer:
+
+- an entry of the open list whose cell is closed already is expanded again: nothing gets cheaper by it;
+- where two searches meet, a closed cell is counted once more: its sum was counted when the later of its two costs came in;
+- a short fill in vector lanes too, which writes the same words;
+- no check that the components' numbers run out: that takes 2³² of them, and as many cells.
+
+The first round caught 143, and what it missed was worth having:
+
+- **Gaps in the suite**, closed since: a record that keeps the last search's weight, a block that is refused although the next ones are there, a
+  refusal in the middle of a search that a later one hides (twice), the numbers' queue refused while they have room, and a message written on success.
+- **A gap in the golden rows**: the estimate is the weight times (the distance times the least cost). In the other order its last bit differs, and with
+  it the path on about one map in 100,000. The corpus has one of those now.
+- **Code that did nothing**, removed: a width set to 0 for a rectangle without cells.
+
+## The searches of M2 part 2, timed
+
+The twins of the benches took about 1.6 times P6's loops at first, on the same core and in turn with them. What was tried:
+
+- the steps from a cell as a mask of eight bits in place of a list of cells: 16 % off connected components, and little off A\*. Kept;
+- the distance and the estimate `#inline`: 4 % off A\* across a 50 × 50 grid; the others moved by 7 % less to 6 % more, which may be the noise
+  of a busy host. Kept;
+- the grid's and the search's fields in locals, the neighbour's index without a multiplication, and the opening of a cell, the steps and the
+  next cell `#inline`, alone and together: no better by the least of 600 short windows, so the plain form stays.
+
+**Where it stands**: 1.2 to 1.7 times P6's loops in the same runs, and 1.45 for A\* across a 50 × 50 grid. P6's loops leave out the checks of
+arguments and the building of the path, and their heap checks neither its room nor its costs and returns no code. How much of the difference
+that makes was not measured. Against Rust's record the searches for a path take 2.2 to 4.5 times as long, on a busy host, where P6 forecast 1.8 to
+2.7; connected components take 1.2 times, where it forecast 0.8. See [the benchmark record](../benchmarks-rust-v-cyrius.md).
+
 ## Planted faults, M2 part 1
 
 **`grid`, and what it added to `json` and `mathx`: 148 of 152 are caught**, each planted alone in a copy: 143 by the suite or the golden rows, and

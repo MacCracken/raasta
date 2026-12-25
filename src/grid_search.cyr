@@ -1,0 +1,780 @@
+# grid_search.cyr — paths over a grid: A* and its variants, connected components, and the search inside a rectangle that
+# clusters are built from.
+# spec: grid.rs
+#
+# Entering a cell costs its cost times the step's length, 1 or √2. A cost runs on in f64 (ADR 007) and replaces another
+# only when it is less, neighbours come in one fixed order, and of equal entries of the open list the lower index leaves
+# first (ADR 008): so of several cheapest paths each search always gives the same one, on every target.
+#
+# A search that finds no path succeeds, and leaves the path without cells; one that is found has at least one.
+
+# What raasta_nav_grid_connected_components has for a closed cell: Rust's u32::MAX.
+const RAASTA_NO_COMPONENT = 4294967295;
+
+# One search over the cells `cells` of a grid, which are counted row by row from 0. For each of them `cost` has the
+# least cost found so far, an f64, infinity where no way is known; `from` the index before it on that way plus 1, or 0
+# where the way starts, and nothing of use without a cost; and `closed` a byte, 1 once the cell has left the open list.
+# `open` is that list: a heap, or with `deepening` a plain stack.
+#
+# The goal is where the estimate leads, on the grid or off it; `goal` is its index, or -1 when no cell ends the search.
+# The estimate counts `weight` times. With `backwards` a step is charged for the cell it leaves, so that the costs are
+# those of walking to the start. `found` is 1 when the search did what it was asked.
+struct RaastaSearch {
+    cells: RaastaCells;
+    width;
+    goal_x;
+    goal_y;
+    goal;
+    weight: f64;
+    backwards;
+    deepening;
+    found;
+    cost: RaastaBuf;
+    from: RaastaBuf;
+    closed: RaastaBuf;
+    open: RaastaBuf;
+}
+
+# The cell at address p.
+#must_use
+#inline
+fn _raasta_grid_pos_at(p): *RaastaGridPos { return p; }
+
+# Every cell of `g`.
+fn _raasta_nav_grid_all(g: *RaastaNavGrid, out: *RaastaCells): i64 {
+    out.x0 = 0;
+    out.y0 = 0;
+    out.x1 = g.width - 1;
+    out.y1 = g.height - 1;
+    return 0;
+}
+
+# The eight steps from a cell are numbered in 1.1.0's order: down, up, right, left, and then down and up to the right,
+# and down and up to the left, down being towards the higher rows. Two bits a step: how many columns it goes, plus 1.
+const _RAASTA_STEPS_X = (1 + 0) | (1 + 0) << 2 | (1 + 1) << 4 | (1 - 1) << 6 |
+(1 + 1) << 8 | (1 + 1) << 10 | (1 - 1) << 12 | (1 - 1) << 14;
+
+# And how many rows, plus 1.
+const _RAASTA_STEPS_Y = (1 + 1) | (1 - 1) << 2 | (1 + 0) << 4 | (1 + 0) << 6 |
+(1 + 1) << 8 | (1 - 1) << 10 | (1 + 1) << 12 | (1 - 1) << 14;
+
+# The column that step k leads to from column x.
+#must_use
+#inline
+fn _raasta_step_x(x, k): i64 {
+    return x + ((_RAASTA_STEPS_X >> (2 * k)) & 3) - 1;
+}
+
+# The row that step k leads to from row y.
+#must_use
+#inline
+fn _raasta_step_y(y, k): i64 {
+    return y + ((_RAASTA_STEPS_Y >> (2 * k)) & 3) - 1;
+}
+
+# The steps that may be made from the open cell (x, y) of the cells `c`, which lie on the grid, to others of them: bit k
+# for step k. A corner is not cut: a step to one needs both cells beside the step open.
+#must_use
+fn _raasta_nav_grid_steps(g: *RaastaNavGrid, c: *RaastaCells, x, y): i64 {
+    var w = g.width;
+    var i = y * w + x;
+    var steps = 0;
+    if (y < c.y1) { steps = _raasta_nav_grid_open(g, i + w); }
+    if (y > c.y0) { steps = steps | _raasta_nav_grid_open(g, i - w) << 1; }
+    if (x < c.x1) { steps = steps | _raasta_nav_grid_open(g, i + 1) << 2; }
+    if (x > c.x0) { steps = steps | _raasta_nav_grid_open(g, i - 1) << 3; }
+    if (g.allow_diagonal == 0) { return steps; }
+    if ((steps & 5) == 5) { steps = steps | _raasta_nav_grid_open(g, i + w + 1) << 4; }
+    if ((steps & 6) == 6) { steps = steps | _raasta_nav_grid_open(g, i - w + 1) << 5; }
+    if ((steps & 9) == 9) { steps = steps | _raasta_nav_grid_open(g, i + w - 1) << 6; }
+    if ((steps & 10) == 10) { steps = steps | _raasta_nav_grid_open(g, i - w - 1) << 7; }
+    return steps;
+}
+
+# The length of the shortest way from (x, y) to (to_x, to_y) by the grid's moves, over open ground that costs 1.
+#must_use
+#inline
+fn _raasta_nav_grid_distance(g: *RaastaNavGrid, x, y, to_x, to_y): f64 {
+    var dx = _raasta_apart(x, to_x);
+    var dy = _raasta_apart(y, to_y);
+    if (g.allow_diagonal == 0) { return f64_from(dx + dy); }
+    return _raasta_octile(dx, dy);
+}
+
+# ── the search that all share ───────────────────────────────────────────────────────────────────────────────────────
+
+# A buffer inside `q`, by its field's offset.
+#must_use
+#inline
+fn _raasta_search_buf(q: *RaastaSearch, offset): *RaastaBuf {
+    var p = q;
+    return p + offset;
+}
+
+# The open list inside `q`.
+#must_use
+#inline
+fn _raasta_search_list(q: *RaastaSearch): *RaastaBuf {
+    var p = q;
+    return p + offsetof(RaastaSearch, open);
+}
+
+# The rectangle inside `q`.
+#must_use
+#inline
+fn _raasta_search_cells(q: *RaastaSearch): *RaastaCells {
+    var p = q;
+    return p + offsetof(RaastaSearch, cells);
+}
+
+# Makes `q` a search that holds nothing, its memory to come from the Allocator `owner` (0: the freelist).
+fn _raasta_search_init(q: *RaastaSearch, owner): i64 {
+    raasta_buf_init(_raasta_search_buf(q, offsetof(RaastaSearch, cost)), owner);
+    raasta_buf_init(_raasta_search_buf(q, offsetof(RaastaSearch, from)), owner);
+    raasta_buf_init(_raasta_search_buf(q, offsetof(RaastaSearch, closed)), owner);
+    return raasta_buf_init(_raasta_search_list(q), owner);
+}
+
+# Frees what `q` holds.
+fn _raasta_search_drop(q: *RaastaSearch): i64 {
+    raasta_buf_drop(_raasta_search_buf(q, offsetof(RaastaSearch, cost)));
+    raasta_buf_drop(_raasta_search_buf(q, offsetof(RaastaSearch, from)));
+    raasta_buf_drop(_raasta_search_buf(q, offsetof(RaastaSearch, closed)));
+    return raasta_buf_drop(_raasta_search_list(q));
+}
+
+# Makes `q` ready for a search over the cells `c` of `g`, of which none is reached yet; `c` may reach past the grid. It
+# has no goal and no estimate. The memory of the search before is used again. RAASTA_ERR_OUT_OF_MEMORY when there is no
+# more.
+#must_use
+fn _raasta_search_reset(q: *RaastaSearch, g: *RaastaNavGrid, c: *RaastaCells): i64 {
+    q.cells = *c;
+    var n = 0;
+    if (_raasta_nav_grid_clip(g, _raasta_search_cells(q)) == 1) {
+        q.width = q.cells.x1 - q.cells.x0 + 1;
+        n = q.width * (q.cells.y1 - q.cells.y0 + 1);
+    }
+    q.goal_x = 0;
+    q.goal_y = 0;
+    q.goal = 0 - 1;
+    q.weight = 0.0;                                                     # lit: no estimate
+    q.backwards = 0;
+    q.deepening = 0;
+    q.found = 0;
+    q.open.len = 0;
+    q.cost.len = 0;                                                     # nothing to keep if the block grows
+    q.from.len = 0;
+    q.closed.len = 0;
+    var e = _raasta_buf_reserve(_raasta_search_buf(q, offsetof(RaastaSearch, cost)), n, 8);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_search_buf(q, offsetof(RaastaSearch, from)), n, 8); }
+    if (e == RAASTA_ERR_NONE) {
+        e = _raasta_buf_reserve(_raasta_search_buf(q, offsetof(RaastaSearch, closed)), (n + 7) >> 3, 8);
+    }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    _raasta_fill_words(q.cost.ptr, load64(&F64_INFINITY), n);
+    _raasta_fill_words(q.closed.ptr, 0, (n + 7) >> 3);
+    q.cost.len = n;
+    q.from.len = n;
+    q.closed.len = n;
+    return e;
+}
+
+# The index that `q` has for the cell (x, y), or -1 outside its rectangle.
+#must_use
+#inline
+fn _raasta_search_index(q: *RaastaSearch, x, y): i64 {
+    if (x < q.cells.x0 || x > q.cells.x1 || y < q.cells.y0 || y > q.cells.y1) { return 0 - 1; }
+    return (y - q.cells.y0) * q.width + x - q.cells.x0;
+}
+
+# The least cost that was found for the cell with index i.
+#must_use
+#inline
+fn _raasta_search_cost(q: *RaastaSearch, i): f64 {
+    var c: f64 = load64(q.cost.ptr + 8 * i);
+    return c;
+}
+
+# Gives the search its goal (x, y), towards which the estimate leads, `weight` times.
+fn _raasta_search_aim(q: *RaastaSearch, x, y, weight: f64): i64 {
+    q.goal_x = x;
+    q.goal_y = y;
+    q.weight = weight;
+    q.goal = _raasta_search_index(q, x, y);
+    return 0;
+}
+
+# What is left to walk from (x, y) to the goal at the least, by the grid's least cost, times the weight.
+#must_use
+#inline
+fn _raasta_search_estimate(q: *RaastaSearch, g: *RaastaNavGrid, x, y): f64 {
+    var least: f64 = g.min_cost;
+    var d: f64 = _raasta_nav_grid_distance(g, x, y, q.goal_x, q.goal_y);
+    return q.weight * (d * least);
+}
+
+# Puts the cell with index i on the open list, which can be reached at the cost `there`.
+#must_use
+fn _raasta_search_open(q: *RaastaSearch, g: *RaastaNavGrid, i, x, y, there: f64): i64 {
+    var list: *RaastaBuf = _raasta_search_list(q);
+    if (q.deepening == 1) {
+        var entry = RaastaOpen { there, i };
+        return _raasta_buf_append(list, &entry, 1, sizeof(RaastaOpen));
+    }
+    var left: f64 = _raasta_search_estimate(q, g, x, y);
+    return _raasta_heap_push(list, there + left, i);
+}
+
+# Starts at the cell (x, y), which is open and in the rectangle.
+#must_use
+fn _raasta_search_start(q: *RaastaSearch, g: *RaastaNavGrid, x, y): i64 {
+    var i = _raasta_search_index(q, x, y);
+    var nothing: f64 = 0.0;
+    store64(q.cost.ptr + 8 * i, load64(&nothing));
+    store64(q.from.ptr + 8 * i, 0);
+    return _raasta_search_open(q, g, i, x, y, nothing);
+}
+
+# Takes the next cell off the open list and closes it. Returns its index, or -1 when none is left.
+fn _raasta_search_next(q: *RaastaSearch): i64 {
+    var first: RaastaOpen;
+    while (_raasta_heap_pop(_raasta_search_list(q), &first) == 1) {
+        var seen = q.closed.ptr + first.idx;
+        if (load8(seen) == 1) { continue; }                             # it was closed by a cheaper way
+        store8(seen, 1);
+        return first.idx;
+    }
+    return 0 - 1;
+}
+
+# Walks on from the cell with index i to those one step from it: each that is not closed and can be reached at a lower
+# cost than before gets that cost and goes on the open list. Returns a code, and the steps there are.
+fn _raasta_search_expand(q: *RaastaSearch, g: *RaastaNavGrid, i): (i64, i64) {
+    var w = q.width;
+    var left = q.cells.x0;
+    var top = q.cells.y0;
+    var x = left + i % w;
+    var y = top + i / w;
+    var steps = _raasta_nav_grid_steps(g, _raasta_search_cells(q), x, y);
+    var costs = q.cost.ptr;
+    var closed = q.closed.ptr;
+    var prices = g.costs.ptr;
+    var backwards = q.backwards;
+    var here: f64 = load64(costs + 8 * i);
+    var held: f32 = load32(prices + 4 * (y * g.width + x));
+    var price: f64 = held;                                              # of leaving this cell, when it runs backwards
+    var length: f64 = 1.0;
+    for (var k = 0; k < 8; k += 1) {
+        if (((steps >> k) & 1) == 0) { continue; }
+        var tx = _raasta_step_x(x, k);
+        var ty = _raasta_step_y(y, k);
+        var j = (ty - top) * w + tx - left;
+        if (load8(closed + j) == 1) { continue; }
+        if (backwards == 0) {
+            held = load32(prices + 4 * (ty * g.width + tx));
+            price = held;
+        }
+        if (k >= 4) { length = _RAASTA_SQRT_2; }
+        var there: f64 = here + length * price;
+        var old: f64 = load64(costs + 8 * j);
+        if (there < old) {
+            store64(costs + 8 * j, load64(&there));
+            store64(q.from.ptr + 8 * j, i + 1);
+            var e = _raasta_search_open(q, g, j, tx, ty, there);
+            if (e != RAASTA_ERR_NONE) { return (e, steps); }
+        }
+    }
+    return (RAASTA_ERR_NONE, steps);
+}
+
+# Searches until the goal is closed, or without one until every cell in reach is, and says in `found` whether it was.
+#must_use
+fn _raasta_search_run(q: *RaastaSearch, g: *RaastaNavGrid): i64 {
+    while (1) {
+        var i = _raasta_search_next(q);
+        # Without a goal both are -1 once no cell is left.
+        if (i == q.goal) {
+            q.found = 1;
+            return RAASTA_ERR_NONE;
+        }
+        if (i < 0) { return RAASTA_ERR_NONE; }
+        var e, steps = _raasta_search_expand(q, g, i);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# How many cells the way found to the cell with index i has, both ends counted.
+#must_use
+fn _raasta_search_steps(q: *RaastaSearch, i): i64 {
+    var n = 0;
+    while (i >= 0) {
+        i = load64(q.from.ptr + 8 * i) - 1;
+        n = n + 1;
+    }
+    return n;
+}
+
+# Writes that way at p, from the cell with index i back to the start, each cell `stride` bytes after the one before it.
+fn _raasta_search_write(q: *RaastaSearch, i, p, stride): i64 {
+    while (i >= 0) {
+        var at: *RaastaGridPos = _raasta_grid_pos_at(p);
+        at.x = q.cells.x0 + i % q.width;
+        at.y = q.cells.y0 + i / q.width;
+        i = load64(q.from.ptr + 8 * i) - 1;
+        p = p + stride;
+    }
+    return 0;
+}
+
+# Makes `path` the way from the start to the cell with index i, or from there to the start when the search ran
+# backwards. RAASTA_ERR_OUT_OF_MEMORY leaves `path` as it was.
+#must_use
+fn _raasta_search_path(q: *RaastaSearch, i, path: *RaastaBuf): i64 {
+    var n = _raasta_search_steps(q, i);
+    var e = _raasta_buf_reserve(path, n, sizeof(RaastaGridPos));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    if (q.backwards == 1) {
+        _raasta_search_write(q, i, path.ptr, sizeof(RaastaGridPos));
+    } else {
+        _raasta_search_write(q, i, path.ptr + (n - 1) * sizeof(RaastaGridPos), 0 - sizeof(RaastaGridPos));
+    }
+    path.len = n;
+    return e;
+}
+
+# Makes `path` the way to the goal, or leaves it without cells when the goal was not found.
+#must_use
+fn _raasta_search_answer(q: *RaastaSearch, path: *RaastaBuf): i64 {
+    if (q.found == 1) { return _raasta_search_path(q, q.goal, path); }
+    path.len = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# ── a path from one cell to another ─────────────────────────────────────────────────────────────────────────────────
+
+# Answers what needs no search: `path` is left without cells when an end is closed or off the grid, and with one when
+# both ends are the same cell. Returns 1, and the code of that answer; or 0 when there is a path to look for.
+fn _raasta_search_settled(g: *RaastaNavGrid, x, y, to_x, to_y, path: *RaastaBuf): (i64, i64) {
+    if (raasta_nav_grid_is_walkable(g, x, y) == 0 || raasta_nav_grid_is_walkable(g, to_x, to_y) == 0) {
+        path.len = 0;
+        return (1, RAASTA_ERR_NONE);
+    }
+    if (x != to_x || y != to_y) { return (0, RAASTA_ERR_NONE); }
+    return (1, _raasta_search_alone(x, y, path));
+}
+
+# Makes `path` the one cell (x, y).
+#must_use
+fn _raasta_search_alone(x, y, path: *RaastaBuf): i64 {
+    var e = _raasta_buf_reserve(path, 1, sizeof(RaastaGridPos));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var at: *RaastaGridPos = _raasta_grid_pos_at(path.ptr);
+    at.x = x;
+    at.y = y;
+    path.len = 1;
+    return e;
+}
+
+# Makes `q` ready to look over all of `g` for a path to (x, y), its estimate `weight` times.
+#must_use
+fn _raasta_search_towards(q: *RaastaSearch, g: *RaastaNavGrid, x, y, weight: f64): i64 {
+    var all: RaastaCells;
+    _raasta_nav_grid_all(g, &all);
+    var e = _raasta_search_reset(q, g, &all);
+    if (e == RAASTA_ERR_NONE) { _raasta_search_aim(q, x, y, weight); }
+    return e;
+}
+
+# The code e, with the message for a search that could not be ended.
+fn _raasta_search_end(e, err: *RaastaError): i64 {
+    if (e == RAASTA_ERR_NONE) { return e; }
+    return _raasta_fail(err, e, "a search over a grid");
+}
+
+# A* with the memory of `q`, its estimate `weight` times: what every search for one cheapest path comes down to.
+#must_use
+fn _raasta_search_astar(q: *RaastaSearch, g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, weight: f64,
+  path: *RaastaBuf, err: *RaastaError): i64 {
+    var settled, e = _raasta_search_settled(g, start.x, start.y, goal.x, goal.y, path);
+    if (settled == 0) {
+        e = _raasta_search_towards(q, g, goal.x, goal.y, weight);
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(q, g, start.x, start.y); }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_run(q, g); }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_answer(q, path); }
+    }
+    return _raasta_search_end(e, err);
+}
+
+# Makes `path`, a buffer of RaastaGridPos, a cheapest path from `start` to `goal`, both among its cells, by A*. It has
+# no cell when there is no path, or when an end is closed or off the grid. RAASTA_ERR_OUT_OF_MEMORY leaves `path` as it
+# was. The two ends may lie in `path`.
+#must_use
+fn raasta_nav_grid_find_path(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::grid::find_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var q: RaastaSearch;
+    _raasta_search_init(&q, 0);
+    var e = _raasta_search_astar(&q, g, start, goal, 1.0, path, err);          # lit: the weight of plain A*
+    _raasta_search_drop(&q);
+    return e;
+}
+
+# raasta_nav_grid_find_path with an estimate that counts `weight` times. Above 1 it looks at fewer cells, and the path
+# costs at most `weight` times as much as a cheapest one. A weight below 1, or a NaN, is 1, and one past the f32s the
+# largest of them.
+#must_use
+fn raasta_nav_grid_find_path_weighted(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, weight: f32,
+  path: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::grid::find_path_weighted");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var asked: f64 = weight;
+    var most: f64 = F32_MAX;                   # infinity times an estimate of 0 is no number
+    var w: f64 = _raasta_max(asked, 1.0);
+    if (w > most) { w = most; }
+    var q: RaastaSearch;
+    _raasta_search_init(&q, 0);
+    var e = _raasta_search_astar(&q, g, start, goal, w, path, err);
+    _raasta_search_drop(&q);
+    return e;
+}
+
+# Makes `path` a cheapest path from `start` to `goal`, or where that cannot be reached, to the cell nearest to it that
+# can: by the length of a way over open ground, and of cells as near the one that A* closes first. `goal` may be closed
+# or lie off the grid. `path` has no cell only when `start` is closed or off the grid. RAASTA_ERR_OUT_OF_MEMORY leaves
+# it as it was.
+#
+# One search gives both answers, where 1.1.0 searches twice: when the goal is not found, every cell in reach is closed.
+#must_use
+fn raasta_nav_grid_find_path_partial(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::grid::find_path_partial");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (raasta_nav_grid_is_walkable(g, start.x, start.y) == 0) {
+        path.len = 0;
+        return RAASTA_ERR_NONE;
+    }
+    var q: RaastaSearch;
+    _raasta_search_init(&q, 0);
+    var e = _raasta_search_towards(&q, g, goal.x, goal.y, 1.0);              # lit: the weight of plain A*
+    if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(&q, g, start.x, start.y); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_search_nearest(&q, g, path); }
+    _raasta_search_drop(&q);
+    return _raasta_search_end(e, err);
+}
+
+# Searches as _raasta_search_run does, and makes `path` the way to the goal or to the closed cell nearest to it.
+#must_use
+fn _raasta_search_nearest(q: *RaastaSearch, g: *RaastaNavGrid, path: *RaastaBuf): i64 {
+    var best = 0 - 1;
+    var least: f64 = F64_INFINITY;
+    while (1) {
+        var i = _raasta_search_next(q);
+        if (i < 0) { break; }
+        if (i == q.goal) {
+            best = i;
+            break;
+        }
+        var x = i % q.width;                                            # the rectangle is the whole grid
+        var y = i / q.width;
+        var d: f64 = _raasta_nav_grid_distance(g, x, y, q.goal_x, q.goal_y);
+        if (d < least) {
+            best = i;
+            least = d;
+        }
+        var e, steps = _raasta_search_expand(q, g, i);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return _raasta_search_path(q, best, path);
+}
+
+# raasta_nav_grid_find_path by fringe search: the cells that are open are kept in plain lists and not in a heap, and
+# taken pass by pass, each with a higher limit on cost and estimate together. The path costs as little as A*'s, but the
+# work is more, by far on ground of many costs: A* is the one to use, and this one is here because 1.x has it.
+#must_use
+fn raasta_nav_grid_find_path_fringe(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::grid::find_path_fringe");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var settled, e = _raasta_search_settled(g, start.x, start.y, goal.x, goal.y, path);
+    if (settled == 1) { return _raasta_search_end(e, err); }
+    var q: RaastaSearch;
+    var later: RaastaBuf;
+    _raasta_search_init(&q, 0);
+    raasta_buf_init(&later, 0);
+    e = _raasta_search_towards(&q, g, goal.x, goal.y, 1.0);              # lit: the weight of plain A*
+    q.deepening = 1;
+    if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(&q, g, start.x, start.y); }
+    if (e == RAASTA_ERR_NONE) {
+        var limit: f64 = _raasta_search_estimate(&q, g, start.x, start.y);
+        e = _raasta_search_deepen(&q, g, limit, &later);
+    }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_search_answer(&q, path); }
+    raasta_buf_drop(&later);
+    _raasta_search_drop(&q);
+    return _raasta_search_end(e, err);
+}
+
+# The passes of a fringe search, the first with the limit `limit`. An entry is a cell and the cost it had when it was
+# put there: when the cell has a lower one by now, it has another entry too, and this one is passed over. A cell past
+# the limit waits in `later`, and the least of those is the next limit.
+#must_use
+fn _raasta_search_deepen(q: *RaastaSearch, g: *RaastaNavGrid, limit: f64, later: *RaastaBuf): i64 {
+    while (1) {
+        var following: f64 = F64_INFINITY;
+        while (q.open.len > 0) {
+            q.open.len = q.open.len - 1;
+            var entry: RaastaOpen = *_raasta_open_at(q.open.ptr + q.open.len * sizeof(RaastaOpen));
+            var i = entry.idx;
+            var here: f64 = _raasta_search_cost(q, i);
+            if (entry.cost != here) { continue; }
+            var left: f64 = _raasta_search_estimate(q, g, i % q.width, i / q.width);
+            var whole: f64 = here + left;
+            var e = RAASTA_ERR_NONE;
+            if (whole > limit) {
+                e = _raasta_buf_append(later, &entry, 1, sizeof(RaastaOpen));
+                if (whole < following) { following = whole; }
+            } elif (i == q.goal) {
+                q.found = 1;
+                return e;
+            } else {
+                var opened, steps = _raasta_search_expand(q, g, i);
+                e = opened;
+            }
+            if (e != RAASTA_ERR_NONE) { return e; }
+        }
+        if (later.len == 0) { return RAASTA_ERR_NONE; }
+        limit = following;
+        var emptied: RaastaBuf = q.open;
+        q.open = *later;
+        *later = emptied;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# raasta_nav_grid_find_path by two searches in turn, one from each end, each step charged for the cell that a walk from
+# start to goal enters. They stop as soon as neither can better the cheapest way that joins them.
+#must_use
+fn raasta_nav_grid_find_path_bidirectional(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos,
+  path: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::grid::find_path_bidirectional");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var settled, e = _raasta_search_settled(g, start.x, start.y, goal.x, goal.y, path);
+    if (settled == 1) { return _raasta_search_end(e, err); }
+    var there: RaastaSearch;
+    var back: RaastaSearch;
+    _raasta_search_init(&there, 0);
+    _raasta_search_init(&back, 0);
+    e = _raasta_search_towards(&there, g, goal.x, goal.y, 1.0);              # lit: the weight of plain A*
+    if (e == RAASTA_ERR_NONE) { e = _raasta_search_towards(&back, g, start.x, start.y, 1.0); } # lit: as above
+    if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(&there, g, start.x, start.y); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(&back, g, goal.x, goal.y); }
+    if (e == RAASTA_ERR_NONE) {
+        back.backwards = 1;
+        var joined, meeting = _raasta_search_join(&there, &back, g);
+        e = joined;
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_both(&there, &back, meeting, path); }
+    }
+    _raasta_search_drop(&back);
+    _raasta_search_drop(&there);
+    return _raasta_search_end(e, err);
+}
+
+# The least cost with its estimate among the open cells of `q`, or infinity when none is left.
+#must_use
+fn _raasta_search_top(q: *RaastaSearch): f64 {
+    var list: *RaastaBuf = _raasta_search_list(q);
+    var least: f64 = F64_INFINITY;
+    while (list.len > 0) {
+        var first: *RaastaOpen = _raasta_open_at(list.ptr);
+        if (load8(q.closed.ptr + first.idx) == 0) {
+            least = first.cost;
+            break;
+        }
+        var passed: RaastaOpen;
+        if (_raasta_heap_pop(list, &passed) == 0) { break; }
+    }
+    return least;
+}
+
+# Runs a search from each end in turn until neither can better the cheapest way found through a cell that both have
+# reached. Returns a code, and the index of that cell or -1.
+fn _raasta_search_join(there: *RaastaSearch, back: *RaastaSearch, g: *RaastaNavGrid): (i64, i64) {
+    var q: *RaastaSearch = there;
+    var other: *RaastaSearch = back;
+    var best: f64 = F64_INFINITY;
+    var meeting = 0 - 1;
+    while (1) {
+        var f: f64 = _raasta_search_top(there);
+        var b: f64 = _raasta_search_top(back);
+        if (f >= best || b >= best) { break; }
+        var i = _raasta_search_next(q);
+        var e, steps = _raasta_search_expand(q, g, i);
+        if (e != RAASTA_ERR_NONE) { return (e, meeting); }
+        for (var k = 0; k < 8; k += 1) {
+            if (((steps >> k) & 1) == 0) { continue; }
+            var j = _raasta_step_y(i / q.width, k) * q.width + _raasta_step_x(i % q.width, k);
+            if (load8(q.closed.ptr + j) == 1) { continue; }
+            var one: f64 = _raasta_search_cost(q, j);
+            var two: f64 = _raasta_search_cost(other, j);
+            if (one + two < best) {
+                best = one + two;
+                meeting = j;
+            }
+        }
+        var turn: *RaastaSearch = q;
+        q = other;
+        other = turn;
+    }
+    return (RAASTA_ERR_NONE, meeting);
+}
+
+# Makes `path` the way of `there` to the cell with index i and that of `back` from it, or leaves it without cells when i
+# is -1.
+#must_use
+fn _raasta_search_both(there: *RaastaSearch, back: *RaastaSearch, i, path: *RaastaBuf): i64 {
+    if (i < 0) {
+        path.len = 0;
+        return RAASTA_ERR_NONE;
+    }
+    var n = _raasta_search_steps(there, i);
+    var m = _raasta_search_steps(back, i);
+    var e = _raasta_buf_reserve(path, n + m - 1, sizeof(RaastaGridPos));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var middle = path.ptr + (n - 1) * sizeof(RaastaGridPos);            # the cell where they meet, which both write
+    _raasta_search_write(there, i, middle, 0 - sizeof(RaastaGridPos));
+    _raasta_search_write(back, i, middle, sizeof(RaastaGridPos));
+    path.len = n + m - 1;
+    return e;
+}
+
+# ── connected components ────────────────────────────────────────────────────────────────────────────────────────────
+
+# 1 when nothing walks into the cell with index i, its cost being infinite.
+#must_use
+#inline
+fn _raasta_nav_grid_barred(g: *RaastaNavGrid, i): i64 {
+    return load32(g.costs.ptr + 4 * i) == load32(&F32_INFINITY);
+}
+
+# Makes `ids` a number for each cell, a u32, row by row: the same for two cells that reach each other, and
+# RAASTA_NO_COMPONENT for a closed one. They count from 0 in the order of the first cell of each. A path between cells
+# of different numbers need not be looked for, but for one case: a cell of infinite cost has a number of its own, since
+# nothing walks into it, and yet a path may start there (E10).
+#
+# RAASTA_ERR_OUT_OF_MEMORY leaves `ids` as it was. RAASTA_ERR_GRID_OVERFLOW, with `ids` empty, when there are more
+# numbers than a u32 can hold.
+#must_use
+fn raasta_nav_grid_connected_components(g: *RaastaNavGrid, ids: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::grid::connected_components");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var n = g.costs.len;
+    var queue: RaastaBuf;
+    raasta_buf_init(&queue, 0);
+    # Room for every cell at once, so that nothing is refused later.
+    var e = _raasta_buf_reserve(&queue, n, 8);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(ids, n, 4); }
+    if (e == RAASTA_ERR_NONE) {
+        ids.len = n;
+        e = _raasta_nav_grid_flood(g, ids.ptr, queue.ptr);
+        if (e != RAASTA_ERR_NONE) { ids.len = 0; }
+    }
+    raasta_buf_drop(&queue);
+    if (e == RAASTA_ERR_GRID_OVERFLOW) { return _raasta_grid_overflow(err, g.width, g.height); }
+    return _raasta_search_end(e, err);
+}
+
+# Writes the numbers to `ids`, with room for every cell's index at `queue`.
+#must_use
+fn _raasta_nav_grid_flood(g: *RaastaNavGrid, ids, queue): i64 {
+    var all: RaastaCells;
+    _raasta_nav_grid_all(g, &all);
+    var cells = g.costs.len;
+    for (var i = 0; i < cells; i += 1) { store32(ids + 4 * i, RAASTA_NO_COMPONENT); }
+    var id = 0;
+    for (var s = 0; s < cells; s += 1) {
+        if (_raasta_nav_grid_open(g, s) == 0 || load32(ids + 4 * s) != RAASTA_NO_COMPONENT) { continue; }
+        if (id == RAASTA_NO_COMPONENT) { return RAASTA_ERR_GRID_OVERFLOW; }
+        store32(ids + 4 * s, id);
+        store64(queue, s);
+        var last = 1;
+        if (_raasta_nav_grid_barred(g, s) == 1) { last = 0; }
+        for (var k = 0; k < last; k += 1) {
+            var i = load64(queue + 8 * k);
+            var x = i % g.width;
+            var y = i / g.width;
+            var steps = _raasta_nav_grid_steps(g, &all, x, y);
+            for (var m = 0; m < 8; m += 1) {
+                if (((steps >> m) & 1) == 0) { continue; }
+                var j = _raasta_step_y(y, m) * g.width + _raasta_step_x(x, m);
+                if (load32(ids + 4 * j) != RAASTA_NO_COMPONENT || _raasta_nav_grid_barred(g, j) == 1) { continue; }
+                store32(ids + 4 * j, id);
+                store64(queue + 8 * last, j);
+                last = last + 1;
+            }
+        }
+        id = id + 1;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# ── the search inside a rectangle ───────────────────────────────────────────────────────────────────────────────────
+
+# Searches from `source` over the cells `c` of `g` alone: Rust's `RectSearch::run`. With a `target` it is A* and ends
+# there; without one, where `target` is 0, it goes on to every cell in reach. With `backwards` the costs and the paths
+# are those of walking to `source`. `q.found` is 1 when the target was reached, or without one when `source` is open
+# and in the rectangle. RAASTA_ERR_OUT_OF_MEMORY leaves `q` without an answer.
+#must_use
+fn _raasta_search_rect(q: *RaastaSearch, g: *RaastaNavGrid, source: *RaastaGridPos, target: *RaastaGridPos,
+  c: *RaastaCells, backwards): i64 {
+    var e = _raasta_search_reset(q, g, c);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    q.backwards = backwards;
+    if (_raasta_search_holds(q, g, source.x, source.y) == 0) { return e; }
+    if (target != 0) {
+        if (_raasta_search_holds(q, g, target.x, target.y) == 0) { return e; }
+        _raasta_search_aim(q, target.x, target.y, 1.0);
+    }
+    e = _raasta_search_start(q, g, source.x, source.y);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_search_run(q, g); }
+    return e;
+}
+
+# 1 when (x, y) is an open cell of the rectangle.
+#must_use
+fn _raasta_search_holds(q: *RaastaSearch, g: *RaastaNavGrid, x, y): i64 {
+    return _raasta_search_index(q, x, y) >= 0 && raasta_nav_grid_is_walkable(g, x, y) == 1;
+}
+
+# The cost that the last search found for the cell `p`: the least there is after one without a target, and for the
+# target of one that reached it. Infinity when it was not reached.
+#must_use
+fn _raasta_search_cost_to(q: *RaastaSearch, p: *RaastaGridPos): f64 {
+    var i = _raasta_search_index(q, p.x, p.y);
+    var c: f64 = F64_INFINITY;
+    if (i >= 0) { c = _raasta_search_cost(q, i); }
+    return c;
+}
+
+# Makes `path` the way that belongs to that cost, in the order of walking it, or leaves it without cells when `p` was
+# not reached. RAASTA_ERR_OUT_OF_MEMORY leaves it as it was.
+#must_use
+fn _raasta_search_path_to(q: *RaastaSearch, p: *RaastaGridPos, path: *RaastaBuf): i64 {
+    var c: f64 = _raasta_search_cost_to(q, p);
+    if (f64_is_finite(c) == 1) { return _raasta_search_path(q, _raasta_search_index(q, p.x, p.y), path); }
+    path.len = 0;
+    return RAASTA_ERR_NONE;
+}

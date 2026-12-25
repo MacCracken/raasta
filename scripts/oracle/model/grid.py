@@ -236,21 +236,19 @@ class NavGrid:
         return search.path() if search.found else None
 
     def find_path_partial(self, start, goal):
+        """One search for both answers: when it ends without the goal, it has expanded every cell that can be reached, and of those
+        nearest the goal the first is where the path leads. 1.1.0 searches twice, and the second search repeats the first."""
         if not self.walkable(*start):
             return None
         if start == goal:
             return [start]
-        if self.walkable(*goal):
-            path = self.find_path(start, goal)
-            if path is not None:
-                return path
-        search = AStar(self, start, goal, 1.0, stop=False)
+        search = AStar(self, start, goal)
         best, nearest = self.index(*start), self.distance(start, goal)
         while (i := search.advance()) is not None:
             d = self.distance(self.cell(i), goal)
             if d < nearest:
                 best, nearest = i, d
-        return self._walk(search.parent, best)
+        return search.path() if search.found else self._walk(search.parent, best)
 
     def find_path_jps(self, start, goal):
         if not self.allow_diagonal or self.non_unit > 0:
@@ -577,9 +575,9 @@ class NavGrid:
 class AStar:
     """A*, one expansion at a time: what find_path, GridPathQuery and IncrementalGridPath share. `weight` times the estimate."""
 
-    def __init__(self, grid, start, goal, weight=1.0, stop=True):
+    def __init__(self, grid, start, goal, weight=1.0):
         n = grid.width * grid.height
-        self.grid, self.goal, self.weight, self.stop = grid, goal, weight, stop
+        self.grid, self.goal, self.weight = grid, goal, weight
         self.target = grid.index(*goal)
         self.g, self.parent, self.closed = [inf] * n, [None] * n, [False] * n
         s = grid.index(*start)
@@ -592,7 +590,7 @@ class AStar:
         e, g = grid.rules.e, self.g
         while self.heap:
             _, i = heappop(self.heap)
-            if self.stop and i == self.target:
+            if i == self.target:
                 self.found = True
                 return None
             if self.closed[i]:

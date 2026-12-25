@@ -1,0 +1,152 @@
+# grid.bcyr — the twins of 1.1.0's benches of a grid, on the same maps and with the same requests: here those of A*, its
+# variants, and connected components. A call starts from an empty path and frees it, as Rust's does.
+#
+# The other half of a time in docs/benchmarks-rust-v-cyrius.md is the floor, a loop with nothing in it, which is printed
+# last. A search that fails to end fails the harness, and so does a call that finds more or fewer paths than there are.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+
+enum What {
+    ASTAR = 0;
+    PARTIAL = 1;
+    WEIGHTED = 2;
+    FRINGE = 3;
+    BOTH_ENDS = 4;
+    COMPONENTS = 5;
+    NOTHING = 6;
+}
+
+const REQUESTS = 100;
+
+var bad = 0;
+var asked = 0;                     # how many of the requests below a call makes
+var answers = 0;                   # how many of them had an answer, all calls together
+var starts: RaastaGridPos[REQUESTS];
+var goals: RaastaGridPos[REQUESTS];
+
+# The cell (x, y) at `p`.
+fn cell(p: *RaastaGridPos, x, y): i64 {
+    if (raasta_grid_pos_new(p, x, y) != RAASTA_ERR_NONE) { bad = bad + 1; }
+    return 0;
+}
+
+# Makes request k the way from (x, y) to (to_x, to_y).
+fn request(k, x, y, to_x, to_y): i64 {
+    cell(_raasta_grid_pos_at(&starts + k * sizeof(RaastaGridPos)), x, y);
+    cell(_raasta_grid_pos_at(&goals + k * sizeof(RaastaGridPos)), to_x, to_y);
+    asked = k + 1;
+    return 0;
+}
+
+# Makes `g` an open grid of n by n cells.
+fn open_grid(g: *RaastaNavGrid, n): i64 {
+    if (raasta_nav_grid_try_new(g, n, n, 1.0, 0) != RAASTA_ERR_NONE) { bad = bad + 1; }
+    return 0;
+}
+
+# One call: every request, by one kind of search.
+fn call(what, g: *RaastaNavGrid): i64 {
+    var out: RaastaBuf;
+    for (var k = 0; k < asked; k += 1) {
+        var a = &starts + k * sizeof(RaastaGridPos);
+        var b = &goals + k * sizeof(RaastaGridPos);
+        var e = RAASTA_ERR_NONE;
+        raasta_buf_init(&out, 0);
+        if (what == ASTAR) { e = raasta_nav_grid_find_path(g, a, b, &out, 0); }
+        if (what == PARTIAL) { e = raasta_nav_grid_find_path_partial(g, a, b, &out, 0); }
+        if (what == WEIGHTED) { e = raasta_nav_grid_find_path_weighted(g, a, b, 2.0, &out, 0); }
+        if (what == FRINGE) { e = raasta_nav_grid_find_path_fringe(g, a, b, &out, 0); }
+        if (what == BOTH_ENDS) { e = raasta_nav_grid_find_path_bidirectional(g, a, b, &out, 0); }
+        if (what == COMPONENTS) { e = raasta_nav_grid_connected_components(g, &out, 0); }
+        if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
+        if (out.len > 0) { answers = answers + 1; }
+        raasta_buf_drop(&out);
+    }
+    return 0;
+}
+
+# Times calls that have `each` answers, in windows of `n`. The least window is the figure to take, for other
+# work on the host only ever adds to one.
+fn time_calls(name: cstring, what, g: *RaastaNavGrid, windows, n, each): i64 {
+    answers = 0;
+    var b = bench_new(name);
+    for (var w = 0; w < windows; w += 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n; i += 1) { call(what, g); }
+        bench_batch_stop(b, n);
+    }
+    if (answers != windows * n * each) { bad = bad + 1; }
+    return bench_report(b);
+}
+
+# Times every twin.
+fn main(): i64 {
+    alloc_init();
+    var g: RaastaNavGrid;
+    raasta_nav_grid_init(&g, 0);
+
+    # rust benches/benchmarks.rs: grid_astar_10x10
+    open_grid(&g, 10);
+    request(0, 0, 0, 9, 9);
+    time_calls("grid_astar_10x10", ASTAR, &g, 60, 100, 1);
+
+    # rust benches/benchmarks.rs: grid_astar_50x50, bidirectional_50x50, fringe_50x50, weighted_astar_50x50_w2
+    open_grid(&g, 50);
+    request(0, 0, 0, 49, 49);
+    time_calls("grid_astar_50x50", ASTAR, &g, 60, 20, 1);
+    time_calls("bidirectional_50x50", BOTH_ENDS, &g, 60, 20, 1);
+    time_calls("fringe_50x50", FRINGE, &g, 60, 20, 1);
+    time_calls("weighted_astar_50x50_w2", WEIGHTED, &g, 60, 20, 1);
+
+    # rust benches/benchmarks.rs: connected_components_50x50
+    time_calls("connected_components_50x50", COMPONENTS, &g, 60, 1, 1);
+
+    # rust benches/benchmarks.rs: grid_astar_batch_100
+    for (var i = 0; i < 100; i += 1) {
+        request(i, i * 7 % 50, i * 13 % 50, (i * 11 + 3) % 50, (i * 17 + 7) % 50);
+    }
+    time_calls("grid_astar_batch_100", ASTAR, &g, 20, 1, 100);
+
+    # rust benches/benchmarks.rs: partial_path_50x50_blocked
+    raasta_nav_grid_block_rect(&g, 25, 0, 25, 49);
+    request(0, 0, 0, 49, 49);
+    time_calls("partial_path_50x50_blocked", PARTIAL, &g, 40, 1, 1);
+
+    # rust benches/benchmarks.rs: grid_astar_50x50_obstacles
+    raasta_nav_grid_clear(&g);
+    for (var y = 0; y < 50; y += 4) { raasta_nav_grid_block_rect(&g, 0, y, 47, y); }
+    for (var y = 2; y < 50; y += 4) { raasta_nav_grid_block_rect(&g, 2, y, 49, y); }
+    request(0, 0, 1, 49, 49);
+    time_calls("grid_astar_50x50_obstacles", ASTAR, &g, 60, 4, 1);
+
+    # rust benches/benchmarks.rs: grid_astar_100x100
+    open_grid(&g, 100);
+    request(0, 0, 0, 99, 99);
+    time_calls("grid_astar_100x100", ASTAR, &g, 60, 10, 1);
+
+    # rust benches/benchmarks.rs: astar_200x200_batch20
+    open_grid(&g, 200);
+    for (var y = 0; y < 200; y += 20) { raasta_nav_grid_block_rect(&g, 0, y, 189, y); }
+    for (var y = 10; y < 200; y += 20) { raasta_nav_grid_block_rect(&g, 10, y, 199, y); }
+    for (var i = 0; i < 20; i += 1) {
+        request(i, (i * 7 + 1) % 190 + 1, (i * 13 + 1) % 19 + 1, (i * 11 + 3) % 190 + 1, 199 - i * 3 % 19);
+    }
+    time_calls("astar_200x200_batch20", ASTAR, &g, 5, 1, 18);
+
+    request(0, 0, 0, 0, 0);
+    time_calls("the floor: a call that asks nothing", NOTHING, &g, 20, 100000, 0);
+    raasta_nav_grid_drop(&g);
+    return bad > 0;
+}
+
+var r = main();
+sys_exit_group(r);

@@ -41,7 +41,7 @@ fn raasta_grid_pos_octile_distance(a: *RaastaGridPos, b: *RaastaGridPos): f32 {
 
 # |a − b|.
 #must_use
-#pure
+#inline
 fn _raasta_apart(a, b): i64 {
     if (a < b) { return b - a; }
     return a - b;
@@ -49,6 +49,7 @@ fn _raasta_apart(a, b): i64 {
 
 # The octile distance over `dx` and `dy` cells, neither below 0: √2 for each diagonal step and 1 for each other.
 #must_use
+#inline
 fn _raasta_octile(dx, dy): f64 {
     var near: f64 = f64_from(dx);
     var far: f64 = f64_from(dy);

@@ -44,8 +44,9 @@ modules = [
     "src/error.cyr",
     "src/json.cyr",
     "src/path.cyr",
-    "src/grid.cyr",
     "src/logging.cyr",
+    "src/grid.cyr",
+    "src/grid_search.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

@@ -1,0 +1,742 @@
+# grid_search.tcyr — A* and its variants, connected components, and the search inside a rectangle: the tests of 1.1.0's
+# grid.rs that need no other search, and what the port adds, which is an answer without a path, ends that lie in the
+# path, and memory that is owned, can run out, and is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "tests/walks.cyr"
+
+enum How {
+    ASTAR = 0;
+    PARTIAL = 1;
+    WEIGHTED = 2;
+    FRINGE = 3;
+    BOTH_ENDS = 4;
+    HOWS = 5;
+}
+
+var at_start: RaastaGridPos = RaastaGridPos { 0, 0 };
+var at_goal: RaastaGridPos = RaastaGridPos { 0, 0 };
+var found: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };           # the last path that `walk` asked for
+var weight: f32 = 1.0;             # of the weighted searches
+
+# Makes `g` another grid with cells of 1, which has to be there.
+fn remade(g: *RaastaNavGrid, width, height): i64 {
+    assert_eq(raasta_nav_grid_try_new(g, width, height, 1.0, 0), RAASTA_ERR_NONE, "a new grid");
+    return 0;
+}
+
+# The same for a new record.
+fn grid(g: *RaastaNavGrid, width, height): i64 {
+    raasta_nav_grid_init(g, 0);
+    return remade(g, width, height);
+}
+
+# The cell (x, y) at `p`.
+fn cell(p: *RaastaGridPos, x, y): i64 {
+    assert_eq(raasta_grid_pos_new(p, x, y), RAASTA_ERR_NONE, "a cell");
+    return 0;
+}
+
+# One of the searches between two cells.
+fn search(how, g: *RaastaNavGrid, a: *RaastaGridPos, b: *RaastaGridPos, path: *RaastaBuf, err: *RaastaError): i64 {
+    if (how == PARTIAL) { return raasta_nav_grid_find_path_partial(g, a, b, path, err); }
+    if (how == WEIGHTED) { return raasta_nav_grid_find_path_weighted(g, a, b, weight, path, err); }
+    if (how == FRINGE) { return raasta_nav_grid_find_path_fringe(g, a, b, path, err); }
+    if (how == BOTH_ENDS) { return raasta_nav_grid_find_path_bidirectional(g, a, b, path, err); }
+    return raasta_nav_grid_find_path(g, a, b, path, err);
+}
+
+# Asks one of them for a path from (x, y) to (to_x, to_y), which `found` then is. Returns how many cells it has.
+fn walk(how, g: *RaastaNavGrid, x, y, to_x, to_y): i64 {
+    cell(&at_start, x, y);
+    cell(&at_goal, to_x, to_y);
+    assert_eq(search(how, g, &at_start, &at_goal, &found, 0), RAASTA_ERR_NONE, "a search ends");
+    return found.len;
+}
+
+# 1 when `found` leads from the one end to the other by steps that may be made.
+fn leads(g: *RaastaNavGrid): i64 {
+    var c: f64 = walk_price(g, &found, &at_start, &at_goal);
+    return c >= 0.0;
+}
+
+# 1 when it costs `want`, but for rounding.
+fn priced(g: *RaastaNavGrid, want: f64): i64 {
+    var c: f64 = walk_price(g, &found, &at_start, &at_goal);
+    return walk_same(c, want);
+}
+
+# 1 when it costs as little as any way can.
+fn cheapest(g: *RaastaNavGrid): i64 {
+    var least: f64 = walk_least(g, &at_start, &at_goal);
+    if (least < 0.0) { return 0; }
+    return priced(g, least);
+}
+
+# 1 when `found` is (x, y) and nothing else.
+fn only(x, y): i64 {
+    if (found.len != 1) { return 0; }
+    var p: *RaastaGridPos = walk_at(&found, 0);
+    return p.x == x && p.y == y;
+}
+
+# Closes the cells (x, from) to (x, to).
+fn wall(g: *RaastaNavGrid, x, from, to): i64 {
+    return raasta_nav_grid_block_rect(g, x, from, x, to);
+}
+
+# A copy of `found`, and whether it is one.
+fn keep(b: *RaastaBuf): i64 {
+    b.len = 0;
+    assert_eq(_raasta_buf_append(b, found.ptr, found.len, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "a copy");
+    return 0;
+}
+
+# 1 when `found` is `b`, cell for cell.
+fn kept(b: *RaastaBuf): i64 {
+    return found.len == b.len && memeq(found.ptr, b.ptr, b.len * sizeof(RaastaGridPos)) == 1;
+}
+
+# grid.rs: A*.
+fn ported_astar() {
+    test_group("1.1.0's tests: A*");
+    var g: RaastaNavGrid;
+    grid(&g, 5, 5);
+    # rust src/grid.rs: empty_grid_path
+    assert_eq(walk(ASTAR, &g, 0, 0, 4, 4), 5, "from corner to corner");
+    assert_eq(leads(&g), 1, "... step by step");
+    # rust src/grid.rs: same_start_goal
+    walk(ASTAR, &g, 2, 2, 2, 2);
+    assert_eq(only(2, 2), 1, "to where it starts");
+    # rust src/grid.rs: out_of_bounds_start_goal
+    assert_eq(walk(ASTAR, &g, -1, 0, 4, 4) + walk(ASTAR, &g, 0, 0, 5, 5), 0, "no path from or to outside");
+    # rust src/grid.rs: path_around_wall
+    raasta_nav_grid_block_rect(&g, 0, 2, 3, 2);
+    walk(ASTAR, &g, 0, 0, 0, 4);
+    assert(leads(&g) == 1 && cheapest(&g) == 1, "around a wall");
+    # rust src/grid.rs: blocked_start
+    raasta_nav_grid_clear(&g);
+    raasta_nav_grid_set_walkable(&g, 0, 0, 0);
+    assert_eq(walk(ASTAR, &g, 0, 0, 4, 4), 0, "from a closed cell");
+    # rust src/grid.rs: blocked_goal
+    assert_eq(walk(ASTAR, &g, 4, 4, 0, 0), 0, "to a closed cell");
+    # rust src/grid.rs: blocked_path
+    remade(&g, 5, 1);
+    raasta_nav_grid_set_walkable(&g, 2, 0, 0);
+    assert_eq(walk(ASTAR, &g, 0, 0, 4, 0), 0, "past a closed cell of a row");
+    # rust src/grid.rs: movement_cost
+    remade(&g, 5, 1);
+    g.allow_diagonal = 0;
+    raasta_nav_grid_set_cost(&g, 2, 0, 100.0);
+    walk(ASTAR, &g, 0, 0, 4, 0);
+    assert_eq(priced(&g, 103.0), 1, "over a dear cell of a row");
+    # rust src/grid.rs: cardinal_only
+    remade(&g, 3, 3);
+    g.allow_diagonal = 0;
+    assert_eq(walk(ASTAR, &g, 0, 0, 2, 2), 5, "without diagonals");
+    assert_eq(leads(&g), 1, "... no step is one");
+    # rust src/grid.rs: cost_affects_path_choice
+    raasta_nav_grid_set_cost(&g, 0, 1, 100.0);
+    raasta_nav_grid_set_cost(&g, 2, 1, 100.0);
+    walk(ASTAR, &g, 0, 0, 2, 2);
+    var middle: *RaastaGridPos = walk_at(&found, 2);
+    assert(found.len == 5 && middle.x == 1 && middle.y == 1, "between two dear cells");
+    # rust src/grid.rs: no_corner_cutting
+    remade(&g, 3, 3);
+    raasta_nav_grid_set_walkable(&g, 1, 0, 0);
+    raasta_nav_grid_set_walkable(&g, 0, 1, 0);
+    assert_eq(walk(ASTAR, &g, 0, 0, 1, 1), 0, "no step between two closed cells");
+    # rust src/grid.rs: large_grid_path
+    remade(&g, 100, 100);
+    assert_eq(walk(ASTAR, &g, 0, 0, 99, 99), 100, "over a large grid");
+    # rust src/grid.rs: grid_1x1
+    remade(&g, 1, 1);
+    walk(ASTAR, &g, 0, 0, 0, 0);
+    assert_eq(only(0, 0), 1, "in a grid of one cell");
+    # rust src/grid.rs: dynamic_obstacle_repath
+    remade(&g, 10, 10);
+    assert_eq(walk(ASTAR, &g, 0, 0, 9, 9), 10, "before a wall");
+    raasta_nav_grid_block_rect(&g, 0, 5, 9, 5);
+    assert_eq(walk(ASTAR, &g, 0, 0, 0, 9), 0, "... with it");
+    raasta_nav_grid_set_walkable(&g, 5, 5, 1);
+    walk(ASTAR, &g, 0, 0, 0, 9);
+    assert_eq(cheapest(&g), 1, "... and through a gap in it");
+    # rust src/grid.rs: set_cost_sanitizes_invalid_values
+    remade(&g, 4, 1);
+    raasta_nav_grid_set_cost(&g, 1, 0, F32_NAN);
+    var c: f64 = raasta_nav_grid_cost(&g, 1, 0);
+    assert(c == 1.0, "a cost that is no number changes nothing");
+    raasta_nav_grid_set_cost(&g, 2, 0, -5.0);
+    c = raasta_nav_grid_cost(&g, 2, 0);
+    assert(c > 0.0, "one below 0 is above it");
+    assert_eq(walk(ASTAR, &g, 0, 0, 3, 0), 4, "... and is walked over");
+    assert_eq(walk(FRINGE, &g, 0, 0, 3, 0), 4, "... by a fringe search too");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# grid.rs: as near as one can get.
+fn ported_partial() {
+    test_group("1.1.0's tests: a path as far as one leads");
+    var g: RaastaNavGrid;
+    grid(&g, 10, 10);
+    # rust src/grid.rs: partial_path_reachable_returns_full
+    var full: RaastaBuf;
+    raasta_buf_init(&full, 0);
+    walk(ASTAR, &g, 0, 0, 9, 9);
+    keep(&full);
+    walk(PARTIAL, &g, 0, 0, 9, 9);
+    assert_eq(kept(&full), 1, "to a goal in reach it is A*'s");
+    raasta_buf_drop(&full);
+    # rust src/grid.rs: partial_path_blocked_goal
+    raasta_nav_grid_set_walkable(&g, 9, 9, 0);
+    walk(PARTIAL, &g, 0, 0, 9, 9);
+    var last: *RaastaGridPos = walk_at(&found, found.len - 1);
+    assert_eq(raasta_grid_pos_manhattan_distance(last, &at_goal), 1, "to a closed goal it ends beside it");
+    # rust src/grid.rs: partial_path_unreachable_island
+    raasta_nav_grid_clear(&g);
+    wall(&g, 5, 0, 9);
+    walk(PARTIAL, &g, 0, 0, 9, 9);
+    last = walk_at(&found, found.len - 1);
+    assert(last.x == 4 && last.y == 9, "to one behind a wall it ends at the wall");
+    # rust src/grid.rs: partial_path_unwalkable_start
+    raasta_nav_grid_clear(&g);
+    raasta_nav_grid_set_walkable(&g, 0, 0, 0);
+    assert_eq(walk(PARTIAL, &g, 0, 0, 9, 9), 0, "from a closed cell there is none");
+    # What 1.1.0's tests leave out: a goal off the grid, however far, and a start with nowhere to go.
+    walk(PARTIAL, &g, 1, 1, 2147483647, 1);
+    last = walk_at(&found, found.len - 1);
+    assert(found.len == 9 && last.x == 9 && last.y == 1, "towards a goal off the grid");
+    walk(PARTIAL, &g, 1, 1, -2147483648, -2147483648);
+    last = walk_at(&found, found.len - 1);
+    assert_eq(last.x + last.y, 1, "... on the other side");
+    assert_eq(walk(PARTIAL, &g, 10, 1, 2, 2), 0, "from off the grid there is none");
+    raasta_nav_grid_block_rect(&g, 0, 0, 9, 9);
+    raasta_nav_grid_set_walkable(&g, 4, 4, 1);
+    walk(PARTIAL, &g, 4, 4, 9, 9);
+    assert_eq(only(4, 4), 1, "from a cell with none beside it");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# What 1.1.0 tests of its fringe, its weighted and its bidirectional search alike.
+fn ported_variant(how) {
+    var g: RaastaNavGrid;
+    var a: RaastaBuf;
+    raasta_buf_init(&a, 0);
+    grid(&g, 10, 10);
+    # rust src/grid.rs: fringe_empty_grid, weighted_empty_grid, bidir_basic_path
+    weight = 2.0;
+    walk(how, &g, 0, 0, 9, 9);
+    assert(found.len == 10 && leads(&g) == 1, "from corner to corner");
+    # rust src/grid.rs: fringe_around_obstacle, bidir_around_obstacle
+    wall(&g, 5, 0, 7);
+    walk(how, &g, 0, 0, 9, 0);
+    assert_eq(leads(&g), 1, "around a wall");
+    # rust src/grid.rs: fringe_same_start_goal, weighted_same_start_goal, bidir_same_start_goal
+    remade(&g, 5, 5);
+    weight = 1.5;
+    walk(how, &g, 2, 2, 2, 2);
+    assert_eq(only(2, 2), 1, "to where it starts");
+    # rust src/grid.rs: fringe_blocked_start, weighted_blocked_start, bidir_blocked_start
+    raasta_nav_grid_set_walkable(&g, 0, 0, 0);
+    weight = 1.0;
+    assert_eq(walk(how, &g, 0, 0, 4, 4), 0, "from a closed cell");
+    # rust src/grid.rs: fringe_blocked_goal, weighted_blocked_goal, bidir_blocked_goal
+    assert_eq(walk(how, &g, 4, 4, 0, 0), 0, "to a closed cell");
+    # rust src/grid.rs: fringe_blocked_no_path, weighted_blocked_no_path, bidir_blocked
+    remade(&g, 5, 1);
+    raasta_nav_grid_set_walkable(&g, 2, 0, 0);
+    weight = 3.0;
+    assert_eq(walk(how, &g, 0, 0, 4, 0), 0, "past a closed cell of a row");
+    # rust src/grid.rs: fringe_matches_astar_endpoints, bidir_matches_regular_astar, weighted_1_0_matches_astar
+    remade(&g, 20, 20);
+    wall(&g, 10, 0, 14);
+    walk(ASTAR, &g, 0, 0, 19, 19);
+    keep(&a);
+    weight = 1.0;
+    walk(how, &g, 0, 0, 19, 19);
+    assert(cheapest(&g) == 1 && found.len == a.len, "around a wall for no more than A*");
+    if (how == WEIGHTED) { assert_eq(kept(&a), 1, "... by the same way at a weight of 1"); }
+    raasta_buf_drop(&a);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# grid.rs: what it tests of one variant alone.
+fn ported_variants() {
+    test_group("1.1.0's tests: fringe search");
+    ported_variant(FRINGE);
+    var g: RaastaNavGrid;
+    # rust src/grid.rs: fringe_respects_movement_costs
+    grid(&g, 3, 2);
+    g.allow_diagonal = 0;
+    raasta_nav_grid_set_cost(&g, 1, 0, 10.0);
+    walk(FRINGE, &g, 0, 0, 2, 0);
+    assert_eq(priced(&g, 4.0), 1, "around a dear cell");
+
+    test_group("1.1.0's tests: weighted A*");
+    ported_variant(WEIGHTED);
+    # rust src/grid.rs: weighted_higher_weight_finds_path
+    remade(&g, 20, 20);
+    wall(&g, 10, 0, 14);
+    weight = 5.0;
+    walk(WEIGHTED, &g, 0, 0, 19, 19);
+    var c: f64 = walk_price(&g, &found, &at_start, &at_goal);
+    var least: f64 = walk_least(&g, &at_start, &at_goal);
+    assert(c >= least && c <= 5.0 * least, "a weight of 5 costs at most 5 times as much");
+    # rust src/grid.rs: weighted_clamps_below_1
+    var a: RaastaBuf;
+    raasta_buf_init(&a, 0);
+    walk(ASTAR, &g, 0, 0, 19, 19);
+    keep(&a);
+    weight = 0.5;
+    walk(WEIGHTED, &g, 0, 0, 19, 19);
+    assert_eq(kept(&a), 1, "a weight below 1 is 1");
+    weight = F32_NAN;
+    walk(WEIGHTED, &g, 0, 0, 19, 19);
+    assert_eq(kept(&a), 1, "... and so is no number");
+    weight = F32_NEG_INFINITY;
+    walk(WEIGHTED, &g, 0, 0, 19, 19);
+    assert_eq(kept(&a), 1, "... and the least there is");
+    raasta_buf_drop(&a);
+    weight = F32_INFINITY;
+    walk(WEIGHTED, &g, 0, 0, 19, 19);
+    assert_eq(leads(&g), 1, "a weight without end finds a path");
+
+    test_group("1.1.0's tests: a search from both ends");
+    ported_variant(BOTH_ENDS);
+    # rust src/grid.rs: bidirectional_is_optimal_past_first_meeting
+    remade(&g, 6, 4);
+    raasta_nav_grid_set_walkable(&g, 4, 0, 0);
+    raasta_nav_grid_set_walkable(&g, 2, 1, 0);
+    raasta_nav_grid_set_walkable(&g, 0, 3, 0);
+    raasta_nav_grid_block_rect(&g, 2, 3, 3, 3);
+    walk(BOTH_ENDS, &g, 5, 0, 0, 1);
+    assert_eq(cheapest(&g), 1, "the first cell that both reach is not on the best way");
+    # rust src/grid.rs: bidirectional_backward_charges_entered_cell
+    remade(&g, 3, 2);
+    raasta_nav_grid_set_walkable(&g, 2, 1, 0);
+    raasta_nav_grid_set_cost(&g, 0, 1, 3.0);
+    walk(BOTH_ENDS, &g, 0, 1, 2, 0);
+    assert_eq(cheapest(&g), 1, "the cell it starts in is not charged");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# The number that the last call gave the cell with index i.
+fn id_of(ids: *RaastaBuf, i): i64 {
+    return load32(ids.ptr + 4 * i);
+}
+
+# grid.rs: connected components.
+fn ported_components() {
+    test_group("1.1.0's tests: connected components");
+    var g: RaastaNavGrid;
+    var ids: RaastaBuf;
+    raasta_buf_init(&ids, 0);
+    grid(&g, 5, 5);
+    # rust src/grid.rs: connected_components_all_walkable
+    assert_eq(raasta_nav_grid_connected_components(&g, &ids, 0), RAASTA_ERR_NONE, "an open grid");
+    var same = ids.len == 25;
+    for (var i = 0; i < ids.len; i += 1) { same = same && id_of(&ids, i) == 0; }
+    assert_eq(same, 1, "... is one component");
+    # rust src/grid.rs: connected_components_two_islands
+    raasta_nav_grid_block_rect(&g, 0, 2, 4, 2);
+    assert_eq(raasta_nav_grid_connected_components(&g, &ids, 0), RAASTA_ERR_NONE, "one with a wall across");
+    same = ids.len == 25;
+    for (var i = 0; i < ids.len; i += 1) {
+        var want = RAASTA_NO_COMPONENT;
+        if (i < 10) { want = 0; }
+        if (i >= 15) { want = 1; }
+        same = same && id_of(&ids, i) == want;
+    }
+    assert_eq(same, 1, "... is two, and the wall is none");
+    # rust src/grid.rs: connected_components_unwalkable_cells_get_max
+    remade(&g, 3, 3);
+    raasta_nav_grid_set_walkable(&g, 1, 1, 0);
+    assert_eq(raasta_nav_grid_connected_components(&g, &ids, 0), RAASTA_ERR_NONE, "one with a closed cell");
+    assert(ids.len == 9 && id_of(&ids, 4) == 0xFFFFFFFF && id_of(&ids, 8) == 0, "... which has no number");
+    # rust src/grid.rs: connected_components_empty_grid
+    raasta_nav_grid_block_rect(&g, 0, 0, 2, 2);
+    assert_eq(raasta_nav_grid_connected_components(&g, &ids, 0), RAASTA_ERR_NONE, "one with every cell closed");
+    same = ids.len == 9;
+    for (var i = 0; i < ids.len; i += 1) { same = same && id_of(&ids, i) == RAASTA_NO_COMPONENT; }
+    assert_eq(same, 1, "... has none");
+    # Corners join what sides do not, but not past a closed cell; and nothing walks into a cell of infinite cost (E10).
+    remade(&g, 2, 2);
+    raasta_nav_grid_set_walkable(&g, 1, 0, 0);
+    raasta_nav_grid_set_walkable(&g, 0, 1, 0);
+    assert_eq(raasta_nav_grid_connected_components(&g, &ids, 0), RAASTA_ERR_NONE, "two cells at a corner");
+    assert(id_of(&ids, 0) == 0 && id_of(&ids, 3) == 1, "... are apart");
+    remade(&g, 3, 1);
+    raasta_nav_grid_set_cost(&g, 1, 0, F32_INFINITY);
+    assert_eq(raasta_nav_grid_connected_components(&g, &ids, 0), RAASTA_ERR_NONE, "a cell of infinite cost");
+    assert(id_of(&ids, 0) == 0 && id_of(&ids, 1) == 1 && id_of(&ids, 2) == 2, "... keeps its neighbours apart");
+    remade(&g, 0, 7);
+    assert_eq(raasta_nav_grid_connected_components(&g, &ids, 0), RAASTA_ERR_NONE, "a grid without cells");
+    assert_eq(ids.len, 0, "... has no numbers");
+    raasta_buf_drop(&ids);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+var lcg = 0x12345678;
+
+# The next number of 1.1.0's generator for its rectangles, below n.
+fn next(n): i64 {
+    lcg = (lcg * 1664525 + 1013904223) & 0xFFFFFFFF;
+    return (lcg >> 8) % n;
+}
+
+# 1 when the last search of `q` reached `p` at the cost `want`.
+fn reached(q: *RaastaSearch, p: *RaastaGridPos, want: f64): i64 {
+    var c: f64 = _raasta_search_cost_to(q, p);
+    return walk_same(c, want);
+}
+
+# Runs `q` over the cells from (x0, y0) to (x1, y1), and returns whether it found what it was asked.
+fn within(q: *RaastaSearch, g: *RaastaNavGrid, s: *RaastaGridPos, t: *RaastaGridPos, x0, y0, x1, y1, back): i64 {
+    var c = RaastaCells { x0, y0, x1, y1 };
+    assert_eq(_raasta_search_rect(q, g, s, t, &c, back), RAASTA_ERR_NONE, "a search ends");
+    return q.found;
+}
+
+# grid.rs: the search that clusters are built from.
+fn ported_rectangles() {
+    test_group("1.1.0's tests: a search inside a rectangle");
+    var g: RaastaNavGrid;
+    var q: RaastaSearch;
+    var s: *RaastaGridPos = &at_start;
+    var t: *RaastaGridPos = &at_goal;
+    raasta_nav_grid_init(&g, 0);
+    _raasta_search_init(&q, 0);
+    # rust src/grid.rs: rect_search_matches_find_path
+    for (var trial = 0; trial < 8; trial += 1) {
+        remade(&g, 20, 15);
+        g.allow_diagonal = trial % 2 == 0;
+        for (var i = 0; i < 300; i += 1) {
+            var what = next(10);
+            if (what < 2) { raasta_nav_grid_set_walkable(&g, i % 20, i / 20, 0); }
+            if (what == 2) { raasta_nav_grid_set_cost(&g, i % 20, i / 20, 0.5 + f64_from(next(8))); }
+        }
+        for (var k = 0; k < 20; k += 1) {
+            var sx = next(20);
+            var sy = next(15);
+            var tx = next(20);
+            var ty = next(15);
+            if (walk(ASTAR, &g, sx, sy, tx, ty) == 0) {
+                assert_eq(within(&q, &g, s, t, 0, 0, 19, 14, 0), 0, "there is no path in the whole grid either");
+                continue;
+            }
+            assert_eq(cheapest(&g), 1, "A*'s path is a cheapest");
+            var want: f64 = walk_price(&g, &found, s, t);
+            assert_eq(within(&q, &g, s, t, 0, 0, 19, 14, 0), 1, "there is one in the whole grid too");
+            assert_eq(_raasta_search_path_to(&q, t, &found), RAASTA_ERR_NONE, "... which is written");
+            assert(priced(&g, want) == 1 && reached(&q, t, want) == 1, "... and costs the same");
+            within(&q, &g, s, 0, 0, 0, 19, 14, 0);
+            assert(q.found == 1 && reached(&q, t, want) == 1, "... as it does among those to every cell");
+            within(&q, &g, t, 0, 0, 0, 19, 14, 1);
+            assert_eq(_raasta_search_path_to(&q, s, &found), RAASTA_ERR_NONE, "... and among those from every cell");
+            assert(priced(&g, want) == 1 && reached(&q, s, want) == 1, "... for as much");
+        }
+    }
+    # rust src/grid.rs: rect_search_stays_inside_its_rectangle
+    remade(&g, 10, 10);
+    wall(&g, 4, 0, 7);
+    assert(walk(ASTAR, &g, 1, 1, 7, 1) > 0, "around the end of a wall");
+    assert_eq(within(&q, &g, s, t, 0, 0, 9, 5, 0), 0, "there is no path above it");
+    assert_eq(_raasta_search_path_to(&q, t, &found), RAASTA_ERR_NONE, "... to be written");
+    assert_eq(found.len, 0, "... so there are no cells");
+    within(&q, &g, s, 0, 0, 0, 9, 5, 0);
+    var p: RaastaGridPos;
+    cell(&p, 3, 5);
+    var c: f64 = _raasta_search_cost_to(&q, t);
+    var near: f64 = _raasta_search_cost_to(&q, &p);
+    assert(c == F64_INFINITY && f64_is_finite(near) == 1, "only this side is reached");
+    assert_eq(within(&q, &g, s, t, 0, 0, 9, 9, 0), 1, "in all of the grid there is one");
+    assert_eq(within(&q, &g, s, 0, 5, 5, 9, 9, 0), 0, "from outside the rectangle there is none");
+    assert_eq(within(&q, &g, s, 0, 20, 20, 30, 30, 0), 0, "... nor in one off the grid");
+    c = _raasta_search_cost_to(&q, s);
+    assert(c == F64_INFINITY, "... not even to where it starts");
+    # A record that searched for a goal gives the same ways without one as a new record does.
+    var other: RaastaSearch;
+    var way: RaastaBuf;
+    memset(&other, 0, sizeof(RaastaSearch));
+    _raasta_search_init(&other, 0);
+    raasta_buf_init(&way, 0);
+    within(&q, &g, t, s, 0, 0, 9, 9, 1);
+    within(&q, &g, s, 0, 0, 0, 9, 9, 0);
+    within(&other, &g, s, 0, 0, 0, 9, 9, 0);
+    var same = 1;
+    for (var i = 0; i < 100; i += 1) {
+        cell(&p, i % 10, i / 10);
+        var e = _raasta_search_path_to(&q, &p, &found) | _raasta_search_path_to(&other, &p, &way);
+        same = same && e == RAASTA_ERR_NONE && kept(&way) == 1;
+    }
+    assert_eq(same, 1, "nothing is left of the search before");
+    raasta_buf_drop(&way);
+    _raasta_search_drop(&other);
+    # What the port adds: a closed end, one past the rectangle, and a rectangle that is upside down.
+    assert_eq(within(&q, &g, s, t, 0, 0, 6, 9, 0), 0, "to a cell outside the rectangle there is none");
+    cell(&p, 4, 1);
+    assert_eq(within(&q, &g, &p, 0, 0, 0, 9, 9, 0) + within(&q, &g, s, &p, 0, 0, 9, 9, 0), 0, "nor for a closed cell");
+    assert_eq(within(&q, &g, s, 0, 9, 9, 0, 0, 0), 0, "nor in a rectangle without cells");
+    assert_eq(within(&q, &g, s, t, -5, -5, 2147483647, 2147483647, 0), 1, "one past the grid is the whole grid");
+    _raasta_search_drop(&q);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# The ends of a path may lie in it, and a grid may be longer than a table of rows would be worth.
+fn corners() {
+    test_group("ends inside the path, and long grids");
+    var g: RaastaNavGrid;
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    grid(&g, 6, 5);
+    wall(&g, 3, 0, 3);
+    for (var how = 0; how < HOWS; how += 1) {
+        walk(how, &g, 0, 0, 5, 0);
+        var n = found.len;
+        # Back again, from the last cell of the path to its first.
+        var e = search(how, &g, walk_at(&found, n - 1), walk_at(&found, 0), &found, &err);
+        assert(e == RAASTA_ERR_NONE && err.code == e && err.msg.len == 0, "the way back from its own ends");
+        cell(&at_start, 5, 0);
+        cell(&at_goal, 0, 0);
+        assert(found.len == n && cheapest(&g) == 1, "... is as good");
+        # And to stay where it ends.
+        e = search(how, &g, walk_at(&found, n - 1), walk_at(&found, n - 1), &found, &err);
+        assert(e == RAASTA_ERR_NONE && only(0, 0) == 1, "... and so is staying");
+    }
+    remade(&g, 3000, 1);
+    for (var how = 0; how < HOWS; how += 1) {
+        assert_eq(walk(how, &g, 0, 0, 2999, 0), 3000, "a row from end to end");
+        assert_eq(priced(&g, 2999.0), 1, "... at 1 a step");
+    }
+    remade(&g, 1, 700);
+    raasta_nav_grid_set_cost(&g, 0, 350, F32_INFINITY);
+    for (var how = 0; how < HOWS; how += 1) {
+        assert_eq(walk(how, &g, 0, 350, 0, 699), 350, "a column, from a cell of infinite cost");
+        var got = walk(how, &g, 0, 0, 0, 699);
+        if (how == PARTIAL) { assert_eq(got, 350, "... which stops who comes to it"); }
+        if (how != PARTIAL) { assert_eq(got, 0, "... and is not walked into"); }
+    }
+    raasta_nav_grid_drop(&g);
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# 1 when `err` says that memory ran out during a search.
+fn starved(err: *RaastaError): i64 {
+    var why = "a search over a grid";
+    if (err.code != RAASTA_ERR_OUT_OF_MEMORY || err.msg.len != strlen(why)) { return 0; }
+    return memeq(err.msg.ptr, why, err.msg.len);
+}
+
+# Searches the cells `c` once with no memory to be had, and then with it. Returns the first search's code.
+fn refused_rect(q: *RaastaSearch, g: *RaastaNavGrid, c: *RaastaCells): i64 {
+    fl_fail_after(0);
+    var e = _raasta_search_rect(q, g, &at_start, 0, c, 0);
+    fl_fail_after(0 - 1);
+    assert_eq(q.found, 0, "a refused search found nothing");
+    assert_eq(_raasta_search_rect(q, g, &at_start, 0, c, 0), RAASTA_ERR_NONE, "... and the next one goes on");
+    return e;
+}
+
+# Refuses each allocation of each search in turn: what was in the path stays there.
+fn memory() {
+    test_group("memory that runs out");
+    var g: RaastaNavGrid;
+    var a: RaastaBuf;
+    var path: RaastaBuf;
+    var err: RaastaError;
+    grid(&g, 30, 30);
+    wall(&g, 15, 0, 28);
+    raasta_buf_init(&a, 0);
+    raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
+    for (var how = 0; how < HOWS; how += 1) {
+        walk(how, &g, 0, 0, 29, 0);
+        keep(&a);
+        var tries = 0;
+        var whole = 1;
+        for (var k = 0; k < 60; k += 1) {
+            # A path with three cells and no room for one more.
+            raasta_buf_init(&path, 0);
+            assert_eq(_raasta_buf_append(&path, a.ptr, 3, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "a short path");
+            fl_fail_after(k);
+            var e = search(how, &g, &at_start, &at_goal, &path, 0);
+            fl_fail_after(0 - 1);
+            if (e == RAASTA_ERR_NONE) {
+                whole = whole && path.len == a.len && memeq(path.ptr, a.ptr, 8 * a.len) == 1;
+            } else {
+                tries = tries + 1;
+                whole = whole && e == RAASTA_ERR_OUT_OF_MEMORY && path.len == 3 && memeq(path.ptr, a.ptr, 24) == 1;
+            }
+            raasta_buf_drop(&path);
+        }
+        assert_eq(whole, 1, "a search has its path, or leaves the one that was");
+        assert(tries > 4 && tries < 60, "... at every point where memory can run out");
+    }
+    # With room for the answer beforehand no later refusal hides one that a search passed over.
+    raasta_buf_init(&path, 0);
+    assert_eq(_raasta_buf_reserve(&path, 200, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "a path with room");
+    for (var how = 0; how < HOWS; how += 1) {
+        walk(how, &g, 0, 0, 29, 0);
+        var whole = 1;
+        for (var k = 0; k < 60; k += 1) {
+            path.len = 0;
+            fl_fail_after(k);
+            var e = search(how, &g, &at_start, &at_goal, &path, 0);
+            fl_fail_after(0 - 1);
+            if (e == RAASTA_ERR_NONE) {
+                whole = whole && path.len == found.len && memeq(path.ptr, found.ptr, 8 * found.len) == 1;
+            } else {
+                whole = whole && e == RAASTA_ERR_OUT_OF_MEMORY && path.len == 0;
+            }
+        }
+        assert_eq(whole, 1, "a refusal in the middle of a search ends it");
+    }
+    raasta_buf_drop(&path);
+    for (var how = 0; how < HOWS; how += 1) {
+        fl_fail_after(0);
+        var e = search(how, &g, &at_start, &at_goal, &path, &err);
+        fl_fail_after(0 - 1);
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && starved(&err) == 1, "it says what ran out of memory");
+        raasta_error_drop(&err);
+        fl_fail_after(0);
+        e = search(how, &g, &at_start, &at_start, &path, &err);
+        fl_fail_after(0 - 1);
+        var walked = how == PARTIAL || starved(&err) == 1;
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && walked == 1, "... for a path of one cell too");
+        raasta_error_drop(&err);
+    }
+    # Connected components: the queue, and then the numbers.
+    assert_eq(raasta_nav_grid_connected_components(&g, &path, 0), RAASTA_ERR_NONE, "the numbers of the cells");
+    store32(path.ptr, 77);
+    fl_fail_after(0);
+    var refused = raasta_nav_grid_connected_components(&g, &path, 0);
+    fl_fail_after(0 - 1);
+    assert_eq(refused, RAASTA_ERR_OUT_OF_MEMORY, "... are not made without a queue");
+    assert(path.len == 900 && load32(path.ptr) == 77, "... though they had room, and those that were stay");
+    raasta_buf_drop(&path);
+    for (var k = 0; k <= 2; k += 1) {
+        fl_fail_after(k);
+        var e = raasta_nav_grid_connected_components(&g, &path, &err);
+        fl_fail_after(0 - 1);
+        assert_eq(e == RAASTA_ERR_NONE, k == 2, "take two blocks");
+        assert_eq(path.len, 900 * (k == 2), "... and are none without them");
+        if (k < 2) { assert_eq(starved(&err), 1, "... which is said"); }
+        raasta_error_drop(&err);
+    }
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&a);
+    # A fringe search in one pass, without a limit: no cell waits, so only its list of open cells can be refused.
+    var f: RaastaSearch;
+    raasta_buf_init(&path, 0);
+    _raasta_search_init(&f, 0);
+    assert_eq(_raasta_search_towards(&f, &g, 29, 0, 1.0), RAASTA_ERR_NONE, "a search");
+    f.deepening = 1;
+    assert_eq(_raasta_search_start(&f, &g, 0, 0), RAASTA_ERR_NONE, "... from a cell");
+    fl_fail_after(0);
+    var ended = _raasta_search_deepen(&f, &g, F64_INFINITY, &path);
+    fl_fail_after(0 - 1);
+    assert(ended == RAASTA_ERR_OUT_OF_MEMORY && f.found == 0, "... ends when that list is refused");
+    raasta_buf_drop(&path);
+    _raasta_search_drop(&f);
+    # A rectangle's search, which is without an answer when it is refused, and good for another.
+    var q: RaastaSearch;
+    var c = RaastaCells { 0, 0, 29, 29 };
+    _raasta_search_init(&q, 0);
+    var tries = 0;
+    for (var k = 0; k < 20; k += 1) {
+        fl_fail_after(k);
+        var e = _raasta_search_rect(&q, &g, &at_start, &at_goal, &c, 0);
+        fl_fail_after(0 - 1);
+        assert_eq(q.found, e == RAASTA_ERR_NONE, "a rectangle is searched, or not");
+        if (e != RAASTA_ERR_NONE) {
+            tries = tries + 1;
+            _raasta_search_drop(&q);
+        }
+    }
+    assert(tries > 4 && tries < 20, "... at every point where memory can run out");
+    var held = q.cost.ptr;
+    c.x1 = 14;
+    assert_eq(_raasta_search_rect(&q, &g, &at_start, 0, &c, 0), RAASTA_ERR_NONE, "a smaller one after it");
+    assert(q.cost.ptr == held && q.cost.len == 450 && q.found == 1, "... takes no memory");
+    # Each of its blocks refused alone, the others being there.
+    raasta_buf_drop(_raasta_search_buf(&q, offsetof(RaastaSearch, cost)));
+    assert_eq(refused_rect(&q, &g, &c), RAASTA_ERR_OUT_OF_MEMORY, "none without the costs");
+    raasta_buf_drop(_raasta_search_buf(&q, offsetof(RaastaSearch, from)));
+    assert_eq(refused_rect(&q, &g, &c), RAASTA_ERR_OUT_OF_MEMORY, "... the ways");
+    raasta_buf_drop(_raasta_search_buf(&q, offsetof(RaastaSearch, closed)));
+    assert_eq(refused_rect(&q, &g, &c), RAASTA_ERR_OUT_OF_MEMORY, "... or the marks");
+    _raasta_search_drop(&q);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# A path and the numbers of cells come from the Allocator of their buffer, and a rectangle's search from its own.
+fn owners() {
+    test_group("whose memory it is");
+    var a = fail_after_n_allocs(1000);
+    var g: RaastaNavGrid;
+    var path: RaastaBuf;
+    var ids: RaastaBuf;
+    var q: RaastaSearch;
+    grid(&g, 9, 9);
+    cell(&at_start, 0, 0);
+    cell(&at_goal, 8, 4);
+    raasta_buf_init(&path, a);
+    raasta_buf_init(&ids, a);
+    for (var how = 0; how < HOWS; how += 1) {
+        var had = test_allocator_alloc_count(a);
+        assert_eq(search(how, &g, &at_start, &at_goal, &path, 0), RAASTA_ERR_NONE, "a path");
+        assert_eq(test_allocator_alloc_count(a), had + 1, "... is the one block of its Allocator");
+        raasta_buf_drop(&path);
+    }
+    assert_eq(raasta_nav_grid_connected_components(&g, &ids, 0), RAASTA_ERR_NONE, "the numbers of cells");
+    assert_eq(test_allocator_alloc_count(a), HOWS + 1, "... are one more");
+    raasta_buf_drop(&ids);
+    _raasta_search_init(&q, a);
+    var c = RaastaCells { 0, 0, 8, 8 };
+    var live = fl_live_count();
+    assert_eq(_raasta_search_rect(&q, &g, &at_start, 0, &c, 0), RAASTA_ERR_NONE, "a rectangle's search");
+    assert(test_allocator_alloc_count(a) > HOWS + 4 && fl_live_count() == live, "... has all of its own from it");
+    _raasta_search_drop(&q);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# Runs the groups with poisoned memory, which is what counts live blocks and finds stray writes.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&found, 0);
+    ported_astar();
+    ported_partial();
+    ported_variants();
+    ported_components();
+    ported_rectangles();
+    corners();
+    memory();
+    owners();
+    raasta_buf_drop(&found);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);
