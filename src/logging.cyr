@@ -6,8 +6,9 @@
 # sakshi's, so it is the whole process's, as Rust's subscriber is; a program that sets sakshi up itself needs nothing
 # from here. A consumer that defines RAASTA_LOGGING adds `sakshi` and `io` to its own stdlib leaves.
 #
-# Nearly every span is at info, which is sakshi's level from the start: with the flag, each call of a traced function
-# writes two lines unless the level is lower.
+# Nearly every span is at info, and each writes two lines, one where it opens and one where it closes. raasta_log_init
+# starts at warn, so that they come only when RAASTA_LOG asks for them (E28). A program that never calls it has sakshi's
+# own level, which is info.
 #
 # The spans are for one thread: sakshi keeps one stack of them for the whole process. A program that defines
 # RAASTA_LOGGING calls raasta from one thread at a time, or the spans of one are closed by another; results are not
@@ -17,12 +18,12 @@
 # The level already set by raasta_log_init or raasta_log_init_with_level, or -1.
 var _raasta_log_level = -1;
 
-# raasta_log_init_with_level with `info`.
+# raasta_log_init_with_level with `warn`.
 fn raasta_log_init(): i64 {
-    if (_raasta_log_level < 0) { return _raasta_log_first("info"); }
+    if (_raasta_log_level < 0) { return _raasta_log_first("warn"); }
     _raasta_span(SK_INFO, "raasta::logging::init");
     defer { sakshi_span_exit_at(SK_INFO); }
-    return raasta_log_init_with_level("info");
+    return raasta_log_init_with_level("warn");
 }
 
 # Sets the log level from the environment variable RAASTA_LOG, or from `default_level` when it is unset or not

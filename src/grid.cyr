@@ -1,0 +1,650 @@
+# grid.cyr — the navigation grid: which cells are open, what each costs, where they lie in the world, and its JSON. The
+# searches over it are in the modules after this one.
+# spec: grid.rs
+#
+# A cell is (x, y), and its index y·width + x. Places are worked out in f64 and rounded once where one is stored (ADR
+# 007). A cell off the grid is closed, costs infinity, and is passed over by every edit.
+
+# A cell of a grid, or one beside it.
+struct RaastaGridPos { x: i32; y: i32; }
+
+# Writes the cell (x, y) to `out`. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a coordinate that is no i32.
+#must_use
+fn raasta_grid_pos_new(out: *RaastaGridPos, x, y): i64 {
+    if (x < _RAASTA_I32_MIN || x > _RAASTA_I32_MAX || y < _RAASTA_I32_MIN || y > _RAASTA_I32_MAX) {
+        return RAASTA_ERR_INVALID_PARAMETER;
+    }
+    out.x = x;
+    out.y = y;
+    return RAASTA_ERR_NONE;
+}
+
+# 1 when the two are the same cell: Rust's `==`.
+#must_use
+fn raasta_grid_pos_eq(a: *RaastaGridPos, b: *RaastaGridPos): i64 {
+    return a.x == b.x && a.y == b.y;
+}
+
+# The steps from one cell to the other without diagonals. It is exact, where 1.1.0's i32 can overflow.
+#must_use
+fn raasta_grid_pos_manhattan_distance(a: *RaastaGridPos, b: *RaastaGridPos): i64 {
+    return _raasta_apart(a.x, b.x) + _raasta_apart(a.y, b.y);
+}
+
+# The length of the shortest way from one cell to the other with diagonal steps, over open ground.
+#must_use
+fn raasta_grid_pos_octile_distance(a: *RaastaGridPos, b: *RaastaGridPos): f32 {
+    var d: f64 = _raasta_octile(_raasta_apart(a.x, b.x), _raasta_apart(a.y, b.y));
+    var once: f32 = d;
+    return once;
+}
+
+# |a − b|.
+#must_use
+#pure
+fn _raasta_apart(a, b): i64 {
+    if (a < b) { return b - a; }
+    return a - b;
+}
+
+# The octile distance over `dx` and `dy` cells, neither below 0: √2 for each diagonal step and 1 for each other.
+#must_use
+fn _raasta_octile(dx, dy): f64 {
+    var near: f64 = f64_from(dx);
+    var far: f64 = f64_from(dy);
+    if (dx > dy) {
+        near = f64_from(dy);
+        far = f64_from(dx);
+    }
+    var root: f64 = _RAASTA_SQRT_2;
+    return far + (root - 1.0) * near;
+}
+
+# Appends the cell as serde writes it.
+#must_use
+fn raasta_grid_pos_to_json(p: *RaastaGridPos, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "x") | _raasta_buf_int(out, p.x);
+    e = e | _raasta_json_put_key(out, "y") | _raasta_buf_int(out, p.y) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `GridPos`.
+#must_use
+fn raasta_grid_pos_from_json(out: *RaastaGridPos, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    var x = _raasta_json_i32(&r, _raasta_json_field(&r, v, 0, "x"));
+    var y = _raasta_json_i32(&r, _raasta_json_field(&r, v, 1, "y"));
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    return raasta_grid_pos_new(out, x, y);
+}
+
+# ── the grid ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A grid of cells. `walkable` has a bit for each cell, 1 for an open one, in 64-bit words; `costs` an f32 for each, what
+# a step of length 1 into it costs. With `allow_diagonal` not 0 a step may be diagonal, where both cells beside it are
+# open. The last three follow from the costs: `min_cost` is the smallest, or 1 when that is less, which keeps every
+# estimate of a search from being too long; `min_cost_cells` counts the cells that hold it, a cost over 1 taken as 1;
+# and `non_unit_costs` those whose cost is not 1.
+#
+# Call raasta_nav_grid_init on a new record before anything else, and raasta_nav_grid_drop when done with it. Change
+# `allow_diagonal` at will, and the rest only through the functions below.
+struct RaastaNavGrid {
+    width;
+    height;
+    cell_size: f32;
+    walkable: RaastaBuf;
+    costs: RaastaBuf;
+    allow_diagonal;
+    min_cost: f32;
+    min_cost_cells;
+    non_unit_costs;
+}
+
+# The most cells a side may have: past it a cell's coordinate is no i32 (ADR 005 row 112).
+const _RAASTA_GRID_SIDE = 2147483648;
+
+# The words' buffer inside `g`.
+#must_use
+#inline
+fn _raasta_nav_grid_words(g: *RaastaNavGrid): *RaastaBuf {
+    var p = g;
+    return p + offsetof(RaastaNavGrid, walkable);
+}
+
+# The costs' buffer inside `g`.
+#must_use
+#inline
+fn _raasta_nav_grid_costs(g: *RaastaNavGrid): *RaastaBuf {
+    var p = g;
+    return p + offsetof(RaastaNavGrid, costs);
+}
+
+# Makes `g` a grid without cells, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_nav_grid_init(g: *RaastaNavGrid, owner): i64 {
+    raasta_buf_init(_raasta_nav_grid_words(g), owner);
+    raasta_buf_init(_raasta_nav_grid_costs(g), owner);
+    _raasta_nav_grid_shape(g, 0, 0, 1.0);
+    return raasta_nav_grid_clear(g);
+}
+
+# Frees the cells and leaves `g` as raasta_nav_grid_init does, with the same owner.
+fn raasta_nav_grid_drop(g: *RaastaNavGrid): i64 {
+    raasta_buf_drop(_raasta_nav_grid_words(g));
+    raasta_buf_drop(_raasta_nav_grid_costs(g));
+    _raasta_nav_grid_shape(g, 0, 0, 1.0);
+    return raasta_nav_grid_clear(g);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_nav_grid_init does.
+#must_use
+fn raasta_nav_grid_clone(dst: *RaastaNavGrid, src: *RaastaNavGrid): i64 {
+    raasta_nav_grid_init(dst, src.walkable.owner);
+    var words: RaastaBuf;
+    var costs: RaastaBuf;
+    var e = _raasta_buf_clone(&words, _raasta_nav_grid_words(src), 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    e = _raasta_buf_clone(&costs, _raasta_nav_grid_costs(src), 4);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&words);
+        return e;
+    }
+    *dst = *src;
+    dst.walkable = words;
+    dst.costs = costs;
+    return e;
+}
+
+# Gives `g` its size, with moves in eight directions. Its cells and what follows from their costs are the caller's.
+fn _raasta_nav_grid_shape(g: *RaastaNavGrid, width, height, cell_size: f32): i64 {
+    g.width = width;
+    g.height = height;
+    g.cell_size = cell_size;
+    g.allow_diagonal = 1;
+    return 0;
+}
+
+# RAASTA_ERR_NONE when a grid may have this size, and else the code of what is wrong, with 1.1.0's text for it. Sides of
+# at most 2³¹ have a product far below 2⁶³.
+#must_use
+fn _raasta_grid_checked(width, height, cell_size: f32, err: *RaastaError): i64 {
+    if (width < 0 || height < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a grid's side below 0"); }
+    var size: f64 = cell_size;
+    if (f64_is_finite(size) == 0 || size <= 0.0) { return _raasta_invalid_cell_size(err, cell_size); }
+    if (width <= _RAASTA_GRID_SIDE && height <= _RAASTA_GRID_SIDE) { return RAASTA_ERR_NONE; }
+    return _raasta_grid_overflow(err, width, height);
+}
+
+# Makes `g` a grid of `width` by `height` open cells of cost 1, in place of what it was. RAASTA_ERR_GRID_OVERFLOW when a
+# side has more than 2³¹ cells, RAASTA_ERR_INVALID_CELL_SIZE when `cell_size` is not finite and above 0,
+# RAASTA_ERR_INVALID_PARAMETER for a negative side, and RAASTA_ERR_OUT_OF_MEMORY leave `g` as it was.
+#must_use
+fn raasta_nav_grid_try_new(g: *RaastaNavGrid, width, height, cell_size: f32, err: *RaastaError): i64 {
+    var e = _raasta_grid_checked(width, height, cell_size, err);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var cells = width * height;
+    var words = (cells + 63) >> 6;
+    e = _raasta_buf_reserve(_raasta_nav_grid_words(g), words, 8);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_nav_grid_costs(g), cells, 4); }
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a grid's cells"); }
+    g.walkable.len = words;
+    g.costs.len = cells;
+    _raasta_nav_grid_shape(g, width, height, cell_size);
+    raasta_nav_grid_clear(g);
+    return e;
+}
+
+# raasta_nav_grid_try_new, but where that finds a side too long, or no cell size in `cell_size`, a grid of one cell: of
+# `cell_size` where that is finite and at least 2⁻²³, of the largest f32 for infinity, and of 2⁻²³ for the rest.
+# RAASTA_ERR_INVALID_PARAMETER for a negative side, and RAASTA_ERR_OUT_OF_MEMORY, leave `g` as it was.
+#must_use
+fn raasta_nav_grid_new(g: *RaastaNavGrid, width, height, cell_size: f32): i64 {
+    var e = raasta_nav_grid_try_new(g, width, height, cell_size, 0);
+    if (e != RAASTA_ERR_GRID_OVERFLOW && e != RAASTA_ERR_INVALID_CELL_SIZE) { return e; }
+    var size: f64 = cell_size;
+    var top: f64 = F32_MAX;
+    var least: f64 = _RAASTA_F32_EPSILON;
+    if (size > top) { size = top; } elif (f64_is_finite(size) == 0 || size < least) { size = least; }
+    var once: f32 = size;
+    return raasta_nav_grid_try_new(g, 1, 1, once, 0);
+}
+
+# The cells in a row.
+#must_use
+fn raasta_nav_grid_width(g: *RaastaNavGrid): i64 { return g.width; }
+
+# The rows.
+#must_use
+fn raasta_nav_grid_height(g: *RaastaNavGrid): i64 { return g.height; }
+
+# The side of a cell, in the world's units.
+#must_use
+fn raasta_nav_grid_cell_size(g: *RaastaNavGrid): f32 { return g.cell_size; }
+
+# The index of the cell (x, y), or -1 off the grid.
+#must_use
+#inline
+fn _raasta_nav_grid_index(g: *RaastaNavGrid, x, y): i64 {
+    if (x < 0 || y < 0 || x >= g.width || y >= g.height) { return 0 - 1; }
+    return y * g.width + x;
+}
+
+# 1 when the cell with index i is open.
+#must_use
+#inline
+fn _raasta_nav_grid_open(g: *RaastaNavGrid, i): i64 {
+    return (load64(g.walkable.ptr + 8 * (i >> 6)) >> (i & 63)) & 1;
+}
+
+# Opens the cell with index i when `on` is not 0, and closes it otherwise.
+#inline
+fn _raasta_nav_grid_write_walkable(g: *RaastaNavGrid, i, on): i64 {
+    var at = g.walkable.ptr + 8 * (i >> 6);
+    var bit = 1 << (i & 63);
+    var word = load64(at) | bit;
+    if (on == 0) { word = word ^ bit; }
+    store64(at, word);
+    return 0;
+}
+
+# Opens the cell (x, y) when `walkable` is not 0, and closes it otherwise.
+fn raasta_nav_grid_set_walkable(g: *RaastaNavGrid, x, y, walkable): i64 {
+    var i = _raasta_nav_grid_index(g, x, y);
+    if (i >= 0) { _raasta_nav_grid_write_walkable(g, i, walkable); }
+    return 0;
+}
+
+# 1 when the cell (x, y) is on the grid and open.
+#must_use
+fn raasta_nav_grid_is_walkable(g: *RaastaNavGrid, x, y): i64 {
+    var i = _raasta_nav_grid_index(g, x, y);
+    if (i < 0) { return 0; }
+    return _raasta_nav_grid_open(g, i);
+}
+
+# ── costs ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The cost that a grid stores for `cost`, which is no NaN: at least 2⁻²³.
+#must_use
+fn _raasta_cell_cost(cost: f32): f32 {
+    var c: f64 = cost;
+    var least: f64 = _RAASTA_F32_EPSILON;
+    if (c >= least) { return cost; }
+    var once: f32 = least;
+    return once;
+}
+
+# Sets what a step into the cell (x, y) costs, for each unit of its length. A NaN is ignored; what is below 2⁻²³, 0 and
+# less among it, counts as that; infinity makes the cell one that no search enters. Costs below 1 are allowed: the paths
+# are still the cheapest, but a search looks at more cells.
+fn raasta_nav_grid_set_cost(g: *RaastaNavGrid, x, y, cost: f32): i64 {
+    var i = _raasta_nav_grid_index(g, x, y);
+    var c: f64 = cost;
+    if (i < 0 || c != c) { return 0; }
+    return _raasta_nav_grid_write_cost(g, i, _raasta_cell_cost(cost));
+}
+
+# Stores a cost that _raasta_cell_cost gave, and keeps in step what follows from the costs.
+fn _raasta_nav_grid_write_cost(g: *RaastaNavGrid, i, cost: f32): i64 {
+    var at = g.costs.ptr + 4 * i;
+    var held: f32 = load32(at);
+    var old: f64 = held;
+    var new: f64 = cost;
+    if (old == new) { return 0; }
+    store32(at, load32(&cost));
+    if (old != 1.0) { g.non_unit_costs = g.non_unit_costs - 1; }
+    if (new != 1.0) { g.non_unit_costs = g.non_unit_costs + 1; }
+    if (old > 1.0) { old = 1.0; }
+    if (new > 1.0) { new = 1.0; }
+    var least: f64 = g.min_cost;
+    if (new < least) {
+        g.min_cost = new;
+        g.min_cost_cells = 1;
+        return 0;
+    }
+    if (new == least) { g.min_cost_cells = g.min_cost_cells + 1; }
+    if (old == least) {
+        g.min_cost_cells = g.min_cost_cells - 1;
+        if (g.min_cost_cells == 0) { _raasta_nav_grid_weigh(g); }           # the last cell that held it has risen
+    }
+    return 0;
+}
+
+# Finds what follows from the costs anew, from every cell.
+fn _raasta_nav_grid_weigh(g: *RaastaNavGrid): i64 {
+    var least: f64 = 1.0;
+    var cells = 0;
+    var others = 0;
+    for (var i = 0; i < g.costs.len; i += 1) {
+        var held: f32 = load32(g.costs.ptr + 4 * i);
+        var c: f64 = held;
+        if (c != 1.0) { others = others + 1; }
+        if (c > 1.0) { c = 1.0; }
+        if (c < least) {
+            least = c;
+            cells = 0;
+        }
+        if (c == least) { cells = cells + 1; }
+    }
+    g.min_cost = least;
+    g.min_cost_cells = cells;
+    g.non_unit_costs = others;
+    return 0;
+}
+
+# The cost of the cell (x, y); infinity off the grid.
+#must_use
+fn raasta_nav_grid_cost(g: *RaastaNavGrid, x, y): f32 {
+    var i = _raasta_nav_grid_index(g, x, y);
+    var c: f32 = F32_INFINITY;
+    if (i >= 0) { c = load32(g.costs.ptr + 4 * i); }
+    return c;
+}
+
+# ── areas ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The cells from (x0, y0) to (x1, y1), both among them.
+struct RaastaCells { x0; y0; x1; y1; }
+
+# Takes from `c` what lies off the grid. Returns 1 when a cell is left.
+#must_use
+fn _raasta_nav_grid_clip(g: *RaastaNavGrid, c: *RaastaCells): i64 {
+    if (c.x0 < 0) { c.x0 = 0; }
+    if (c.y0 < 0) { c.y0 = 0; }
+    if (c.x1 >= g.width) { c.x1 = g.width - 1; }
+    if (c.y1 >= g.height) { c.y1 = g.height - 1; }
+    return c.x0 <= c.x1 && c.y0 <= c.y1;
+}
+
+# Opens or closes every cell of the grid from (min_x, min_y) to (max_x, max_y).
+fn _raasta_nav_grid_fill_rect(g: *RaastaNavGrid, min_x, min_y, max_x, max_y, on): i64 {
+    var c = RaastaCells { min_x, min_y, max_x, max_y };
+    if (_raasta_nav_grid_clip(g, &c) == 0) { return 0; }
+    for (var y = c.y0; y <= c.y1; y += 1) {
+        for (var x = c.x0; x <= c.x1; x += 1) { _raasta_nav_grid_write_walkable(g, y * g.width + x, on); }
+    }
+    return 0;
+}
+
+# Closes the cells from (min_x, min_y) to (max_x, max_y), both among them.
+fn raasta_nav_grid_block_rect(g: *RaastaNavGrid, min_x, min_y, max_x, max_y): i64 {
+    return _raasta_nav_grid_fill_rect(g, min_x, min_y, max_x, max_y, 0);
+}
+
+# Opens the cells from (min_x, min_y) to (max_x, max_y), both among them.
+fn raasta_nav_grid_unblock_rect(g: *RaastaNavGrid, min_x, min_y, max_x, max_y): i64 {
+    return _raasta_nav_grid_fill_rect(g, min_x, min_y, max_x, max_y, 1);
+}
+
+# Opens or closes every cell whose centre is within `radius` of `center`.
+fn _raasta_nav_grid_fill_circle(g: *RaastaNavGrid, center: *HVec2f, radius: f32, on): i64 {
+    var c: RaastaCells;
+    var size: f64 = g.cell_size;
+    if (_raasta_circle_cells(&c, center, radius, size) == 0) { return 0; }
+    if (_raasta_nav_grid_clip(g, &c) == 0) { return 0; }
+    for (var y = c.y0; y <= c.y1; y += 1) {
+        for (var x = c.x0; x <= c.x1; x += 1) {
+            if (_raasta_circle_holds(x, y, center, radius, size) == 1) {
+                _raasta_nav_grid_write_walkable(g, y * g.width + x, on);
+            }
+        }
+    }
+    return 0;
+}
+
+# Puts the cells of `size` that a circle can reach at `out`. Returns 0, with `out` as it was, for a circle that holds
+# none: its radius is negative or a NaN, or its centre not finite.
+#must_use
+fn _raasta_circle_cells(out: *RaastaCells, center: *HVec2f, radius: f32, size: f64): i64 {
+    var cx: f64 = center.x;
+    var cy: f64 = center.y;
+    var r: f64 = radius;
+    if (f64_is_finite(cx) == 0 || f64_is_finite(cy) == 0 || r != r || r < 0.0) { return 0; }
+    out.x0 = _raasta_cell_along(cx - r, size);
+    out.y0 = _raasta_cell_along(cy - r, size);
+    out.x1 = _raasta_cell_along(cx + r, size);
+    out.y1 = _raasta_cell_along(cy + r, size);
+    return 1;
+}
+
+# 1 when the centre of the cell (x, y) of `size` lies in the circle or on it.
+#must_use
+fn _raasta_circle_holds(x, y, center: *HVec2f, radius: f32, size: f64): i64 {
+    var cx: f64 = center.x;
+    var cy: f64 = center.y;
+    var r: f64 = radius;
+    var dx: f64 = _raasta_cell_centre(x, size);
+    var dy: f64 = _raasta_cell_centre(y, size);
+    dx = dx - cx;
+    dy = dy - cy;
+    return dx * dx + dy * dy <= r * r;
+}
+
+# Closes every cell whose centre is within `radius` of `center`, both in the world's units. A radius that is negative or
+# a NaN closes none, and neither does a centre that is not finite.
+fn raasta_nav_grid_block_circle(g: *RaastaNavGrid, center: *HVec2f, radius: f32): i64 {
+    return _raasta_nav_grid_fill_circle(g, center, radius, 0);
+}
+
+# Opens every cell whose centre is within `radius` of `center`, as raasta_nav_grid_block_circle closes them.
+fn raasta_nav_grid_unblock_circle(g: *RaastaNavGrid, center: *HVec2f, radius: f32): i64 {
+    return _raasta_nav_grid_fill_circle(g, center, radius, 1);
+}
+
+# raasta_nav_grid_set_cost for the cells from (min_x, min_y) to (max_x, max_y), both among them.
+fn raasta_nav_grid_set_cost_rect(g: *RaastaNavGrid, min_x, min_y, max_x, max_y, cost: f32): i64 {
+    var c = RaastaCells { min_x, min_y, max_x, max_y };
+    var asked: f64 = cost;
+    if (asked != asked || _raasta_nav_grid_clip(g, &c) == 0) { return 0; }
+    var stored: f32 = _raasta_cell_cost(cost);
+    for (var y = c.y0; y <= c.y1; y += 1) {
+        for (var x = c.x0; x <= c.x1; x += 1) { _raasta_nav_grid_write_cost(g, y * g.width + x, stored); }
+    }
+    return 0;
+}
+
+# Opens every cell and makes it cost 1. Returns RAASTA_ERR_NONE.
+fn raasta_nav_grid_clear(g: *RaastaNavGrid): i64 {
+    var one: f32 = 1.0;
+    for (var k = 0; k < g.walkable.len; k += 1) { store64(g.walkable.ptr + 8 * k, 0 - 1); }
+    for (var i = 0; i < g.costs.len; i += 1) { store32(g.costs.ptr + 4 * i, load32(&one)); }
+    g.min_cost = 1.0;
+    g.min_cost_cells = g.costs.len;
+    g.non_unit_costs = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# The open cell that a search for the nearest has found: its index, or -1, and the square of its distance in two parts,
+# since that can take 65 bits: what is over 2³², and the 32 bits below.
+struct RaastaNearest { idx; high; low; }
+
+# dx² + dy², neither past 2³² − 1, in the two parts of a RaastaNearest.
+#must_use
+#pure
+fn _raasta_squares(dx, dy): (i64, i64) {
+    var xx = dx * dx;                          # a u64: `>>` brings in zeros
+    var yy = dy * dy;
+    var low = (xx & 4294967295) + (yy & 4294967295);
+    return ((xx >> 32) + (yy >> 32) + (low >> 32), low & 4294967295);
+}
+
+# Looks for an open cell nearer to (x, y) than `best` among those from (x0, y0) to (x1, y1); of two as near, the one of
+# the lower index.
+fn _raasta_nav_grid_nearer(g: *RaastaNavGrid, x, y, best: *RaastaNearest, x0, y0, x1, y1): i64 {
+    var c = RaastaCells { x0, y0, x1, y1 };
+    if (_raasta_nav_grid_clip(g, &c) == 0) { return 0; }
+    for (var cy = c.y0; cy <= c.y1; cy += 1) {
+        for (var cx = c.x0; cx <= c.x1; cx += 1) {
+            var i = cy * g.width + cx;
+            if (_raasta_nav_grid_open(g, i) == 0) { continue; }
+            var high, low = _raasta_squares(_raasta_apart(cx, x), _raasta_apart(cy, y));
+            if (best.idx >= 0) {
+                if (high > best.high || (high == best.high && low > best.low)) { continue; }
+                if (high == best.high && low == best.low && i > best.idx) { continue; }
+            }
+            best.idx = i;
+            best.high = high;
+            best.low = low;
+        }
+    }
+    return 0;
+}
+
+# Puts the open cell nearest to `pos`, which may lie off the grid, at `out`: by the straight distance, and of two as
+# near the one of the lower index. Returns 1, or 0 with `out` as it was when no cell is open.
+#must_use
+fn raasta_nav_grid_nearest_walkable(g: *RaastaNavGrid, pos: *RaastaGridPos, out: *RaastaGridPos): i64 {
+    var x = pos.x;
+    var y = pos.y;
+    var right = g.width - 1;
+    var bottom = g.height - 1;
+    if (right < 0 || bottom < 0) { return 0; }
+    var best = RaastaNearest { 0 - 1, 0, 0 };
+    # Squares of cells round `pos`, from the first that touches the grid to the farthest cell. The one at r has nothing
+    # nearer than r, so past a cell at distance d only those up to d can hold a nearer one.
+    var r = 0;
+    if (r < 0 - x) { r = 0 - x; }
+    if (r < x - right) { r = x - right; }
+    if (r < 0 - y) { r = 0 - y; }
+    if (r < y - bottom) { r = y - bottom; }
+    var last = _raasta_apart(x, 0);
+    if (last < _raasta_apart(x, right)) { last = _raasta_apart(x, right); }
+    if (last < _raasta_apart(y, 0)) { last = _raasta_apart(y, 0); }
+    if (last < _raasta_apart(y, bottom)) { last = _raasta_apart(y, bottom); }
+    while (r <= last) {
+        if (best.idx >= 0) {
+            var high, low = _raasta_squares(r, 0);
+            if (high > best.high || (high == best.high && low > best.low)) { break; }
+        }
+        _raasta_nav_grid_nearer(g, x, y, &best, x - r, y - r, x + r, y - r);
+        _raasta_nav_grid_nearer(g, x, y, &best, x - r, y + r, x + r, y + r);
+        _raasta_nav_grid_nearer(g, x, y, &best, x - r, y - r + 1, x - r, y + r - 1);
+        _raasta_nav_grid_nearer(g, x, y, &best, x + r, y - r + 1, x + r, y + r - 1);
+        r = r + 1;
+    }
+    if (best.idx < 0) { return 0; }
+    out.x = best.idx % g.width;
+    out.y = best.idx / g.width;
+    return 1;
+}
+
+# ── places in the world ─────────────────────────────────────────────────────────────────────────────────────────────
+
+# The k with k·size ≤ x < (k + 1)·size, held to the i32s, for an f32 x that is no NaN and an f32 size above 0.
+#
+# The f64 quotient never falls short of a whole number that x ÷ size reaches, but it can reach one that x ÷ size falls
+# short of. k·size − x is 0 or a whole number of 2⁻²⁵ths of the size, both being f32s, so that takes a k past 2²⁸. There
+# the sign of x − k·size decides, which one rounding keeps.
+#must_use
+fn _raasta_cell_along(x: f64, size: f64): i64 {
+    var k: f64 = f64_floor(x / size);
+    var far: f64 = f64_abs(k);
+    if (far >= 268435456.0) {                                               # lit: 2²⁸
+        var past: f64 = f64_fma(-k, size, x);
+        if (past < 0.0) { k = k - 1.0; }
+    }
+    return _raasta_as_i32(k);
+}
+
+# The middle of cell k of `size`, along one side.
+#must_use
+fn _raasta_cell_centre(k, size: f64): f64 {
+    var x: f64 = f64_from(k);
+    return (x + 0.5) * size;
+}
+
+# Writes the middle of the cell `pos`, on the grid or off it, to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_nav_grid_grid_to_world(g: *RaastaNavGrid, pos: *RaastaGridPos, out: *HVec2f): i64 {
+    var size: f64 = g.cell_size;
+    var x: f64 = _raasta_cell_centre(pos.x, size);
+    var y: f64 = _raasta_cell_centre(pos.y, size);
+    out.x = x;
+    out.y = y;
+    return RAASTA_ERR_NONE;
+}
+
+# Writes the cell that holds the position `world`, on the grid or off it, to `out`; a position on the edge of two is in
+# the later one, and one past the i32s in the last there is. Returns 1, or 0 with `out` as it was when a coordinate is a
+# NaN, which is in no cell.
+#must_use
+fn raasta_nav_grid_world_to_grid(g: *RaastaNavGrid, world: *HVec2f, out: *RaastaGridPos): i64 {
+    var x: f64 = world.x;
+    var y: f64 = world.y;
+    var size: f64 = g.cell_size;
+    if (x != x || y != y) { return 0; }
+    out.x = _raasta_cell_along(x, size);
+    out.y = _raasta_cell_along(y, size);
+    return 1;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the grid as serde writes it. An infinite cost is `null`.
+#must_use
+fn raasta_nav_grid_to_json(g: *RaastaNavGrid, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "width") | _raasta_buf_int(out, g.width);
+    e = e | _raasta_json_put_key(out, "height") | _raasta_buf_int(out, g.height);
+    e = e | _raasta_json_put_key(out, "cell_size") | _raasta_json_put_f32(out, g.cell_size);
+    e = e | _raasta_json_put_key(out, "walkable") | _raasta_json_put_u64s(out, g.walkable.ptr, g.walkable.len);
+    e = e | _raasta_json_put_key(out, "costs") | _raasta_json_put_f32s(out, g.costs.ptr, g.costs.len);
+    e = e | _raasta_json_put_key(out, "allow_diagonal") | _raasta_json_put_bool(out, g.allow_diagonal);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `NavGrid`, into the record at `out`, and refuses what does not fit
+# together as 1.1.0 does. A `null` cost is infinity, which 1.1.0 writes so and does not read (ADR 005 row 24).
+#must_use
+fn raasta_nav_grid_from_json(out: *RaastaNavGrid, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var words: RaastaBuf;
+    var costs: RaastaBuf;
+    raasta_buf_init(&words, out.walkable.owner);
+    raasta_buf_init(&costs, out.costs.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 6);
+    var width = _raasta_json_count(&r, _raasta_json_field(&r, v, 0, "width"));
+    var height = _raasta_json_count(&r, _raasta_json_field(&r, v, 1, "height"));
+    var cell_size: f32 = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "cell_size"));
+    _raasta_json_u64s(&r, _raasta_json_field(&r, v, 3, "walkable"), &words);
+    _raasta_json_costs(&r, _raasta_json_field(&r, v, 4, "costs"), &costs);
+    var diagonal = _raasta_json_bool(&r, _raasta_json_field(&r, v, 5, "allow_diagonal"));
+    var cells = width * height;                # it can wrap round only where the check below refuses the sides
+    if (r.code == RAASTA_ERR_NONE) {
+        r.name = "NavGrid";
+        var wrong = _raasta_grid_checked(width, height, cell_size, 0);
+        if (wrong == RAASTA_ERR_INVALID_CELL_SIZE) {
+            _raasta_json_refuse(&r, "the cell size must be finite and positive");
+        } elif (wrong != RAASTA_ERR_NONE) {
+            _raasta_json_refuse(&r, "a side has more than 2147483648 cells");
+        } elif (words.len != (cells + 63) >> 6) {
+            _raasta_json_refuse(&r, "walkable has not one word for every 64 cells");
+        } elif (costs.len != cells) {
+            _raasta_json_refuse(&r, "costs has not one for every cell");
+        }
+    }
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&words);
+        raasta_buf_drop(&costs);
+        return e;
+    }
+    raasta_nav_grid_drop(out);
+    out.walkable = words;
+    out.costs = costs;
+    _raasta_nav_grid_shape(out, width, height, cell_size);
+    out.allow_diagonal = diagonal;
+    for (var i = 0; i < cells; i += 1) {
+        var held: f32 = load32(costs.ptr + 4 * i);
+        var c: f32 = _raasta_cell_cost(held);
+        store32(costs.ptr + 4 * i, load32(&c));
+    }
+    _raasta_nav_grid_weigh(out);
+    return e;
+}

@@ -2,8 +2,9 @@
 #
 # The corpus is generated, never committed: run `python3 -I -B scripts/oracle/gen.py --write .` first. Its values are
 # the reference's (ADR 006). The reader and the comparison are tests/parity_core.cyr; tests/parity_const.cyr, generated,
-# reads the constants back; tests/parity_json.cyr has the dispatchers of `json` and `path`, and this file the others. It
-# replays every module that modules.txt lists.
+# reads the constants back; tests/parity_json.cyr has the dispatchers of `json` and `path`, tests/parity_grid.cyr that
+# of `grid`, and this file the others. It replays every module that modules.txt lists but `logging`, which needs a
+# build of its own: tests/logging.tcyr.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -12,9 +13,11 @@ include "src/heap.cyr"
 include "src/error.cyr"
 include "src/json.cyr"
 include "src/path.cyr"
+include "src/grid.cyr"
 include "tests/parity_const.cyr"
 include "tests/parity_core.cyr"
 include "tests/parity_json.cyr"
+include "tests/parity_grid.cyr"
 
 # Records an f64 output.
 fn _par_got_f(x: f64): i64 {
@@ -47,6 +50,7 @@ fn _par_math(fp, n): i64 {
     if (_par_eq(fp, n, "f64::max") == 1) { return 1 + _par_got_f(_raasta_max(x, y)); }
     if (_par_eq(fp, n, "f64::min") == 1) { return 1 + _par_got_f(_raasta_min(x, y)); }
     if (_par_eq(fp, n, "f64::clamp") == 1) { return 1 + _par_got_f(_raasta_clamp(x, y, z)); }
+    if (_par_eq(fp, n, "f64::as_i32") == 1) { return 1 + _par_got(105, _raasta_as_i32(x)); }
     if (_par_eq(fp, n, "f64::as_f32") == 1) {
         var once: f32 = x;
         return 1 + _par_got(104, load32(&once));
@@ -131,7 +135,7 @@ fn _par_error(fp, n): i64 {
 fn _par_dispatch(fp, n): i64 {
     if (_par_constants(fp, n) == 1 || _par_math(fp, n) == 1) { return 1; }
     if (_par_heap(fp, n) == 1 || _par_error(fp, n) == 1) { return 1; }
-    if (_par_json(fp, n) == 1 || _par_path(fp, n) == 1) { return 1; }
+    if (_par_json(fp, n) == 1 || _par_path(fp, n) == 1 || _par_grid(fp, n) == 1) { return 1; }
     return _par_text(fp, n);
 }
 
@@ -160,7 +164,7 @@ fn main(): i64 {
         modules = modules + 1;
         at = end + 1;
     }
-    assert(modules >= 8, "modules.txt lists the golden modules");
+    assert(modules >= 9, "modules.txt lists the golden modules");
     _par_summary();
     assert_eq(_par_failed, 0, "every golden row is bit-identical");
     assert_eq(_par_ok, _par_rows, "every golden row was judged");

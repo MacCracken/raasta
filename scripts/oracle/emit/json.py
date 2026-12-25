@@ -70,11 +70,10 @@ def enum_docs(ty):
     return [d.encode() for d in docs + ['""', "0", "null", "{}", "[]", "true", '{"Other":null}', '"None"', '{"None":null}', '"OutOfMemory"', '{"":null}']]
 
 
-def struct_docs(ty, rng, number):
-    """Values written, then each field missing, twice and of a wrong kind, and the array form."""
+def struct_docs(ty, values):
+    """The values written, then each field missing, twice and of a wrong kind, and the array form."""
     docs, rows = [], []
-    for _ in range(12):
-        value = J.sample(ty, rng, number)
+    for value in values:
         rows.append([J.text(t, x)[0] for (_, t), x in zip(J.STRUCTS[ty], value)])
         docs.append(J.text(ty, value)[0])
     parts = [f'"{n}":{x}' for (n, _), x in zip(J.STRUCTS[ty], rows[0])]
@@ -131,14 +130,15 @@ def read_row(m, ty, doc):
     """One document of type `ty`, as the port answers it."""
     fn = f"serde_json::from_str<{ty}>"
     try:
-        v, mapped = JR.read(ty, doc)
+        v, mapped, wider = JR.read(ty, doc)
     except JR.Refused:
         m.row(fn, "A", [G.s(doc)], [G.err("Deserialize")])
         return
     if mapped:
         m.row(fn, "A", [G.s(doc)], [G.err("Deserialize")], "1.x reads it: " + ", ".join(sorted(mapped)))
         return
-    m.row(fn, "A", [G.s(doc)], [G.h(v) if ty == "f32" else G.i(v) if ty in J.INTS else G.s(J.text(ty, v)[0])])
+    m.row(fn, "A", [G.s(doc)], [G.h(v) if ty == "f32" else G.i(v) if ty in J.INTS else G.s(J.text(ty, v)[0])],
+          "1.x refuses " + ", ".join(sorted(wider)) if wider else "")
 
 
 def write_rows(m, rng):
@@ -178,7 +178,7 @@ def emit():
     for doc in docs + mutations(docs[:4], rng, 250):
         read_row(m, "PathRequest", doc)
     for ty in ("PathRequest", "PathResult"):
-        docs = struct_docs(ty, rng, number)
+        docs = struct_docs(ty, [J.sample(ty, rng, number) for _ in range(12)])
         for doc in docs + mutations(docs[:12], rng, 150):
             read_row(m, ty, doc)
     return m

@@ -45,6 +45,20 @@ fn _par_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
         raasta_path_result_drop(&r);
         return e4;
     }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<GridPos>") == 1) {
+        var cell: RaastaGridPos;
+        var e6 = raasta_grid_pos_from_json(&cell, p, n, 0);
+        if (e6 != RAASTA_ERR_NONE) { return e6; }
+        return raasta_grid_pos_to_json(&cell, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<NavGrid>") == 1) {
+        var g: RaastaNavGrid;
+        raasta_nav_grid_init(&g, 0);
+        var e7 = raasta_nav_grid_from_json(&g, p, n, 0);
+        if (e7 == RAASTA_ERR_NONE) { e7 = raasta_nav_grid_to_json(&g, out); }
+        raasta_nav_grid_drop(&g);
+        return e7;
+    }
     if (_par_eq(fp, fn_len, "serde_json::from_str<Vec<Vec2>>") == 1) {
         var j: RaastaJson;
         var b: RaastaBuf;

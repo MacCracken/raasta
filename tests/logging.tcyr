@@ -42,7 +42,7 @@ fn forget(level): i64 {
 fn _par_dispatch(fp, n): i64 {
     var at = 0;
     var len = 4;
-    var otherwise = "info";
+    var otherwise = "warn";
     if (_par_eq(fp, n, "logging::init_with_level") == 1) {
         at = 1;
         otherwise = _par_in_text(0, &len);
@@ -78,8 +78,8 @@ fn refused(): i64 {
 # The first call sets sakshi's level, from RAASTA_LOG if this process has one; a later one leaves it.
 fn first_call_decides() {
     test_group("raasta_log_init");
-    var want = asked(SK_INFO);
-    assert_eq(raasta_log_init(), want, "info, or what RAASTA_LOG asks for");
+    var want = asked(SK_WARN);
+    assert_eq(raasta_log_init(), want, "warn, or what RAASTA_LOG asks for");
     assert_eq(sakshi_get_level(), want, "... is sakshi's level");
     assert_eq(raasta_log_init(), want, "a second call answers the same");
     assert_eq(raasta_log_init_with_level("off"), want, "... and so does one with another default");

@@ -232,11 +232,12 @@ EOF
             for_target $t build/gates/consumer-logging
             run "logging-$t-build" 'OK \(' cyrius build "${flag[@]}" -D RAASTA_LOGGING build/gates/consumer.cyr "$exe"
             clean "logging-$t-build"
-            # RAASTA_LOG is read, a level that shows spans shows the second call's two, and what is not understood is said.
+            # RAASTA_LOG is read, a level that shows spans shows the second call's two, and what is not understood is said and leaves warn.
             run "logging-$t" '^4 is the level.?$' env RAASTA_LOG=warn,raasta=debug "${how[@]}" "$exe"
             spans_are "logging-$t" 2
             run "logging-$t-refused" 'RAASTA_LOG not understood' env RAASTA_LOG=raasta::grid=debug "${how[@]}" "$exe"
-            grep -aq '^3 is the level' "$OUT/steps/logging-$t-refused.out" || fail "logging-$t-refused (the default does not hold)" "$OUT/steps/logging-$t-refused.out"
+            grep -aq '^2 is the level' "$OUT/steps/logging-$t-refused.out" || fail "logging-$t-refused (the default does not hold)" "$OUT/steps/logging-$t-refused.out"
+            spans_are "logging-$t-refused" 0
             run "logging-$t-off" '^0 is the level.?$' env RAASTA_LOG=off "${how[@]}" "$exe"
             spans_are "logging-$t-off" 0
         done

@@ -44,6 +44,7 @@ modules = [
     "src/error.cyr",
     "src/json.cyr",
     "src/path.cyr",
+    "src/grid.cyr",
     "src/logging.cyr",
 ]
 

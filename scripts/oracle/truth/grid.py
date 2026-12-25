@@ -323,10 +323,12 @@ def centre_of(cell, size):
 
 
 def cells_in_circle(width, height, size, centre, radius):
-    """The cells whose centre lies within the circle, its edge included; none for a negative radius."""
-    cx, cy, r = q(centre[0]), q(centre[1]), q(radius)
-    if r < 0:
+    """The cells whose centre lies within the circle, its edge included; none for a negative radius, and every one for an infinite."""
+    if radius < 0:
         return set()
+    if radius == inf:
+        return set(product(range(width), range(height)))
+    cx, cy, r = q(centre[0]), q(centre[1]), q(radius)
     return {c for c in product(range(width), range(height))
             if sum((a - b) ** 2 for a, b in zip(centre_of(c, size), (cx, cy))) <= r * r}
 

@@ -580,11 +580,25 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Planted faults, M2 part 1
+
+**`grid`, and what it added to `json` and `mathx`: 148 of 152 are caught**, each planted alone in a copy: 143 by the suite or the golden rows, and
+five only by a fuzzer. The four that are left change no result. They take a shortcut away: a cost that is set to what it was, a recount one step
+early, a rectangle without rows, and a NaN radius that no cell is within.
+
+The first round caught 132 of 154, and what it missed was worth having:
+
+- **Gaps in the suite**, closed since: cells that differ in one coordinate only, a clone's owner, a record that is not zeroed, a row so far off that
+  its index wraps round to the first, distances whose squares take more than 63 bits, a first block that is refused alone, and an empty grid
+  2³¹ cells long, where the search for an open cell must not start.
+- **Code that did nothing**, removed: a check for a quotient below its whole number, which rounding cannot give (in the model too); a NaN test that
+  `f64_to` makes itself; and counts that were always written again.
+
 ## Planted faults, M1 part 3
 
 **`logging`: 45 of 47 are caught**, each planted alone in a copy: 41 by the suite, and four by a program that takes the bundle and reads
 `RAASTA_LOG` from its environment, as the gate's does. The two that are left change how `Z`, or a character below `A`, is lower-cased. Neither gives
-a letter of a level's name.
+a letter of a level's name. With E28, whose default is `warn`, the old default is a 48th fault, and it is caught: 46 of 48.
 
 **The gate: 46 of 46 are refused**, and the seven copies with no fault pass. New are a bundle that does not read `RAASTA_LOG`, a span that stays
 open, and a result that is another with the spans.

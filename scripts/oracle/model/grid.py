@@ -4,7 +4,7 @@ A cell is (x, y); its index is y·width + x. Searches keep g, h and f in f64. A 
 Neighbours come as 1.1.0 lists them, a cost replaces another only when it is less, and so the first parent of equals stays.
 Coordinates are i64 in every difference and product here, where 1.1.0's i32 could overflow."""
 from heapq import heappop, heappush
-from math import floor, fma, inf, isinf, isnan, sqrt
+from math import floor, fma, inf, isfinite, isinf, isnan, sqrt
 
 from .rules import EPSILON, F32_MAX, M, PORT
 
@@ -21,8 +21,9 @@ def to_i32(x):
 def cell_along(x, size, rules=PORT):
     """The k with k·size ≤ x < (k + 1)·size, for f32 x and size; None for a NaN. Saturates as an i32.
 
-    k·size − x is a whole number of 2⁻²⁵ths of the size, or 0, as both are f32s. So the f64 quotient cannot reach a whole number that
-    x/size falls short of until k passes 2²⁸. Beyond, the sign of x − k·size decides, which one rounding keeps."""
+    The f64 quotient never falls short of a whole number that x/size reaches, but it can reach one that x/size falls short of. k·size − x
+    is 0 or a whole number of 2⁻²⁵ths of the size, as both are f32s, so that takes a k past 2²⁸. There the sign of x − k·size decides,
+    which one rounding keeps."""
     if isnan(x):
         return None if rules.nan_refused else 0
     k = rules.e(x / size)
@@ -32,8 +33,6 @@ def cell_along(x, size, rules=PORT):
     if rules.whole_cells and abs(k) >= 2.0 ** 28:
         if fma(-k, size, x) < 0.0:
             k -= 1.0
-        elif fma(-(k + 1.0), size, x) >= 0.0:
-            k += 1.0
     return to_i32(k)
 
 
@@ -44,9 +43,9 @@ def centre_along(k, size, rules=PORT):
 
 
 def cells_in_circle(width, height, size, centre, radius, rules=PORT):
-    """The cells whose centre lies within the circle, row by row."""
+    """The cells whose centre lies within the circle, row by row. A centre that is not finite has none within any radius."""
     e, (cx, cy) = rules.e, centre
-    if isnan(cx) or isnan(cy) or isnan(radius) or radius < 0.0 and rules.radius_checked:
+    if not (isfinite(cx) and isfinite(cy)) or isnan(radius) or radius < 0.0 and rules.radius_checked:
         return []
     spans = []
     for c, n in ((cx, width), (cy, height)):

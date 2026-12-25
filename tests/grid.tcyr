@@ -1,0 +1,486 @@
+# grid.tcyr — the grid's cells, costs, places and JSON: the tests of 1.1.0's grid.rs that need no search, and what the
+# port adds, which is memory that is owned, can run out, and is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/grid.cyr"
+
+# Makes `g` another grid, which has to be there.
+fn remade(g: *RaastaNavGrid, width, height, cell_size: f32): i64 {
+    assert_eq(raasta_nav_grid_try_new(g, width, height, cell_size, 0), RAASTA_ERR_NONE, "a new grid");
+    return 0;
+}
+
+# The same for a new record.
+fn grid(g: *RaastaNavGrid, width, height, cell_size: f32): i64 {
+    raasta_nav_grid_init(g, 0);
+    return remade(g, width, height, cell_size);
+}
+
+# The cell (x, y) at `p`.
+fn cell(p: *RaastaGridPos, x, y): i64 {
+    assert_eq(raasta_grid_pos_new(p, x, y), RAASTA_ERR_NONE, "a cell");
+    return 0;
+}
+
+# 1 when the cell (x, y) costs exactly `want`.
+fn costs(g: *RaastaNavGrid, x, y, want: f64): i64 {
+    var c: f64 = raasta_nav_grid_cost(g, x, y);
+    return c == want;
+}
+
+# 1 when `least` is the least cost and `others` cells do not cost 1.
+fn caches(g: *RaastaNavGrid, least: f64, others): i64 {
+    var c: f64 = g.min_cost;
+    return c == least && g.non_unit_costs == others;
+}
+
+# grid.rs: distances, and where cells lie.
+fn ported_cells() {
+    test_group("1.1.0's tests: cells");
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    # rust src/grid.rs: grid_pos_manhattan
+    cell(&a, 0, 0);
+    cell(&b, 3, 4);
+    assert_eq(raasta_grid_pos_manhattan_distance(&a, &b), 7, "3 and 4 steps");
+    # rust src/grid.rs: grid_pos_octile
+    cell(&b, 3, 3);
+    var d: f64 = raasta_grid_pos_octile_distance(&a, &b);
+    var root: f64 = _RAASTA_SQRT_2;
+    assert(f64_abs(d - 3.0 * root) < 0.01, "three diagonal steps");
+    # rust src/grid.rs: manhattan_distance_symmetry
+    cell(&a, 2, 3);
+    cell(&b, 7, 1);
+    var there = raasta_grid_pos_manhattan_distance(&a, &b);
+    assert_eq(raasta_grid_pos_manhattan_distance(&b, &a), there, "as far there as back");
+    # rust src/grid.rs: octile_distance_symmetry
+    cell(&a, 0, 0);
+    cell(&b, 5, 3);
+    d = raasta_grid_pos_octile_distance(&a, &b);
+    var back: f64 = raasta_grid_pos_octile_distance(&b, &a);
+    assert(d == back, "... with diagonals too");
+    # rust src/grid.rs: gridpos_serde_roundtrip
+    var text: RaastaBuf;
+    raasta_buf_init(&text, 0);
+    cell(&a, 42, -7);
+    assert_eq(raasta_grid_pos_to_json(&a, &text), RAASTA_ERR_NONE, "a cell is written");
+    assert_eq(raasta_grid_pos_from_json(&b, text.ptr, text.len, 0), RAASTA_ERR_NONE, "... and read");
+    assert_eq(raasta_grid_pos_eq(&a, &b), 1, "... as it was");
+    raasta_buf_drop(&text);
+    cell(&b, 42, 7);
+    assert_eq(raasta_grid_pos_eq(&a, &b), 0, "another row is another cell");
+    cell(&b, -42, -7);
+    assert_eq(raasta_grid_pos_eq(&a, &b), 0, "... and another column");
+    # rust src/grid.rs: grid_to_world_conversion
+    var g: RaastaNavGrid;
+    var at: HVec2f;
+    grid(&g, 10, 10, 2.0);
+    cell(&a, 3, 4);
+    raasta_nav_grid_grid_to_world(&g, &a, &at);
+    assert(at.x == 7.0 && at.y == 9.0, "the middle of a cell");
+    # rust src/grid.rs: world_to_grid_conversion
+    hvec2f_set(&at, 7.5, 9.5);
+    assert_eq(raasta_nav_grid_world_to_grid(&g, &at, &b), 1, "a position");
+    assert_eq(raasta_grid_pos_eq(&a, &b), 1, "... is in that cell");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# grid.rs: how grids are made, and which are not.
+fn ported_sizes() {
+    test_group("1.1.0's tests: sizes");
+    var g: RaastaNavGrid;
+    var most = 0x7FFFFFFFFFFFFFFF;                  # Rust's test has usize::MAX
+    # rust src/grid.rs: grid_dimensions
+    grid(&g, 10, 20, 0.5);
+    assert(raasta_nav_grid_width(&g) == 10 && raasta_nav_grid_height(&g) == 20, "its sides");
+    var size: f64 = raasta_nav_grid_cell_size(&g);
+    assert(size == 0.5, "... and its cells'");
+    # rust src/grid.rs: grid_overflow_saturates_to_1x1
+    assert_eq(raasta_nav_grid_new(&g, most, 2, 1.0), RAASTA_ERR_NONE, "a grid past every memory");
+    assert(g.width == 1 && g.height == 1, "... has one cell");
+    # rust src/grid.rs: new_overflow_saturates
+    assert_eq(raasta_nav_grid_new(&g, most, most, 1.0), RAASTA_ERR_NONE, "... on both sides");
+    assert(g.width == 1 && g.height == 1, "... has one cell too");
+    # rust src/grid.rs: try_new_overflow_returns_error
+    var e = raasta_nav_grid_try_new(&g, most, 2, 1.0, 0);
+    assert_eq(e, RAASTA_ERR_GRID_OVERFLOW, "try_new says so");
+    # rust src/grid.rs: try_new_success
+    e = raasta_nav_grid_try_new(&g, 5, 5, 1.0, 0);
+    assert(e == RAASTA_ERR_NONE && g.width == 5, "a grid of 5 by 5");
+    # rust src/grid.rs: cell_size_zero_returns_error
+    e = raasta_nav_grid_try_new(&g, 10, 10, 0.0, 0);
+    assert_eq(e, RAASTA_ERR_INVALID_CELL_SIZE, "cells of size 0");
+    # rust src/grid.rs: try_new_cell_size_negative
+    e = raasta_nav_grid_try_new(&g, 10, 10, -1.0, 0);
+    assert_eq(e, RAASTA_ERR_INVALID_CELL_SIZE, "... and less");
+    # rust src/grid.rs: try_new_rejects_non_finite_cell_size
+    e = raasta_nav_grid_try_new(&g, 4, 4, F32_NAN, 0);
+    assert_eq(e, RAASTA_ERR_INVALID_CELL_SIZE, "... and of no size");
+    e = raasta_nav_grid_try_new(&g, 4, 4, F32_INFINITY, 0);
+    assert_eq(e, RAASTA_ERR_INVALID_CELL_SIZE, "... and without end");
+    assert_eq(g.width, 5, "the grid stands through all of them");
+    assert_eq(raasta_nav_grid_new(&g, 4, 4, F32_NAN), RAASTA_ERR_NONE, "new makes one all the same");
+    size = raasta_nav_grid_cell_size(&g);
+    assert(f64_is_finite(size) == 1 && size > 0.0, "... whose cells have a size");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# grid.rs: cells opened, closed and priced.
+fn ported_edits() {
+    test_group("1.1.0's tests: edits");
+    var g: RaastaNavGrid;
+    # rust src/grid.rs: walkable_default
+    grid(&g, 5, 5, 1.0);
+    assert(raasta_nav_grid_is_walkable(&g, 0, 0) == 1 && raasta_nav_grid_is_walkable(&g, 4, 4) == 1, "open at first");
+    assert_eq(raasta_nav_grid_is_walkable(&g, -1, 0) + raasta_nav_grid_is_walkable(&g, 5, 0), 0, "... but not outside");
+    # rust src/grid.rs: cost_default
+    var outside: f64 = raasta_nav_grid_cost(&g, -1, 0);
+    assert(costs(&g, 0, 0, 1.0) == 1 && f64_is_infinite(outside) == 1, "a cost of 1, and none outside");
+    # rust src/grid.rs: set_walkable_out_of_bounds
+    raasta_nav_grid_set_walkable(&g, -1, 0, 0);
+    raasta_nav_grid_set_walkable(&g, 0, 100, 0);
+    # rust src/grid.rs: set_cost_out_of_bounds
+    raasta_nav_grid_set_cost(&g, -1, 0, 5.0);
+    raasta_nav_grid_set_cost(&g, 0, 100, 5.0);
+    assert(load64(g.walkable.ptr) == 0 - 1 && caches(&g, 1.0, 0) == 1, "nothing outside is changed");
+    # So far off that a row's index would wrap round to the first.
+    remade(&g, 4, 4, 1.0);
+    assert_eq(raasta_nav_grid_is_walkable(&g, 0, 0 - 0x7FFFFFFFFFFFFFFF - 1), 0, "... however far off");
+    raasta_nav_grid_set_walkable(&g, 1, 1, 0);
+    raasta_nav_grid_set_walkable(&g, 1, 1, 2);
+    assert_eq(raasta_nav_grid_is_walkable(&g, 1, 1), 1, "any number but 0 opens a cell");
+    remade(&g, 5, 5, 1.0);
+    # rust src/grid.rs: block_rect_out_of_bounds
+    raasta_nav_grid_block_rect(&g, -2, -2, 1, 1);
+    assert_eq(raasta_nav_grid_is_walkable(&g, 0, 0) + raasta_nav_grid_is_walkable(&g, 1, 1), 0, "half outside");
+    # rust src/grid.rs: block_rect
+    remade(&g, 10, 10, 1.0);
+    raasta_nav_grid_block_rect(&g, 2, 2, 4, 4);
+    for (var k = 1; k <= 5; k += 1) {
+        assert_eq(raasta_nav_grid_is_walkable(&g, k, k), k == 1 || k == 5, "a square of closed cells");
+    }
+    # rust src/grid.rs: unblock_rect
+    raasta_nav_grid_block_rect(&g, 0, 0, 9, 9);
+    raasta_nav_grid_unblock_rect(&g, 3, 3, 6, 6);
+    assert(raasta_nav_grid_is_walkable(&g, 0, 0) == 0 && raasta_nav_grid_is_walkable(&g, 4, 4) == 1, "one opened");
+    # rust src/grid.rs: clear_grid
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 9, 9, 99.0);
+    raasta_nav_grid_clear(&g);
+    assert(raasta_nav_grid_is_walkable(&g, 5, 5) == 1 && costs(&g, 5, 5, 1.0) == 1, "a cleared grid is as new");
+    # rust src/grid.rs: block_circle
+    var middle: HVec2f;
+    hvec2f_set(&middle, 5.0, 5.0);
+    raasta_nav_grid_block_circle(&g, &middle, 2.0);
+    assert_eq(raasta_nav_grid_is_walkable(&g, 5, 5) + raasta_nav_grid_is_walkable(&g, 4, 5), 0, "a circle's cells");
+    assert_eq(raasta_nav_grid_is_walkable(&g, 0, 0), 1, "... and not the corner");
+    # rust src/grid.rs: unblock_circle
+    raasta_nav_grid_block_rect(&g, 0, 0, 9, 9);
+    raasta_nav_grid_unblock_circle(&g, &middle, 2.0);
+    assert(raasta_nav_grid_is_walkable(&g, 5, 5) == 1 && raasta_nav_grid_is_walkable(&g, 0, 0) == 0, "one opened");
+    # rust src/grid.rs: set_cost_rect
+    raasta_nav_grid_set_cost_rect(&g, 2, 2, 4, 4, 5.0);
+    assert(costs(&g, 3, 3, 5.0) == 1 && costs(&g, 0, 0, 1.0) == 1, "a square's cost");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# grid.rs: edits that reach far outside, and what follows from the costs.
+fn ported_bounds() {
+    test_group("1.1.0's tests: bounds");
+    var g: RaastaNavGrid;
+    var origin: HVec2f;
+    hvec2f_set(&origin, 0.0, 0.0);
+    var low = _RAASTA_I32_MIN;
+    var high = _RAASTA_I32_MAX;
+    # rust src/grid.rs: region_edits_are_clamped_to_grid
+    grid(&g, 10, 10, 1.0);
+    raasta_nav_grid_block_circle(&g, &origin, 1000000.0);
+    assert_eq(raasta_nav_grid_is_walkable(&g, 0, 0) + raasta_nav_grid_is_walkable(&g, 9, 9), 0, "a vast circle");
+    raasta_nav_grid_unblock_circle(&g, &origin, F32_INFINITY);
+    assert_eq(raasta_nav_grid_is_walkable(&g, 9, 9), 1, "one without end");
+    raasta_nav_grid_block_circle(&g, &origin, F32_NAN);
+    assert_eq(raasta_nav_grid_is_walkable(&g, 0, 0), 1, "one of no radius");
+    raasta_nav_grid_block_rect(&g, low, low, high, high);
+    assert_eq(raasta_nav_grid_is_walkable(&g, 5, 5), 0, "every cell there is");
+    raasta_nav_grid_unblock_rect(&g, low, low, high, high);
+    assert_eq(raasta_nav_grid_is_walkable(&g, 5, 5), 1, "... opened");
+    raasta_nav_grid_set_cost_rect(&g, low, low, high, high, 2.0);
+    assert_eq(costs(&g, 7, 3, 2.0), 1, "... and priced");
+    # rust src/grid.rs: cost_caches_track_edits
+    remade(&g, 4, 4, 1.0);
+    assert_eq(caches(&g, 1.0, 0), 1, "a new grid's least cost");
+    raasta_nav_grid_set_cost(&g, 1, 1, 0.5);
+    raasta_nav_grid_set_cost(&g, 2, 2, 0.5);
+    raasta_nav_grid_set_cost(&g, 3, 3, 4.0);
+    assert_eq(caches(&g, 0.5, 3), 1, "two cells of 0.5 and one of 4");
+    raasta_nav_grid_set_cost(&g, 1, 1, 1.0);
+    assert_eq(caches(&g, 0.5, 2), 1, "one of them is still 0.5");
+    raasta_nav_grid_set_cost(&g, 2, 2, 3.0);
+    assert_eq(caches(&g, 1.0, 2), 1, "none is");
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 3, 3, 0.25);
+    assert_eq(caches(&g, 0.25, 16), 1, "all are cheap");
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 3, 3, 1.0);
+    assert_eq(caches(&g, 1.0, 0), 1, "none is");
+    raasta_nav_grid_set_cost(&g, 0, 0, 0.1);
+    raasta_nav_grid_clear(&g);
+    assert_eq(caches(&g, 1.0, 0), 1, "cleared");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# grid.rs: the nearest open cell.
+fn ported_nearest() {
+    test_group("1.1.0's tests: the nearest open cell");
+    var g: RaastaNavGrid;
+    var p: RaastaGridPos;
+    var q: RaastaGridPos;
+    # rust src/grid.rs: nearest_walkable_already_walkable
+    grid(&g, 10, 10, 1.0);
+    cell(&p, 5, 5);
+    assert_eq(raasta_nav_grid_nearest_walkable(&g, &p, &q), 1, "from an open cell");
+    assert_eq(raasta_grid_pos_eq(&p, &q), 1, "... is itself");
+    # rust src/grid.rs: nearest_walkable_blocked
+    raasta_nav_grid_set_walkable(&g, 5, 5, 0);
+    assert_eq(raasta_nav_grid_nearest_walkable(&g, &p, &q), 1, "from a closed cell");
+    assert_eq(raasta_grid_pos_manhattan_distance(&p, &q), 1, "... is one step away");
+    # The four beside it are as near, and the one above has the lowest index.
+    assert(q.x == 5 && q.y == 4, "... and the first of four");
+    # rust src/grid.rs: nearest_walkable_all_blocked
+    remade(&g, 3, 3, 1.0);
+    raasta_nav_grid_block_rect(&g, 0, 0, 2, 2);
+    cell(&p, 1, 1);
+    assert_eq(raasta_nav_grid_nearest_walkable(&g, &p, &q), 0, "with every cell closed");
+    assert(q.x == 5 && q.y == 4, "... nothing is written");
+    # Grids of no cells but as long as can be: there is nothing to look through.
+    cell(&p, 0, 0);
+    remade(&g, 2147483648, 0, 1.0);
+    assert_eq(raasta_nav_grid_nearest_walkable(&g, &p, &q), 0, "a row of no height");
+    remade(&g, 0, 2147483648, 1.0);
+    assert_eq(raasta_nav_grid_nearest_walkable(&g, &p, &q), 0, "... and a column of no width");
+    # Squares of distances that take more than 32 bits, more than 63, and more than 64 together.
+    var high, low = _raasta_squares(65535, 65535);
+    assert(high == 1 && low == 4294705154, "a carry between the parts");
+    high, low = _raasta_squares(4294967295, 0);
+    assert(high == 4294967294 && low == 1, "the farthest along one side");
+    high, low = _raasta_squares(4294967295, 4294967295);
+    assert(high == 8589934588 && low == 2, "... and along both");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# The document of a 2 by 2 grid with these words and costs.
+fn document(b: *RaastaBuf, size: cstring, words: cstring, costs: cstring): i64 {
+    b.len = 0;
+    var e = _raasta_buf_cstr(b, "{\"width\":2,\"height\":2,\"cell_size\":") | _raasta_buf_cstr(b, size);
+    e = e | _raasta_buf_cstr(b, ",\"walkable\":") | _raasta_buf_cstr(b, words) | _raasta_buf_cstr(b, ",\"costs\":");
+    e = e | _raasta_buf_cstr(b, costs) | _raasta_buf_cstr(b, ",\"allow_diagonal\":true}");
+    assert_eq(e, RAASTA_ERR_NONE, "a document");
+    return 0;
+}
+
+# Reads `b` into `g`, which has to be refused for `why`.
+fn refused(g: *RaastaNavGrid, b: *RaastaBuf, why: cstring): i64 {
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    assert_eq(raasta_nav_grid_from_json(g, b.ptr, b.len, &err), RAASTA_ERR_DESERIALIZE, why);
+    assert_eq(err.msg.len == strlen(why) && memeq(err.msg.ptr, why, err.msg.len) == 1, 1, "... and says so");
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# grid.rs: a grid's JSON.
+fn ported_json() {
+    test_group("1.1.0's tests: JSON");
+    var g: RaastaNavGrid;
+    var b: RaastaBuf;
+    raasta_buf_init(&b, 0);
+    # rust src/grid.rs: navgrid_serde_roundtrip
+    grid(&g, 5, 5, 2.0);
+    raasta_nav_grid_set_walkable(&g, 2, 2, 0);
+    raasta_nav_grid_set_cost(&g, 1, 1, 3.0);
+    g.allow_diagonal = 0;
+    assert_eq(raasta_nav_grid_to_json(&g, &b), RAASTA_ERR_NONE, "a grid is written");
+    var back: RaastaNavGrid;
+    raasta_nav_grid_init(&back, 0);
+    assert_eq(raasta_nav_grid_from_json(&back, b.ptr, b.len, 0), RAASTA_ERR_NONE, "... and read");
+    var size: f64 = back.cell_size;
+    assert(back.width == 5 && back.height == 5 && size == 2.0, "... with its size");
+    assert(raasta_nav_grid_is_walkable(&back, 2, 2) == 0 && costs(&back, 1, 1, 3.0) == 1, "... its cells");
+    assert(back.allow_diagonal == 0 && caches(&back, 1.0, 1) == 1, "... and its moves");
+    raasta_nav_grid_drop(&g);
+    # rust src/grid.rs: navgrid_deserialize_rejects_inconsistent_data
+    document(&b, "1.0", "[]", "[]");
+    refused(&back, &b, "NavGrid: walkable has not one word for every 64 cells");
+    document(&b, "1.0", "[15]", "[1.0]");
+    refused(&back, &b, "NavGrid: costs has not one for every cell");
+    document(&b, "0.0", "[15]", "[1.0,1.0,1.0,1.0]");
+    refused(&back, &b, "NavGrid: the cell size must be finite and positive");
+    document(&b, "-1.0", "[15]", "[1.0,1.0,1.0,1.0]");
+    refused(&back, &b, "NavGrid: the cell size must be finite and positive");
+    assert_eq(back.width, 5, "the grid stands through all of them");
+    document(&b, "1.0", "[15]", "[1.0,0.5,1.0,1.0]");
+    assert_eq(raasta_nav_grid_from_json(&back, b.ptr, b.len, 0), RAASTA_ERR_NONE, "one that fits together");
+    assert(raasta_nav_grid_is_walkable(&back, 1, 1) == 1 && caches(&back, 0.5, 1) == 1, "... with its least cost");
+    var again: RaastaBuf;
+    raasta_buf_init(&again, 0);
+    assert_eq(raasta_nav_grid_to_json(&back, &again), RAASTA_ERR_NONE, "... is written");
+    assert_eq(again.len == b.len && memeq(again.ptr, b.ptr, b.len) == 1, 1, "... byte for byte");
+    raasta_buf_drop(&again);
+    # What only the port refuses, and each field that is of another kind.
+    var wide = "[2147483649,0,1,[],[],true]";
+    b.len = 0;
+    assert_eq(_raasta_buf_cstr(&b, wide), RAASTA_ERR_NONE, "a side of more than 2147483648 cells");
+    refused(&back, &b, "NavGrid: a side has more than 2147483648 cells");
+    document(&b, "1.0", "[-1]", "[1.0,1.0,1.0,1.0]");
+    refused(&back, &b, "walkable: expected a count");
+    document(&b, "1.0", "15", "[1.0,1.0,1.0,1.0]");
+    refused(&back, &b, "walkable: expected an array");
+    document(&b, "1.0", "[15]", "{}");
+    refused(&back, &b, "costs: expected an array");
+    b.len = 0;
+    assert_eq(_raasta_buf_cstr(&b, "[2,1,1,[3],[1,1],1]"), RAASTA_ERR_NONE, "a number for a boolean");
+    refused(&back, &b, "allow_diagonal: expected true or false");
+    raasta_nav_grid_drop(&back);
+    raasta_buf_drop(&b);
+    var p: RaastaGridPos;
+    cell(&p, 8, 9);
+    assert_eq(raasta_grid_pos_from_json(&p, "[2147483648,0]", 14, 0), RAASTA_ERR_DESERIALIZE, "a cell past the i32s");
+    assert(p.x == 8 && p.y == 9, "... changes nothing");
+    return 0;
+}
+
+# A grid owns its cells, can be made again and again, and gives everything back.
+fn owned() {
+    test_group("a grid's memory");
+    var g: RaastaNavGrid;
+    var twin: RaastaNavGrid;
+    memset(&g, 7, sizeof(RaastaNavGrid));
+    raasta_nav_grid_init(&g, 0);
+    assert(g.width == 0 && raasta_nav_grid_is_walkable(&g, 0, 0) == 0, "a grid without cells");
+    var size: f64 = g.cell_size;
+    assert(g.height == 0 && size == 1.0 && g.allow_diagonal == 1, "... whatever the record held");
+    remade(&g, 70, 2, 1.0);
+    raasta_nav_grid_set_walkable(&g, 69, 1, 0);
+    raasta_nav_grid_set_cost(&g, 3, 1, 0.5);
+    g.allow_diagonal = 0;
+    assert_eq(raasta_nav_grid_clone(&twin, &g), RAASTA_ERR_NONE, "a clone");
+    assert(twin.walkable.ptr != g.walkable.ptr && twin.costs.ptr != g.costs.ptr, "... has cells of its own");
+    raasta_nav_grid_set_walkable(&g, 69, 1, 1);
+    raasta_nav_grid_set_cost(&g, 3, 1, 1.0);
+    assert(raasta_nav_grid_is_walkable(&twin, 69, 1) == 0 && costs(&twin, 3, 1, 0.5) == 1, "... which stay");
+    assert(caches(&twin, 0.5, 1) == 1 && twin.allow_diagonal == 0 && twin.width == 70, "... and so does the rest");
+    # A smaller one in the place of a larger, and one that finds no memory.
+    var held = twin.costs.ptr;
+    assert_eq(raasta_nav_grid_try_new(&twin, 3, 3, 1.0, 0), RAASTA_ERR_NONE, "another in its place");
+    assert(twin.costs.ptr == held && twin.costs.len == 9 && twin.walkable.len == 1, "... takes no memory");
+    assert(twin.allow_diagonal == 1 && twin.min_cost_cells == 9 && caches(&twin, 1.0, 0) == 1, "... and is new");
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    var e = raasta_nav_grid_try_new(&twin, 1000000000, 1000000000, 1.0, &err);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && err.code == e && twin.width == 3, "more cells than memory holds");
+    e = raasta_nav_grid_new(&twin, 2147483648, 2147483648, 1.0);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && twin.width == 3, "... which new does not hide");
+    e = raasta_nav_grid_try_new(&twin, 0 - 1, 3, 1.0, &err);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && err.code == e, "a negative width");
+    var below = "a grid's side below 0";
+    assert(err.msg.len == strlen(below) && memeq(err.msg.ptr, below, err.msg.len) == 1, "... which is said");
+    raasta_error_drop(&err);
+    e = raasta_nav_grid_try_new(&twin, 3, 0 - 1, 1.0, &err);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && err.code == e, "... or height");
+    assert(err.msg.len == strlen(below) && memeq(err.msg.ptr, below, err.msg.len) == 1, "... which is said too");
+    assert_eq(raasta_nav_grid_new(&twin, 0 - 1, 0 - 1, 1.0), RAASTA_ERR_INVALID_PARAMETER, "... or both");
+    e = raasta_nav_grid_try_new(&twin, 2147483649, 0, 1.0, &err);
+    assert(e == RAASTA_ERR_GRID_OVERFLOW && err.width == 2147483649 && err.height == 0, "a side past the i32s");
+    e = raasta_nav_grid_try_new(&twin, 1, 1, -2.5, &err);
+    var value: f64 = err.value;
+    assert(e == RAASTA_ERR_INVALID_CELL_SIZE && value == -2.5, "cells of a size below 0");
+    raasta_error_drop(&err);
+    # Each block refused in turn. A grid has two, so the third try has both.
+    raasta_nav_grid_drop(&twin);
+    assert(twin.width == 0 && twin.costs.ptr == 0 && twin.walkable.ptr == 0, "a dropped grid has no cells");
+    for (var k = 0; k <= 2; k += 1) {
+        fl_fail_after(k);
+        e = raasta_nav_grid_try_new(&twin, 70, 2, 1.0, 0);
+        fl_fail_after(0 - 1);
+        assert_eq(e == RAASTA_ERR_NONE, k == 2, "a new grid takes two blocks");
+        assert_eq(twin.width == 70, k == 2, "... and is none without them");
+        raasta_nav_grid_drop(&twin);
+        fl_fail_after(k);
+        e = raasta_nav_grid_clone(&twin, &g);
+        fl_fail_after(0 - 1);
+        assert_eq(e == RAASTA_ERR_NONE, k == 2, "and so does a clone");
+        assert_eq(twin.width == 70 && twin.costs.len == 140, k == 2, "... which is none without them");
+        raasta_nav_grid_drop(&twin);
+    }
+    # The first of the two alone, which only a grid without words but with costs can meet.
+    remade(&twin, 3, 3, 1.0);
+    raasta_buf_drop(_raasta_nav_grid_words(&twin));
+    fl_fail_after(0);
+    e = raasta_nav_grid_try_new(&twin, 3, 3, 1.0, 0);
+    fl_fail_after(0 - 1);
+    assert_eq(e, RAASTA_ERR_OUT_OF_MEMORY, "a refused first block is not passed over");
+    raasta_nav_grid_drop(&twin);
+    var p: RaastaGridPos;
+    cell(&p, 1, 2);
+    var past = 2147483648;
+    var refusals = (raasta_grid_pos_new(&p, past, 0) == RAASTA_ERR_INVALID_PARAMETER) +
+    (raasta_grid_pos_new(&p, 0 - past - 1, 0) == RAASTA_ERR_INVALID_PARAMETER) +
+    (raasta_grid_pos_new(&p, 0, past) == RAASTA_ERR_INVALID_PARAMETER) +
+    (raasta_grid_pos_new(&p, 0, 0 - past - 1) == RAASTA_ERR_INVALID_PARAMETER);
+    assert_eq(refusals, 4, "a cell past the i32s, on each side");
+    assert(p.x == 1 && p.y == 2, "... changes nothing");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# A grid keeps the Allocator it was given, whatever is read into it.
+fn owner() {
+    test_group("a grid's Allocator");
+    var a = fail_after_n_allocs(4);
+    var g: RaastaNavGrid;
+    raasta_nav_grid_init(&g, a);
+    var doc = "[1,1,1,[1],[2],true]";
+    assert_eq(raasta_nav_grid_from_json(&g, doc, strlen(doc), 0), RAASTA_ERR_NONE, "a grid is read");
+    assert(g.costs.owner == a && test_allocator_alloc_count(a) == 2, "... into that Allocator's memory");
+    var twin: RaastaNavGrid;
+    assert_eq(raasta_nav_grid_clone(&twin, &g), RAASTA_ERR_NONE, "and copied");
+    assert(twin.costs.owner == a && test_allocator_alloc_count(a) == 4, "... into the same");
+    assert_eq(raasta_nav_grid_from_json(&g, doc, strlen(doc), 0), RAASTA_ERR_OUT_OF_MEMORY, "which has no more");
+    assert_eq(costs(&g, 0, 0, 2.0), 1, "... and the first grid stands");
+    raasta_nav_grid_drop(&twin);
+    assert_eq(raasta_nav_grid_clone(&twin, &g), RAASTA_ERR_OUT_OF_MEMORY, "... nor for another copy");
+    assert(twin.width == 0 && twin.costs.owner == a, "... which is a grid without cells, of that Allocator");
+    raasta_nav_grid_drop(&g);
+    assert(g.costs.owner == a && g.walkable.owner == a, "a dropped grid has it still");
+    return 0;
+}
+
+# Runs the groups with poisoned memory, which is what counts live blocks and finds stray writes.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    ported_cells();
+    ported_sizes();
+    ported_edits();
+    ported_bounds();
+    ported_nearest();
+    ported_json();
+    owned();
+    owner();
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

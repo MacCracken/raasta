@@ -38,7 +38,8 @@ nor a row fails the surface gate. `docs/guides/migration-2.0.md` (M9) is written
 | 105 | a struct around one `u32`: `NavPolyId`, `CarvedObstacleId`, `OffMeshLinkId`, `LayerId`, `AbstractNodeId`, `PathRequestId`, `RequestPriority` | the number itself, with no record and no constructor (E27). Its JSON is the bare number, as serde writes it, and row 10 holds its range | class A |
 | 106 | a `NavError` always has its text | 1.1.0's three have theirs, word for word. The port's own codes (memory refused, a malformed document, an argument outside its range) carry a message, and where memory for that is refused too, the code stands and the message is empty | code and text, class A |
 | 110 | `RAASTA_LOG` and `init_with_level`'s default are tracing-subscriber filters: levels by module, library, span and field. A `RAASTA_LOG` that is malformed is passed over without a word | one level for the whole process, as sakshi has. An item is a level or `raasta=<level>`. A `RAASTA_LOG` that names anything else is refused with a warning, and the default holds; in a default such an item is passed over, and with none left the level is `error`. Both functions return the level in force | golden rows, class A |
-| 111 | a span is printed only beside an event inside it, and nothing is until the program sets up a subscriber. After that `init` leaves it as it is | sakshi writes a line where a span opens and one where it closes, and starts at `info` without being set up. So with `-D RAASTA_LOGGING` traced calls write to stderr from the start, unless the level is lower. The first `raasta_log_init` sets the process's level, whoever set it before (D14; its default is E28) | tests |
+| 111 | a span is printed only beside an event inside it, and nothing is until the program sets up a subscriber. After that `init` leaves it as it is | sakshi writes a line where a span opens and one where it closes, and starts at `info` without being set up. So with `-D RAASTA_LOGGING` traced calls write to stderr from the start, unless the level is lower. The first `raasta_log_init` sets the process's level, whoever set it before. Its default is `warn`, where `init`'s is `info` (E28): both then show 1.1.0's one warning and no span, and `RAASTA_LOG=info` asks for the spans | tests, golden rows |
+| 112 | `NavGrid` takes every pair of sides whose product fits a `usize`, though a cell's coordinate is an `i32` | a side is at most 2³¹ cells, the most that have a coordinate. A longer one is `RAASTA_ERR_GRID_OVERFLOW`, and refused in a document. A grid that long has memory only when its other side is very short | golden rows, class A |
 
 ### Choices of the maintainer
 
@@ -78,7 +79,7 @@ and rules, but in rows 32, 33 and 35 with only that repair undone.
 |---|---|---|---|---|
 | 25 | G4, G5, G14, G16 | running costs and lengths add up in f32 | f64, rounded where a value is stored | of 24 maps with two corridors of about 1,000 steps, A\* and fringe take the longer on 6, D\* Lite and flow fields on 7, bidirectional on 8. Behind a door of cost 2·10⁷ D\* Lite finds no path. Two cells of cost 2·10³⁸ in a row: no path. A length is up to 130 units of its last place off |
 | 26 | G15 | the reachable cell nearest a far goal, by f32 distances | f64 | 805 of 1,320 goals, up to 2³¹ cells off, end at a cell that is not the nearest |
-| 27 | G9, G10, G13 | a position's cell, a cell's centre and a circle's cells, in f32 | f64, and past cell 2²⁸ the sign of the distance to the cell's edge | on and beside cell edges, 10,589 of 28,738 positions get another cell; 8 of 1,980 circles have a wrong cell |
+| 27 | G9, G10, G13 | a position's cell, a cell's centre and a circle's cells, in f32 | f64, and past cell 2²⁸ the sign of the distance to the cell's edge | on and beside cell edges, 10,589 of 28,738 positions get another cell; 14 of 1,980 circles have a wrong cell |
 | 28 | G11 | a NaN position is in cell 0 | it is in no cell, and is refused | always |
 | 29 | G7, G8 | `nearest_walkable` tries corners first, and no farther than the map is wide | least straight distance over the whole map; of equals the lower index | 1,175 of 1,980 |
 | 30 | G12 | `stamp_circle` squares a negative radius | it stamps nothing, as `block_circle` | radius −0.1 on a cell's centre marks the cell |
@@ -89,6 +90,7 @@ and rules, but in rows 32, 33 and 35 with only that repair undone.
 | 35 | G18 | HPA\* walks a cluster's path backwards for the other direction | on weighted ground each direction has its own | 10 of 797 routes dearer than its own graph allows, by up to 5.5 % |
 | 36 | ADR 008 | `PathBatcher` moves its last request into a gap | the active requests stay in order of priority, then of arrival | out of order after 236 of 3,223 frames |
 | 37 | P4 | `find_path_weighted` with an infinite weight multiplies it by an estimate of 0; `InfluenceMap::new` keeps an infinite cell size | the largest f32 stands for infinity in both, as `NavGrid::new`'s fallback has it | a NaN key at the goal |
+| 113 | M2 | a circle whose centre is infinite closes every cell when its radius is infinite too, and none otherwise | a centre that is not finite is no place, as in row 28: such a circle holds no cell, whatever its radius | always |
 
 **Choices the sweep of the grids raised**, accepted by the maintainer on 2026-12-22 (plan §3.4, E10 to E14):
 

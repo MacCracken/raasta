@@ -28,10 +28,15 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M0 part 5: `gates.sh`, surface parity, the test and upstream ledgers, planted faults; CI runs the gates | done 2026-12-24 |
 | M1 part 1: `constants`, `mathx`, `owned`, `heap`, `error`; the bundle; the replay of the corpus | done 2026-12-24 |
 | M1 part 2: `json`, the error's JSON, `path` | done 2026-12-24 |
-| M1 part 3: `logging` and spans, and the close of M1 | done 2026-12-24; E28 is open |
-| M2–M9 | — |
+| M1 part 3: `logging` and spans, and the close of M1 | done 2026-12-24 |
+| M2 part 1: `grid`: cells, storage, costs, places, areas, the nearest open cell, JSON | done 2026-12-24 |
+| M2 part 2: `grid_search`: A\* and its variants, components, `RectSearch`; the bench twins of all of these | — |
+| M2 part 3: `grid_jps` and `query` | — |
+| M2 part 4: `grid_theta`, with line of sight | — |
+| M2 part 5: `grid_flow` and `influence`, and the close of M2 | — |
+| M3–M9 | — |
 
-The split of M0 and of M1 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
+The split of M0, M1 and M2 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
 written** (plan §5).
 
 ### M0 part 1, 2026-12-22
@@ -220,13 +225,25 @@ written** (plan §5).
   they run every suite with the spans compiled in: no result may change, and as many spans have to close as open.
 - **Planted faults**: 45 of 47 in the module; the other two change nothing. In the gate 46 of 46. Their runner gives each worker a wine prefix of
   its own now: in a shared one, suites on PE lost their output. See [`port-parity.md`](port-parity.md).
-- **One choice** for the maintainer: E28 (plan §3.4). The code has D14's `info`.
+- **One choice** of the level that `raasta_log_init` starts at, and the maintainer accepted the proposal: `warn`, E28 (plan §3.4).
 - **M1 is complete**: 44 of 44 items of its surface and 14 of 14 of its tests. It has none of 1.1.0's benches.
+
+### M2 part 1, 2026-12-24
+
+- **`grid`**: `GridPos` and `NavGrid` without the searches. A grid owns a bit and an f32 for each cell, and keeps its least cost in step with every
+  edit, as 1.1.0 does. A position's cell and a circle's cells are exact (rows 27 and 28), and the nearest open cell is the nearest of the whole map
+  (row 29).
+- **`json` gains** what a grid's document needs: counts up to 2⁶⁴, booleans, i32s, bitset words, and costs in which `null` is infinity (row 24).
+- **Two small differences** are new (rows 112 and 113): a side of more than 2³¹ cells is refused, since such cells have no coordinate; and a circle
+  round a point at infinity holds no cell.
+- **The golden module `grid`**: 2,617 rows, and 82 of `as i32` in `math`; 11,273 in nine modules. The sweep of the grids has a new check of octile
+  distances, and draws infinite centres and radii: 12,312 cases in the two, 0 wrong.
+- **33 of `grid.rs`'s tests** are ported. The rest need the searches, so the file joins `LANDED` with M2's last part.
+- **Planted faults**: 148 of 152 in the module; the other four change no result. The first round caught 132 of 154, which showed gaps in the
+  suite and three pieces of code that did nothing. In the gate 46 of 46. See [`port-parity.md`](port-parity.md).
 
 ## Open questions
 
-- **E28**, needed by M2, which brings the first spans: `raasta_log_init` starts at `info`, where sakshi writes two lines for nearly every call and
-  1.1.0 writes none. Proposed: start at `warn` (plan §3.4).
 - **For M8**: sakshi keeps one stack of spans for the whole process, so `parallel`'s workers must open none.
 
 - **E20 to E23**, needed by M4 (plan §3.4): an eroded polygon can become several; "too narrow" is reported as the clearance that is kept;
@@ -247,15 +264,15 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Six suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (8,024 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
-runs out, `json.fcyr` damages 60,000 documents, and `raasta.bcyr` times the heap and a buffer.
+Seven suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (10,723 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+runs out, `json.fcyr` damages 90,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `raasta.bcyr` times the heap and a buffer.
 
-The Rust test ledger stands at 14 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19).
+The Rust test ledger stands at 47 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19).
 
 ## Dependencies
 
@@ -272,4 +289,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M2, the grids (plan §4.1), on the maintainer's word, once E28 is settled. It is the first milestone with benches: 1.1.0's own are its twins' yardstick.
+M2 part 2, the searches of `grid_search`, on the maintainer's word. It is the first part with benches: 1.1.0's own are its twins' yardstick.

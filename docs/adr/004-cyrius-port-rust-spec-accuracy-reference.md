@@ -44,7 +44,7 @@ The decisions, in short. The full text, and what was not chosen, are in plan §0
 | D11 | Owned record arrays with fallible growth; what allocates returns a code; a search can reuse the caller's query record |
 | D12 | Every order is total and written down ([ADR 008](008-specified-orders.md)) |
 | D13 | ganita's correctly rounded `sin`, `cos`, `sincos` and `hypot`; `sqrt` is the hardware's |
-| D14 | sakshi; 1.1.0's 144 spans and its one warning; `RAASTA_LOG` keeps its name and its default, `info` |
+| D14 | sakshi; 1.1.0's 144 spans and its one warning; `RAASTA_LOG` keeps its name. Its default was to stay `info`, and is `warn` since E28 (2026-12-24) |
 | D15 | The spec's facts are recorded at M0, so `rust-old/` can be deleted without breaking a script |
 | D16 | `_eq`, struct copies and `_clone`; `Debug` is not carried |
 | D17 | None of the roadmap's *Future* list folds into 2.0.0 |

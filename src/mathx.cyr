@@ -5,6 +5,10 @@
 # every target. `f64_sqrt`, `f64_floor`, `f64_ceil` and `f64_abs` are called as they are: the hardware's are exact or
 # rounded once.
 
+# The ends of Rust's i32.
+const _RAASTA_I32_MIN = -2147483648;
+const _RAASTA_I32_MAX = 2147483647;
+
 # cos x, correctly rounded: Rust's `x.cos()`.
 #must_use
 fn _raasta_cos(x: f64): f64 {
@@ -15,6 +19,15 @@ fn _raasta_cos(x: f64): f64 {
 #must_use
 fn _raasta_sin_cos(x: f64): (f64, f64) {
     return ganita_f64_sincos_cr(x);
+}
+
+# x as an i32: Rust's `x as i32`, which goes towards zero, stops at the ends of the i32s, and makes a NaN 0.
+#must_use
+#pure
+fn _raasta_as_i32(x: f64): i64 {
+    if (x <= -2147483648.0) { return _RAASTA_I32_MIN; }
+    if (x >= 2147483647.0) { return _RAASTA_I32_MAX; }
+    return f64_to(x);                          # which is 0 for a NaN
 }
 
 # √(x² + y²), correctly rounded, with nothing lost to overflow on the way: Rust's `x.hypot(y)`.

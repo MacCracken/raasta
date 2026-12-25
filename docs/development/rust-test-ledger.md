@@ -5,12 +5,12 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**14 of 744 tests, 0 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**47 of 744 tests, 0 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
 | M1 | 14 of 14 |  |  |
-| M2 | 0 of 156 | 0 of 22 |  |
+| M2 | 33 of 156 | 0 of 22 |  |
 | M3 | 0 of 77 | 0 of 4 |  |
 | M4 | 0 of 160 | 0 of 15 |  |
 | M5 | 0 of 62 | 0 of 2 |  |
@@ -173,8 +173,8 @@
 | `src/formation.rs` | `serde_roundtrip` | M7 | — |
 | `src/formation.rs` | `circle_slots_stay_spread_out` | M7 | — |
 | `src/formation.rs` | `circle_first_slots_unchanged` | M7 | — |
-| `src/grid.rs` | `grid_pos_manhattan` | M2 | — |
-| `src/grid.rs` | `grid_pos_octile` | M2 | — |
+| `src/grid.rs` | `grid_pos_manhattan` | M2 | `tests/grid.tcyr:48` |
+| `src/grid.rs` | `grid_pos_octile` | M2 | `tests/grid.tcyr:52` |
 | `src/grid.rs` | `empty_grid_path` | M2 | — |
 | `src/grid.rs` | `same_start_goal` | M2 | — |
 | `src/grid.rs` | `blocked_path` | M2 | — |
@@ -183,28 +183,28 @@
 | `src/grid.rs` | `blocked_goal` | M2 | — |
 | `src/grid.rs` | `cardinal_only` | M2 | — |
 | `src/grid.rs` | `movement_cost` | M2 | — |
-| `src/grid.rs` | `grid_to_world_conversion` | M2 | — |
-| `src/grid.rs` | `world_to_grid_conversion` | M2 | — |
-| `src/grid.rs` | `walkable_default` | M2 | — |
-| `src/grid.rs` | `cost_default` | M2 | — |
+| `src/grid.rs` | `grid_to_world_conversion` | M2 | `tests/grid.tcyr:80` |
+| `src/grid.rs` | `world_to_grid_conversion` | M2 | `tests/grid.tcyr:87` |
+| `src/grid.rs` | `walkable_default` | M2 | `tests/grid.tcyr:140` |
+| `src/grid.rs` | `cost_default` | M2 | `tests/grid.tcyr:144` |
 | `src/grid.rs` | `flow_field_basic` | M2 | — |
 | `src/grid.rs` | `flow_field_blocked` | M2 | — |
 | `src/grid.rs` | `no_corner_cutting` | M2 | — |
 | `src/grid.rs` | `large_grid_path` | M2 | — |
-| `src/grid.rs` | `grid_dimensions` | M2 | — |
+| `src/grid.rs` | `grid_dimensions` | M2 | `tests/grid.tcyr:100` |
 | `src/grid.rs` | `grid_1x1` | M2 | — |
 | `src/grid.rs` | `out_of_bounds_start_goal` | M2 | — |
 | `src/grid.rs` | `flow_field_out_of_bounds_goal` | M2 | — |
-| `src/grid.rs` | `manhattan_distance_symmetry` | M2 | — |
-| `src/grid.rs` | `octile_distance_symmetry` | M2 | — |
-| `src/grid.rs` | `set_walkable_out_of_bounds` | M2 | — |
-| `src/grid.rs` | `set_cost_out_of_bounds` | M2 | — |
-| `src/grid.rs` | `gridpos_serde_roundtrip` | M2 | — |
+| `src/grid.rs` | `manhattan_distance_symmetry` | M2 | `tests/grid.tcyr:57` |
+| `src/grid.rs` | `octile_distance_symmetry` | M2 | `tests/grid.tcyr:62` |
+| `src/grid.rs` | `set_walkable_out_of_bounds` | M2 | `tests/grid.tcyr:147` |
+| `src/grid.rs` | `set_cost_out_of_bounds` | M2 | `tests/grid.tcyr:150` |
+| `src/grid.rs` | `gridpos_serde_roundtrip` | M2 | `tests/grid.tcyr:68` |
 | `src/grid.rs` | `cost_affects_path_choice` | M2 | — |
-| `src/grid.rs` | `navgrid_serde_roundtrip` | M2 | — |
-| `src/grid.rs` | `grid_overflow_saturates_to_1x1` | M2 | — |
-| `src/grid.rs` | `try_new_overflow_returns_error` | M2 | — |
-| `src/grid.rs` | `try_new_success` | M2 | — |
+| `src/grid.rs` | `navgrid_serde_roundtrip` | M2 | `tests/grid.tcyr:305` |
+| `src/grid.rs` | `grid_overflow_saturates_to_1x1` | M2 | `tests/grid.tcyr:105` |
+| `src/grid.rs` | `try_new_overflow_returns_error` | M2 | `tests/grid.tcyr:111` |
+| `src/grid.rs` | `try_new_success` | M2 | `tests/grid.tcyr:114` |
 | `src/grid.rs` | `jps_empty_grid` | M2 | — |
 | `src/grid.rs` | `jps_same_start_goal` | M2 | — |
 | `src/grid.rs` | `jps_blocked_start` | M2 | — |
@@ -214,18 +214,18 @@
 | `src/grid.rs` | `jps_matches_astar_result` | M2 | — |
 | `src/grid.rs` | `jps_large_grid` | M2 | — |
 | `src/grid.rs` | `jps_fallback_cardinal_only` | M2 | — |
-| `src/grid.rs` | `block_rect` | M2 | — |
-| `src/grid.rs` | `unblock_rect` | M2 | — |
-| `src/grid.rs` | `block_circle` | M2 | — |
-| `src/grid.rs` | `unblock_circle` | M2 | — |
-| `src/grid.rs` | `set_cost_rect` | M2 | — |
-| `src/grid.rs` | `clear_grid` | M2 | — |
+| `src/grid.rs` | `block_rect` | M2 | `tests/grid.tcyr:164` |
+| `src/grid.rs` | `unblock_rect` | M2 | `tests/grid.tcyr:170` |
+| `src/grid.rs` | `block_circle` | M2 | `tests/grid.tcyr:178` |
+| `src/grid.rs` | `unblock_circle` | M2 | `tests/grid.tcyr:184` |
+| `src/grid.rs` | `set_cost_rect` | M2 | `tests/grid.tcyr:188` |
+| `src/grid.rs` | `clear_grid` | M2 | `tests/grid.tcyr:174` |
 | `src/grid.rs` | `dynamic_obstacle_repath` | M2 | — |
-| `src/grid.rs` | `block_rect_out_of_bounds` | M2 | — |
+| `src/grid.rs` | `block_rect_out_of_bounds` | M2 | `tests/grid.tcyr:161` |
 | `src/grid.rs` | `jps_contiguous_path_with_obstacles` | M2 | — |
-| `src/grid.rs` | `nearest_walkable_already_walkable` | M2 | — |
-| `src/grid.rs` | `nearest_walkable_blocked` | M2 | — |
-| `src/grid.rs` | `nearest_walkable_all_blocked` | M2 | — |
+| `src/grid.rs` | `nearest_walkable_already_walkable` | M2 | `tests/grid.tcyr:245` |
+| `src/grid.rs` | `nearest_walkable_blocked` | M2 | `tests/grid.tcyr:250` |
+| `src/grid.rs` | `nearest_walkable_all_blocked` | M2 | `tests/grid.tcyr:256` |
 | `src/grid.rs` | `los_open_grid` | M2 | — |
 | `src/grid.rs` | `los_blocked_by_wall` | M2 | — |
 | `src/grid.rs` | `los_same_cell` | M2 | — |
@@ -274,9 +274,9 @@
 | `src/grid.rs` | `bidir_matches_regular_astar` | M2 | — |
 | `src/grid.rs` | `bidir_blocked_start` | M2 | — |
 | `src/grid.rs` | `bidir_blocked_goal` | M2 | — |
-| `src/grid.rs` | `cell_size_zero_returns_error` | M2 | — |
-| `src/grid.rs` | `new_overflow_saturates` | M2 | — |
-| `src/grid.rs` | `try_new_cell_size_negative` | M2 | — |
+| `src/grid.rs` | `cell_size_zero_returns_error` | M2 | `tests/grid.tcyr:117` |
+| `src/grid.rs` | `new_overflow_saturates` | M2 | `tests/grid.tcyr:108` |
+| `src/grid.rs` | `try_new_cell_size_negative` | M2 | `tests/grid.tcyr:120` |
 | `src/grid.rs` | `jps_does_not_cut_corners` | M2 | — |
 | `src/grid.rs` | `jps_finds_path_through_corner_rule` | M2 | — |
 | `src/grid.rs` | `jps_falls_back_to_astar_on_non_uniform_costs` | M2 | — |
@@ -295,11 +295,11 @@
 | `src/grid.rs` | `los_is_symmetric` | M2 | — |
 | `src/grid.rs` | `los_does_not_squeeze_between_diagonal_blockers` | M2 | — |
 | `src/grid.rs` | `los_symmetric_on_random_grids` | M2 | — |
-| `src/grid.rs` | `region_edits_are_clamped_to_grid` | M2 | — |
+| `src/grid.rs` | `region_edits_are_clamped_to_grid` | M2 | `tests/grid.tcyr:203` |
 | `src/grid.rs` | `set_cost_sanitizes_invalid_values` | M2 | — |
-| `src/grid.rs` | `navgrid_deserialize_rejects_inconsistent_data` | M2 | — |
-| `src/grid.rs` | `cost_caches_track_edits` | M2 | — |
-| `src/grid.rs` | `try_new_rejects_non_finite_cell_size` | M2 | — |
+| `src/grid.rs` | `navgrid_deserialize_rejects_inconsistent_data` | M2 | `tests/grid.tcyr:319` |
+| `src/grid.rs` | `cost_caches_track_edits` | M2 | `tests/grid.tcyr:217` |
+| `src/grid.rs` | `try_new_rejects_non_finite_cell_size` | M2 | `tests/grid.tcyr:123` |
 | `src/grid.rs` | `optimal_algorithms_match_reference_on_random_grids` | M2 | — |
 | `src/grid.rs` | `rect_search_matches_find_path` | M2 | — |
 | `src/grid.rs` | `rect_search_stays_inside_its_rectangle` | M2 | — |

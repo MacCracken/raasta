@@ -1,7 +1,7 @@
 # Getting started with raasta
 
-Raasta is mid-port from Rust to Cyrius. What has landed so far is the foundation the navigation modules stand on, with nothing
-to navigate by yet: this guide covers building the tree and adding a module to it. The Rust crate's guides are in [`rust-old/docs/guides/`](../../rust-old/docs/guides/).
+Raasta is mid-port from Rust to Cyrius. What has landed so far is the foundation the navigation modules stand on, and the 2D
+grid without its searches, so nothing finds a path yet: this guide covers building the tree and adding a module to it. The Rust crate's guides are in [`rust-old/docs/guides/`](../../rust-old/docs/guides/).
 
 ## Build
 
@@ -12,7 +12,7 @@ python3 -I -B scripts/oracle/gen.py --write .   # write the corpus that the suit
 cyrius test                              # run tests/*.tcyr
 ```
 
-With `-D RAASTA_LOGGING`, a build has 1.1.0's spans, and `RAASTA_LOG` sets their level once the program calls `raasta_log_init`.
+With `-D RAASTA_LOGGING`, a build has 1.1.0's spans, and `RAASTA_LOG=info` shows them once the program calls `raasta_log_init`, which starts at `warn`.
 
 The corpus is generated and never committed, so a fresh checkout has none, and `tests/parity.tcyr` fails until it is written.
 

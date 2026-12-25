@@ -1,0 +1,165 @@
+# parity_grid.cyr — the replay of the golden module `grid`, for tests/parity.tcyr. Its documents are parity_json.cyr's.
+
+# Input k as an i64.
+#must_use
+fn _par_i(k): i64 { return load64(&_par_in_val + 8 * k); }
+
+# Input k as an f32.
+#must_use
+fn _par_h(k): f32 { return load32(&_par_in_val + 8 * k); }
+
+# Records an f32 output.
+fn _par_got_h(x: f32): i64 {
+    return _par_got(104, load32(&x));
+}
+
+# Records a cell, or None for no `held`.
+fn _par_got_cell(held, p: *RaastaGridPos): i64 {
+    if (held == 0) { return _par_got(110, 0); }
+    return _par_got(105, p.x) + _par_got(105, p.y);
+}
+
+# Makes `g` the map of the first three inputs: its sides, and a `#` for each closed cell.
+fn _par_map(g: *RaastaNavGrid): i64 {
+    raasta_nav_grid_init(g, 0);
+    if (raasta_nav_grid_try_new(g, _par_i(0), _par_i(1), 1.0, 0) != RAASTA_ERR_NONE) { return 0; }
+    for (var i = 0; i < load64(&_par_in_len + 16); i += 1) {
+        if (load8(_par_i(2) + i) == 35) { raasta_nav_grid_set_walkable(g, i % g.width, i / g.width, 0); }
+    }
+    return 1;
+}
+
+# One change of the grid, or one question, its name at input k and its arguments behind it. Returns the input after
+# them, or a number past them all for a name this suite does not know.
+fn _par_edit(g: *RaastaNavGrid, k): i64 {
+    var p = _par_i(k);
+    var n = load64(&_par_in_len + 8 * k);
+    var a = _par_i(k + 1);
+    var b = _par_i(k + 2);
+    var c = _par_i(k + 3);
+    var d = _par_i(k + 4);
+    var at: HVec2f;
+    if (_par_eq(p, n, "set_walkable") == 1) {
+        raasta_nav_grid_set_walkable(g, a, b, c);
+        return k + 4;
+    }
+    if (_par_eq(p, n, "set_cost") == 1) {
+        raasta_nav_grid_set_cost(g, a, b, _par_h(k + 3));
+        return k + 4;
+    }
+    if (_par_eq(p, n, "block_rect") == 1) {
+        raasta_nav_grid_block_rect(g, a, b, c, d);
+        return k + 5;
+    }
+    if (_par_eq(p, n, "unblock_rect") == 1) {
+        raasta_nav_grid_unblock_rect(g, a, b, c, d);
+        return k + 5;
+    }
+    if (_par_eq(p, n, "set_cost_rect") == 1) {
+        raasta_nav_grid_set_cost_rect(g, a, b, c, d, _par_h(k + 5));
+        return k + 6;
+    }
+    if (_par_eq(p, n, "clear") == 1) {
+        raasta_nav_grid_clear(g);
+        return k + 1;
+    }
+    if (_par_eq(p, n, "is_walkable") == 1) {
+        _par_got(105, raasta_nav_grid_is_walkable(g, a, b));
+        return k + 3;
+    }
+    if (_par_eq(p, n, "cost") == 1) {
+        _par_got_h(raasta_nav_grid_cost(g, a, b));
+        return k + 3;
+    }
+    store32(&at, a);
+    store32(&at + 4, b);
+    if (_par_eq(p, n, "block_circle") == 1) {
+        raasta_nav_grid_block_circle(g, &at, _par_h(k + 3));
+        return k + 4;
+    }
+    if (_par_eq(p, n, "unblock_circle") == 1) {
+        raasta_nav_grid_unblock_circle(g, &at, _par_h(k + 3));
+        return k + 4;
+    }
+    return PAR_MAX + 1;
+}
+
+# A grid made, changed and asked, then its JSON and what follows from its costs.
+fn _par_edits(g: *RaastaNavGrid): i64 {
+    if (raasta_nav_grid_try_new(g, _par_i(0), _par_i(1), _par_h(2), 0) != RAASTA_ERR_NONE) { return 1; }
+    var k = 3;
+    while (k < _par_in_n) { k = _par_edit(g, k); }
+    if (k != _par_in_n) { return 1; }
+    var text: RaastaBuf;
+    raasta_buf_init(&text, bump_allocator());
+    if (raasta_nav_grid_to_json(g, &text) != RAASTA_ERR_NONE) { return 1; }
+    _par_got_bytes(115, text.ptr, text.len);
+    _par_got_h(g.min_cost);
+    _par_got(105, g.min_cost_cells);
+    return 1 + _par_got(105, g.non_unit_costs);
+}
+
+# Records the sides and the cell size of a grid that was made, or the error's name.
+fn _par_made(e, g: *RaastaNavGrid): i64 {
+    if (e != RAASTA_ERR_NONE) {
+        var name = raasta_error_name(e);
+        return 1 + _par_got_bytes(69, name, strlen(name));
+    }
+    _par_got(105, raasta_nav_grid_width(g));
+    _par_got(105, raasta_nav_grid_height(g));
+    return 1 + _par_got_h(raasta_nav_grid_cell_size(g));
+}
+
+# What a cell or a position gives: distances, and places in the world.
+fn _par_places(fp, n, g: *RaastaNavGrid): i64 {
+    var p: RaastaGridPos;
+    var q: RaastaGridPos;
+    if (n > 9 && memeq(fp, "GridPos::", 9) == 1) {
+        var e = raasta_grid_pos_new(&p, _par_i(0), _par_i(1)) | raasta_grid_pos_new(&q, _par_i(2), _par_i(3));
+        if (e != RAASTA_ERR_NONE) { return 1; }
+        if (_par_eq(fp, n, "GridPos::manhattan_distance") == 1) {
+            return 1 + _par_got(105, raasta_grid_pos_manhattan_distance(&p, &q));
+        }
+        if (_par_eq(fp, n, "GridPos::octile_distance") == 0) { return 0; }
+        return 1 + _par_got_h(raasta_grid_pos_octile_distance(&p, &q));
+    }
+    if (raasta_nav_grid_try_new(g, 1, 1, _par_h(0), 0) != RAASTA_ERR_NONE) { return 1; }
+    var at: HVec2f;
+    if (_par_eq(fp, n, "NavGrid::grid_to_world") == 1) {
+        if (raasta_grid_pos_new(&p, _par_i(1), _par_i(2)) != RAASTA_ERR_NONE) { return 1; }
+        raasta_nav_grid_grid_to_world(g, &p, &at);
+        _par_got(104, load32(&at));
+        return 1 + _par_got(104, load32(&at + 4));
+    }
+    store32(&at, _par_i(1));
+    store32(&at + 4, _par_i(2));
+    return 1 + _par_got_cell(raasta_nav_grid_world_to_grid(g, &at, &p), &p);
+}
+
+# grid: cells, and the storage and the places of a grid.
+fn _par_grid(fp, n): i64 {
+    if (n < 9 || (memeq(fp, "NavGrid::", 9) == 0 && memeq(fp, "GridPos::", 9) == 0)) { return 0; }
+    var g: RaastaNavGrid;
+    raasta_nav_grid_init(&g, 0);
+    var known = 0;
+    if (_par_eq(fp, n, "NavGrid::edit") == 1) {
+        known = _par_edits(&g);
+    } elif (_par_eq(fp, n, "NavGrid::try_new") == 1) {
+        known = _par_made(raasta_nav_grid_try_new(&g, _par_i(0), _par_i(1), _par_h(2), 0), &g);
+    } elif (_par_eq(fp, n, "NavGrid::new") == 1) {
+        known = _par_made(raasta_nav_grid_new(&g, _par_i(0), _par_i(1), _par_h(2)), &g);
+    } elif (_par_eq(fp, n, "NavGrid::nearest_walkable") == 1) {
+        var from: RaastaGridPos;
+        var found: RaastaGridPos;
+        known = 1;
+        if (_par_map(&g) == 1 && raasta_grid_pos_new(&from, _par_i(3), _par_i(4)) == RAASTA_ERR_NONE) {
+            _par_got_cell(raasta_nav_grid_nearest_walkable(&g, &from, &found), &found);
+        }
+    } elif (_par_eq(fp, n, "NavGrid::world_to_grid") == 1 || _par_eq(fp, n, "NavGrid::grid_to_world") == 1) {
+        known = _par_places(fp, n, &g);
+    } elif (n > 9 && memeq(fp, "GridPos::", 9) == 1) {
+        known = _par_places(fp, n, &g);
+    }
+    raasta_nav_grid_drop(&g);
+    return known;
+}

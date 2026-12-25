@@ -506,6 +506,25 @@ def places(rng, rules, t):
         t.add("world_to_grid far out", wrong="" if g.world_to_grid((x, 0.0)) == (want, 0) else "not the last cell", says=str(x))
 
 
+@sweep(2)
+def distances(rng, rules, t):
+    """Octile distances: near ones against a search of open ground, and those to the ends of the i32s."""
+    g = model.NavGrid(14, 14, 1.0, rules)
+    a = rng.randrange(14), rng.randrange(14)
+    exact = exactly(g)
+    for i, cost in exact.costs_from(a).items():
+        value = exact.steps.ratio(cost)
+        got = M.f32(g.octile(a, g.cell(i)))
+        t.close("octile_distance", past_half(got, value), value * q(HAIR), f"{got!r}", f"{a}→{g.cell(i)}")
+    for _ in range(2000):
+        a, b = [tuple(rng.choice((rng.randint(-2 ** 31, 2 ** 31 - 1), rng.randint(-10 ** 5, 10 ** 5), -2 ** 31, 2 ** 31 - 1)) for _ in "xy") for _ in "ab"]
+        dx, dy = sorted(abs(m - n) for m, n in zip(a, b))
+        # k diagonal steps leave dx − k and dy − k straight ones: the more the shorter, so dx of them
+        value = value_of(Roots([(F(dx), 2)] if dx else []) + Roots([(F(dy - dx), 1)] if dy > dx else []))
+        got = M.f32(g.octile(a, b))
+        t.close("octile_distance, far", past_half(got, value), value * q(HAIR), f"{got!r}", f"{a}→{b}")
+
+
 def past_half(got, exact):
     """|got − exact| past half a unit of the last place of an f32 at `exact`."""
     size = abs(exact)
@@ -529,9 +548,10 @@ def areas(rng, rules, t):
     for _ in range(330):
         w, h, size = rng.randint(1, 12), rng.randint(1, 12), M.f32(rng.choice((1, .1, .25, .3, .7, 2, 1e-3, 1e5)))
         centre = [M.f32(rng.choice((rng.uniform(-2, 14), rng.randint(0, 24) / 2)) * size) for _ in "xy"]
-        radius = M.f32(rng.choice((0, .1, .5, 1, 5, 2.5, -.1, -3, rng.uniform(0, 8), 1e30, NAN)) * size)
+        centre[0] = rng.choice((INF, -INF, NAN)) if rng.random() < .05 else centre[0]
+        radius = M.f32(rng.choice((0, .1, .5, 1, 5, 2.5, -.1, -3, rng.uniform(0, 8), 1e30, NAN, INF)) * size)
         says = f"{w}×{h} by {size!r}, centre {centre}, radius {radius!r}"
-        want = set() if math.isnan(radius) else truth.cells_in_circle(w, h, size, centre, radius)
+        want = set() if math.isnan(radius) or not all(map(math.isfinite, centre)) else truth.cells_in_circle(w, h, size, centre, radius)
         g = model.NavGrid(w, h, size, rules)
         g.fill_circle(centre, radius, False)
         got = {g.cell(i) for i in range(w * h) if not g.open[i]}
@@ -727,7 +747,7 @@ def published(rng, rules, t):
 # Each repair, and the sweep whose judge must object when it is taken away. The last holds what only makes routes better:
 # there the mean excess must rise.
 for rule, names in {
-    "f64": "least_paths long_walks arrivals places areas lengths published", "whole_cells": "places", "nan_refused": "places",
+    "f64": "least_paths long_walks arrivals places distances areas lengths published", "whole_cells": "places", "nan_refused": "places",
     "nearest": "areas", "own_ids": "least_paths", "dstar_absorbed": "arrivals replans", "hpa_none_checked": "clusters stale_clusters",
     "path_checked": "shared_frames", "leg_by_cells": "any_angle weighted_legs", "dstar_margin": "lazy_replans", "dstar_exact": "fine_costs",
     "hpa_scaled": "clusters", "hpa_walls": "stale_clusters", "hpa_both_ways": "clusters", "radius_checked": "areas published", "in_turn": "requests",

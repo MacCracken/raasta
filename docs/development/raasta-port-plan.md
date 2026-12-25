@@ -3,7 +3,7 @@
 > **ACCEPTED, 2026-12-21**: the maintainer took D1–D21 (§0.2) and E1–E8 (§3.4) as proposed. Drafted 2026-12-20, and reviewed
 > 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). **M0 began on 2026-12-22**; [`state.md`](state.md) says how far it is.
 > Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it. E10–E14 were accepted on 2026-12-22, and E15–E19 on 2026-12-23. E20–E23
-> were found on 2026-12-23 and are open; M4 needs them. E24 to E27 were found and accepted on 2026-12-24. E28 was found that day and is open; M2 brings the first spans that it is about.
+> were found on 2026-12-23 and are open; M4 needs them. E24 to E27 were found and accepted on 2026-12-24. So was E28.
 >
 > **The goal**, in the maintainer's words (2026-12-20): "Rust is taken as functionality and features - accuracy is the
 > oracle. Moving away from Rust do not make oracles in that language. Bridges can be held until after primary port
@@ -66,7 +66,7 @@
 | D11 | Memory | Owned record arrays with fallible growth, `_init`, `_drop` and `_clone`. Whatever allocates returns a code. A search takes its scratch from a query record the caller can reuse, as `GridPathQuery` does today. | `vec.cyr`: it aborts when memory runs out. |
 | D12 | **Order** | **Every order is total and written down.** Heap entries compare by cost and then by index, so equal-cost paths are the same on every target. A hash map whose order can be seen becomes a sorted array or an insertion-ordered one. A NaN key has a stated place. Where 1.1.0's choice was random or unspecified, the register says what the port chose. | Rust's heap order between ties: it is an accident of `BinaryHeap`'s layout. |
 | D13 | Correctly rounded math | ganita's `_cr` tier: `sin`, `cos`, `sincos` and `hypot` cover every call raasta makes. `sqrt` is the hardware's. | — |
-| D14 | Logging | sakshi under `#ifdef RAASTA_LOGGING`: 1.1.0's 144 spans (142 at info, 2 at trace) and its one warning. `RAASTA_LOG` keeps its name, and the default stays `info`. | — |
+| D14 | Logging | sakshi under `#ifdef RAASTA_LOGGING`: 1.1.0's 144 spans (142 at info, 2 at trace) and its one warning. `RAASTA_LOG` keeps its name, and the default was to stay `info`: it is `warn` since E28. | — |
 | D15 | Freeze the spec's facts at M0 | `spec_facts.py` records every constant, signature, default and test name, so `rust-old/` can be deleted after 2.0 without breaking a script. | — |
 | D16 | `Debug`, `PartialEq`, `Clone` | `_eq` for the 26 public `PartialEq` derives; struct copies, or `_clone` for owners. `Debug` is not carried: JSON is the text form. | — |
 | D17 | The roadmap's *Future* list | **None of it folds into 2.0.0** (SIMD RVO, tile LOD, predictive avoidance, events, WebAssembly, C bindings). | — |
@@ -338,11 +338,11 @@ It is row 105 of [ADR 005](../adr/005-port-api-divergences.md), and `surface_par
 |---|---|---|---|
 | E27 | Seven of 1.1.0's types are a struct around one `u32`: `NavPolyId`, `CarvedObstacleId`, `OffMeshLinkId`, `LayerId`, `AbstractNodeId`, `PathRequestId` and `RequestPriority`. Rust's compiler keeps them apart at no cost. What are they in Cyrius? | **The number itself**, an i64 argument, field or array element. Nothing is allocated or read through a pointer in the search loops, and the JSON is already a bare number. The compiler does not notice when a layer's number is passed for a polygon's; argument names and range checks have to | a struct with one field for each. Every id in a path, a neighbour list or a heap entry then goes by address, through seven types that hold nothing else |
 
-**Found by writing `logging`** (M1 part 3, 2026-12-24)
+**Found by writing `logging`, and accepted by the maintainer, 2026-12-24.** It is part of row 111 of [ADR 005](../adr/005-port-api-divergences.md).
 
-| # | Question | Proposed | Alternative |
+| # | Question | Accepted | Not chosen |
 |---|---|---|---|
-| E28 | **Open.** What does `raasta_log_init()` show when `RAASTA_LOG` is unset? D14 keeps 1.1.0's `info`, and 142 of the 144 spans are at info. 1.1.0 prints no line for a span: at `info` its user sees the one warning. sakshi prints two for each, so the port's user sees two lines a call: 21.5 MB for 200,000 calls, and 2.2 µs a call into `/dev/null` where a span that is filtered out takes 0.03 | **Start at `warn`.** The user then sees what 1.1.0's sees, and `RAASTA_LOG=info` asks for the spans | `info`, as D14 has it and as the code is now |
+| E28 | What does `raasta_log_init()` show when `RAASTA_LOG` is unset? D14 kept 1.1.0's `info`, and 142 of the 144 spans are at info. 1.1.0 prints no line for a span: at `info` its user sees the one warning. sakshi prints two for each, so the port's user sees two lines a call: 21.5 MB for 200,000 calls, and 2.2 µs a call into `/dev/null` where a span that is filtered out takes 0.03 | **Start at `warn`.** The user then sees what 1.1.0's sees, and `RAASTA_LOG=info` asks for the spans | `info`, as D14 had it |
 
 ---
 
@@ -577,6 +577,9 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-24**: M2 is taken in five parts: the grid itself; A\* and its variants, with the bench twins; JPS and `query`; Theta\*; flow fields and
+  influence maps. The first is done, and brought up no choice.
+- **2026-12-24**: the maintainer: "Accept E28", as proposed.
 - **2026-12-24**: M1 is done: its surface is carried whole, 44 items, and its 14 tests are ported. Writing `logging` brought up one choice, put to
   the maintainer (E28).
 - **2026-12-24**: M1 is taken in three parts, as falak took it: memory, the heap and errors; JSON and `path`; logging and the milestone's close. The first is

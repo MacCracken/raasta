@@ -1,0 +1,258 @@
+# grid.fcyr — a grid under random edits beside a plain list of its cells, under `cyrius fuzz --poison=ab --bounds`.
+#
+# After each edit every cell is as open and as dear as the list has it, and the least cost, the cells that have it and
+# those that do not cost 1 are what counting gives. The nearest open cell is the least of the whole list, from anywhere
+# in the i32s; a position lies in the cell that is found for it; and memory that runs out leaves a grid as it was.
+# Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/grid.cyr"
+
+const GRIDS = 1500;                # each of up to 160 cells, under up to 24 edits
+const PLACES = 60000;
+const CELLS = 160;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var is_open: i64[CELLS];
+var price: f64[CELLS];
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# A cost: 1 most often, few others so that many cells share the least, and what is not stored as it is.
+fn some_cost(): f32 {
+    var k = below(12);
+    var c: f32 = 1.0;
+    if (k == 0) { c = 0.5; }
+    if (k == 1) { c = 0.25; }
+    if (k == 2) { c = 3.0; }
+    if (k == 3) { c = F32_INFINITY; }
+    if (k == 4) { c = -1.0; }
+    if (k == 5) { c = F32_NAN; }
+    return c;
+}
+
+# What a grid stores for `c` over a cell that costs `was`.
+fn stored(c: f32, was: f64): f64 {
+    var x: f64 = c;
+    var least: f64 = _RAASTA_F32_EPSILON;
+    if (x != x) { return was; }
+    if (x < least) { return least; }
+    return x;
+}
+
+# One random edit of `g` and of the lists.
+fn edit(g: *RaastaNavGrid): i64 {
+    var w = g.width;
+    var h = g.height;
+    var x0 = below(w + 6) - 3;
+    var y0 = below(h + 6) - 3;
+    var x1 = x0 + below(7) - 1;
+    var y1 = y0 + below(5) - 1;
+    var what = below(8);
+    var c: f32 = some_cost();
+    if (below(9) == 0) { x0 = -9223372036854775807; }
+    if (below(9) == 0) { x1 = 9223372036854775807; }
+    if (what == 0) { raasta_nav_grid_block_rect(g, x0, y0, x1, y1); }
+    if (what == 1) { raasta_nav_grid_unblock_rect(g, x0, y0, x1, y1); }
+    if (what == 2) { raasta_nav_grid_set_cost_rect(g, x0, y0, x1, y1, c); }
+    if (what == 3 || what == 4) {
+        x1 = x0;
+        y1 = y0;
+        if (what == 3) { raasta_nav_grid_set_walkable(g, x0, y0, 0); }
+        if (what == 4) { raasta_nav_grid_set_cost(g, x0, y0, c); }
+    }
+    if (what == 5) {
+        x0 = 0;
+        y0 = 0;
+        x1 = w;
+        y1 = h;
+        if (below(4) > 0) { return 0; }
+        raasta_nav_grid_clear(g);
+    }
+    for (var i = 0; i < w * h && what < 6; i += 1) {
+        var x = i % w;
+        var y = i / w;
+        if (x < x0 || x > x1 || y < y0 || y > y1) { continue; }
+        if (what == 0 || what == 3) { is_open[i] = 0; }
+        if (what == 1 || what == 5) { is_open[i] = 1; }
+        if (what == 2 || what == 4) { price[i] = stored(c, price[i]); }
+        if (what == 5) { price[i] = 1.0; }
+    }
+    if (what < 6) { return 0; }
+    # A circle, whose cells are taken one by one.
+    var at: HVec2f;
+    var middle: HVec2f;
+    var p: RaastaGridPos;
+    hvec2f_set(&at, f64_from(below(4 * w)) / 4.0, f64_from(below(4 * h)) / 4.0);
+    var r: f64 = f64_from(below(20)) / 4.0 - 0.5;
+    if (what == 6) { raasta_nav_grid_block_circle(g, &at, r); } else { raasta_nav_grid_unblock_circle(g, &at, r); }
+    for (var i = 0; i < w * h; i += 1) {
+        if (raasta_grid_pos_new(&p, i % w, i / w) != RAASTA_ERR_NONE) { expect(0, "a cell of the grid"); }
+        raasta_nav_grid_grid_to_world(g, &p, &middle);
+        var mx: f64 = middle.x;                    # cells of 1 have exact middles
+        var my: f64 = middle.y;
+        var cx: f64 = at.x;
+        var cy: f64 = at.y;
+        var d: f64 = (mx - cx) * (mx - cx) + (my - cy) * (my - cy);
+        if (r >= 0.0 && d <= r * r) { is_open[i] = what - 6; }
+    }
+    return 0;
+}
+
+# Compares the grid with the lists.
+fn compare(g: *RaastaNavGrid): i64 {
+    var least: f64 = 1.0;
+    var cells = 0;
+    var others = 0;
+    var same = 1;
+    for (var i = 0; i < g.width * g.height; i += 1) {
+        var c: f64 = raasta_nav_grid_cost(g, i % g.width, i / g.width);
+        var want: f64 = price[i];
+        if (c != want || raasta_nav_grid_is_walkable(g, i % g.width, i / g.width) != is_open[i]) { same = 0; }
+        if (want != 1.0) { others = others + 1; }
+        if (want > 1.0) { want = 1.0; }
+        if (want < least) {
+            least = want;
+            cells = 0;
+        }
+        if (want == least) { cells = cells + 1; }
+    }
+    expect(same, "every cell is as the list has it");
+    var kept: f64 = g.min_cost;
+    expect(kept == least && g.min_cost_cells == cells && g.non_unit_costs == others, "what follows from the costs");
+    return 0;
+}
+
+# The nearest open cell against the whole list, in f64 for near positions, where it is exact.
+fn nearest(g: *RaastaNavGrid): i64 {
+    var p: RaastaGridPos;
+    var q: RaastaGridPos;
+    q.x = 77;
+    q.y = 78;
+    var x = below(60) - 25;
+    var y = below(60) - 25;
+    if (raasta_grid_pos_new(&p, x, y) != RAASTA_ERR_NONE) { expect(0, "a cell near the grid"); }
+    var best = 0 - 1;
+    var gap = 0;
+    for (var i = 0; i < g.width * g.height; i += 1) {
+        if (is_open[i] == 0) { continue; }
+        var dx = i % g.width - x;
+        var dy = i / g.width - y;
+        if (best >= 0 && dx * dx + dy * dy >= gap) { continue; }
+        best = i;
+        gap = dx * dx + dy * dy;
+    }
+    var found = raasta_nav_grid_nearest_walkable(g, &p, &q);
+    expect(found == (best >= 0), "a nearest cell where one is open");
+    if (found == 1) { expect(q.y * g.width + q.x == best, "... and no other is nearer"); }
+    if (found == 0) { expect(q.x == 77 && q.y == 78, "... and none is written without one"); }
+    # From the corners of the i32s, an answer is an open cell.
+    p.x = (below(2) << 32) - 2147483648 - below(2);
+    p.y = (below(2) << 32) - 2147483648 - below(2);
+    if (raasta_nav_grid_nearest_walkable(g, &p, &q) == 1) { found = raasta_nav_grid_is_walkable(g, q.x, q.y); }
+    expect(found == (best >= 0), "from as far as there is");
+    return 0;
+}
+
+# One grid's life. With `starve` its copies run out of memory at some point.
+fn one_grid(starve): i64 {
+    var g: RaastaNavGrid;
+    var twin: RaastaNavGrid;
+    var text: RaastaBuf;
+    var w = 1 + below(16);
+    var h = 1 + below(CELLS / w);
+    raasta_nav_grid_init(&g, 0);
+    raasta_buf_init(&text, 0);
+    if (raasta_nav_grid_try_new(&g, w, h, 1.0, 0) != RAASTA_ERR_NONE) { return expect(0, "a small grid"); }
+    for (var i = 0; i < w * h; i += 1) {
+        is_open[i] = 1;
+        price[i] = 1.0;
+    }
+    for (var n = below(24); n >= 0; n -= 1) {
+        edit(&g);
+        compare(&g);
+        nearest(&g);
+    }
+    if (starve == 1) { fl_fail_after(below(9)); }
+    var e = raasta_nav_grid_clone(&twin, &g);
+    if (e == RAASTA_ERR_NONE) { compare(&twin); }
+    expect(e == RAASTA_ERR_NONE || (starve == 1 && twin.width == 0), "a clone, or none");
+    e = raasta_nav_grid_to_json(&g, &text);
+    expect(e == RAASTA_ERR_NONE || (starve == 1 && text.len == 0), "a document, or none");
+    if (e == RAASTA_ERR_NONE) {
+        e = raasta_nav_grid_try_new(&twin, 200, 200, 2.0, 0);
+        expect(e == RAASTA_ERR_NONE || twin.width == 0 || twin.width == w, "a larger grid, or the one that was");
+        e = raasta_nav_grid_from_json(&twin, text.ptr, text.len, 0);
+        if (e == RAASTA_ERR_NONE) { compare(&twin); }
+        expect(e == RAASTA_ERR_NONE || (starve == 1 && e == RAASTA_ERR_OUT_OF_MEMORY), "a grid that is read, or none");
+    }
+    fl_fail_after(0 - 1);
+    compare(&g);
+    raasta_nav_grid_drop(&g);
+    raasta_nav_grid_drop(&twin);
+    raasta_buf_drop(&text);
+    return 0;
+}
+
+# One position of any bits in a grid of any cell size: x − k·size, rounded once, says which cells it is not in.
+fn one_place(): i64 {
+    var x: f32 = 0.0;
+    var s: f32 = 0.0;
+    store32(&x, below(4294967296));
+    store32(&s, below(0x7F800000));
+    if (below(2) == 0) {                                       # sizes and positions near each other
+        s = 0.5 + f64_from(below(1000)) / 128.0;
+        x = f64_from(below(2000000) - 1000000) / 64.0;
+    }
+    var size: f64 = s;
+    var at: f64 = x;
+    if (size <= 0.0) { return 0; }
+    if (at != at) { return 0; }
+    var k = _raasta_cell_along(at, size);
+    expect(k >= _RAASTA_I32_MIN && k <= _RAASTA_I32_MAX, "a cell is an i32");
+    var low: f64 = f64_from(k);
+    var high: f64 = f64_from(k + 1);
+    var past: f64 = f64_fma(-low, size, at);
+    var left: f64 = f64_fma(-high, size, at);
+    expect(past >= 0.0 || k == _RAASTA_I32_MIN, "a position is not before its cell");
+    expect(left < 0.0 || k == _RAASTA_I32_MAX, "... and not past it");
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    for (var i = 0; i < GRIDS; i += 1) { one_grid(i & 1); }
+    for (var i = 0; i < PLACES; i += 1) { one_place(); }
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

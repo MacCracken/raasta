@@ -1,11 +1,13 @@
 """The golden module `logging`: the level that `init` and `init_with_level` take from `RAASTA_LOG` and from their default (D14, ADR 005
-row 110). Class A. Levels are Rust's numbers: 0 off, 1 error, 2 warn, 3 info, 4 debug, 5 trace. tests/logging.tcyr replays it, since the
+row 110). `init`'s default is the port's, warn, where 1.1.0 has info (E28). Class A. Levels are Rust's numbers: 0 off, 1 error, 2 warn, 3 info, 4 debug, 5 trace. tests/logging.tcyr replays it, since the
 module is compiled only with `-D RAASTA_LOGGING`. (falak 2.1.1's emit/logging.py, for raasta's name.)
 """
 import itertools
 
 import golden as G
 from model import logfilter as L
+
+INIT = L.lenient("warn")
 
 WORDS = ["trace", "debug", "info", "warn", "error", "off", "TRACE", "Debug", "iNFO", "0", "1", "2", "3", "4", "5", "05", "0000000000000000000005"]
 REFUSED = ["6", "10", "15", "51", "raasta=12", "-1", "-0", "1.0", "99999999999999999999999", "18446744073709551619", "+3", "+", " ", "\t", " debug",
@@ -30,10 +32,10 @@ def emit():
     for text in REFUSED:
         if L.level(text) is not None:
             raise ValueError(f"{text!r} should be refused")
-    m.row("logging::init", "A", [G.NONE], [G.i(3)], "unset")
+    m.row("logging::init", "A", [G.NONE], [G.i(INIT)], "unset")
     for text in dict.fromkeys(values + REFUSED):
         lv = L.level(text)
-        m.row("logging::init", "A", [G.s(text)], [G.i(3 if lv is None else lv)], "refused: the default" if lv is None else "")
+        m.row("logging::init", "A", [G.s(text)], [G.i(INIT if lv is None else lv)], "refused: the default" if lv is None else "")
     for default in dict.fromkeys(DEFAULTS + values + REFUSED):
         m.row("logging::init_with_level", "A", [G.s(default), G.NONE], [G.i(L.lenient(default))], "unset")
     for default, text in itertools.product(DEFAULTS, ["", "debug", "raasta=warn", "other=debug", "6"]):

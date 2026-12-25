@@ -56,13 +56,14 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 | Module | Rows | Class | What it is |
 |---|---:|---|---|
 | `constants` | 4 | B | `src/constants.cyr`, read back |
-| `math` | 3,212 | B, C | `sin`, `cos` and `hypot` on their specials, the ends of their kernels' branches and raasta's ranges; `max`, `min` and `clamp`, with NaNs, zeros of both signs and ties; and 393 roundings of an f64 to an f32 |
+| `math` | 3,294 | B, C | `sin`, `cos` and `hypot` on their specials, the ends of their kernels' branches and raasta's ranges; `max`, `min` and `clamp`, with NaNs, zeros of both signs and ties; 393 roundings of an f64 to an f32; and Rust's `as i32` of an f64 |
 | `text` | 2,278 | A | an f32's `{}` and serde_json text, and an f64's serde_json text |
 | `heap` | 144 | S | the order in which entries leave a search's heap, many of them tied, with pushes and pops mixed |
 | `error` | 27 | A | the text of 1.1.0's three errors |
 | `json` | 2,167 | A | documents of an f32, a count, a list of vectors, `NavError` and the three types of `path.rs`, whole and damaged: the text written back, or the refusal; and values written, some of which no reader takes back |
 | `path` | 192 | B, S | a path's four constructors, with its length |
 | `logging` | 550 | A | the level that each `RAASTA_LOG` and each default gives, by tracing-subscriber's rules |
+| `grid` | 2,617 | A, B, S | `GridPos` and `NavGrid` without the searches: distances, grids made and refused, scripts of edits with the costs that follow, places in the world, the nearest open cell, and documents, whole and damaged |
 
 `tests/parity.tcyr` replays every module that `modules.txt` lists but `logging`, which is `tests/logging.tcyr`'s, and fails on a row it does not know. `gen.py` also writes two files that are
 committed: `src/constants.cyr` and `tests/parity_const.cyr`.

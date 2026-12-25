@@ -14,11 +14,11 @@ No Rust is run.
 The golden modules, one tests/golden/<name>.tsv each, replayed by tests/parity.tcyr, and `logging` by tests/logging.tcyr. modules.txt lists them:
 - `constants`: the bits of each generated constant, so the replay proves that the compiler reads every literal alike;
 - `math`: sin, cos and hypot, the transcendentals 1.1.0 calls, each rounded once by MPFR; D1's rounding, f64 to f32; and Rust's
-  `max`, `min` and `clamp`;
+  `max`, `min`, `clamp` and `as i32`;
 - `text`: Rust's `{}` of an f32, and serde_json's text of an f32 and an f64, from the exact value;
 - `heap`: the order in which a search's open entries leave, each found as the least of a plain list;
 - `error`: the texts of 1.1.0's errors, from the spec's own format strings;
-- `json`, `path` and `logging`, and every module after them: emit/<name>.py.
+- `json`, `path`, `logging` and `grid`, and every module after them: emit/<name>.py.
 """
 import hashlib
 import math
@@ -31,8 +31,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from emit import json as emit_json, logging as emit_logging, path as emit_path  # noqa: E402
+from emit import grid as emit_grid, json as emit_json, logging as emit_logging, path as emit_path  # noqa: E402
 from model import num as N  # noqa: E402
+from model.grid import to_i32  # noqa: E402
 
 import golden as G  # noqa: E402
 import mpfr_ref as M  # noqa: E402
@@ -129,6 +130,9 @@ def math_rows():
     for x in SPECIAL + [ulps(1.0, -1), ulps(1.0, 1)]:
         for lo, hi in ((0.0, 1.0), (-0.0, 0.0), (0.5, 2.0), (-1.0, math.inf)):
             m.row("f64::clamp", "A", [G.f(x), G.f(lo), G.f(hi)], [G.f(N.clamp(x, lo, hi))])
+    ends = [ulps(s * 2.0 ** 31, d) + off for s in (1.0, -1.0) for d in (-1, 0, 1) for off in (0.0, -1.0, 1.0)]
+    for x in unique(SPECIAL + ends + [2.5, -2.5, 0.9999999999999999, 1e300, -1e300] + [rng.uniform(-3e9, 3e9) for _ in range(40)]):
+        m.row("f64::as_i32", "A", [G.f(x)], [G.i(to_i32(x))])
     return m
 
 
@@ -199,7 +203,7 @@ def text_rows():
 
 # Every committed generated file: path → its text's maker. literals.py reads this table.
 COMMITTED = {"src/constants.cyr": constants_file, "tests/parity_const.cyr": parity_const}
-MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit, emit_logging.emit)
+MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit, emit_logging.emit, emit_grid.emit)
 
 
 def committed():

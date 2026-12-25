@@ -42,6 +42,32 @@ fn _raasta_json_put_f32s(out: *RaastaBuf, p, n): i64 {
     return e | _raasta_buf_cstr(out, "]");
 }
 
+# Appends the 64 bits of n as an unsigned number: Rust's u64.
+#must_use
+fn _raasta_json_put_u64(out: *RaastaBuf, n): i64 {
+    if (n >= 0) { return _raasta_buf_int(out, n); }
+    var tens = (n >> 1) / 5;                       # `>>` brings in a zero, so half of n is an i64
+    return _raasta_buf_int(out, tens) | _raasta_buf_int(out, n - 10 * tens);
+}
+
+# Appends the `n` 64-bit words at `p` as an array of unsigned numbers.
+#must_use
+fn _raasta_json_put_u64s(out: *RaastaBuf, p, n): i64 {
+    var e = _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < n; k += 1) {
+        if (k > 0) { e = e | _raasta_buf_cstr(out, ","); }
+        e = e | _raasta_json_put_u64(out, load64(p + 8 * k));
+    }
+    return e | _raasta_buf_cstr(out, "]");
+}
+
+# Appends `true`, or `false` for 0.
+#must_use
+fn _raasta_json_put_bool(out: *RaastaBuf, on): i64 {
+    if (on == 0) { return _raasta_buf_cstr(out, "false"); }
+    return _raasta_buf_cstr(out, "true");
+}
+
 # Appends the `n` vectors at `p`, of `width` f32s each, as an array of arrays.
 #must_use
 fn _raasta_json_put_vectors(out: *RaastaBuf, p, n, width): i64 {
@@ -197,6 +223,49 @@ fn _raasta_json_vectors(r: *RaastaJson, v, width, b: *RaastaBuf): i64 {
 fn _raasta_json_count(r: *RaastaJson, v): i64 {
     if (bayan_json_v_is_int(v) && bayan_json_v_int(v) >= 0) { return bayan_json_v_int(v); }
     return _raasta_json_not(r, v, "expected a count");
+}
+
+# The node `v` as an i32: a number without a point or an exponent, and not -0.
+fn _raasta_json_i32(r: *RaastaJson, v): i64 {
+    var n = bayan_json_v_int(v);
+    if (bayan_json_v_is_int(v) && n >= _RAASTA_I32_MIN && n <= _RAASTA_I32_MAX) { return n; }
+    return _raasta_json_not(r, v, "expected a 32-bit integer");
+}
+
+# The node `v` as a boolean: 1 or 0.
+fn _raasta_json_bool(r: *RaastaJson, v): i64 {
+    if (bayan_json_v_is_bool(v)) { return bayan_json_v_bool(v); }
+    return _raasta_json_not(r, v, "expected true or false");
+}
+
+# Appends the numbers of the array node `v`, each a u64, to `b`, whose elements they are.
+fn _raasta_json_u64s(r: *RaastaJson, v, b: *RaastaBuf): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    if (_raasta_buf_reserve(b, b.len + n, 8) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
+        var w = bayan_json_v_arr_get(v, k);
+        if (bayan_json_v_is_uint(w) == 0) { _raasta_json_count(r, w); }                 # past an i64 it is a UINT
+        store64(b.ptr + 8 * b.len, bayan_json_v_uint(w));
+        b.len = b.len + 1;
+    }
+    return 0;
+}
+
+# Appends the costs of the array node `v` to `b`, whose elements they are: f32s, and infinity for `null`, as it is
+# written.
+fn _raasta_json_costs(r: *RaastaJson, v, b: *RaastaBuf): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    if (_raasta_buf_reserve(b, b.len + n, 4) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
+        var c = bayan_json_v_arr_get(v, k);
+        var x: f32 = F32_INFINITY;
+        if (bayan_json_v_is_null(c) == 0) { x = _raasta_json_f32(r, c); }
+        store32(b.ptr + 4 * b.len, load32(&x));
+        b.len = b.len + 1;
+    }
+    return 0;
 }
 
 # The node `v` as an enum's variant, `"Name"` or `{"Name":payload}`: the k in `low` to `high` whose name, `name(k)`, it

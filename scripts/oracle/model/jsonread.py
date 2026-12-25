@@ -1,10 +1,11 @@
 """How 1.1.0 reads JSON: serde_json 1.0.157's `from_str` into the serde types, by their recorded Rust declarations (ADR 009).
 
 Transcribed from serde_json's src/de.rs and src/read.rs, serde_derive 1.0.230's visitors and glam 0.29.3's, the versions 1.1.0's Cargo.lock
-pins. Values are jsontext.py's: `text(ty, read(ty, doc)[0])` is the document 1.1.0 would write back. The one difference is meant
-(ADR 005 row 107): an f32 is the correctly rounded value of its text, where 1.1.0 rounds it to an f64 first, and that not always
-correctly, since serde_json is built without `float_roundtrip`. (falak 2.1.1's scripts/oracle/emit/jsonread.py, given f32s, vectors,
-tuple structs and variants with fields. Maps, and the checks some types make on loading, join with the modules that have them.)
+pins. Values are jsontext.py's: `text(ty, read(ty, doc)[0])` is the document 1.1.0 would write back. Two differences are meant.
+One is ADR 005 row 107: an f32 is the correctly rounded value of its text, where 1.1.0 rounds it to an f64 first, and that not always
+correctly, since serde_json is built without `float_roundtrip`. The other is a `null` among a grid's costs, which is infinity (row 24) and which
+1.1.0 writes and refuses: `Reader.wider` notes it. (falak 2.1.1's scripts/oracle/emit/jsonread.py, given f32s, vectors, tuple structs and
+variants with fields. Maps join with the modules that have them, and so do the checks some types make on loading: `CHECKS`.)
 """
 import math
 import re
@@ -12,6 +13,7 @@ import re
 import mpfr_ref as M
 
 from . import jsontext as J
+from .rules import EPSILON
 
 DEPTH = 128             # the open containers the port's parser allows (bayan's limit)
 ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
@@ -23,10 +25,10 @@ class Refused(Exception):
 
 
 class Reader:
-    """`mapped` collects what serde_json reads and the port refuses (ADR 005 row 108)."""
+    """`mapped` collects what serde_json reads and the port refuses (ADR 005 rows 108 and 112), `wider` what the port alone reads."""
 
     def __init__(self, doc):
-        self.s, self.i, self.depth, self.mapped = doc, 0, 0, set()
+        self.s, self.i, self.depth, self.mapped, self.wider = doc, 0, 0, set(), set()
 
     def peek(self):
         return self.s[self.i] if self.i < len(self.s) else ""
@@ -87,9 +89,16 @@ class Reader:
         kind, n, _ = self.number()
         if kind == "F64" or not lo <= n <= hi:
             raise Refused(f"not a {ty}")
-        if n >= 2 ** 63:
+        if n >= 2 ** 63 and ty == "usize":
             self.mapped.add("a count past an i64")
         return n
+
+    def cost(self):
+        if self.blank() != "n":
+            return self.f32()
+        self.word("null")
+        self.wider.add("a null cost")
+        return math.inf
 
     def bool(self):
         c = self.blank()
@@ -264,14 +273,15 @@ class Reader:
         return value
 
     def read(self, ty):
-        if ty in ("f32", "bool"):
+        if ty in ("f32", "bool", "cost"):
             return getattr(self, ty)()
         if ty in J.INTS:
             return self.integer(ty)
         if ty in J.NEWTYPES:
             return self.read(J.NEWTYPES[ty])
         if ty in J.STRUCTS:
-            return self.struct(J.STRUCTS[ty])
+            value = self.struct([(n, "Vec<cost>" if (ty, n) in J.COSTS else t) for n, t in J.STRUCTS[ty]])
+            return CHECKS[ty](self, value) if ty in CHECKS else value
         if ty in J.ENUMS:
             return self.enum(ty)
         if m := re.fullmatch(r"Option<(.+)>", ty):
@@ -284,8 +294,26 @@ class Reader:
         return self.seq(J.items(ty, None))                   # a vector, an array or a tuple; a ValueError for a type without a reader
 
 
+def nav_grid(r, value):
+    """`TryFrom<NavGridData>`: refuses what does not fit together, and raises each cost to the least there is."""
+    width, height, size, words, costs, diagonal = value
+    cells = width * height
+    if not (math.isfinite(size) and size > 0.0):
+        raise Refused("invalid cell size")
+    if cells >= 2 ** 64:
+        raise Refused("grid dimensions overflow")
+    if len(words) != (cells + 63) // 64 or len(costs) != cells:
+        raise Refused("a word for every 64 cells, and a cost for each")
+    if max(width, height) > 2 ** 31:
+        r.mapped.add("a side past 2147483648 cells")
+    return [width, height, size, words, [max(c, EPSILON) for c in costs], diagonal]
+
+
+CHECKS = {"NavGrid": nav_grid}
+
+
 def read(ty, doc):
-    """(value, what the port refuses in it): the bytes `doc` as a Rust `ty`. Raises Refused as serde_json returns an error."""
+    """(value, what the port refuses in it, what 1.1.0 refuses in it): the bytes `doc` as a Rust `ty`. Raises Refused as serde_json returns an error."""
     try:
         r = Reader(doc.decode())
     except UnicodeDecodeError:
@@ -293,7 +321,7 @@ def read(ty, doc):
     v = r.read(ty)
     if r.blank():
         raise Refused("trailing characters")
-    return v, r.mapped
+    return v, r.mapped, r.wider
 
 
 def self_checks():
@@ -303,15 +331,20 @@ def self_checks():
                           ("NavError", b'{"GridOverflow":[5,10]}', '{"GridOverflow":{"width":5,"height":10}}'),
                           ("NavError", b'{"InvalidCellSize":{"x":[1],"value":2}}', '{"InvalidCellSize":{"value":2.0}}'),
                           ("PathRequest", b"[[1,2],[3,4]]", '{"start":[1.0,2.0],"goal":[3.0,4.0]}'),
-                          ("PathResult", b'{"length":0,"waypoints":[],"status":"Found"}', '{"status":"Found","waypoints":[],"length":0.0}')):
-        v, _ = read(ty, doc)
+                          ("PathResult", b'{"length":0,"waypoints":[],"status":"Found"}', '{"status":"Found","waypoints":[],"length":0.0}'),
+                          ("GridPos", b"[-2147483648,7]", '{"x":-2147483648,"y":7}'),
+                          ("NavGrid", b'[2,1,1,[18446744073709551615],[0,null],false]',
+                           '{"width":2,"height":1,"cell_size":1.0,"walkable":[18446744073709551615],"costs":[1.1920929e-7,null],"allow_diagonal":false}')):
+        v, *_ = read(ty, doc)
         assert J.text(ty, v)[0] == want, (ty, doc, v)
     for ty, doc in (("f32", b"01"), ("f32", b"1."), ("f32", b"1e400"), ("f32", b"null"), ("u32", b"-0"), ("u32", b"1.0"), ("u32", b"4294967296"),
                     ("usize", b"18446744073709551616"), ("bool", b"1"), ("PathStatus", b'"found"'), ("PathStatus", b'{"Found":1}'),
                     ("NavError", b'"GridOverflow"'), ("NavError", b'{"GridOverflow":null}'), ("NavError", b'{"GridOverflow":[5]}'),
                     ("NavError", b'{"GridOverflow":[5,6,7]}'), ("NavError", b'{"EmptyMesh":{}}'), ("NavError", b'{"EmptyMesh":null,"EmptyMesh":null}'),
                     ("Vec2", b"[1]"), ("Vec2", b"[1,2,3]"), ("Vec2", b'{"x":1,"y":2}'), ("Vec2", b"[1,2,]"), ("PathRequest", b"{}"), ("PathRequest", b"[[1,2]]"),
-                    ("f32", b"1 2"), ("f32", b"")):
+                    ("f32", b"1 2"), ("f32", b""), ("GridPos", b"[2147483648,0]"), ("GridPos", b"[-0,0]"), ("NavGrid", b"[2,1,0,[1],[1,1],true]"),
+                    ("NavGrid", b"[2,1,1,[1],[1],true]"), ("NavGrid", b"[2,1,1,[],[1,1],true]"), ("NavGrid", b"[2,1,1,[-1],[1,1],true]"),
+                    ("NavGrid", b"[4294967296,4294967296,1,[],[],true]"), ("NavGrid", b"[2,1,1,[1],[1,1],1]")):
         try:
             got = read(ty, doc)
         except Refused:
