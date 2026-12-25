@@ -11,26 +11,22 @@ a speedup carries its numbers here and in the CHANGELOG.
 - ¹ the bench blocks a cell first and then times a new search from scratch, never a replan.
 - ² one map is reused and never reset, so what a round works on depends on how many came before it.
 
-**Method for the twins**: the minimum of three runs on one pinned core, with nothing else running, read against a floor (the
-same loop with no call).
-
-**The 11 twins of M2 part 2 were not timed that way.** The host was busy with other work, a load of 40 to 47 on 16 threads, on 2026-12-24. Each
-figure is the least of 20 to 60 short windows (five for `astar_200x200_batch20`) in each of four runs on one pinned core; the floor was 14 ns. P6's
-loops, timed in turn with them, took 1.24 to 1.34 times what P6 has on record, so these figures are likely to be too high by about as much. They
-are to be taken again on a quiet host.
+**Method for the twins**: the least of many short windows, in each of five runs on one pinned core of a quiet host, read against a floor, the
+same loop with a call that asks nothing: 12 ns. The load on 16 threads, on 2026-12-24, was 2 for A\*, its variants and the components, and 5 to 8
+for jump points and the query.
 
 Figures are ns per call. "—" is a twin not yet landed. What the twins are expected to take is P6's forecast, in
 [`port-parity.md`](development/port-parity.md); a forecast never stands in this table.
 
 | Bench | Rust 1.1.0 | Cyrius |
 |---|---:|---:|
-| `grid_astar_10x10` | 1,099 | 4,312 |
-| `grid_astar_50x50` | 5,652 | 24,667 |
-| `grid_astar_100x100` | 12,782 | 54,772 |
-| `grid_astar_50x50_obstacles` | 35,027 | 145,980 |
-| `jps_50x50` | 13,673 | — |
-| `jps_100x100` | 52,261 | — |
-| `jps_50x50_obstacles` | 10,278 | — |
+| `grid_astar_10x10` | 1,099 | 3,660 |
+| `grid_astar_50x50` | 5,652 | 20,842 |
+| `grid_astar_100x100` | 12,782 | 45,919 |
+| `grid_astar_50x50_obstacles` | 35,027 | 122,036 |
+| `jps_50x50` | 13,673 | 19,828 |
+| `jps_100x100` | 52,261 | 70,057 |
+| `jps_50x50_obstacles` | 10,278 | 26,402 |
 | `theta_50x50` | 44,595 | — |
 | `theta_50x50_obstacles` | 121,440 | — |
 | `flow_field_20x20` | 21,078 | — |
@@ -49,16 +45,16 @@ Figures are ns per call. "—" is a twin not yet landed. What the twins are expe
 | `agent_tick` | 33.1 | — |
 | `rvo_step_20_agents` | 8,732 | — |
 | `crowd_step_20_agents` | 9,612 | — |
-| `grid_astar_batch_100` | 821,090 | 3,129,000 |
+| `grid_astar_batch_100` | 821,090 | 2,605,000 |
 | `hpa_200x200_batch20` | 1,526,000 | — |
 | `hpa_build_200x200` | 5,192,500 | — |
-| `astar_200x200_batch20` | 58,492,000 | 245,378,000 |
+| `astar_200x200_batch20` | 58,492,000 | 179,341,000 |
 | `lazy_theta_50x50` | 11,622 | — |
-| `bidirectional_50x50` | 6,892 | 30,794 |
-| `fringe_50x50` | 7,709 | 31,849 |
-| `weighted_astar_50x50_w2` | 7,391 | 26,879 |
-| `connected_components_50x50` | 146,590 | 178,618 |
-| `query_object_50x50` | 7,628 | — |
+| `bidirectional_50x50` | 6,892 | 24,752 |
+| `fringe_50x50` | 7,709 | 24,117 |
+| `weighted_astar_50x50_w2` | 7,391 | 21,855 |
+| `connected_components_50x50` | 146,590 | 149,217 |
+| `query_object_50x50` | 7,628 | 19,994 |
 | `dstar_compute_50x50` | 2,512,400 | — |
 | `dstar_replan_50x50` ¹ | 2,233,000 | — |
 | `navmesh_path_costs_100` | 2,682 | — |
@@ -78,4 +74,4 @@ Figures are ns per call. "—" is a twin not yet landed. What the twins are expe
 | `heightfield_bake_obstacles` | 278,960 | — |
 | `tiled_path_8x8_tiles_long` | 323,770 | — |
 | `tiled_path_32x32_tiles_short` | 3,532 | — |
-| `partial_path_50x50_blocked` | 274,800 | 601,801 |
+| `partial_path_50x50_blocked` | 274,800 | 490,483 |

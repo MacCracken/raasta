@@ -31,7 +31,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M1 part 3: `logging` and spans, and the close of M1 | done 2026-12-24 |
 | M2 part 1: `grid`: cells, storage, costs, places, areas, the nearest open cell, JSON | done 2026-12-24 |
 | M2 part 2: `grid_search`: A\* and its variants, components, `RectSearch`; the bench twins of all of these | done 2026-12-24 |
-| M2 part 3: `grid_jps` and `query` | — |
+| M2 part 3: `grid_jps` and `query` | done 2026-12-24 |
 | M2 part 4: `grid_theta`, with line of sight | — |
 | M2 part 5: `grid_flow` and `influence`, and the close of M2 | — |
 | M3–M9 | — |
@@ -254,16 +254,30 @@ written** (plan §5).
   `src/logging.cyr`. The gate's run with the spans caught two suites that did not.
 - **50 more of `grid.rs`'s tests** are ported, and **the first 11 bench twins** (`tests/grid.bcyr`). `tests/walks.cyr` holds 1.1.0's test helpers, a
   judge of steps and a solver without order or estimate, for the parts to come.
-- **Speed**: 2.2 to 4.5 times Rust's record for a path, and 1.2 times for connected components
-  ([`benchmarks-rust-v-cyrius.md`](../benchmarks-rust-v-cyrius.md)). That is above P6's forecast, and the host was busy, so the figures are to be taken
-  again. [`port-parity.md`](port-parity.md) has what was tried.
+- **Speed**, timed again on a quiet host after the commit: 1.8 to 3.7 times Rust's record for a path, and level with it for connected components
+  ([`benchmarks-rust-v-cyrius.md`](../benchmarks-rust-v-cyrius.md)). That is above P6's forecast for most of the paths. [`port-parity.md`](port-parity.md)
+  has what was tried.
 - **Planted faults**: 151 of 155 in the module; the other four change no answer. The first round caught 143, which showed six gaps in the suite, one in
   the golden rows, and a line that did nothing. In the gate 46 of 46. See [`port-parity.md`](port-parity.md).
+
+### M2 part 3, 2026-12-24
+
+- **`grid_jps`**: jump point search, where every cell costs 1 and steps may be diagonal; A\* elsewhere, as in 1.1.0. The model and four sweeps had it
+  already, and 17 of 18 faults in the model are found by them; the other changes no answer.
+- **`query`**: `GridPathQuery`, a record that a caller keeps, over the search that all of A\*'s variants share. The module is complete, so the gate now
+  asks for its whole surface and all its tests.
+- **One small difference** is new (ADR 005 row 116), and **one choice came up**: which searches get a form that takes the caller's record (E29).
+- **Golden rows**: 854 of jump points in `grid_search`, and the module `query` with 158, whose rows are several searches with one record; 14,436 in
+  eleven modules.
+- **17 more of `grid.rs`'s tests** are ported, all 9 of `query.rs`'s, and 4 bench twins.
+- **Speed**: jump points take 1.3 to 2.6 times Rust's record, and a query 2.6 times. [`port-parity.md`](port-parity.md) says when jump points pay.
+- **Planted faults**: 103 of 106 in the two modules; the other three change no answer. In the gate 46 of 46. See [`port-parity.md`](port-parity.md).
 
 ## Open questions
 
 - **For M8**: sakshi keeps one stack of spans for the whole process, so `parallel`'s workers must open none.
 
+- **E29**, needed by the close of M2 (plan §3.4): which searches get a form that takes the caller's query record? Proposed: A\* alone, as in 1.1.0.
 - **E20 to E23**, needed by M4 (plan §3.4): an eroded polygon can become several; "too narrow" is reported as the clearance that is kept;
   `smooth_path` uses the mesh's real walls; arcs in steps of 22.5°.
 - **E9**, needed by M7: does `separation` push harder when a neighbour is closer? Proposed: as it is, with the sentence
@@ -282,16 +296,16 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `query` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Eight suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (12,874 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (2,457) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
-runs out, `json.fcyr` damages 90,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver.
+Nine suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (13,886 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `query.tcyr` (171) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+runs out, `json.fcyr` damages 90,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition.
 `raasta.bcyr` times the heap and a buffer, and `grid.bcyr` holds the bench twins.
 
-The Rust test ledger stands at 97 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 11 have their twins.
+The Rust test ledger stands at 123 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 15 have their twins.
 
 ## Dependencies
 
@@ -308,4 +322,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M2 part 3, `grid_jps` and `query`, on the maintainer's word.
+M2 part 4, `grid_theta` with line of sight, on the maintainer's word.

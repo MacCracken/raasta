@@ -1,10 +1,11 @@
 # grid_search.fcyr — every search over random grids, against a solver without order or estimate, under
 # `cyrius fuzz --poison=ab --bounds`.
 #
-# Each path starts and ends where it should and makes only steps that may be made. A*, the fringe search, the one from
-# both ends and the one in a rectangle cost as little as any way can; the weighted one at most its weight times that;
-# and the partial one ends at the goal, or at the cell in reach nearest to it. There is a path exactly when there is a
-# way, which is what the components say too. Memory that runs out leaves a path as it was. Values are parity.tcyr's.
+# Each path starts and ends where it should and makes only steps that may be made. A*, the fringe search, the one
+# from both ends, jump points, a query that is kept and the one in a rectangle cost as little as any way can; the
+# weighted one at most its weight times that; and the partial one ends at the goal, or at the cell in reach nearest
+# to it. There is a path exactly when there is a way, which is what the components say too. Memory that runs out
+# leaves a path as it was. A jump goes where 1.1.0's own words for it say. Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -16,14 +17,17 @@ include "src/path.cyr"
 include "src/logging.cyr"
 include "src/grid.cyr"
 include "src/grid_search.cyr"
+include "src/grid_jps.cyr"
+include "src/query.cyr"
 include "tests/walks.cyr"
 
 const GRIDS = 4000;                # each of up to 144 cells, with one pair of ends for every search
 const SIDE = 12;
-const HOWS = 5;
+const HOWS = 7;
 
 var state = 0x2545F4914F6CDD1D;
 var bad = 0;
+var kept: *RaastaGridPathQuery = 0;                        # the query that every grid is searched with
 
 # The next pseudo-random integer in 0 to n - 1 (xorshift64*).
 fn below(n): i64 {
@@ -77,6 +81,8 @@ fn search(how, g: *RaastaNavGrid, a: *RaastaGridPos, b: *RaastaGridPos, weight: 
     if (how == 2) { return raasta_nav_grid_find_path_weighted(g, a, b, weight, path, 0); }
     if (how == 3) { return raasta_nav_grid_find_path_fringe(g, a, b, path, 0); }
     if (how == 4) { return raasta_nav_grid_find_path_bidirectional(g, a, b, path, 0); }
+    if (how == 5) { return raasta_nav_grid_find_path_jps(g, a, b, path, 0); }
+    if (how == 6) { return raasta_grid_path_query_find_path(kept, g, a, b, path, 0); }
     return raasta_nav_grid_find_path(g, a, b, path, 0);
 }
 
@@ -216,6 +222,55 @@ fn rectangle(g: *RaastaNavGrid, q: *RaastaSearch, starve): i64 {
     return 0;
 }
 
+# 1.1.0's `jump_straight`, word for word: the index of the next jump point along a row or a column, or -1.
+fn plain_run(g: *RaastaNavGrid, x, y, dx, dy, goal): i64 {
+    while (1) {
+        x = x + dx;
+        y = y + dy;
+        if (raasta_nav_grid_is_walkable(g, x, y) == 0) { return 0 - 1; }
+        var i = y * g.width + x;
+        if (i == goal) { return i; }
+        for (var side = 1; side >= -1; side -= 2) {
+            var sx = x + side * (dx == 0);
+            var sy = y + side * (dy == 0);
+            var before = raasta_nav_grid_is_walkable(g, sx - dx, sy - dy);
+            if (raasta_nav_grid_is_walkable(g, sx, sy) == 1 && before == 0) { return i; }
+        }
+    }
+    return 0 - 1;
+}
+
+# And its `jump`, in any direction.
+fn plain_jump(g: *RaastaNavGrid, x, y, dx, dy, goal): i64 {
+    if (dx == 0 || dy == 0) { return plain_run(g, x, y, dx, dy, goal); }
+    while (walk_may_step(g, x, y, x + dx, y + dy) == 1) {
+        x = x + dx;
+        y = y + dy;
+        var i = y * g.width + x;
+        if (i == goal || plain_run(g, x, y, dx, 0, goal) >= 0 || plain_run(g, x, y, 0, dy, goal) >= 0) { return i; }
+    }
+    return 0 - 1;
+}
+
+# Every jump from every open cell of `g`, towards one goal.
+fn jumps(g: *RaastaNavGrid): i64 {
+    var cells = g.width * g.height;
+    var diagonal = g.allow_diagonal;
+    var goal = below(cells);
+    g.allow_diagonal = 1;
+    for (var k = 0; k < 9 * cells; k += 1) {
+        var x = k / 9 % g.width;
+        var y = k / 9 / g.width;
+        var dx = k % 3 - 1;
+        var dy = k / 3 % 3 - 1;
+        if ((dx == 0 && dy == 0) || raasta_nav_grid_is_walkable(g, x, y) == 0) { continue; }
+        var i = _raasta_nav_grid_jump(g, x, y, dx, dy, goal);
+        expect(i == plain_jump(g, x, y, dx, dy, goal), "a jump ends where 1.1.0's does");
+    }
+    g.allow_diagonal = diagonal;
+    return 0;
+}
+
 # Runs the rounds; a promise that was broken fails the harness.
 fn main(): i64 {
     alloc_init();
@@ -223,15 +278,20 @@ fn main(): i64 {
     var live = fl_live_count();
     var g: RaastaNavGrid;
     var q: RaastaSearch;
+    var used: RaastaGridPathQuery;
     _raasta_search_init(&q, 0);
+    kept = &used;
+    raasta_grid_path_query_init(kept, 0);
     for (var i = 0; i < GRIDS; i += 1) {
         some_grid(&g);
         searches(&g, i & 1);
         components(&g);
+        if (i % 4 == 0) { jumps(&g); }
         rectangle(&g, &q, (i >> 1) & 1);
         raasta_nav_grid_drop(&g);
     }
     _raasta_search_drop(&q);
+    raasta_grid_path_query_drop(kept);
     expect(fl_live_count() == live, "every block is given back");
     expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
     if (bad > 0) { return 1; }

@@ -1,5 +1,6 @@
-# grid.bcyr — the twins of 1.1.0's benches of a grid, on the same maps and with the same requests: here those of A*, its
-# variants, and connected components. A call starts from an empty path and frees it, as Rust's does.
+# grid.bcyr — the twins of 1.1.0's benches of a grid, on the same maps and with the same requests: here those of A*,
+# its variants, connected components, jump points, and a query that is kept. A call starts from an empty path and
+# frees it, as Rust's does.
 #
 # The other half of a time in docs/benchmarks-rust-v-cyrius.md is the floor, a loop with nothing in it, which is printed
 # last. A search that fails to end fails the harness, and so does a call that finds more or fewer paths than there are.
@@ -14,6 +15,8 @@ include "src/path.cyr"
 include "src/logging.cyr"
 include "src/grid.cyr"
 include "src/grid_search.cyr"
+include "src/grid_jps.cyr"
+include "src/query.cyr"
 
 enum What {
     ASTAR = 0;
@@ -22,12 +25,15 @@ enum What {
     FRINGE = 3;
     BOTH_ENDS = 4;
     COMPONENTS = 5;
-    NOTHING = 6;
+    JUMPS = 6;
+    QUERY = 7;
+    NOTHING = 8;
 }
 
 const REQUESTS = 100;
 
 var bad = 0;
+var kept: *RaastaGridPathQuery = 0;
 var asked = 0;                     # how many of the requests below a call makes
 var answers = 0;                   # how many of them had an answer, all calls together
 var starts: RaastaGridPos[REQUESTS];
@@ -66,6 +72,8 @@ fn call(what, g: *RaastaNavGrid): i64 {
         if (what == WEIGHTED) { e = raasta_nav_grid_find_path_weighted(g, a, b, 2.0, &out, 0); }
         if (what == FRINGE) { e = raasta_nav_grid_find_path_fringe(g, a, b, &out, 0); }
         if (what == BOTH_ENDS) { e = raasta_nav_grid_find_path_bidirectional(g, a, b, &out, 0); }
+        if (what == JUMPS) { e = raasta_nav_grid_find_path_jps(g, a, b, &out, 0); }
+        if (what == QUERY) { e = raasta_grid_path_query_find_path(kept, g, a, b, &out, 0); }
         if (what == COMPONENTS) { e = raasta_nav_grid_connected_components(g, &out, 0); }
         if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
         if (out.len > 0) { answers = answers + 1; }
@@ -92,6 +100,7 @@ fn time_calls(name: cstring, what, g: *RaastaNavGrid, windows, n, each): i64 {
 fn main(): i64 {
     alloc_init();
     var g: RaastaNavGrid;
+    var q: RaastaGridPathQuery;
     raasta_nav_grid_init(&g, 0);
 
     # rust benches/benchmarks.rs: grid_astar_10x10
@@ -106,6 +115,14 @@ fn main(): i64 {
     time_calls("bidirectional_50x50", BOTH_ENDS, &g, 60, 20, 1);
     time_calls("fringe_50x50", FRINGE, &g, 60, 20, 1);
     time_calls("weighted_astar_50x50_w2", WEIGHTED, &g, 60, 20, 1);
+
+    # rust benches/benchmarks.rs: jps_50x50, query_object_50x50
+    time_calls("jps_50x50", JUMPS, &g, 60, 20, 1);
+    kept = &q;
+    raasta_grid_path_query_init(kept, 0);
+    if (raasta_grid_path_query_new(kept, &g, 0) != RAASTA_ERR_NONE) { bad = bad + 1; }
+    time_calls("query_object_50x50", QUERY, &g, 60, 20, 1);
+    raasta_grid_path_query_drop(kept);
 
     # rust benches/benchmarks.rs: connected_components_50x50
     time_calls("connected_components_50x50", COMPONENTS, &g, 60, 1, 1);
@@ -128,10 +145,16 @@ fn main(): i64 {
     request(0, 0, 1, 49, 49);
     time_calls("grid_astar_50x50_obstacles", ASTAR, &g, 60, 4, 1);
 
+    # rust benches/benchmarks.rs: jps_50x50_obstacles
+    time_calls("jps_50x50_obstacles", JUMPS, &g, 60, 20, 1);
+
     # rust benches/benchmarks.rs: grid_astar_100x100
     open_grid(&g, 100);
     request(0, 0, 0, 99, 99);
     time_calls("grid_astar_100x100", ASTAR, &g, 60, 10, 1);
+
+    # rust benches/benchmarks.rs: jps_100x100
+    time_calls("jps_100x100", JUMPS, &g, 60, 5, 1);
 
     # rust benches/benchmarks.rs: astar_200x200_batch20
     open_grid(&g, 200);

@@ -1,21 +1,21 @@
-# parity_search.cyr — the replay of the golden module `grid_search`, for tests/parity.tcyr. A row starts with its map:
-# scripts/oracle/emit/grid_search.py says how it is written.
+# parity_search.cyr — the replay of the golden modules `grid_search` and `query`, for tests/parity.tcyr. A search starts
+# with its map: scripts/oracle/emit/grid_search.py says how it is written.
 
-# Makes `g` the row's map. Returns the input after it, or -1 for one that is not there.
+# Makes `g` the map that starts at input k. Returns the input after it, or -1 for one that is not there.
 #must_use
-fn _par_ground(g: *RaastaNavGrid): i64 {
-    if (_par_map(g) == 0) { return 0 - 1; }
-    var letters = _par_i(4);
-    for (var i = 0; i < load64(&_par_in_len + 24); i += 1) {
-        var c = load8(_par_i(3) + i);
+fn _par_ground(g: *RaastaNavGrid, k): i64 {
+    if (_par_map(g, k) == 0) { return 0 - 1; }
+    var letters = _par_i(k + 4);
+    for (var i = 0; i < load64(&_par_in_len + 8 * (k + 3)); i += 1) {
+        var c = load8(_par_i(k + 3) + i);
         if (c >= 97 && c < 97 + letters) {
-            raasta_nav_grid_set_cost(g, i % g.width, i / g.width, _par_h(5 + c - 97));
+            raasta_nav_grid_set_cost(g, i % g.width, i / g.width, _par_h(k + 5 + c - 97));
         } elif (c != 46) {
             return 0 - 1;
         }
     }
-    g.allow_diagonal = _par_i(5 + letters);
-    return 6 + letters;
+    g.allow_diagonal = _par_i(k + 5 + letters);
+    return k + 6 + letters;
 }
 
 # Makes `p` the cell whose coordinates are inputs k and k + 1.
@@ -97,7 +97,7 @@ fn _par_search(fp, n): i64 {
     var g: RaastaNavGrid;
     var out: RaastaBuf;
     raasta_buf_init(&out, 0);
-    var k = _par_ground(&g);
+    var k = _par_ground(&g, 0);
     var known = 1;
     if (k >= 0 && rect == 1) { _par_rect(&g, k, &out); }
     if (k >= 0 && ids == 1) {
@@ -113,6 +113,8 @@ fn _par_search(fp, n): i64 {
             e = e | raasta_nav_grid_find_path_weighted(&g, &a, &b, _par_h(k + 4), &out, 0);
         } elif (_par_eq(fp, n, "NavGrid::find_path_partial") == 1) {
             e = e | raasta_nav_grid_find_path_partial(&g, &a, &b, &out, 0);
+        } elif (_par_eq(fp, n, "NavGrid::find_path_jps") == 1) {
+            e = e | raasta_nav_grid_find_path_jps(&g, &a, &b, &out, 0);
         } elif (_par_eq(fp, n, "NavGrid::find_path_fringe") == 1) {
             e = e | raasta_nav_grid_find_path_fringe(&g, &a, &b, &out, 0);
         } elif (_par_eq(fp, n, "NavGrid::find_path_bidirectional") == 1) {
@@ -125,4 +127,32 @@ fn _par_search(fp, n): i64 {
     raasta_buf_drop(&out);
     raasta_nav_grid_drop(&g);
     return known;
+}
+
+# query: searches one after the other, from the first input on, all of them with one record.
+fn _par_query(fp, n): i64 {
+    if (_par_eq(fp, n, "GridPathQuery::find_path") == 0) { return 0; }
+    var q: RaastaGridPathQuery;
+    var g: RaastaNavGrid;
+    var out: RaastaBuf;
+    raasta_grid_path_query_init(&q, 0);
+    raasta_buf_init(&out, 0);
+    var k = 0;
+    while (k >= 0 && k < _par_in_n) {
+        var a: RaastaGridPos;
+        var b: RaastaGridPos;
+        var e = RAASTA_ERR_NONE;
+        var first = k == 0;
+        k = _par_ground(&g, k);
+        if (k >= 0) {
+            if (first == 1) { e = raasta_grid_path_query_new(&q, &g, 0); }
+            e = e | _par_cell(&a, k) | _par_cell(&b, k + 2) | raasta_grid_path_query_find_path(&q, &g, &a, &b, &out, 0);
+            if (e == RAASTA_ERR_NONE) { _par_got_path(&out); }
+            k = k + 4;
+        }
+        raasta_nav_grid_drop(&g);
+    }
+    raasta_buf_drop(&out);
+    raasta_grid_path_query_drop(&q);
+    return 1;
 }

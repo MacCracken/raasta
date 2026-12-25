@@ -1,6 +1,7 @@
-# grid_search.tcyr — A* and its variants, connected components, and the search inside a rectangle: the tests of 1.1.0's
-# grid.rs that need no other search, and what the port adds, which is an answer without a path, ends that lie in the
-# path, and memory that is owned, can run out, and is given back. Values are parity.tcyr's.
+# grid_search.tcyr — A* and its variants, jump point search, connected components, and the search inside a
+# rectangle: the tests of 1.1.0's grid.rs that need no other search, and what the port adds, which is an answer
+# without a path, ends that lie in the path, and memory that is owned, can run out, and is given back. Values are
+# parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -12,6 +13,7 @@ include "src/path.cyr"
 include "src/logging.cyr"
 include "src/grid.cyr"
 include "src/grid_search.cyr"
+include "src/grid_jps.cyr"
 include "tests/walks.cyr"
 
 enum How {
@@ -20,7 +22,8 @@ enum How {
     WEIGHTED = 2;
     FRINGE = 3;
     BOTH_ENDS = 4;
-    HOWS = 5;
+    JUMPS = 5;
+    HOWS = 6;
 }
 
 var at_start: RaastaGridPos = RaastaGridPos { 0, 0 };
@@ -52,6 +55,7 @@ fn search(how, g: *RaastaNavGrid, a: *RaastaGridPos, b: *RaastaGridPos, path: *R
     if (how == WEIGHTED) { return raasta_nav_grid_find_path_weighted(g, a, b, weight, path, err); }
     if (how == FRINGE) { return raasta_nav_grid_find_path_fringe(g, a, b, path, err); }
     if (how == BOTH_ENDS) { return raasta_nav_grid_find_path_bidirectional(g, a, b, path, err); }
+    if (how == JUMPS) { return raasta_nav_grid_find_path_jps(g, a, b, path, err); }
     return raasta_nav_grid_find_path(g, a, b, path, err);
 }
 
@@ -333,6 +337,164 @@ fn ported_variants() {
     return 0;
 }
 
+# grid.rs: jump points.
+fn ported_jumps() {
+    test_group("1.1.0's tests: jump point search");
+    var g: RaastaNavGrid;
+    grid(&g, 10, 10);
+    # rust src/grid.rs: jps_empty_grid
+    walk(JUMPS, &g, 0, 0, 9, 9);
+    assert(found.len == 10 && leads(&g) == 1, "from corner to corner");
+    # rust src/grid.rs: jps_path_around_wall
+    raasta_nav_grid_block_rect(&g, 0, 5, 7, 5);
+    walk(JUMPS, &g, 0, 0, 0, 9);
+    assert_eq(cheapest(&g), 1, "around a wall");
+    # rust src/grid.rs: jps_same_start_goal
+    remade(&g, 5, 5);
+    walk(JUMPS, &g, 2, 2, 2, 2);
+    assert_eq(only(2, 2), 1, "to where it starts");
+    # rust src/grid.rs: jps_blocked_start
+    raasta_nav_grid_set_walkable(&g, 0, 0, 0);
+    assert_eq(walk(JUMPS, &g, 0, 0, 4, 4), 0, "from a closed cell");
+    # rust src/grid.rs: jps_blocked_goal
+    raasta_nav_grid_clear(&g);
+    raasta_nav_grid_set_walkable(&g, 4, 4, 0);
+    assert_eq(walk(JUMPS, &g, 0, 0, 4, 4), 0, "to a closed cell");
+    # rust src/grid.rs: jps_no_path
+    remade(&g, 5, 1);
+    raasta_nav_grid_set_walkable(&g, 2, 0, 0);
+    assert_eq(walk(JUMPS, &g, 0, 0, 4, 0), 0, "past a closed cell of a row");
+    # rust src/grid.rs: jps_matches_astar_result
+    remade(&g, 20, 20);
+    wall(&g, 10, 0, 14);
+    walk(JUMPS, &g, 0, 0, 19, 19);
+    assert_eq(cheapest(&g), 1, "around a wall for no more than A*");
+    # rust src/grid.rs: jps_large_grid
+    remade(&g, 100, 100);
+    assert_eq(walk(JUMPS, &g, 0, 0, 99, 99), 100, "over a large grid");
+    # rust src/grid.rs: jps_fallback_cardinal_only
+    remade(&g, 5, 5);
+    g.allow_diagonal = 0;
+    assert_eq(walk(JUMPS, &g, 0, 0, 4, 4), 9, "without diagonals it is A*");
+    assert_eq(leads(&g), 1, "... and no step is one");
+    # rust src/grid.rs: jps_contiguous_path_with_obstacles
+    remade(&g, 15, 15);
+    wall(&g, 7, 0, 9);
+    raasta_nav_grid_block_rect(&g, 7, 10, 14, 10);
+    walk(JUMPS, &g, 0, 0, 14, 14);
+    assert_eq(cheapest(&g), 1, "around a corner of walls");
+    # rust src/grid.rs: jps_large_grid_with_maze
+    remade(&g, 200, 200);
+    for (var y = 0; y < 200; y += 4) { raasta_nav_grid_block_rect(&g, 0, y, 197, y); }
+    for (var y = 2; y < 200; y += 4) { raasta_nav_grid_block_rect(&g, 2, y, 199, y); }
+    walk(ASTAR, &g, 0, 1, 199, 199);
+    assert_eq(leads(&g), 1, "through a maze of a hundred walls there is a way");
+    var least: f64 = walk_price(&g, &found, &at_start, &at_goal);
+    walk(JUMPS, &g, 0, 1, 199, 199);
+    assert_eq(priced(&g, least), 1, "... and jump points find one as good");
+    # rust src/grid.rs: jps_does_not_cut_corners
+    remade(&g, 3, 3);
+    raasta_nav_grid_set_walkable(&g, 1, 0, 0);
+    raasta_nav_grid_set_walkable(&g, 0, 1, 0);
+    assert_eq(walk(JUMPS, &g, 0, 0, 1, 1), 0, "no step between two closed cells");
+    # rust src/grid.rs: jps_finds_path_through_corner_rule
+    remade(&g, 3, 3);
+    raasta_nav_grid_set_walkable(&g, 1, 2, 0);
+    raasta_nav_grid_set_walkable(&g, 2, 2, 0);
+    walk(JUMPS, &g, 2, 0, 0, 2);
+    assert_eq(cheapest(&g), 1, "a turn that the rule for corners asks for");
+    # rust src/grid.rs: jps_falls_back_to_astar_on_non_uniform_costs
+    remade(&g, 10, 3);
+    raasta_nav_grid_set_cost(&g, 5, 1, 100.0);
+    walk(JUMPS, &g, 0, 1, 9, 1);
+    assert_eq(cheapest(&g), 1, "around a dear cell");
+    # Back to one cost it jumps again, and finds the way along the row.
+    raasta_nav_grid_set_cost(&g, 5, 1, 1.0);
+    walk(JUMPS, &g, 0, 1, 9, 1);
+    assert(found.len == 10 && priced(&g, 9.0) == 1, "... and through it once it costs as much as the others");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+var rolls = 0;
+var some_costs: f32[7] = { 0.25, 0.5, 1.0, 1.0, 1.0, 2.0, 5.0 };
+
+# The next number of 1.1.0's generator for its random grids, below n.
+fn rolled(n): i64 {
+    rolls = rolls * 6364136223846793005 + 1442695040888963407;
+    return (rolls >> 33) % n;
+}
+
+# 1.1.0's random grid: 3 to 14 cells a side, a tenth to four tenths of them closed, and cells of several costs if asked.
+fn rolled_grid(g: *RaastaNavGrid, with_costs): i64 {
+    var w = 3 + rolled(12);
+    var h = 3 + rolled(12);
+    remade(g, w, h);
+    var closed = 10 + rolled(30);
+    for (var i = 0; i < w * h; i += 1) {
+        if (rolled(100) < closed) { raasta_nav_grid_set_walkable(g, i % w, i / w, 0); }
+        if (with_costs == 1) { raasta_nav_grid_set_cost(g, i % w, i / w, some_costs[rolled(7)]); }
+    }
+    return 0;
+}
+
+# 1 when each search that promises a cheapest path has one between two random cells, or none when there is none.
+fn all_cheapest(g: *RaastaNavGrid, first): i64 {
+    var x = rolled(g.width);
+    var y = rolled(g.height);
+    var to_x = rolled(g.width);
+    var to_y = rolled(g.height);
+    var right = 1;
+    weight = 1.0;
+    for (var how = first; how < HOWS; how += 1) {
+        if (how == PARTIAL) { continue; }
+        walk(how, g, x, y, to_x, to_y);
+        var least: f64 = walk_least(g, &at_start, &at_goal);
+        if (least < 0.0) {
+            right = right && found.len == 0;
+        } else {
+            right = right && priced(g, least) == 1;
+        }
+    }
+    return right;
+}
+
+# grid.rs: what it tests of all its searches together.
+fn ported_together() {
+    test_group("1.1.0's tests: every search on the same grids");
+    var g: RaastaNavGrid;
+    raasta_nav_grid_init(&g, 0);
+    # rust src/grid.rs: cheap_cells_keep_searches_optimal
+    remade(&g, 5, 3);
+    g.allow_diagonal = 0;
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 4, 0, 0.1);
+    weight = 1.0;
+    for (var how = 0; how < HOWS; how += 1) {
+        walk(how, &g, 0, 1, 4, 1);
+        var c: f64 = walk_price(&g, &found, &at_start, &at_goal);
+        assert(cheapest(&g) == 1 && f64_abs(c - 1.5) < 0.000001, "along a cheap row");
+    }
+    # rust src/grid.rs: jps_matches_astar_on_random_grids
+    rolls = 0x00a57a25;
+    var right = 0;
+    for (var i = 0; i < 400; i += 1) {
+        rolled_grid(&g, 0);
+        right = right + all_cheapest(&g, JUMPS);
+    }
+    assert_eq(right, 400, "jump points on 400 random grids");
+    # rust src/grid.rs: optimal_algorithms_match_reference_on_random_grids
+    rolls = 0x0b713a1e;
+    right = 0;
+    for (var i = 0; i < 400; i += 1) {
+        rolled_grid(&g, i % 2);
+        g.allow_diagonal = i % 4 != 0;
+        right = right + all_cheapest(&g, ASTAR);
+    }
+    assert_eq(right, 400, "all of them on 400 more");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
 # The number that the last call gave the cell with index i.
 fn id_of(ids: *RaastaBuf, i): i64 {
     return load32(ids.ptr + 4 * i);
@@ -562,6 +724,8 @@ fn memory() {
     var err: RaastaError;
     grid(&g, 30, 30);
     wall(&g, 15, 0, 28);
+    # And pillars, which make jump points of the cells beside them, so that no search's list of open cells stays short.
+    for (var i = 0; i < 100; i += 1) { raasta_nav_grid_set_walkable(&g, i % 10 * 3 + 1, i / 10 * 3 + 1, 0); }
     raasta_buf_init(&a, 0);
     raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
     for (var how = 0; how < HOWS; how += 1) {
@@ -726,6 +890,8 @@ fn main(): i64 {
     ported_astar();
     ported_partial();
     ported_variants();
+    ported_jumps();
+    ported_together();
     ported_components();
     ported_rectangles();
     corners();

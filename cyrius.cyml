@@ -47,6 +47,8 @@ modules = [
     "src/logging.cyr",
     "src/grid.cyr",
     "src/grid_search.cyr",
+    "src/grid_jps.cyr",
+    "src/query.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

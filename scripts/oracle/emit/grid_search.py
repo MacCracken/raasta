@@ -1,8 +1,9 @@
-"""The golden module `grid_search`: A* and its variants, connected components, and the search inside a rectangle (grid.rs; jump points,
-Theta* and flow fields join with their parts).
+"""The golden module `grid_search`: A* and its variants, jump point search, connected components, and the search inside a rectangle
+(grid.rs; Theta* and flow fields join with their parts).
 
 The values are the model's (model/grid.py), which `sweep.py --only grid/` holds to the truth: `least_paths`, `larger_maps`, `long_walks`,
-`degenerate`, and `rectangles` for `RectSearch`. A row starts with its map: the sides; the cells row by row, `#` closed and `.` open; the
+`degenerate`, and `rectangles` for `RectSearch`. Maps where every cell costs 1 and steps may be diagonal are few among those of the other
+searches, and jump points need them, so they have maps of their own. A row starts with its map: the sides; the cells row by row, `#` closed and `.` open; the
 costs row by row, `.` for 1 and else a letter, or no text at all where every cell costs 1; how many letters there are, and the cost of
 each from `a` on; and whether steps may be diagonal. The ends of the path follow, and what else the search is given.
 
@@ -171,10 +172,41 @@ def rectangles(m, rng, found):
               + [G.i(back)] + cells(*asked), out)
 
 
+def unit_map(rng, k):
+    """Every cell costs 1 and steps may be diagonal: a few large walls, or closed cells here and there, or both."""
+    w, h = (rng.randint(1, 9), rng.randint(1, 9)) if k % 2 else (rng.randint(8, 32), rng.randint(8, 32))
+    g = open_map(w, h)
+    if k % 3:
+        for _ in range(rng.randint(1, 7)):
+            x, y, a, b = rng.randrange(w), rng.randrange(h), rng.randint(0, w - 1), rng.randint(0, 2)
+            g.fill_rect(x, y, x + (a if rng.random() < .5 else b), y + (b if rng.random() < .5 else a), rng.random() < .25)
+    if k % 3 != 1:
+        few = rng.choice((.04, .1, .2, .3))
+        for i in range(w * h):
+            if rng.random() < few:
+                g.set_walkable(*g.cell(i), False)
+    return g
+
+
+def jumps(m, rng, found):
+    from sweeps.grid import some_cell
+    more = [(maze(50, 4, 2), (0, 1), (49, 49)), (open_map(60, 60), (0, 0), (59, 59)), (open_map(60, 60), (30, 59), (29, 0))]
+    ring = of_rows(".....", ".###.", ".#.#.", ".###.", ".....")               # one closed ring, from each side of it
+    more += [(ring, a, b) for a, b in (((0, 2), (4, 2)), ((4, 2), (0, 2)), ((2, 0), (2, 4)), ((2, 4), (2, 0)), ((2, 2), (0, 0)), ((0, 0), (2, 2)))]
+    pillar = of_rows("...", ".#.", "...")                                        # a forced step to either side, each way along an edge
+    more += [(pillar, a, b) for a in ((0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)) for b in ((0, 0), (2, 0), (1, 2), (2, 2), (2, 1))]
+    for k in range(260):
+        g = unit_map(rng, k)
+        more += [(g, some_cell(rng, g, .02), some_cell(rng, g, .02)) for _ in range(2)]
+    for g, a, b in found + more:
+        m.row("NavGrid::find_path_jps", "S", map_tokens(g) + cells(a, b), [path_token(g.find_path_jps(a, b))])
+
+
 def emit():
     m = G.Module("grid_search")
     rng = random.Random(1968)
     found = cases(rng)
     searches(m, rng, found)
     rectangles(m, rng, found)
+    jumps(m, random.Random(2011), found)
     return m

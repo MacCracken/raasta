@@ -580,6 +580,29 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Jump points and queries, M2 part 3
+
+**Do the sweeps see a jump point search that is wrong?** They were written before the module, so this was asked of the model first: 18 faults, one at a
+time. 17 are found, most by several sweeps, by up to 78 of the 108 larger maps. The other opens a closed cell again, which changes no answer.
+
+**Planted faults: 103 of 106 are caught** in `grid_jps` and `query`, 78 by the suite of the searches, 9 by the query's, 13 by the golden rows, and
+three only by the fuzzer. Two copies with nothing changed but a comment or a blank line pass. The three that are left change no answer:
+
+- the cell at a side that is not there is read, and what was read is not used;
+- a way to a closed cell is tried, and ends at once;
+- a jump point that is closed already is looked at again: nothing gets cheaper by it.
+
+The first round caught 97. **Three of the nine it missed went on after memory was refused**: the suite's map was too plain for jump points to
+open many cells, so it has pillars now. One took four times the memory that a query says it takes. **Two read cells past the grid's edge** and stopped at places where nothing turns, which costs
+time and no path shows. So the fuzzer now compares every jump, from every cell in every direction, with 1.1.0's own definition of it.
+
+**Timed** in the same runs as P6's loops: 0.45 times P6's over open ground of 50 × 50 cells, 0.40 of 100 × 100, and 1.16 among walls. P6 read
+each cell at the side of a run twice, once as the one beside it and once as the one before; here it is read once. Against Rust's record that is
+1.5, 1.3 and 2.6 times, where P6 forecast 3.2, 3.3 and 2.2. A query takes 2.6 times Rust's, and 5 % less than A\* that takes its memory anew.
+
+**When jump points pay**: among walls they take 0.22 times what A\* takes. Over open ground they take as long at 50 × 50 and 1.6 times as long at
+100 × 100, in 1.1.0's record too (2.4 and 4.1 times), whose documentation calls them significantly faster.
+
 ## Planted faults, M2 part 2
 
 **`grid_search`, and what it added to `owned`: 151 of 155 are caught**, each planted alone in a copy: 123 by the suite, 26 by the golden rows, and two
@@ -608,10 +631,11 @@ The twins of the benches took about 1.6 times P6's loops at first, on the same c
 - the grid's and the search's fields in locals, the neighbour's index without a multiplication, and the opening of a cell, the steps and the
   next cell `#inline`, alone and together: no better by the least of 600 short windows, so the plain form stays.
 
-**Where it stands**: 1.2 to 1.7 times P6's loops in the same runs, and 1.45 for A\* across a 50 × 50 grid. P6's loops leave out the checks of
-arguments and the building of the path, and their heap checks neither its room nor its costs and returns no code. How much of the difference
-that makes was not measured. Against Rust's record the searches for a path take 2.2 to 4.5 times as long, on a busy host, where P6 forecast 1.8 to
-2.7; connected components take 1.2 times, where it forecast 0.8. See [the benchmark record](../benchmarks-rust-v-cyrius.md).
+**Where it stands**, timed again on a quiet host after the part was committed: 1.26 to 1.44 times P6's loops in the same runs, and 1.71 across
+a 10 × 10 grid. P6's loops leave out the checks of arguments and the building of the path, and their heap checks neither its room nor its costs
+and returns no code. How much of the difference that makes was not measured. Against Rust's record the searches for a path take 1.8 to 3.7 times
+as long, where P6 forecast 1.8 to 2.7; connected components take as long as Rust's (1.02), where it forecast 0.8. See
+[the benchmark record](../benchmarks-rust-v-cyrius.md).
 
 ## Planted faults, M2 part 1
 

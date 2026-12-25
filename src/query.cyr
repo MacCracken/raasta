@@ -1,0 +1,53 @@
+# query.cyr — a path query that a caller keeps, so that search after search uses the same memory.
+# spec: query.rs
+
+# What a search over a grid works in. Nothing is left in it between two searches but its memory.
+struct RaastaGridPathQuery { search: RaastaSearch; }
+
+# The search inside `q`.
+#must_use
+#inline
+fn _raasta_grid_path_query_search(q: *RaastaGridPathQuery): *RaastaSearch {
+    var p = q;
+    return p + offsetof(RaastaGridPathQuery, search);
+}
+
+# Makes `q` a query without memory, which is to come from the Allocator `owner` (0: the freelist). It can search at
+# once, or be given its memory beforehand by raasta_grid_path_query_new.
+fn raasta_grid_path_query_init(q: *RaastaGridPathQuery, owner): i64 {
+    return _raasta_search_init(_raasta_grid_path_query_search(q), owner);
+}
+
+# Frees what `q` holds. It can search again, with memory that it takes anew.
+fn raasta_grid_path_query_drop(q: *RaastaGridPathQuery): i64 {
+    return _raasta_search_drop(_raasta_grid_path_query_search(q));
+}
+
+# Gives `q`, which has to be initialized, the memory for searches over grids of as many cells as `g`: Rust's
+# `GridPathQuery::new`. The list of open cells gets room for a quarter of them, as there, and grows when a search needs
+# more. After RAASTA_ERR_OUT_OF_MEMORY `q` can be used all the same.
+#must_use
+fn raasta_grid_path_query_new(q: *RaastaGridPathQuery, g: *RaastaNavGrid, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::query::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var s: *RaastaSearch = _raasta_grid_path_query_search(q);
+    var e = _raasta_search_towards(s, g, 0, 0, 1.0);                                 # lit: the weight of plain A*
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_search_list(s), g.costs.len >> 2, sizeof(RaastaOpen)); }
+    return _raasta_search_end(e, err);
+}
+
+# raasta_nav_grid_find_path with the memory of `q`: the same path, and the same answers where there is none. `g` may be
+# any grid. A search takes memory only when it has more cells than those before it, or more of them open at a time, or
+# when `path` has to grow. After RAASTA_ERR_OUT_OF_MEMORY, which leaves `path` as it was, `q` can be used again.
+#must_use
+fn raasta_grid_path_query_find_path(q: *RaastaGridPathQuery, g: *RaastaNavGrid, start: *RaastaGridPos,
+  goal: *RaastaGridPos, path: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::query::find_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var s: *RaastaSearch = _raasta_grid_path_query_search(q);
+    return _raasta_search_astar(s, g, start, goal, 1.0, path, err);                  # lit: the weight of plain A*
+}

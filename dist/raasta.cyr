@@ -2798,3 +2798,256 @@ fn _raasta_search_path_to(q: *RaastaSearch, p: *RaastaGridPos, path: *RaastaBuf)
     path.len = 0;
     return RAASTA_ERR_NONE;
 }
+
+# --- grid_jps.cyr ---
+
+# grid_jps.cyr — jump point search: A* over a grid where every step costs the same, which looks along straight lines and
+# opens only the cells where a cheapest way may have to turn.
+# spec: grid.rs
+#
+# A diagonal step needs both cells beside it open, as everywhere in raasta. So a way that comes along a row or a column
+# has to turn only where a cell at its side is open and the one before that is closed; and one that comes diagonally
+# only where a row or a column from it leads to such a cell.
+
+# 1, 0 or -1, as a is more than b, equal or less.
+#must_use
+#inline
+fn _raasta_towards(a, b): i64 { return (a > b) - (a < b); }
+
+# A way to go, dx columns and dy rows a step, each -1, 0 or 1, in four bits that are never all 0.
+#must_use
+#inline
+fn _raasta_way(dx, dy): i64 { return dx + 2 | (dy + 2) << 2; }
+
+# The next jump point from the cell (x, y) along its row or its column, dx columns or dy rows a step, one of them 0: the
+# goal, whose index is `goal`, or a cell beside which one is open while the one before that is closed. Returns its
+# index, or -1 when a closed cell or the edge comes first.
+#must_use
+fn _raasta_nav_grid_run(g: *RaastaNavGrid, x, y, dx, dy, goal): i64 {
+    var w = g.width;
+    var i = y * w + x;
+    # The cells at both sides are there along the whole line or nowhere; one off the grid is closed.
+    var side = w;
+    var one = y + 1 < g.height;
+    var two = y > 0;
+    var left = x;
+    if (dx > 0) { left = w - 1 - x; }
+    if (dy != 0) {
+        side = 1;
+        one = x + 1 < w;
+        two = x > 0;
+        left = y;
+        if (dy > 0) { left = g.height - 1 - y; }
+    }
+    var step = dy * w + dx;
+    var was_one = 0;
+    var was_two = 0;
+    if (one == 1) { was_one = _raasta_nav_grid_open(g, i + side); }
+    if (two == 1) { was_two = _raasta_nav_grid_open(g, i - side); }
+    for (var n = left; n > 0; n -= 1) {
+        i = i + step;
+        if (_raasta_nav_grid_open(g, i) == 0) { return 0 - 1; }
+        if (i == goal) { return i; }
+        if (one == 1) {
+            var is = _raasta_nav_grid_open(g, i + side);
+            if (is > was_one) { return i; }
+            was_one = is;
+        }
+        if (two == 1) {
+            var is = _raasta_nav_grid_open(g, i - side);
+            if (is > was_two) { return i; }
+            was_two = is;
+        }
+    }
+    return 0 - 1;
+}
+
+# The next jump point from (x, y) in any direction, or -1. On a diagonal it is the goal, or a cell from which a run
+# onwards along the row or the column finds one.
+#must_use
+fn _raasta_nav_grid_jump(g: *RaastaNavGrid, x, y, dx, dy, goal): i64 {
+    if (dx == 0 || dy == 0) { return _raasta_nav_grid_run(g, x, y, dx, dy, goal); }
+    var w = g.width;
+    var i = y * w + x;
+    var down = dy * w;
+    while (1) {
+        x = x + dx;
+        y = y + dy;
+        if (x < 0 || x >= w || y < 0 || y >= g.height) { return 0 - 1; }
+        if (_raasta_nav_grid_open(g, i + dx) == 0 || _raasta_nav_grid_open(g, i + down) == 0) { return 0 - 1; }
+        i = i + down + dx;
+        if (_raasta_nav_grid_open(g, i) == 0) { return 0 - 1; }
+        if (i == goal) { return i; }
+        if (_raasta_nav_grid_run(g, x, y, dx, 0, goal) >= 0) { return i; }
+        if (_raasta_nav_grid_run(g, x, y, 0, dy, goal) >= 0) { return i; }
+    }
+    return 0 - 1;
+}
+
+# The ways to go on from the cell (x, y), four bits each, the first lowest: all eight from the start, where `from` is
+# -1, and else those that a cheapest way from the cell with index `from` can take. Coming diagonally it goes on, or
+# along the row or the column. Coming along one of those it goes on; and where a cell at its side is open and the one
+# before that is closed, to that side and past it.
+#must_use
+fn _raasta_nav_grid_ways(g: *RaastaNavGrid, x, y, from): i64 {
+    if (from < 0) {
+        return _raasta_way(1, 0) | _raasta_way(-1, 0) << 4 | _raasta_way(0, 1) << 8 | _raasta_way(0, -1) << 12 |
+        _raasta_way(1, 1) << 16 | _raasta_way(1, -1) << 20 | _raasta_way(-1, 1) << 24 | _raasta_way(-1, -1) << 28;
+    }
+    var dx = _raasta_towards(x, from % g.width);
+    var dy = _raasta_towards(y, from / g.width);
+    if (dx != 0 && dy != 0) { return _raasta_way(dx, 0) | _raasta_way(0, dy) << 4 | _raasta_way(dx, dy) << 8; }
+    var ways = _raasta_way(dx, dy);
+    var at = 4;
+    for (var side = 1; side >= -1; side -= 2) {
+        var sx = side * (dx == 0);
+        var sy = side * (dy == 0);
+        if (raasta_nav_grid_is_walkable(g, x + sx, y + sy) == 0) { continue; }
+        if (raasta_nav_grid_is_walkable(g, x + sx - dx, y + sy - dy) == 1) { continue; }
+        ways = ways | (_raasta_way(sx, sy) | _raasta_way(sx + dx, sy + dy) << 4) << at;
+        at = at + 8;
+    }
+    return ways;
+}
+
+# Goes on from the cell with index i to the next jump point each way: one that is not closed and can be reached at a
+# lower cost than before gets that cost and goes on the open list. The search is over the whole grid.
+#must_use
+fn _raasta_search_leap(q: *RaastaSearch, g: *RaastaNavGrid, i): i64 {
+    var w = g.width;
+    var x = i % w;
+    var y = i / w;
+    var here: f64 = _raasta_search_cost(q, i);
+    var ways = _raasta_nav_grid_ways(g, x, y, load64(q.from.ptr + 8 * i) - 1);
+    for (var way = ways; way != 0; way = way >> 4) {
+        var j = _raasta_nav_grid_jump(g, x, y, (way & 3) - 2, ((way >> 2) & 3) - 2, q.goal);
+        if (j < 0) { continue; }
+        if (load8(q.closed.ptr + j) == 1) { continue; }
+        var tx = j % w;
+        var ty = j / w;
+        var length: f64 = _raasta_octile(_raasta_apart(x, tx), _raasta_apart(y, ty));
+        var there: f64 = here + length;
+        var old: f64 = _raasta_search_cost(q, j);
+        if (there < old) {
+            store64(q.cost.ptr + 8 * j, load64(&there));
+            store64(q.from.ptr + 8 * j, i + 1);
+            var e = _raasta_search_open(q, g, j, tx, ty, there);
+            if (e != RAASTA_ERR_NONE) { return e; }
+        }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Makes the way found to the goal, which goes from jump point to jump point, one from cell to cell.
+fn _raasta_search_fill(q: *RaastaSearch): i64 {
+    var w = q.width;
+    var i = q.goal;
+    var from = load64(q.from.ptr + 8 * i) - 1;
+    while (from >= 0) {
+        var step = _raasta_towards(from % w, i % w) + _raasta_towards(from / w, i / w) * w;
+        while (i != from) {
+            store64(q.from.ptr + 8 * i, i + step + 1);
+            i = i + step;
+        }
+        from = load64(q.from.ptr + 8 * i) - 1;
+    }
+    return 0;
+}
+
+# Jump point search with the memory of `q`, over a grid where every cell costs 1 and steps may be diagonal.
+#must_use
+fn _raasta_search_jps(q: *RaastaSearch, g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos,
+  path: *RaastaBuf, err: *RaastaError): i64 {
+    var settled, e = _raasta_search_settled(g, start.x, start.y, goal.x, goal.y, path);
+    if (settled == 0) {
+        e = _raasta_search_towards(q, g, goal.x, goal.y, 1.0);              # lit: the weight of plain A*
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(q, g, start.x, start.y); }
+        while (e == RAASTA_ERR_NONE && q.found == 0) {
+            var i = _raasta_search_next(q);
+            if (i < 0) { break; }
+            if (i == q.goal) {
+                q.found = 1;
+                _raasta_search_fill(q);
+            } else {
+                e = _raasta_search_leap(q, g, i);
+            }
+        }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_answer(q, path); }
+    }
+    return _raasta_search_end(e, err);
+}
+
+# raasta_nav_grid_find_path by jump point search, where every cell costs 1 and steps may be diagonal; on any other
+# grid it is raasta_nav_grid_find_path itself, which one look at the grid decides. The path costs as little as that
+# one's, but it may be another. It pays among walls; over open ground it is no faster, and the larger the grid the
+# slower.
+#must_use
+fn raasta_nav_grid_find_path_jps(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::grid::find_path_jps");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (g.allow_diagonal == 0 || g.non_unit_costs > 0) { return raasta_nav_grid_find_path(g, start, goal, path, err); }
+    var q: RaastaSearch;
+    _raasta_search_init(&q, 0);
+    var e = _raasta_search_jps(&q, g, start, goal, path, err);
+    _raasta_search_drop(&q);
+    return e;
+}
+
+# --- query.cyr ---
+
+# query.cyr — a path query that a caller keeps, so that search after search uses the same memory.
+# spec: query.rs
+
+# What a search over a grid works in. Nothing is left in it between two searches but its memory.
+struct RaastaGridPathQuery { search: RaastaSearch; }
+
+# The search inside `q`.
+#must_use
+#inline
+fn _raasta_grid_path_query_search(q: *RaastaGridPathQuery): *RaastaSearch {
+    var p = q;
+    return p + offsetof(RaastaGridPathQuery, search);
+}
+
+# Makes `q` a query without memory, which is to come from the Allocator `owner` (0: the freelist). It can search at
+# once, or be given its memory beforehand by raasta_grid_path_query_new.
+fn raasta_grid_path_query_init(q: *RaastaGridPathQuery, owner): i64 {
+    return _raasta_search_init(_raasta_grid_path_query_search(q), owner);
+}
+
+# Frees what `q` holds. It can search again, with memory that it takes anew.
+fn raasta_grid_path_query_drop(q: *RaastaGridPathQuery): i64 {
+    return _raasta_search_drop(_raasta_grid_path_query_search(q));
+}
+
+# Gives `q`, which has to be initialized, the memory for searches over grids of as many cells as `g`: Rust's
+# `GridPathQuery::new`. The list of open cells gets room for a quarter of them, as there, and grows when a search needs
+# more. After RAASTA_ERR_OUT_OF_MEMORY `q` can be used all the same.
+#must_use
+fn raasta_grid_path_query_new(q: *RaastaGridPathQuery, g: *RaastaNavGrid, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::query::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var s: *RaastaSearch = _raasta_grid_path_query_search(q);
+    var e = _raasta_search_towards(s, g, 0, 0, 1.0);                                 # lit: the weight of plain A*
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_search_list(s), g.costs.len >> 2, sizeof(RaastaOpen)); }
+    return _raasta_search_end(e, err);
+}
+
+# raasta_nav_grid_find_path with the memory of `q`: the same path, and the same answers where there is none. `g` may be
+# any grid. A search takes memory only when it has more cells than those before it, or more of them open at a time, or
+# when `path` has to grow. After RAASTA_ERR_OUT_OF_MEMORY, which leaves `path` as it was, `q` can be used again.
+#must_use
+fn raasta_grid_path_query_find_path(q: *RaastaGridPathQuery, g: *RaastaNavGrid, start: *RaastaGridPos,
+  goal: *RaastaGridPos, path: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::query::find_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var s: *RaastaSearch = _raasta_grid_path_query_search(q);
+    return _raasta_search_astar(s, g, start, goal, 1.0, path, err);                  # lit: the weight of plain A*
+}

@@ -1,0 +1,255 @@
+# query.tcyr — the path query that a caller keeps: the tests of 1.1.0's query.rs, and what the port adds, which is
+# that a second search takes no memory, and memory that is owned, can run out, and is given back. Values are
+# parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/query.cyr"
+include "tests/walks.cyr"
+
+var at_start: RaastaGridPos = RaastaGridPos { 0, 0 };
+var at_goal: RaastaGridPos = RaastaGridPos { 0, 0 };
+var asked: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };           # the last path of a query
+var plain: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };           # and the one of raasta_nav_grid_find_path for the same ends
+
+# Makes `g` a new grid with cells of 1.
+fn grid(g: *RaastaNavGrid, width, height): i64 {
+    raasta_nav_grid_init(g, 0);
+    assert_eq(raasta_nav_grid_try_new(g, width, height, 1.0, 0), RAASTA_ERR_NONE, "a new grid");
+    return 0;
+}
+
+# Makes `q` a new query for `g`.
+fn query(q: *RaastaGridPathQuery, g: *RaastaNavGrid): i64 {
+    raasta_grid_path_query_init(q, 0);
+    assert_eq(raasta_grid_path_query_new(q, g, 0), RAASTA_ERR_NONE, "a new query");
+    return 0;
+}
+
+# Sets the ends that `walk` and the others ask about.
+fn ends(x, y, to_x, to_y): i64 {
+    var e = raasta_grid_pos_new(&at_start, x, y) | raasta_grid_pos_new(&at_goal, to_x, to_y);
+    assert_eq(e, RAASTA_ERR_NONE, "two cells");
+    return 0;
+}
+
+# Asks `q` for a path from (x, y) to (to_x, to_y), which has to be the one a search of its own finds. Returns how many
+# cells it has.
+fn walk(q: *RaastaGridPathQuery, g: *RaastaNavGrid, x, y, to_x, to_y): i64 {
+    ends(x, y, to_x, to_y);
+    var e = raasta_grid_path_query_find_path(q, g, &at_start, &at_goal, &asked, 0);
+    e = e | raasta_nav_grid_find_path(g, &at_start, &at_goal, &plain, 0);
+    var same = asked.len == plain.len && memeq(asked.ptr, plain.ptr, asked.len * sizeof(RaastaGridPos)) == 1;
+    assert(e == RAASTA_ERR_NONE && same == 1, "a query finds what a search of its own does");
+    return asked.len;
+}
+
+# query.rs.
+fn ported() {
+    test_group("1.1.0's tests");
+    var g: RaastaNavGrid;
+    var other: RaastaNavGrid;
+    var q: RaastaGridPathQuery;
+    grid(&g, 10, 10);
+    query(&q, &g);
+    # rust src/query.rs: query_finds_path, query_reusable
+    assert_eq(walk(&q, &g, 0, 0, 9, 9), 10, "from corner to corner");
+    assert_eq(walk(&q, &g, 0, 0, 5, 5), 6, "... and with the same query to the middle");
+    # rust src/query.rs: query_same_start_goal
+    assert_eq(walk(&q, &g, 5, 5, 5, 5), 1, "to where it starts");
+    # rust src/query.rs: query_no_path
+    raasta_nav_grid_block_rect(&g, 5, 0, 5, 9);
+    assert_eq(walk(&q, &g, 0, 0, 9, 9), 0, "through a wall");
+    # rust src/query.rs: query_unwalkable
+    raasta_nav_grid_clear(&g);
+    raasta_nav_grid_set_walkable(&g, 0, 0, 0);
+    assert_eq(walk(&q, &g, 0, 0, 9, 9) + walk(&q, &g, 9, 9, 0, 0), 0, "from and to a closed cell");
+    raasta_nav_grid_drop(&g);
+    raasta_grid_path_query_drop(&q);
+    # rust src/query.rs: query_matches_regular
+    grid(&g, 15, 15);
+    query(&q, &g);
+    raasta_nav_grid_block_rect(&g, 5, 3, 5, 4);
+    assert(walk(&q, &g, 0, 0, 14, 14) > 14, "past two closed cells");
+    raasta_nav_grid_drop(&g);
+    # rust src/query.rs: query_many_sequential
+    grid(&g, 20, 20);
+    for (var i = 0; i < 10; i += 1) { assert_eq(walk(&q, &g, 0, 0, i, i), i + 1, "one after the other"); }
+    raasta_nav_grid_drop(&g);
+    raasta_grid_path_query_drop(&q);
+    # rust src/query.rs: query_with_mismatched_grid_does_not_panic
+    grid(&g, 2, 1);
+    grid(&other, 2, 2);
+    query(&q, &g);
+    assert_eq(walk(&q, &other, 0, 0, 1, 1), 2, "over a larger grid than it was made for");
+    assert_eq(walk(&q, &g, 0, 0, 1, 0), 2, "... and back over that one");
+    raasta_nav_grid_drop(&other);
+    raasta_nav_grid_drop(&g);
+    # rust src/query.rs: query_cheap_cells_stay_optimal
+    grid(&g, 5, 3);
+    g.allow_diagonal = 0;
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 4, 0, 0.1);
+    walk(&q, &g, 0, 1, 4, 1);
+    var c: f64 = walk_price(&g, &asked, &at_start, &at_goal);
+    var least: f64 = walk_least(&g, &at_start, &at_goal);
+    assert(walk_same(c, least) == 1 && f64_abs(c - 1.5) < 0.000001, "along a cheap row");
+    raasta_nav_grid_drop(&g);
+    raasta_grid_path_query_drop(&q);
+    return 0;
+}
+
+# What it is for: after the first search it needs no memory, whether that was for a larger grid or for the same.
+fn reuse() {
+    test_group("memory that is used again");
+    var g: RaastaNavGrid;
+    var small: RaastaNavGrid;
+    var none: RaastaNavGrid;
+    var q: RaastaGridPathQuery;
+    grid(&g, 40, 30);
+    raasta_nav_grid_block_rect(&g, 20, 0, 20, 28);
+    grid(&small, 9, 9);
+    grid(&none, 0, 5);
+    query(&q, &g);
+    var list: *RaastaBuf = _raasta_search_list(_raasta_grid_path_query_search(&q));
+    var room = list.cap / sizeof(RaastaOpen);
+    assert(room >= 300 && room < 1200, "it begins with room for a quarter of the cells to be open");
+    walk(&q, &g, 0, 0, 39, 0);
+    var n = asked.len;
+    fl_fail_after(0);
+    var e = raasta_grid_path_query_find_path(&q, &g, &at_start, &at_goal, &asked, 0);
+    fl_fail_after(0 - 1);
+    assert(e == RAASTA_ERR_NONE && asked.len == n, "the same search again takes none");
+    ends(8, 8, 0, 0);
+    fl_fail_after(0);
+    e = raasta_grid_path_query_find_path(&q, &small, &at_start, &at_goal, &asked, 0);
+    fl_fail_after(0 - 1);
+    assert(e == RAASTA_ERR_NONE && asked.len == 9, "nor does one over a smaller grid");
+    assert_eq(walk(&q, &none, 0, 0, 0, 0), 0, "a grid without cells has no path");
+    # Without raasta_grid_path_query_new it takes its memory as it goes, and after a drop again.
+    raasta_grid_path_query_drop(&q);
+    assert_eq(walk(&q, &small, 0, 0, 8, 8), 9, "a query that was emptied");
+    raasta_grid_path_query_drop(&q);
+    raasta_grid_path_query_init(&q, 0);
+    assert_eq(walk(&q, &g, 0, 0, 39, 0), n, "... and one that was never given memory");
+    # New for a grid without cells, and for another when it has been used.
+    assert_eq(raasta_grid_path_query_new(&q, &none, 0), RAASTA_ERR_NONE, "a query for no cells");
+    assert_eq(walk(&q, &g, 0, 0, 39, 0), n, "... is good for others");
+    raasta_grid_path_query_drop(&q);
+    raasta_nav_grid_drop(&none);
+    raasta_nav_grid_drop(&small);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# 1 when `err` says that memory ran out during a search.
+fn starved(err: *RaastaError): i64 {
+    var why = "a search over a grid";
+    if (err.code != RAASTA_ERR_OUT_OF_MEMORY || err.msg.len != strlen(why)) { return 0; }
+    return memeq(err.msg.ptr, why, err.msg.len);
+}
+
+# Refuses each allocation in turn, of the query and of its search, and asks whose the memory is.
+fn memory() {
+    test_group("memory that runs out, and whose it is");
+    var g: RaastaNavGrid;
+    var q: RaastaGridPathQuery;
+    var err: RaastaError;
+    var path: RaastaBuf;
+    grid(&g, 30, 30);
+    raasta_nav_grid_block_rect(&g, 15, 0, 15, 28);
+    raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
+    for (var k = 0; k <= 4; k += 1) {
+        raasta_grid_path_query_init(&q, 0);
+        fl_fail_after(k);
+        var e = raasta_grid_path_query_new(&q, &g, &err);
+        fl_fail_after(0 - 1);
+        assert_eq(e == RAASTA_ERR_NONE, k == 4, "a query takes four blocks");
+        assert_eq(err.code, e, "... and says so");
+        if (k < 4) { assert_eq(starved(&err), 1, "... when it has too few"); }
+        raasta_error_drop(&err);
+        assert(walk(&q, &g, 0, 0, 29, 0) > 29, "it searches all the same");
+        raasta_grid_path_query_drop(&q);
+    }
+    var tries = 0;
+    var whole = 1;
+    for (var k = 0; k < 20; k += 1) {
+        raasta_grid_path_query_init(&q, 0);
+        raasta_buf_init(&path, 0);
+        assert_eq(_raasta_buf_append(&path, plain.ptr, 3, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "a short path");
+        fl_fail_after(k);
+        var e = raasta_grid_path_query_find_path(&q, &g, &at_start, &at_goal, &path, 0);
+        fl_fail_after(0 - 1);
+        if (e == RAASTA_ERR_NONE) {
+            whole = whole && path.len == plain.len && memeq(path.ptr, plain.ptr, 8 * plain.len) == 1;
+        } else {
+            tries = tries + 1;
+            whole = whole && e == RAASTA_ERR_OUT_OF_MEMORY && path.len == 3 && memeq(path.ptr, plain.ptr, 24) == 1;
+            whole = whole && walk(&q, &g, 0, 0, 29, 0) > 29;
+        }
+        raasta_buf_drop(&path);
+        raasta_grid_path_query_drop(&q);
+    }
+    assert_eq(whole, 1, "a search has its path, or leaves the one that was, and the query can go on");
+    assert(tries > 4 && tries < 20, "... at every point where memory can run out");
+    fl_fail_after(0);
+    var e = raasta_grid_path_query_find_path(&q, &g, &at_start, &at_goal, &path, &err);
+    fl_fail_after(0 - 1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && starved(&err) == 1, "it says what ran out of memory");
+    e = raasta_grid_path_query_find_path(&q, &g, &at_start, &at_goal, &path, &err);
+    assert(e == RAASTA_ERR_NONE && starved(&err) == 1, "... and a search that ends writes nothing there");
+    raasta_buf_drop(&path);
+    raasta_grid_path_query_drop(&q);
+    raasta_error_drop(&err);
+    # One of its blocks refused, the others being there.
+    query(&q, &g);
+    raasta_buf_drop(_raasta_search_buf(_raasta_grid_path_query_search(&q), offsetof(RaastaSearch, cost)));
+    fl_fail_after(0);
+    e = raasta_grid_path_query_new(&q, &g, 0);
+    fl_fail_after(0 - 1);
+    assert_eq(e, RAASTA_ERR_OUT_OF_MEMORY, "a query without the costs is not made");
+    raasta_grid_path_query_drop(&q);
+    # All that a query holds is its own Allocator's.
+    var a = fail_after_n_allocs(1000);
+    raasta_grid_path_query_init(&q, a);
+    raasta_buf_init(&path, a);
+    var live = fl_live_count();
+    e = raasta_grid_path_query_new(&q, &g, 0);
+    var blocks = test_allocator_alloc_count(a);
+    assert(e == RAASTA_ERR_NONE && blocks == 4 && fl_live_count() == live, "its blocks are its own");
+    e = raasta_grid_path_query_find_path(&q, &g, &at_start, &at_goal, &path, 0);
+    blocks = test_allocator_alloc_count(a);
+    assert(e == RAASTA_ERR_NONE && blocks == 5 && fl_live_count() == live, "... and the path's too");
+    raasta_buf_drop(&path);
+    raasta_grid_path_query_drop(&q);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# Runs the groups with poisoned memory, which is what counts live blocks and finds stray writes.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&asked, 0);
+    raasta_buf_init(&plain, 0);
+    ported();
+    reuse();
+    memory();
+    raasta_buf_drop(&plain);
+    raasta_buf_drop(&asked);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

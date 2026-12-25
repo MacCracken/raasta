@@ -19,12 +19,12 @@ fn _par_got_cell(held, p: *RaastaGridPos): i64 {
     return _par_got(105, p.x) + _par_got(105, p.y);
 }
 
-# Makes `g` the map of the first three inputs: its sides, and a `#` for each closed cell.
-fn _par_map(g: *RaastaNavGrid): i64 {
+# Makes `g` the map of three inputs, from input k on: its sides, and a `#` for each closed cell.
+fn _par_map(g: *RaastaNavGrid, k): i64 {
     raasta_nav_grid_init(g, 0);
-    if (raasta_nav_grid_try_new(g, _par_i(0), _par_i(1), 1.0, 0) != RAASTA_ERR_NONE) { return 0; }
-    for (var i = 0; i < load64(&_par_in_len + 16); i += 1) {
-        if (load8(_par_i(2) + i) == 35) { raasta_nav_grid_set_walkable(g, i % g.width, i / g.width, 0); }
+    if (raasta_nav_grid_try_new(g, _par_i(k), _par_i(k + 1), 1.0, 0) != RAASTA_ERR_NONE) { return 0; }
+    for (var i = 0; i < load64(&_par_in_len + 8 * (k + 2)); i += 1) {
+        if (load8(_par_i(k + 2) + i) == 35) { raasta_nav_grid_set_walkable(g, i % g.width, i / g.width, 0); }
     }
     return 1;
 }
@@ -152,7 +152,7 @@ fn _par_grid(fp, n): i64 {
         var from: RaastaGridPos;
         var found: RaastaGridPos;
         known = 1;
-        if (_par_map(&g) == 1 && raasta_grid_pos_new(&from, _par_i(3), _par_i(4)) == RAASTA_ERR_NONE) {
+        if (_par_map(&g, 0) == 1 && raasta_grid_pos_new(&from, _par_i(3), _par_i(4)) == RAASTA_ERR_NONE) {
             _par_got_cell(raasta_nav_grid_nearest_walkable(&g, &from, &found), &found);
         }
     } elif (_par_eq(fp, n, "NavGrid::world_to_grid") == 1 || _par_eq(fp, n, "NavGrid::grid_to_world") == 1) {
