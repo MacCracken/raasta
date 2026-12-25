@@ -142,23 +142,42 @@ def long_walks(rng, rules, t):
         t.judge("D* Lite's path", says, exact.judge, search.path(), a, b)
 
 
-@sweep(4)
+def altered(rng, g):
+    """Changes the map in one place. Returns whether that can open a way that was closed: a cell that opens or costs less than infinity
+    again, or diagonal steps that are allowed again."""
+    c, what = some_cell(rng, g, 0), rng.random()
+    if what < .55:
+        g.set_walkable(*c, not g.walkable(*c))
+        return g.walkable(*c)
+    if what < .95:
+        shut = g.cost(*c) == INF
+        g.set_cost(*c, rng.choice((INF, INF, .25, 1.0, 1.0, 4.0)))
+        return shut and g.cost(*c) != INF
+    g.allow_diagonal = not g.allow_diagonal
+    return g.allow_diagonal
+
+
+@sweep(6)
 def shared_frames(rng, rules, t):
-    """The search spread over frames, on a map that changes between them: a path that it finds can be walked on the map as it is."""
-    for _ in range(170):
-        g = ground(rng, rules, 9, ("unit", "quarters"), (0, .2))
+    """The search spread over frames, on a map that changes between them: a path that it finds can be walked on the map as it is, and it
+    is the cheapest unless the map changed after the search began, or began again. It finds one unless something opened on its way."""
+    for _ in range(260):
+        g = ground(rng, rules, 9, ("unit", "quarters", "walls"), (0, .2))
         a, b = some_cell(rng, g, 0), some_cell(rng, g, 0)
         if not g.walkable(*a) or not g.walkable(*b):
             continue
-        query, status, opened = paths.IncrementalGridPath(g, a, b), "in progress", False
+        query, status, opened, changed, spent = paths.IncrementalGridPath(g, a, b), "in progress", False, False, 0
+        often = rng.choice((0, .3, .7, 1.0))
         while status == "in progress":
-            status = query.step(g, rng.randint(1, 12))
-            if status == "in progress" and rng.random() < .7:
-                c = some_cell(rng, g, 0)
-                opened = opened or not g.walkable(*c)
-                g.set_walkable(*c, not g.walkable(*c))
+            search, budget = query.search, rng.choice((0, 1, 2, 3, 5, 12))
+            status = query.step(g, budget)
+            t.add("steps within their budget", wrong="" if 0 <= query.expanded - spent <= budget else f"{query.expanded - spent} of {budget}")
+            spent, changed = query.expanded, changed and query.search is search
+            if status == "in progress":
+                if budget and rng.random() < often:
+                    opened, changed = altered(rng, g) or opened, True
         if status == "found" or not opened:
-            t.judge("IncrementalGridPath", drawn(g, a, b), exactly(g).judge, query.path(), a, b, limit=None)
+            t.judge("IncrementalGridPath", drawn(g, a, b), exactly(g).judge, query.path(), a, b, limit=None if changed else LIMIT)
 
 
 # ── any-angle paths ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -730,49 +749,65 @@ def long_length(points):
 
 # ── requests ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-@sweep(4)
+@sweep(6)
 def requests(rng, rules, t):
     """The batcher: equal requests start first come first served, no frame expands more than its budget, the most urgent of the
-    active requests is served first, and every answer is a path of the least cost."""
-    for _ in range(45):
+    active requests is served first, and every request that is not cancelled gets one answer: a path of the least cost, or on a map
+    that changed meanwhile one that can be walked. Who is more urgent, and how many may be active, is known here and not asked."""
+    for _ in range(60):
         g = ground(rng, rules, 9, ("unit", "quarters"), (0, .2))
-        exact, batch = exactly(g), paths.PathBatcher(rng.choice((0, 1, 2, 4)), rules)
-        waiting = {}
+        asked = rng.choice((0, 1, 2, 4))
+        batch, most = paths.PathBatcher(asked, rules, rng.choice((0, 2 ** 32 - 3))), max(asked, 1)
+        waiting, rank, often = {}, {}, rng.choice((0, 0, .4))
         for frame in range(400):
             while rng.random() < .5 and frame < 12:
                 a, b, urgency = some_cell(rng, g), some_cell(rng, g), rng.randrange(3)
                 name = batch.enqueue(a, b, urgency, g)
                 assert (name is None) == (not g.walkable(*a) or not g.walkable(*b))
                 if name is not None:
-                    waiting[name] = (urgency, a, b)
+                    assert name not in rank
+                    waiting[name] = [a, b, False, False]        # whether the map has changed since, and whether it opened
+                    rank[name] = urgency, len(rank)
             if waiting and rng.random() < .1:
                 name = rng.choice(list(waiting))
                 assert batch.cancel(name) and not batch.cancel(name)
                 del waiting[name]
-            before = {k: x.search.expanded for k, x in batch.active}    # by (priority, id)
-            budget = rng.choice((0, 1, 5, 7, 40))
-            queries = dict(batch.active)
+            before = {name: x.expanded for _, name, x in batch.active}
+            budget = rng.choice((0, 1, 2, 3, 5, 7, 40))
+            queries = {name: x for _, name, x in batch.active}
             done = batch.process(g, budget)
-            queries.update(dict(batch.active))
-            each = [x.search.expanded - before.get(k, 0) for k, x in queries.items()]
-            spent, share = sum(each), max(budget // max(len(queries), 1), 1)
-            t.add("no more than its share", wrong="" if max(each, default=0) <= share or len(queries) > len(before) else f"{each} of {budget}")
+            queries.update({name: x for _, name, x in batch.active})
+            each = {name: x.expanded - before.get(name, 0) for name, x in queries.items()}
+            spent, share, order = sum(each.values()), max(budget // max(len(queries), 1), 1), [name for _, name, _ in batch.active]
+            t.add("no more than its share", wrong="" if max(each.values(), default=0) <= share or len(queries) > len(before) else f"{each} of {budget}")
             t.add("budget", wrong="" if spent <= budget else f"{spent} expansions for a budget of {budget}")
-            order = [k for k, _ in batch.active]
-            t.add("the active ones in order", wrong="" if order == sorted(order) else f"{order}")
-            late = [k for k in order if k not in before and any(q_ < k for q_, *_ in batch.queued)]
+            t.add("a budget is used", wrong="nothing is done" if budget and before and not spent and not done else "")
+            t.add("no more at once than may be", wrong="" if len(order) <= most else f"{len(order)} of {most}")
+            t.add("the active ones in order", wrong="" if order == sorted(order, key=rank.get) else f"{order}")
+            late = [name for name in order if name not in before and any(rank[other] < rank[name] for _, other, *_ in batch.queued)]
             t.add("the most urgent start", wrong=f"{late} started before a more urgent one" if late else "")
+            vain = [name for name in order if name not in before and not all(g.walkable(*c) for c in waiting[name][:2])]
+            t.add("none starts in vain", wrong=f"{vain} has an end that is closed" if vain else "")
+            served = [each[name] > 0 for name in sorted(before, key=rank.get) if name in order]
+            t.add("the most urgent are served first", wrong="" if served == sorted(served, reverse=True) else f"{served} by urgency")
             for name, path in done:
-                urgency, a, b = waiting.pop(name)
-                t.judge("answers", drawn(g, a, b), exact.judge, path, a, b)
-            assert {k for (_, k), *_ in batch.queued + batch.active} == set(waiting)
+                a, b, changed, opened = waiting.pop(name)
+                if path is not None or not opened:
+                    t.judge("answers", drawn(g, a, b), exactly(g).judge, path, a, b, limit=None if changed else LIMIT)
+            assert {name for _, name, *_ in batch.queued + batch.active} == set(waiting)
+            t.add("no slot is left empty", wrong="a request waits beside it" if batch.queued and len(order) < most else "")
+            if rng.random() < often:
+                opened = altered(rng, g)
+                for w in waiting.values():
+                    w[2], w[3] = True, w[3] or opened
             if frame > 12 and not waiting:
                 break
         assert not waiting
-    batch, g = paths.PathBatcher(1, rules), model.NavGrid(4, 1, 1.0, rules)
-    names = [batch.enqueue((0, 0), (3, 0), 0, g) for _ in range(8)]
-    out = [name for _ in range(40) for name, _ in batch.process(g, 9)]
-    t.add("first come, first served", wrong="" if out == names else str(out))
+    for first in (0, 2 ** 32 - 3):                              # the ids start again, and the order goes on
+        batch, g = paths.PathBatcher(1, rules, first), model.NavGrid(4, 1, 1.0, rules)
+        names = [batch.enqueue((0, 0), (3, 0), 0, g) for _ in range(8)]
+        out = [name for _ in range(40) for name, _ in batch.process(g, 9)]
+        t.add("first come, first served", wrong="" if out == names else str(out))
 
 
 @sweep(1)

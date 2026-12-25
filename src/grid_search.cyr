@@ -91,6 +91,21 @@ fn _raasta_nav_grid_steps(g: *RaastaNavGrid, c: *RaastaCells, x, y): i64 {
     return steps;
 }
 
+# 1 when a walk may go now from the cell with index i to the one with index j, which is one step from it: the way in
+# is open, no corner is cut, and the cell does not cost infinity. Whether the first is open is not looked at.
+#must_use
+fn _raasta_nav_grid_may_step(g: *RaastaNavGrid, i, j): i64 {
+    var held: f32 = load32(g.costs.ptr + 4 * j);
+    var price: f64 = held;
+    if (_raasta_nav_grid_open(g, j) == 0 || f64_is_finite(price) == 0) { return 0; }
+    var w = g.width;
+    var x = i % w;
+    var to_x = j % w;
+    if (x == to_x || i - x == j - to_x) { return 1; }
+    if (g.allow_diagonal == 0) { return 0; }
+    return _raasta_nav_grid_open(g, i - x + to_x) & _raasta_nav_grid_open(g, j - to_x + x);
+}
+
 # The length of the shortest way from (x, y) to (to_x, to_y) by the grid's moves, over open ground that costs 1.
 #must_use
 #inline
@@ -143,6 +158,18 @@ fn _raasta_search_drop(q: *RaastaSearch): i64 {
     return raasta_buf_drop(_raasta_search_list(q));
 }
 
+# Makes room in `q` for a search over `n` cells. What it holds stays, whether there is more memory or
+# RAASTA_ERR_OUT_OF_MEMORY.
+#must_use
+fn _raasta_search_room(q: *RaastaSearch, n): i64 {
+    var e = _raasta_buf_reserve(_raasta_search_buf(q, offsetof(RaastaSearch, cost)), n, 8);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_search_buf(q, offsetof(RaastaSearch, from)), n, 8); }
+    if (e == RAASTA_ERR_NONE) {
+        e = _raasta_buf_reserve(_raasta_search_buf(q, offsetof(RaastaSearch, closed)), (n + 7) >> 3, 8);
+    }
+    return e;
+}
+
 # Makes `q` ready for a search over the cells `c` of `g`, of which none is reached yet; `c` may reach past the grid. It
 # has no goal and no estimate. The memory of the search before is used again. RAASTA_ERR_OUT_OF_MEMORY when there is no
 # more.
@@ -165,11 +192,7 @@ fn _raasta_search_reset(q: *RaastaSearch, g: *RaastaNavGrid, c: *RaastaCells): i
     q.cost.len = 0;                                                     # nothing to keep if the block grows
     q.from.len = 0;
     q.closed.len = 0;
-    var e = _raasta_buf_reserve(_raasta_search_buf(q, offsetof(RaastaSearch, cost)), n, 8);
-    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_search_buf(q, offsetof(RaastaSearch, from)), n, 8); }
-    if (e == RAASTA_ERR_NONE) {
-        e = _raasta_buf_reserve(_raasta_search_buf(q, offsetof(RaastaSearch, closed)), (n + 7) >> 3, 8);
-    }
+    var e = _raasta_search_room(q, n);
     if (e != RAASTA_ERR_NONE) { return e; }
     _raasta_fill_words(q.cost.ptr, load64(&F64_INFINITY), n);
     _raasta_fill_words(q.closed.ptr, 0, (n + 7) >> 3);

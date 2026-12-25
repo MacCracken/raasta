@@ -5,13 +5,13 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**189 of 744 tests, 24 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**217 of 744 tests, 24 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
 | M1 | 14 of 14 |  |  |
 | M2 | 156 of 156 | 22 of 22 |  |
-| M3 | 19 of 77 | 2 of 4 |  |
+| M3 | 47 of 77 | 2 of 4 |  |
 | M4 | 0 of 160 | 0 of 15 |  |
 | M5 | 0 of 62 | 0 of 2 |  |
 | M6 | 0 of 72 | 0 of 3 |  |
@@ -33,20 +33,20 @@
 | `src/agent.rs` | `agent_serde_roundtrip` | M7 | — |
 | `src/agent.rs` | `agent_multi_waypoint` | M7 | — |
 | `src/agent.rs` | `agent_large_step_does_not_livelock_on_waypoint` | M7 | — |
-| `src/batch.rs` | `batcher_enqueue_process` | M3 | — |
-| `src/batch.rs` | `batcher_priority_order` | M3 | — |
-| `src/batch.rs` | `batcher_multi_frame` | M3 | — |
-| `src/batch.rs` | `batcher_cancel` | M3 | — |
-| `src/batch.rs` | `batcher_unwalkable_rejected` | M3 | — |
-| `src/batch.rs` | `batcher_no_path` | M3 | — |
-| `src/batch.rs` | `batcher_multiple_requests` | M3 | — |
-| `src/batch.rs` | `batcher_clear` | M3 | — |
-| `src/batch.rs` | `batcher_max_active_limit` | M3 | — |
-| `src/batch.rs` | `request_priority_serde_roundtrip` | M3 | — |
-| `src/batch.rs` | `path_request_id_serde_roundtrip` | M3 | — |
-| `src/batch.rs` | `batcher_reports_request_whose_endpoint_became_blocked` | M3 | — |
-| `src/batch.rs` | `batcher_reports_blocked_request_promoted_later` | M3 | — |
-| `src/batch.rs` | `batcher_request_id_wraps_without_panic` | M3 | — |
+| `src/batch.rs` | `batcher_enqueue_process` | M3 | `tests/batch.tcyr:113` |
+| `src/batch.rs` | `batcher_priority_order` | M3 | `tests/batch.tcyr:135` |
+| `src/batch.rs` | `batcher_multi_frame` | M3 | `tests/batch.tcyr:122` |
+| `src/batch.rs` | `batcher_cancel` | M3 | `tests/batch.tcyr:141` |
+| `src/batch.rs` | `batcher_unwalkable_rejected` | M3 | `tests/batch.tcyr:158` |
+| `src/batch.rs` | `batcher_no_path` | M3 | `tests/batch.tcyr:161` |
+| `src/batch.rs` | `batcher_multiple_requests` | M3 | `tests/batch.tcyr:149` |
+| `src/batch.rs` | `batcher_clear` | M3 | `tests/batch.tcyr:141` |
+| `src/batch.rs` | `batcher_max_active_limit` | M3 | `tests/batch.tcyr:129` |
+| `src/batch.rs` | `request_priority_serde_roundtrip` | M3 | `tests/batch.tcyr:215` |
+| `src/batch.rs` | `path_request_id_serde_roundtrip` | M3 | `tests/batch.tcyr:215` |
+| `src/batch.rs` | `batcher_reports_request_whose_endpoint_became_blocked` | M3 | `tests/batch.tcyr:166` |
+| `src/batch.rs` | `batcher_reports_blocked_request_promoted_later` | M3 | `tests/batch.tcyr:172` |
+| `src/batch.rs` | `batcher_request_id_wraps_without_panic` | M3 | `tests/batch.tcyr:187` |
 | `src/blend.rs` | `blend_empty` | M7 | — |
 | `src/blend.rs` | `blend_single` | M7 | — |
 | `src/blend.rs` | `blend_equal_weights` | M7 | — |
@@ -366,20 +366,20 @@
 | `src/hpa.rs` | `hpa_intra_cluster_paths_stay_in_their_cluster` | M3 | — |
 | `src/hpa.rs` | `hpa_same_cluster_route_may_leave_the_cluster` | M3 | — |
 | `src/hpa.rs` | `hpa_matches_astar_reachability_on_random_grids` | M3 | — |
-| `src/incremental.rs` | `incremental_finds_path` | M3 | — |
-| `src/incremental.rs` | `incremental_multi_step` | M3 | — |
-| `src/incremental.rs` | `incremental_no_path` | M3 | — |
-| `src/incremental.rs` | `incremental_unwalkable_start` | M3 | — |
-| `src/incremental.rs` | `incremental_unwalkable_goal` | M3 | — |
-| `src/incremental.rs` | `incremental_same_start_goal` | M3 | — |
-| `src/incremental.rs` | `incremental_to_path_result_found` | M3 | — |
-| `src/incremental.rs` | `incremental_to_path_result_pending` | M3 | — |
-| `src/incremental.rs` | `incremental_matches_regular_path` | M3 | — |
-| `src/incremental.rs` | `incremental_nodes_expanded` | M3 | — |
-| `src/incremental.rs` | `incremental_status_serde_roundtrip` | M3 | — |
-| `src/incremental.rs` | `incremental_step_with_mismatched_grid_does_not_panic` | M3 | — |
-| `src/incremental.rs` | `incremental_step_zero_budget_expands_nothing` | M3 | — |
-| `src/incremental.rs` | `incremental_cheap_cells_stay_optimal` | M3 | — |
+| `src/incremental.rs` | `incremental_finds_path` | M3 | `tests/incremental.tcyr:100` |
+| `src/incremental.rs` | `incremental_multi_step` | M3 | `tests/incremental.tcyr:134` |
+| `src/incremental.rs` | `incremental_no_path` | M3 | `tests/incremental.tcyr:119` |
+| `src/incremental.rs` | `incremental_unwalkable_start` | M3 | `tests/incremental.tcyr:127` |
+| `src/incremental.rs` | `incremental_unwalkable_goal` | M3 | `tests/incremental.tcyr:127` |
+| `src/incremental.rs` | `incremental_same_start_goal` | M3 | `tests/incremental.tcyr:115` |
+| `src/incremental.rs` | `incremental_to_path_result_found` | M3 | `tests/incremental.tcyr:100` |
+| `src/incremental.rs` | `incremental_to_path_result_pending` | M3 | `tests/incremental.tcyr:142` |
+| `src/incremental.rs` | `incremental_matches_regular_path` | M3 | `tests/incremental.tcyr:152` |
+| `src/incremental.rs` | `incremental_nodes_expanded` | M3 | `tests/incremental.tcyr:109` |
+| `src/incremental.rs` | `incremental_status_serde_roundtrip` | M3 | `tests/incremental.tcyr:186` |
+| `src/incremental.rs` | `incremental_step_with_mismatched_grid_does_not_panic` | M3 | `tests/incremental.tcyr:159` |
+| `src/incremental.rs` | `incremental_step_zero_budget_expands_nothing` | M3 | `tests/incremental.tcyr:109` |
+| `src/incremental.rs` | `incremental_cheap_cells_stay_optimal` | M3 | `tests/incremental.tcyr:168` |
 | `src/influence.rs` | `new_initializes_to_zero` | M2 | `tests/influence.tcyr:57` |
 | `src/influence.rs` | `get_set` | M2 | `tests/influence.tcyr:60` |
 | `src/influence.rs` | `add_accumulates` | M2 | `tests/influence.tcyr:63` |

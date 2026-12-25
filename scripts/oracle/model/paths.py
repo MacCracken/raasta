@@ -29,12 +29,17 @@ class IncrementalGridPath:
     """`status` is "in progress", "found" or "not found". Both ends must be open when it is made.
 
     The grid may change between steps. A path that is no longer walkable when it is found is not given: the search starts again on
-    the grid as it is. What the documentation has to say: the path is the least only if the grid did not change, and a cell opened
-    behind the search may be missed."""
+    the grid as it is. What the documentation has to say: the path is the least only if the grid did not change since the search
+    began, or began again, and a cell opened behind the search may be missed."""
 
     def __init__(self, grid, start, goal):
-        self.ends, self.search = (start, goal), AStar(grid, start, goal)
+        self.ends, self.search, self.before = (start, goal), AStar(grid, start, goal), 0
         self.size, self.status = (grid.width, grid.height), "in progress"
+
+    @property
+    def expanded(self):
+        """The cells expanded so far, those of a search that was given up among them: what the steps have spent."""
+        return self.before + self.search.expanded
 
     def step(self, grid, budget):
         if self.status != "in progress" or budget == 0:
@@ -53,6 +58,7 @@ class IncrementalGridPath:
             elif not all(grid.walkable(*c) for c in self.ends):
                 self.status = "not found"
             else:
+                self.before = self.expanded
                 self.search = AStar(grid, *self.ends)
                 continue
             break
@@ -65,28 +71,42 @@ class IncrementalGridPath:
     def path(self):
         return self.search.path() if self.status == "found" else None
 
+    def to_path_result(self, grid):
+        """(status, waypoints, length) as a `PathResult`: the middles of the path's cells on `grid`, which may be another one."""
+        if self.status != "found":
+            return {"in progress": "Pending", "not found": "NotFound"}[self.status], [], 0.0
+        points = [grid.grid_to_world(c) for c in self.path()]
+        return "Found", points, path_length(points, grid.rules)
+
 
 class PathBatcher:
-    """Requests are (priority, sequence, id): the lower priority first, and first come first served among equals."""
+    """Requests are kept by (priority, how many came before): the lower priority first, and first come first served among equals. An
+    id is a u32 and starts again at 0 after the last one, so it does not say who came first."""
 
-    def __init__(self, max_active=4, rules=PORT):
+    def __init__(self, max_active=4, rules=PORT, next_id=0):
         self.max_active, self.rules = max(max_active, 1), rules
-        self.queued, self.active, self.next = [], [], 0         # queued: (key, start, goal); active: (key, query)
+        self.queued, self.active = [], []                       # (key, id, start, goal) and (key, id, query)
+        self.next, self.came = next_id, 0
 
     def enqueue(self, start, goal, priority, grid):
         if not grid.walkable(*start) or not grid.walkable(*goal):
             return None
-        name, self.next = self.next, self.next + 1
-        insort(self.queued, ((priority, name), start, goal))
+        name, self.next = self.next, (self.next + 1) % 2 ** 32
+        insort(self.queued, ((priority, self.came), name, start, goal))
+        self.came += 1
         return name
 
     def cancel(self, name):
         for line in (self.queued, self.active):
             for k, entry in enumerate(line):
-                if entry[0][1] == name:
+                if entry[1] == name:
                     del line[k]
                     return True
         return False
+
+    def clear(self):
+        """Forgets every request. The ids go on."""
+        self.queued, self.active = [], []
 
     def process(self, grid, budget):
         """[(id, path or None)] of the requests that this frame completes."""
@@ -96,10 +116,9 @@ class PathBatcher:
             return done
         share, k = max(budget // len(self.active), 1), 0
         while k < len(self.active) and budget:
-            spend = min(share, budget)
-            (_, name), query = self.active[k]
-            status = query.step(grid, spend)
-            budget -= spend
+            _, name, query = self.active[k]
+            status = query.step(grid, share)
+            budget -= share                                     # never below 0: they come to no more than the budget
             if status == "in progress":
                 k += 1
                 continue
@@ -114,12 +133,12 @@ class PathBatcher:
 
     def _promote(self, grid, done):
         while len(self.active) < self.max_active and self.queued:
-            key, start, goal = self.queued.pop(0)
+            key, name, start, goal = self.queued.pop(0)
             if not grid.walkable(*start) or not grid.walkable(*goal):
-                done.append((key[1], None))
+                done.append((name, None))
                 continue
-            entry = key, IncrementalGridPath(grid, start, goal)
-            at = sum(k < key for k, _ in self.active) if self.rules.in_turn else len(self.active)
+            entry = key, name, IncrementalGridPath(grid, start, goal)
+            at = sum(k < key for k, *_ in self.active) if self.rules.in_turn else len(self.active)
             self.active.insert(at, entry)
 
 

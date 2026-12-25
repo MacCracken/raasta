@@ -1,0 +1,250 @@
+# batch.fcyr — searches that are spread over frames, alone and in a batch, over random grids that change while they run,
+# under `cyrius fuzz --poison=ab --bounds`.
+#
+# Every request is answered once, by a path that can be walked over the grid of that frame, and by one of the least cost
+# there is (walks.cyr) when nothing has changed since it was made. Requests that are as urgent as each other start in
+# the order in which they were made. Memory that runs out ends a frame, and loses nothing. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/incremental.cyr"
+include "src/batch.cyr"
+include "tests/walks.cyr"
+
+const ROUNDS = 900;
+const FRAMES = 14;                 # in which requests are made
+const SIDE = 11;
+const REQUESTS = 64;
+const WAITS = 1;                   # what has become of a request
+const GONE = 2;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # calls that memory was refused to
+var ways = 0;                      # answers with a path
+var none = 0;                      # and without
+var stands: i64[REQUESTS];
+var urgent: i64[REQUESTS];
+var from_x: i64[REQUESTS];
+var from_y: i64[REQUESTS];
+var to_x: i64[REQUESTS];
+var to_y: i64[REQUESTS];
+var asked_at: i64[REQUESTS];       # how many changes the grid had seen when it was made
+var changes = 0;                   # of the grid of this round
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# A cost of the kind that a grid has: all alike, of a few, of any, or now and then an infinite one.
+fn some_cost(kind): f64 {
+    var cost: f64 = 1.0;
+    if (kind == 1) { cost = f64_from(1 + below(8)) / 4.0; }
+    if (kind == 2) { cost = f64_from(1 + below(1000000)) / 1000.0; }
+    if (kind == 3 && below(5) == 0) { cost = F32_INFINITY; }
+    return cost;
+}
+
+# Lets memory run out at some point of the next call, one time in three.
+fn starve(): i64 {
+    if (below(3) == 0) { fl_fail_after(below(6)); }
+    return 0;
+}
+
+# 1 when the call that gave the code e has to be made again, for want of memory; that it gives no other is held.
+fn again(e): i64 {
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_NONE) { return 0; }
+    expect(e == RAASTA_ERR_OUT_OF_MEMORY, "nothing is refused but for memory");
+    refusals = refusals + 1;
+    return 1;
+}
+
+# Changes the grid in one way or another.
+fn change(g: *RaastaNavGrid, kind): i64 {
+    var x = below(g.width);
+    var y = below(g.height);
+    var what = below(7);
+    if (what < 5) { raasta_nav_grid_set_walkable(g, x, y, what & 1); }
+    if (what == 5) { raasta_nav_grid_set_cost(g, x, y, some_cost(kind)); }
+    if (what == 6) { g.allow_diagonal = 1 - g.allow_diagonal; }
+    changes = changes + 1;
+    return 0;
+}
+
+# Makes a request, and again when memory was refused. Returns its id, or -1 when an end of it is closed.
+fn ask(b: *RaastaPathBatcher, g: *RaastaNavGrid, k): i64 {
+    var a: RaastaGridPos;
+    var c: RaastaGridPos;
+    from_x[k] = below(g.width);
+    from_y[k] = below(g.height);
+    to_x[k] = below(g.width);
+    to_y[k] = below(g.height);
+    urgent[k] = below(3);
+    asked_at[k] = changes;
+    a.x = from_x[k];
+    a.y = from_y[k];
+    c.x = to_x[k];
+    c.y = to_y[k];
+    var open = raasta_nav_grid_is_walkable(g, a.x, a.y) & raasta_nav_grid_is_walkable(g, c.x, c.y);
+    var id = 0 - 1;
+    var before = raasta_path_batcher_request_count(b);
+    starve();
+    var e = raasta_path_batcher_enqueue(b, &a, &c, urgent[k], g, &id, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(id == -1 && raasta_path_batcher_request_count(b) == before, "a request without memory is none");
+        e = raasta_path_batcher_enqueue(b, &a, &c, urgent[k], g, &id, 0);
+    }
+    if (open == 0) {
+        expect(e == RAASTA_ERR_INVALID_PARAMETER && id == -1, "an end that is closed is refused");
+        return id;
+    }
+    expect(e == RAASTA_ERR_NONE && id == k, "a request has the next id");
+    stands[k] = WAITS;
+    return id;
+}
+
+# Holds the answer `a` to what the grid allows now.
+fn judge(a: *RaastaBatchedResult, g: *RaastaNavGrid): i64 {
+    var k = a.id;
+    if (k < 0 || k >= REQUESTS || stands[k] != WAITS) { return expect(0, "a request is answered once"); }
+    stands[k] = GONE;
+    var from = RaastaGridPos { from_x[k], from_y[k] };
+    var to = RaastaGridPos { to_x[k], to_y[k] };
+    var least: f64 = -2.0;                                                  # not known
+    if (asked_at[k] == changes) { least = walk_least(g, &from, &to); }
+    if (a.result.status != RAASTA_PATH_STATUS_FOUND) {
+        none = none + 1;
+        expect(a.result.status == RAASTA_PATH_STATUS_NOT_FOUND && a.result.waypoints.len == 0, "a path or none");
+        return expect(least < 0.0, "a path where a way is");
+    }
+    ways = ways + 1;
+    var path: RaastaBuf;
+    var cell: RaastaGridPos;
+    raasta_buf_init(&path, 0);
+    for (var i = 0; i < a.result.waypoints.len; i += 1) {
+        var on = raasta_nav_grid_world_to_grid(g, _raasta_vec2_at(a.result.waypoints.ptr + i * sizeof(HVec2f)), &cell);
+        var e = _raasta_buf_append(&path, &cell, 1, sizeof(RaastaGridPos));
+        expect(on == 1 && e == RAASTA_ERR_NONE, "a waypoint is in a cell");
+    }
+    var cost: f64 = walk_price(g, &path, &from, &to);
+    expect(cost >= 0.0 && f64_is_finite(cost) == 1, "a path that can be walked now");
+    if (asked_at[k] == changes) { expect(least >= 0.0 && walk_same(cost, least), "a cheapest path"); }
+    raasta_buf_drop(&path);
+    return 0;
+}
+
+# Holds the active requests to their order, and to going before all that wait.
+fn in_order(b: *RaastaPathBatcher): i64 {
+    var last = 0 - 1;
+    for (var k = 0; k < b.active.len; k += 1) {
+        var a: *RaastaBatchActive = _raasta_batch_active_at(b.active.ptr + k * sizeof(RaastaBatchActive));
+        var place = urgent[a.id] * REQUESTS + a.id;
+        expect(place > last && stands[a.id] == WAITS, "the active ones are in order");
+        last = place;
+    }
+    last = 0 - 1;
+    for (var k = 0; k < b.queued.len; k += 1) {
+        var w: *RaastaBatchWaiting = _raasta_batch_waiting_at(b.queued.ptr + k * sizeof(RaastaBatchWaiting));
+        var place = urgent[w.request.id] * REQUESTS + w.request.id;
+        expect(place > last && stands[w.request.id] == WAITS, "and so are those that wait");
+        last = place;
+    }
+    return 0;
+}
+
+# One grid with its requests, from the first to the last answer.
+fn one_round(b: *RaastaPathBatcher, done: *RaastaBuf): i64 {
+    var g: RaastaNavGrid;
+    raasta_nav_grid_init(&g, 0);
+    if (raasta_nav_grid_try_new(&g, 1 + below(SIDE), 1 + below(SIDE), 1.0, 0) != RAASTA_ERR_NONE) {
+        return expect(0, "a small grid");
+    }
+    var closed = below(35);
+    var kind = below(4);
+    var restless = below(2);
+    g.allow_diagonal = below(3) > 0;
+    for (var i = 0; i < g.costs.len; i += 1) {
+        if (below(100) < closed) { raasta_nav_grid_set_walkable(&g, i % g.width, i / g.width, 0); }
+        raasta_nav_grid_set_cost(&g, i % g.width, i / g.width, some_cost(kind));
+    }
+    changes = 0;
+    var asked = 0;
+    var most = below(6);
+    if (raasta_path_batcher_with_max_active(b, most) != RAASTA_ERR_NONE) { expect(0, "a limit"); }
+    for (var turn = 0; turn < 3000 && (turn < FRAMES || raasta_path_batcher_request_count(b) > 0); turn += 1) {
+        for (var k = below(4); k > 0 && turn < FRAMES && asked < REQUESTS; k += -1) {
+            if (ask(b, &g, asked) >= 0) { asked = asked + 1; }
+        }
+        if (asked > 0 && below(9) == 0) {
+            var k = below(asked);
+            expect(raasta_path_batcher_cancel(b, k) == (stands[k] == WAITS), "one that waits can be cancelled");
+            stands[k] = GONE;
+        }
+        var left = raasta_path_batcher_request_count(b);
+        starve();
+        var stopped = again(raasta_path_batcher_process(b, &g, below(30), done, 0));
+        expect(raasta_path_batcher_request_count(b) + done.len == left, "each is answered or still there");
+        for (var i = 0; i < done.len; i += 1) {
+            judge(_raasta_batched_result_at(done.ptr + i * sizeof(RaastaBatchedResult)), &g);
+        }
+        in_order(b);
+        expect(b.active.len <= most + (most == 0), "no more are active than may be");
+        if (stopped == 0) { expect(b.queued.len == 0 || b.active.len == most + (most == 0), "no slot stays empty"); }
+        if (restless == 1 && below(3) == 0) { change(&g, kind); }
+    }
+    expect(raasta_path_batcher_request_count(b) == 0, "every request comes to its end");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var b: RaastaPathBatcher;
+    var done: RaastaBuf;
+    raasta_path_batcher_init(&b, 0);
+    raasta_buf_init(&done, 0);
+    for (var i = 0; i < ROUNDS; i += 1) {
+        one_round(&b, &done);
+        if (i % 7 == 0) {
+            raasta_path_batcher_drop(&b);
+            raasta_batched_results_drop(&done);
+        }
+    }
+    raasta_path_batcher_drop(&b);
+    raasta_batched_results_drop(&done);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(ways > 5 * ROUNDS && none > ROUNDS && refusals > ROUNDS, "every kind of answer is among them");
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

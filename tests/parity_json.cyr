@@ -67,6 +67,18 @@ fn _par_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
         raasta_influence_map_drop(&m);
         return e8;
     }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<IncrementalStatus>") == 1) {
+        var stands = 0 - 1;
+        var e9 = raasta_incremental_status_from_json(&stands, p, n, 0);
+        if (e9 != RAASTA_ERR_NONE) { return e9; }
+        return raasta_incremental_status_to_json(stands, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<QueuedRequest>") == 1) {
+        var asked: RaastaQueuedRequest;
+        var e10 = raasta_queued_request_from_json(&asked, p, n, 0);
+        if (e10 != RAASTA_ERR_NONE) { return e10; }
+        return raasta_queued_request_to_json(&asked, out);
+    }
     if (_par_eq(fp, fn_len, "serde_json::from_str<Vec<Vec2>>") == 1) {
         var j: RaastaJson;
         var b: RaastaBuf;

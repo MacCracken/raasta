@@ -1,0 +1,425 @@
+# batch.cyr — path requests that wait their turn: a queue by priority, and a budget for each frame that the ones being
+# looked for share.
+# spec: batch.rs
+#
+# The lower priority comes first, and of equal ones the request that was made first (ADR 008). A few are active at a
+# time, each a search that is spread over frames (incremental.cyr), and the others wait for one of them to end. Every
+# request that is not cancelled is answered once.
+#
+# An id and a priority are bare numbers here, Rust's u32s in a type of their own.
+
+# A request that waits: its id, where it starts, where it leads, and how urgent it is.
+struct RaastaQueuedRequest { id; start: RaastaGridPos; goal: RaastaGridPos; priority; }
+
+# Appends the request as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for an id or a priority
+# that is no u32.
+#must_use
+fn raasta_queued_request_to_json(q: *RaastaQueuedRequest, out: *RaastaBuf): i64 {
+    if (_raasta_is_u32(q.id) == 0 || _raasta_is_u32(q.priority) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var at = q;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "id") | _raasta_buf_int(out, q.id);
+    e = e | _raasta_json_put_key(out, "start");
+    e = e | raasta_grid_pos_to_json(at + offsetof(RaastaQueuedRequest, start), out) | _raasta_json_put_key(out, "goal");
+    e = e | raasta_grid_pos_to_json(at + offsetof(RaastaQueuedRequest, goal), out);
+    e = e | _raasta_json_put_key(out, "priority") | _raasta_buf_int(out, q.priority) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `QueuedRequest`.
+#must_use
+fn raasta_queued_request_from_json(out: *RaastaQueuedRequest, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var q: RaastaQueuedRequest;
+    var at = &q;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 4);
+    q.id = _raasta_json_u32(&r, _raasta_json_field(&r, v, 0, "id"));
+    _raasta_json_cell(&r, _raasta_json_field(&r, v, 1, "start"), at + offsetof(RaastaQueuedRequest, start));
+    _raasta_json_cell(&r, _raasta_json_field(&r, v, 2, "goal"), at + offsetof(RaastaQueuedRequest, goal));
+    q.priority = _raasta_json_u32(&r, _raasta_json_field(&r, v, 3, "priority"));
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = q; }
+    return e;
+}
+
+# ── the answers ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The answer to the request `id`. Call raasta_batched_result_init on a new record before anything else, and
+# raasta_batched_result_drop when done with it.
+struct RaastaBatchedResult { id; result: RaastaPathResult; }
+
+# The answer at address p.
+#must_use
+#inline
+fn _raasta_batched_result_at(p): *RaastaBatchedResult { return p; }
+
+# The path inside `a`.
+#must_use
+#inline
+fn _raasta_batched_result_path(a: *RaastaBatchedResult): *RaastaPathResult {
+    var p = a;
+    return p + offsetof(RaastaBatchedResult, result);
+}
+
+# Makes `a` the answer to the request 0 that there is no path, its memory to come from the Allocator `owner` (0: the
+# freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_batched_result_init(a: *RaastaBatchedResult, owner): i64 {
+    a.id = 0;
+    return raasta_path_result_init(_raasta_batched_result_path(a), owner);
+}
+
+# Frees the path and leaves `a` as raasta_batched_result_init does, with the same owner.
+fn raasta_batched_result_drop(a: *RaastaBatchedResult): i64 {
+    a.id = 0;
+    return raasta_path_result_drop(_raasta_batched_result_path(a));
+}
+
+# Makes `dst`, a new record, a copy of `src` with a path of its own. RAASTA_ERR_OUT_OF_MEMORY leaves `dst` as
+# raasta_batched_result_init does.
+#must_use
+fn raasta_batched_result_clone(dst: *RaastaBatchedResult, src: *RaastaBatchedResult): i64 {
+    dst.id = 0;
+    var e = raasta_path_result_clone(_raasta_batched_result_path(dst), _raasta_batched_result_path(src));
+    if (e == RAASTA_ERR_NONE) { dst.id = src.id; }
+    return e;
+}
+
+# Drops the answers in `done`, a buffer of RaastaBatchedResult, and keeps the buffer's own block.
+fn _raasta_batched_results_clear(done: *RaastaBuf): i64 {
+    for (var k = 0; k < done.len; k += 1) {
+        raasta_batched_result_drop(_raasta_batched_result_at(done.ptr + k * sizeof(RaastaBatchedResult)));
+    }
+    done.len = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# Drops the answers in `done`, a buffer of RaastaBatchedResult that raasta_path_batcher_process has filled, and the
+# buffer: what Rust does when the `Vec` goes.
+fn raasta_batched_results_drop(done: *RaastaBuf): i64 {
+    _raasta_batched_results_clear(done);
+    return raasta_buf_drop(done);
+}
+
+# ── the batcher ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A request with its place: `came` counts the requests that were made before it, since ids start again.
+struct RaastaBatchWaiting { came; request: RaastaQueuedRequest; }
+
+# A request that is being looked for.
+struct RaastaBatchActive { priority; came; id; query: RaastaIncrementalGridPath; }
+
+# The requests of a program. `queued` has a RaastaBatchWaiting for each that waits and `active` a RaastaBatchActive for
+# each of the up to `max_active` that are being looked for, both with the most urgent first. `next_id` is the id of the
+# next request, and `came` how many there have been. Call raasta_path_batcher_init on a new record before anything
+# else, and raasta_path_batcher_drop when done with it.
+struct RaastaPathBatcher {
+    max_active;
+    next_id;
+    came;
+    queued: RaastaBuf;
+    active: RaastaBuf;
+}
+
+# How many requests are active at a time unless the program says otherwise.
+const _RAASTA_BATCH_ACTIVE = 4;
+
+# The request that waits at address p.
+#must_use
+#inline
+fn _raasta_batch_waiting_at(p): *RaastaBatchWaiting { return p; }
+
+# The active request at address p.
+#must_use
+#inline
+fn _raasta_batch_active_at(p): *RaastaBatchActive { return p; }
+
+# The search of the active request `a`.
+#must_use
+#inline
+fn _raasta_batch_query(a: *RaastaBatchActive): *RaastaIncrementalGridPath {
+    var p = a;
+    return p + offsetof(RaastaBatchActive, query);
+}
+
+# The queue inside `b`.
+#must_use
+#inline
+fn _raasta_batch_queued(b: *RaastaPathBatcher): *RaastaBuf {
+    var p = b;
+    return p + offsetof(RaastaPathBatcher, queued);
+}
+
+# The active requests inside `b`.
+#must_use
+#inline
+fn _raasta_batch_active(b: *RaastaPathBatcher): *RaastaBuf {
+    var p = b;
+    return p + offsetof(RaastaPathBatcher, active);
+}
+
+# Makes `b` a batcher without requests, its memory to come from the Allocator `owner` (0: the freelist). Up to 4 will be
+# active at a time. It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_path_batcher_init(b: *RaastaPathBatcher, owner): i64 {
+    raasta_buf_init(_raasta_batch_queued(b), owner);
+    raasta_buf_init(_raasta_batch_active(b), owner);
+    return _raasta_batch_shape(b, _RAASTA_BATCH_ACTIVE);
+}
+
+# Frees what `b` holds, its requests with it, and leaves it as raasta_path_batcher_init does, with the same owner.
+fn raasta_path_batcher_drop(b: *RaastaPathBatcher): i64 {
+    raasta_path_batcher_clear(b);
+    raasta_buf_drop(_raasta_batch_queued(b));
+    raasta_buf_drop(_raasta_batch_active(b));
+    return _raasta_batch_shape(b, _RAASTA_BATCH_ACTIVE);
+}
+
+# Gives `b`, which has no request, its limit, and lets the ids start at 0.
+fn _raasta_batch_shape(b: *RaastaPathBatcher, max_active): i64 {
+    b.max_active = max_active;
+    b.next_id = 0;
+    b.came = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `b` a batcher without requests, of which up to 4 will be active at a time, in place of what it was. Returns
+# RAASTA_ERR_NONE.
+fn raasta_path_batcher_new(b: *RaastaPathBatcher): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::batch::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    raasta_path_batcher_clear(b);
+    return _raasta_batch_shape(b, _RAASTA_BATCH_ACTIVE);
+}
+
+# raasta_path_batcher_new: Rust's `Default`.
+fn raasta_path_batcher_default(b: *RaastaPathBatcher): i64 { return raasta_path_batcher_new(b); }
+
+# Makes `b` a batcher without requests, of which up to `max_active` will be active at a time, in place of what it was. 0
+# counts as 1. RAASTA_ERR_INVALID_PARAMETER for a number below 0 leaves `b` as it was.
+#must_use
+fn raasta_path_batcher_with_max_active(b: *RaastaPathBatcher, max_active): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::batch::with_max_active");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (max_active < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    if (max_active == 0) { max_active = 1; }
+    raasta_path_batcher_clear(b);
+    return _raasta_batch_shape(b, max_active);
+}
+
+# Forgets every request, and keeps the memory they were in. The ids go on.
+fn raasta_path_batcher_clear(b: *RaastaPathBatcher): i64 {
+    for (var k = 0; k < b.active.len; k += 1) {
+        var a: *RaastaBatchActive = _raasta_batch_active_at(b.active.ptr + k * sizeof(RaastaBatchActive));
+        raasta_incremental_grid_path_drop(_raasta_batch_query(a));
+    }
+    b.active.len = 0;
+    b.queued.len = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# How many requests wait or are being looked for.
+#must_use
+fn raasta_path_batcher_request_count(b: *RaastaPathBatcher): i64 { return b.queued.len + b.active.len; }
+
+# How many are being looked for.
+#must_use
+fn raasta_path_batcher_active_count(b: *RaastaPathBatcher): i64 { return b.active.len; }
+
+# How many wait.
+#must_use
+fn raasta_path_batcher_queued_count(b: *RaastaPathBatcher): i64 { return b.queued.len; }
+
+# Opens a gap for element k of the `esize` bytes each that `list` has, which has room for one more. Returns its address.
+fn _raasta_batch_gap(list: *RaastaBuf, k, esize): i64 {
+    var at = list.ptr + k * esize;
+    memmove(at + esize, at, (list.len - k) * esize);
+    list.len = list.len + 1;
+    return at;
+}
+
+# Takes element k out of `list`, and closes the gap.
+fn _raasta_batch_out(list: *RaastaBuf, k, esize): i64 {
+    var at = list.ptr + k * esize;
+    list.len = list.len - 1;
+    return memmove(at, at + esize, (list.len - k) * esize);
+}
+
+# Asks for a path from `start` to `goal` over `g`, the more urgent the lower `priority` is, and writes the id of the
+# request to the word at `id`: a u32, which starts again at 0 after the last one.
+#
+# RAASTA_ERR_INVALID_PARAMETER when an end is closed or off the grid, where Rust has `None`, or for a priority that is
+# no u32, and RAASTA_ERR_OUT_OF_MEMORY, leave `b` and `id` as they were.
+#must_use
+fn raasta_path_batcher_enqueue(b: *RaastaPathBatcher, start: *RaastaGridPos, goal: *RaastaGridPos, priority,
+  g: *RaastaNavGrid, id, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::batch::enqueue");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (_raasta_is_u32(priority) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a priority that is no u32");
+    }
+    if ((raasta_nav_grid_is_walkable(g, start.x, start.y) & raasta_nav_grid_is_walkable(g, goal.x, goal.y)) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "an end that is closed or off the grid");
+    }
+    var list: *RaastaBuf = _raasta_batch_queued(b);
+    var e = _raasta_buf_reserve(list, list.len + 1, sizeof(RaastaBatchWaiting));
+    if (e != RAASTA_ERR_NONE) { return _raasta_batch_end(e, err); }
+    var own: RaastaBatchWaiting;
+    own.came = b.came;
+    own.request.id = b.next_id;
+    own.request.start = *start;
+    own.request.goal = *goal;
+    own.request.priority = priority;
+    var k = list.len;
+    while (k > 0) {                                                     # behind all that are as urgent
+        var before: *RaastaBatchWaiting = _raasta_batch_waiting_at(list.ptr + (k - 1) * sizeof(RaastaBatchWaiting));
+        if (before.request.priority <= priority) { break; }
+        k = k - 1;
+    }
+    *_raasta_batch_waiting_at(_raasta_batch_gap(list, k, sizeof(RaastaBatchWaiting))) = own;
+    store64(id, b.next_id);
+    b.next_id = (b.next_id + 1) & _RAASTA_U32_MAX;
+    b.came = b.came + 1;
+    return e;
+}
+
+# Forgets the request `id`, whether it waits or is being looked for. Returns 1, or 0 when there is none: it was answered
+# or cancelled before.
+fn raasta_path_batcher_cancel(b: *RaastaPathBatcher, id): i64 {
+    var list: *RaastaBuf = _raasta_batch_queued(b);
+    for (var k = 0; k < list.len; k += 1) {
+        var w: *RaastaBatchWaiting = _raasta_batch_waiting_at(list.ptr + k * sizeof(RaastaBatchWaiting));
+        if (w.request.id == id) {
+            _raasta_batch_out(list, k, sizeof(RaastaBatchWaiting));
+            return 1;
+        }
+    }
+    list = _raasta_batch_active(b);
+    for (var k = 0; k < list.len; k += 1) {
+        var a: *RaastaBatchActive = _raasta_batch_active_at(list.ptr + k * sizeof(RaastaBatchActive));
+        if (a.id == id) {
+            _raasta_batch_finish(b, k);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+# Drops active request k.
+fn _raasta_batch_finish(b: *RaastaPathBatcher, k): i64 {
+    var list: *RaastaBuf = _raasta_batch_active(b);
+    var a: *RaastaBatchActive = _raasta_batch_active_at(list.ptr + k * sizeof(RaastaBatchActive));
+    raasta_incremental_grid_path_drop(_raasta_batch_query(a));
+    return _raasta_batch_out(list, k, sizeof(RaastaBatchActive));
+}
+
+# The code e, with the message for a batch that ran out of memory.
+fn _raasta_batch_end(e, err: *RaastaError): i64 {
+    if (e == RAASTA_ERR_NONE) { return e; }
+    return _raasta_fail(err, e, "a batch of path requests");
+}
+
+# Appends the answer to the request `id` to `done`: what the search `q` has come to over `g`, or with 0 for `q` that
+# there is no path. RAASTA_ERR_OUT_OF_MEMORY leaves `done` as it was.
+#must_use
+fn _raasta_batch_tell(done: *RaastaBuf, id, q, g: *RaastaNavGrid): i64 {
+    var e = _raasta_buf_reserve(done, done.len + 1, sizeof(RaastaBatchedResult));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var a: *RaastaBatchedResult = _raasta_batched_result_at(done.ptr + done.len * sizeof(RaastaBatchedResult));
+    raasta_batched_result_init(a, done.owner);
+    if (q != 0) { e = raasta_incremental_grid_path_to_path_result(q, g, _raasta_batched_result_path(a), 0); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    a.id = id;
+    done.len = done.len + 1;
+    return e;
+}
+
+# Makes the most urgent requests that wait active, until there are as many as may be. One whose end has closed since it
+# was made is answered at once: there is no path. RAASTA_ERR_OUT_OF_MEMORY leaves the request it is at waiting.
+#must_use
+fn _raasta_batch_promote(b: *RaastaPathBatcher, g: *RaastaNavGrid, done: *RaastaBuf): i64 {
+    var queued: *RaastaBuf = _raasta_batch_queued(b);
+    var active: *RaastaBuf = _raasta_batch_active(b);
+    while (active.len < b.max_active && queued.len > 0) {
+        var first: RaastaBatchWaiting;
+        first = *_raasta_batch_waiting_at(queued.ptr);
+        var start: RaastaGridPos = first.request.start;
+        var goal: RaastaGridPos = first.request.goal;
+        var e = _raasta_buf_reserve(active, active.len + 1, sizeof(RaastaBatchActive));
+        if (e != RAASTA_ERR_NONE) { return e; }
+        var own: RaastaBatchActive;
+        var q: *RaastaIncrementalGridPath = _raasta_batch_query(&own);
+        raasta_incremental_grid_path_init(q, active.owner);
+        e = raasta_incremental_grid_path_new(q, g, &start, &goal, 0);
+        if (e != RAASTA_ERR_NONE) {
+            raasta_incremental_grid_path_drop(q);                       # it may have got some
+            if (e == RAASTA_ERR_INVALID_PARAMETER) { e = _raasta_batch_tell(done, first.request.id, 0, g); }
+        } else {
+            own.priority = first.request.priority;
+            own.came = first.came;
+            own.id = first.request.id;
+            var k = active.len;
+            while (k > 0) {
+                var at = active.ptr + (k - 1) * sizeof(RaastaBatchActive);
+                var before: *RaastaBatchActive = _raasta_batch_active_at(at);
+                if (before.priority < own.priority) { break; }
+                if (before.priority == own.priority && before.came < own.came) { break; }
+                k = k - 1;
+            }
+            *_raasta_batch_active_at(_raasta_batch_gap(active, k, sizeof(RaastaBatchActive))) = own;
+        }
+        if (e != RAASTA_ERR_NONE) { return e; }
+        _raasta_batch_out(queued, 0, sizeof(RaastaBatchWaiting));
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# One frame: looks for paths over `g` with a budget of `max_iterations` cells for all, of which each active request gets
+# an equal share, at least 1, and the most urgent first. `done`, a buffer of RaastaBatchedResult, is emptied, and gets
+# the answers that this call has: a path that can be walked over `g`, or that there is none. Its memory and theirs come
+# from its own owner; raasta_batched_results_drop frees both.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a budget that is no u32 leaves everything as it was. RAASTA_ERR_OUT_OF_MEMORY ends
+# the frame early: the answers in `done` are good, and every other request is still there and goes on at the next call.
+#must_use
+fn raasta_path_batcher_process(b: *RaastaPathBatcher, g: *RaastaNavGrid, max_iterations, done: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::batch::process");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (_raasta_is_u32(max_iterations) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a budget that is no u32");
+    }
+    _raasta_batched_results_clear(done);
+    var e = _raasta_batch_promote(b, g, done);
+    if (e != RAASTA_ERR_NONE || b.active.len == 0) { return _raasta_batch_end(e, err); }
+    var share = max_iterations / b.active.len;
+    if (share == 0) { share = 1; }
+    var left = max_iterations;
+    var k = 0;
+    while (k < b.active.len && left > 0) {
+        var a: *RaastaBatchActive = _raasta_batch_active_at(b.active.ptr + k * sizeof(RaastaBatchActive));
+        var q: *RaastaIncrementalGridPath = _raasta_batch_query(a);
+        var status = 0;
+        e = raasta_incremental_grid_path_step(q, g, share, &status, 0);
+        if (e != RAASTA_ERR_NONE) { return _raasta_batch_end(e, err); }
+        left = left - share;                                            # not below 0: the shares are no more than all
+        if (status == RAASTA_INCREMENTAL_STATUS_IN_PROGRESS) {
+            k = k + 1;
+            continue;
+        }
+        e = _raasta_batch_tell(done, a.id, q, g);
+        if (e != RAASTA_ERR_NONE) {
+            _raasta_incremental_untold(q);
+            return _raasta_batch_end(e, err);
+        }
+        _raasta_batch_finish(b, k);
+    }
+    return _raasta_batch_end(_raasta_batch_promote(b, g, done), err);
+}

@@ -1,0 +1,652 @@
+# batch.tcyr — the batch of path requests: the tests of 1.1.0's batch.rs, and what the port adds: requests that are as
+# urgent as each other, a map that changes while they wait, and memory that runs out and is asked for again. Values are
+# parity.tcyr's; here every path is held to the least cost that a solver without order finds (tests/walks.cyr).
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/incremental.cyr"
+include "src/batch.cyr"
+include "tests/walks.cyr"
+
+const FOUND = RAASTA_PATH_STATUS_FOUND;
+const NONE = RAASTA_PATH_STATUS_NOT_FOUND;
+const ANY = 4294967295;            # the largest budget, id and priority there is
+const MOST = 64;                   # requests that a group makes at the most
+
+var done: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };            # what the last frame has completed
+var ends: i64[256];                                        # of each request of a group: ax, ay, bx, by
+var answers: i64[MOST];                                    # how often each was answered
+var budgets: i64[6] = { 0, 1, 2, 3, 5, 6 };                # what three requests share in six frames
+var spent: i64[3] = { 0, 0, 0 };                           # and what each of them has had
+
+# Makes `g` a new grid with cells of 1.
+fn grid(g: *RaastaNavGrid, width, height): i64 {
+    raasta_nav_grid_init(g, 0);
+    assert_eq(raasta_nav_grid_try_new(g, width, height, 1.0, 0), RAASTA_ERR_NONE, "a new grid");
+    return 0;
+}
+
+# Makes `b` a new batcher of which `most` may be active.
+fn batcher(b: *RaastaPathBatcher, most): i64 {
+    raasta_path_batcher_init(b, 0);
+    assert_eq(raasta_path_batcher_with_max_active(b, most), RAASTA_ERR_NONE, "a new batcher");
+    return 0;
+}
+
+# Asks for a path from (x, y) to (to_x, to_y). Returns the id of the request, or -1 less the code.
+fn ask(b: *RaastaPathBatcher, g: *RaastaNavGrid, x, y, to_x, to_y, priority): i64 {
+    var from: RaastaGridPos;
+    var to: RaastaGridPos;
+    var id = 0 - 77;
+    var e = raasta_grid_pos_new(&from, x, y) | raasta_grid_pos_new(&to, to_x, to_y);
+    if (e == RAASTA_ERR_NONE) { e = raasta_path_batcher_enqueue(b, &from, &to, priority, g, &id, 0); }
+    if (e == RAASTA_ERR_NONE) { return id; }
+    if (id != -77) { return 0 - 99; }
+    return 0 - 1 - e;
+}
+
+# One frame. Returns how many requests it has completed, or -1 when it failed.
+fn frame(b: *RaastaPathBatcher, g: *RaastaNavGrid, budget): i64 {
+    if (raasta_path_batcher_process(b, g, budget, &done, 0) != RAASTA_ERR_NONE) { return 0 - 1; }
+    return done.len;
+}
+
+# Answer k of the last frame.
+fn answer(k): *RaastaBatchedResult { return _raasta_batched_result_at(done.ptr + k * sizeof(RaastaBatchedResult)); }
+
+# The id of answer k.
+fn told(k): i64 {
+    var a: *RaastaBatchedResult = answer(k);
+    return a.id;
+}
+
+# The status of answer k.
+fn how(k): i64 {
+    var a: *RaastaBatchedResult = answer(k);
+    return a.result.status;
+}
+
+# 1 when `r` is a path over `g` as it is now from (ax, ay) to (bx, by), and with `least` one of the least cost.
+fn good(r: *RaastaPathResult, g: *RaastaNavGrid, ax, ay, bx, by, least): i64 {
+    var path: RaastaBuf;
+    var from: RaastaGridPos;
+    var to: RaastaGridPos;
+    var cell: RaastaGridPos;
+    raasta_buf_init(&path, 0);
+    var e = raasta_grid_pos_new(&from, ax, ay) | raasta_grid_pos_new(&to, bx, by);
+    for (var k = 0; k < r.waypoints.len; k += 1) {
+        var on = raasta_nav_grid_world_to_grid(g, _raasta_vec2_at(r.waypoints.ptr + k * sizeof(HVec2f)), &cell);
+        e = e | (on == 0) | _raasta_buf_append(&path, &cell, 1, sizeof(RaastaGridPos));
+    }
+    var cost: f64 = walk_price(g, &path, &from, &to);
+    raasta_buf_drop(&path);
+    if (e != RAASTA_ERR_NONE || cost < 0.0 || f64_is_finite(cost) == 0) { return 0; }
+    if (least == 0) { return 1; }
+    var best: f64 = walk_least(g, &from, &to);
+    return best >= 0.0 && walk_same(cost, best) == 1;
+}
+
+# 1 when `b` holds the text `s`.
+fn reads(b: *RaastaBuf, s: cstring): i64 {
+    return b.len == strlen(s) && memeq(b.ptr, s, b.len) == 1;
+}
+
+# 1 when `err` has the code and the message.
+fn says(err: *RaastaError, code, why: cstring): i64 {
+    if (err.code != code || err.msg.len != strlen(why)) { return 0; }
+    return memeq(err.msg.ptr, why, err.msg.len);
+}
+
+# batch.rs, over a grid of 10 by 10 cells unless it says otherwise.
+fn ported() {
+    test_group("1.1.0's tests");
+    var g: RaastaNavGrid;
+    var b: RaastaPathBatcher;
+    # rust src/batch.rs: batcher_enqueue_process
+    grid(&g, 20, 20);
+    raasta_path_batcher_init(&b, 0);
+    raasta_path_batcher_new(&b);
+    assert(ask(&b, &g, 0, 0, 19, 19, 0) == 0 && raasta_path_batcher_request_count(&b) == 1, "one request");
+    assert(frame(&b, &g, 10000) == 1 && told(0) == 0 && how(0) == FOUND, "is answered in one frame");
+    assert_eq(good(_raasta_batched_result_path(answer(0)), &g, 0, 0, 19, 19, 1), 1, "... by a cheapest path");
+    assert_eq(raasta_path_batcher_request_count(&b), 0, "... and is gone");
+    raasta_nav_grid_drop(&g);
+    # rust src/batch.rs: batcher_multi_frame
+    grid(&g, 50, 50);
+    raasta_path_batcher_default(&b);
+    ask(&b, &g, 0, 0, 49, 49, 0);
+    var frames = 1;
+    while (frames < 100 && frame(&b, &g, 10) == 0) { frames = frames + 1; }
+    assert(frames > 1 && done.len == 1 && how(0) == FOUND, "a small budget takes several frames");
+    # rust src/batch.rs: batcher_max_active_limit
+    assert_eq(raasta_path_batcher_with_max_active(&b, 2), RAASTA_ERR_NONE, "a limit of 2");
+    for (var i = 0; i < 5; i += 1) { ask(&b, &g, 0, 0, 49, i, i); }
+    assert(frame(&b, &g, 1) == 0 && raasta_path_batcher_active_count(&b) == 2, "two of five are active");
+    assert_eq(raasta_path_batcher_queued_count(&b), 3, "... and three wait");
+    raasta_nav_grid_drop(&g);
+    # rust src/batch.rs: batcher_priority_order
+    grid(&g, 10, 10);
+    assert_eq(raasta_path_batcher_with_max_active(&b, 1), RAASTA_ERR_NONE, "one at a time");
+    ask(&b, &g, 0, 0, 9, 0, 10);
+    var high = ask(&b, &g, 0, 0, 0, 9, 0);
+    assert(frame(&b, &g, 10000) == 1 && high == 1 && told(0) == high, "the more urgent one is first");
+    # rust src/batch.rs: batcher_cancel, batcher_clear
+    raasta_path_batcher_new(&b);
+    var id = ask(&b, &g, 0, 0, 9, 9, 0);
+    assert(raasta_path_batcher_cancel(&b, id) == 1 && raasta_path_batcher_request_count(&b) == 0, "one is cancelled");
+    ask(&b, &g, 0, 0, 9, 9, 0);
+    ask(&b, &g, 1, 1, 8, 8, 1);
+    raasta_path_batcher_clear(&b);
+    assert(raasta_path_batcher_request_count(&b) == 0 && frame(&b, &g, 100) == 0, "all are forgotten");
+    # rust src/batch.rs: batcher_multiple_requests
+    raasta_path_batcher_new(&b);
+    for (var i = 0; i < 5; i += 1) { ask(&b, &g, 0, 0, 9, i, i); }
+    assert_eq(raasta_path_batcher_request_count(&b), 5, "five requests");
+    var all = 0;
+    for (var k = 0; k < 100 && raasta_path_batcher_request_count(&b) > 0; k += 1) {
+        for (var i = frame(&b, &g, 1000) - 1; i >= 0; i += -1) { all = all + (how(i) == FOUND); }
+    }
+    assert_eq(all, 5, "... have five paths");
+    # rust src/batch.rs: batcher_unwalkable_rejected
+    raasta_nav_grid_set_walkable(&g, 0, 0, 0);
+    assert_eq(ask(&b, &g, 0, 0, 9, 9, 0), -1 - RAASTA_ERR_INVALID_PARAMETER, "none from a closed cell");
+    # rust src/batch.rs: batcher_no_path
+    raasta_nav_grid_clear(&g);
+    raasta_nav_grid_block_rect(&g, 5, 0, 5, 9);
+    ask(&b, &g, 0, 0, 9, 9, 0);
+    assert(frame(&b, &g, 100000) == 1 && how(0) == NONE, "behind a wall the answer is that there is none");
+    # rust src/batch.rs: batcher_reports_request_whose_endpoint_became_blocked
+    raasta_nav_grid_clear(&g);
+    id = ask(&b, &g, 0, 0, 9, 9, 0);
+    raasta_nav_grid_set_walkable(&g, 9, 9, 0);
+    assert(frame(&b, &g, 1000) == 1 && told(0) == id && how(0) == NONE, "a goal that closes meanwhile is told");
+    assert_eq(raasta_path_batcher_request_count(&b), 0, "... once");
+    # rust src/batch.rs: batcher_reports_blocked_request_promoted_later
+    raasta_nav_grid_clear(&g);
+    assert_eq(raasta_path_batcher_with_max_active(&b, 1), RAASTA_ERR_NONE, "one at a time");
+    var first = ask(&b, &g, 0, 0, 9, 0, 0);
+    var second = ask(&b, &g, 0, 9, 9, 9, 1);
+    raasta_nav_grid_set_walkable(&g, 0, 9, 0);
+    all = 0;
+    for (var k = 0; k < 10; k += 1) {
+        for (var i = frame(&b, &g, 1000) - 1; i >= 0; i += -1) {
+            all = all + 1;
+            assert_eq(how(i), FOUND * (told(i) == first) + NONE * (told(i) == second), "a path, and none");
+        }
+    }
+    assert_eq(all, 2, "... for each of the two");
+    raasta_nav_grid_drop(&g);
+    # rust src/batch.rs: batcher_request_id_wraps_without_panic
+    grid(&g, 4, 4);
+    raasta_path_batcher_new(&b);
+    b.next_id = ANY;
+    first = ask(&b, &g, 0, 0, 3, 3, 0);
+    second = ask(&b, &g, 0, 0, 3, 0, 0);
+    assert(first == ANY && second == 0, "after the last id comes the first");
+    assert(frame(&b, &g, 100) == 2 && told(0) == ANY && told(1) == 0, "... and does not go before it");
+    raasta_path_batcher_drop(&b);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# A queued request by its document, with the u32s in it.
+fn documents() {
+    test_group("a request's document");
+    var q: RaastaQueuedRequest;
+    var back: RaastaQueuedRequest;
+    var out: RaastaBuf;
+    raasta_buf_init(&out, 0);
+    var e = RAASTA_ERR_NONE;
+    var text = "{\"id\":42,\"start\":{\"x\":1,\"y\":-2},\"goal\":{\"x\":3,\"y\":4},\"priority\":5}";
+    q.id = 42;
+    q.start.x = 1;
+    q.start.y = -2;
+    q.goal.x = 3;
+    q.goal.y = 4;
+    q.priority = 5;
+    # rust src/batch.rs: request_priority_serde_roundtrip, path_request_id_serde_roundtrip
+    assert(raasta_queued_request_to_json(&q, &out) == RAASTA_ERR_NONE && reads(&out, text) == 1, "is written");
+    e = raasta_queued_request_from_json(&back, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && back.id == 42 && back.priority == 5, "... and read, with its numbers");
+    assert(back.start.x == 1 && back.start.y == -2 && back.goal.x == 3 && back.goal.y == 4, "... and its cells");
+    # What is no u32 is not written, and what is not read leaves the record as it was.
+    var n = out.len;
+    for (var k = 0; k < 4; k += 1) {
+        q.id = 1;
+        q.priority = 1;
+        var odd = ANY + 1;
+        if ((k & 1) == 1) { odd = 0 - 1; }
+        if (k < 2) { q.id = odd; } else { q.priority = odd; }
+        e = raasta_queued_request_to_json(&q, &out);
+        assert(e == RAASTA_ERR_INVALID_PARAMETER && out.len == n, "a number that is no u32 is refused");
+    }
+    q.id = ANY;
+    q.priority = ANY;
+    fl_fail_after(0);
+    e = raasta_queued_request_to_json(&q, &out);
+    fl_fail_after(0 - 1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && out.len == n, "without memory nothing is written");
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    text = "{\"id\":7,\"start\":{\"x\":1},\"goal\":{\"x\":3,\"y\":4},\"priority\":5}";
+    e = raasta_queued_request_from_json(&back, text, strlen(text), &err);
+    assert(e == RAASTA_ERR_DESERIALIZE && says(&err, e, "y: missing") == 1 && back.id == 42, "a cell without a row");
+    text = "[7,[1,2],[3,4],4294967296]";
+    e = raasta_queued_request_from_json(&back, text, strlen(text), &err);
+    assert(e == RAASTA_ERR_DESERIALIZE && back.priority == 5, "a priority past the last u32");
+    assert_eq(says(&err, e, "priority: expected a 32-bit count"), 1, "... and it says so");
+    raasta_error_drop(&err);
+    raasta_buf_drop(&out);
+    return 0;
+}
+
+# Who is served when: by priority, by who came first, and each by its share.
+fn order() {
+    test_group("whose turn it is");
+    var g: RaastaNavGrid;
+    var b: RaastaPathBatcher;
+    grid(&g, 8, 1);
+    # Requests as urgent as each other are answered as they came, over the end of the ids too: 1.1.0 mixes them.
+    batcher(&b, 1);
+    b.next_id = ANY - 2;
+    for (var k = 0; k < 6; k += 1) { ask(&b, &g, 0, 0, 7, 0, 3); }
+    var next = ANY - 2;
+    for (var k = 0; k < 6; k += 1) {
+        assert(frame(&b, &g, 9) == 1 && told(0) == next, "first come, first served");
+        next = (next + 1) & ANY;
+    }
+    # A more urgent one goes before those that wait, and not before one that is active; then it is served first.
+    assert_eq(raasta_path_batcher_with_max_active(&b, 2), RAASTA_ERR_NONE, "two at a time");
+    for (var k = 0; k < 4; k += 1) { ask(&b, &g, 0, 0, 7, 0, 5); }
+    assert(frame(&b, &g, 2) == 0 && raasta_path_batcher_active_count(&b) == 2, "two have begun");
+    assert_eq(ask(&b, &g, 0, 0, 7, 0, 1), 4, "one that is more urgent");
+    assert(frame(&b, &g, 2) == 0 && raasta_path_batcher_queued_count(&b) == 3, "... waits as well");
+    assert_eq(raasta_path_batcher_cancel(&b, 0), 1, "one that is active is cancelled");
+    assert(frame(&b, &g, 7) == 0 && raasta_path_batcher_cancel(&b, 1) == 1, "... and makes room for it");
+    assert(frame(&b, &g, 4) == 0 && frame(&b, &g, 1) == 0 && frame(&b, &g, 1) == 0, "it has its share");
+    assert(frame(&b, &g, 1) == 1 && told(0) == 4, "... and the first cell of every budget");
+    raasta_path_batcher_clear(&b);
+    # A budget is shared equally, at least one cell each, and never more than there is.
+    assert_eq(raasta_path_batcher_with_max_active(&b, 3), RAASTA_ERR_NONE, "three at a time");
+    for (var k = 0; k < 3; k += 1) { ask(&b, &g, 0, 0, 7, 0, 0); }
+    for (var k = 0; k < 6; k += 1) {
+        assert_eq(frame(&b, &g, budgets[k]), 0, "a frame that ends no search");
+        for (var i = 0; i < 3; i += 1) {
+            var share = budgets[k] / 3;
+            if (share == 0 && i < budgets[k]) { share = 1; }
+            spent[i] = spent[i] + share;
+            var a: *RaastaBatchActive = _raasta_batch_active_at(b.active.ptr + i * sizeof(RaastaBatchActive));
+            var had = raasta_incremental_grid_path_nodes_expanded(_raasta_batch_query(a));
+            assert_eq(had, spent[i], "each has its share");
+        }
+    }
+    # Ids are looked for among those that wait and those that are active, and an answered one is no more.
+    ask(&b, &g, 3, 0, 4, 0, 9);
+    assert(raasta_path_batcher_cancel(&b, 4) == 0 && raasta_path_batcher_cancel(&b, 0 - 1) == 0, "no such request");
+    assert(raasta_path_batcher_cancel(&b, 3) == 1 && raasta_path_batcher_cancel(&b, 3) == 0, "one that waits, once");
+    assert(raasta_path_batcher_cancel(&b, 1) == 1 && raasta_path_batcher_active_count(&b) == 2, "one in the middle");
+    assert(frame(&b, &g, 40) == 2 && told(0) == 0 && told(1) == 2, "the others are answered in their order");
+    assert_eq(raasta_path_batcher_cancel(&b, 0), 0, "an answered one cannot be cancelled");
+    assert_eq(ask(&b, &g, 0, 0, 0, 0, 0), 4, "the ids go on");
+    raasta_path_batcher_clear(&b);
+    assert_eq(ask(&b, &g, 0, 0, 0, 0, 0), 5, "... after all are forgotten too");
+    assert(frame(&b, &g, 0) == 0 && raasta_path_batcher_active_count(&b) == 1, "a budget of 0 lets one begin");
+    assert(frame(&b, &g, 1) == 1 && how(0) == FOUND, "... and one of 1 ends it");
+    raasta_path_batcher_drop(&b);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# What is refused, and what a refusal leaves as it was.
+fn refused() {
+    test_group("what is refused");
+    var g: RaastaNavGrid;
+    var b: RaastaPathBatcher;
+    var err: RaastaError;
+    var p: RaastaGridPos;
+    var id = 7;
+    raasta_error_init(&err, 0);
+    grid(&g, 6, 4);
+    # A record over whatever the memory held.
+    for (var k = 0; k < sizeof(RaastaPathBatcher); k += 8) { store64(&b + k, -1); }
+    raasta_path_batcher_init(&b, 0);
+    assert(b.max_active == 4 && b.next_id == 0 && frame(&b, &g, 9) == 0, "it has no request");
+    ask(&b, &g, 0, 0, 5, 3, 0);
+    var e = raasta_path_batcher_with_max_active(&b, 0 - 1);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && b.max_active == 4, "a limit below 0");
+    assert_eq(raasta_path_batcher_request_count(&b), 1, "... leaves the requests");
+    # Priorities and ends.
+    e = raasta_grid_pos_new(&p, 1, 1) | raasta_path_batcher_enqueue(&b, &p, &p, 0 - 1, &g, &id, &err);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && says(&err, e, "a priority that is no u32") == 1, "a priority below 0");
+    e = raasta_path_batcher_enqueue(&b, &p, &p, ANY + 1, &g, &id, 0);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && id == 7, "... or past the last u32");
+    raasta_nav_grid_set_walkable(&g, 2, 2, 0);
+    var no = 0 - 1 - RAASTA_ERR_INVALID_PARAMETER;
+    assert(ask(&b, &g, 2, 2, 0, 0, 0) == no && ask(&b, &g, 0, 0, 2, 2, 0) == no, "an end that is closed");
+    assert(ask(&b, &g, 6, 0, 0, 0, 0) == no && ask(&b, &g, 0, 0, 0, 4, 0) == no, "... or off the grid");
+    assert(ask(&b, &g, -1, 0, 0, 0, 0) == no && ask(&b, &g, 0, 0, 0, -1, 0) == no, "... on any side");
+    e = raasta_grid_pos_new(&p, 2, 2) | raasta_path_batcher_enqueue(&b, &p, &p, 0, &g, &id, &err);
+    assert_eq(says(&err, e, "an end that is closed or off the grid"), 1, "... and it says so");
+    assert(raasta_path_batcher_request_count(&b) == 1 && b.next_id == 1, "none of them uses an id up");
+    # A budget that is no u32 leaves the last answers too.
+    assert(frame(&b, &g, ANY) == 1 && how(0) == FOUND, "the largest budget");
+    ask(&b, &g, 0, 0, 5, 3, 0);
+    e = raasta_path_batcher_process(&b, &g, 0 - 1, &done, &err);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && says(&err, e, "a budget that is no u32") == 1, "a budget below 0");
+    e = raasta_path_batcher_process(&b, &g, ANY + 1, &done, 0);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && done.len == 1 && told(0) == 0, "... or past the last u32");
+    assert_eq(raasta_path_batcher_queued_count(&b), 1, "... looks at no request");
+    assert(raasta_path_batcher_with_max_active(&b, 0) == RAASTA_ERR_NONE && b.max_active == 1, "a limit of 0 is 1");
+    raasta_path_batcher_drop(&b);
+    assert(b.max_active == 4 && b.queued.ptr == 0 && b.active.ptr == 0, "once dropped it is empty");
+    assert_eq(frame(&b, &g, 9), 0, "... and has no answers");
+    raasta_nav_grid_drop(&g);
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# Random requests over a map that may change: every one is answered once, by a path that can be walked now.
+fn random() {
+    test_group("random requests");
+    var g: RaastaNavGrid;
+    var b: RaastaPathBatcher;
+    var sound = 1;
+    var ways = 0;
+    var none = 0;
+    raasta_path_batcher_init(&b, 0);
+    rolls = 31;
+    for (var round = 0; round < 150; round += 1) {
+        raasta_nav_grid_init(&g, 0);
+        assert(rolled_grid(&g, round & 1) == RAASTA_ERR_NONE, "a random grid");
+        assert(raasta_path_batcher_with_max_active(&b, rolled(5)) == RAASTA_ERR_NONE, "a limit");
+        var moves = round % 3 == 0;
+        var asked = 0;
+        for (var k = 0; k < 400 && (k < 12 || raasta_path_batcher_request_count(&b) > 0); k += 1) {
+            if (k < 12) {
+                var e = asked * 4;
+                ends[e] = rolled(g.width);
+                ends[e + 1] = rolled(g.height);
+                ends[e + 2] = rolled(g.width);
+                ends[e + 3] = rolled(g.height);
+                answers[asked] = 0;
+                var id = ask(&b, &g, ends[e], ends[e + 1], ends[e + 2], ends[e + 3], rolled(3));
+                if (id >= 0) {
+                    sound = sound && id == asked;
+                    asked = asked + 1;
+                }
+            }
+            for (var i = frame(&b, &g, rolled(40)) - 1; i >= 0; i += -1) {
+                var a: *RaastaBatchedResult = answer(i);
+                var m = 4 * a.id;
+                answers[a.id] = answers[a.id] + 1;
+                if (a.result.status == FOUND) {
+                    ways = ways + 1;
+                    var r: *RaastaPathResult = _raasta_batched_result_path(a);
+                    sound = sound && good(r, &g, ends[m], ends[m + 1], ends[m + 2], ends[m + 3], 1 - moves) == 1;
+                } else {
+                    none = none + 1;
+                    sound = sound && a.result.status == NONE && a.result.waypoints.len == 0;
+                }
+            }
+            if (moves == 1 && rolled(4) == 0) {
+                raasta_nav_grid_set_walkable(&g, rolled(g.width), rolled(g.height), rolled(2));
+            }
+        }
+        sound = sound && raasta_path_batcher_request_count(&b) == 0;
+        for (var k = 0; k < asked; k += 1) { sound = sound && answers[k] == 1; }
+        raasta_nav_grid_drop(&g);
+    }
+    raasta_path_batcher_drop(&b);
+    assert_eq(sound, 1, "each is answered once, and rightly");
+    assert(ways > 400 && none > 50, "... with a path and without");
+    return 0;
+}
+
+var calls = 0;                     # of the Allocator below
+var refused_call = 0;              # the one of them that gets nothing
+
+# An Allocator over the freelist that refuses one call and serves the next, as no hook of the freelist does. Its blocks
+# are full of ones, so that a cell nobody wrote about is closed and its way in leads off the grid.
+fn once_alloc(state, size): i64 {
+    calls = calls + 1;
+    if (calls == refused_call) { return 0; }
+    var p = fl_alloc(size);
+    if (p != 0) { memset(p, 1, size); }
+    return p;
+}
+
+# Gives a block back.
+fn once_free(state, p): i64 { return fl_free(p); }
+
+# Refuses to let a block grow in place: a buffer never asks for that.
+fn once_realloc(state, p, old_size, new_size): i64 { return 0; }
+
+# Gives nothing back at once: a buffer never asks for that either.
+fn once_reset(state): i64 { return 0; }
+
+# Six requests, one of which has no way and one whose end closes, while one block after the other is refused just once:
+# the frame ends there, and no request is lost or answered twice.
+fn once() {
+    test_group("one block that is refused");
+    var g: RaastaNavGrid;
+    var b: RaastaPathBatcher;
+    var err: RaastaError;
+    var a = allocator_new(&once_alloc, &once_realloc, &once_free, &once_reset, 0);
+    var own: RaastaBuf;
+    var same = 1;
+    var refusals = 0;
+    for (var k = 0; k < 60; k += 1) {
+        grid(&g, 12, 12);
+        raasta_nav_grid_block_rect(&g, 6, 0, 6, 8);
+        raasta_nav_grid_block_rect(&g, 10, 10, 11, 10);
+        raasta_nav_grid_set_walkable(&g, 10, 11, 0);
+        raasta_path_batcher_init(&b, a);
+        raasta_buf_init(&own, a);
+        raasta_error_init(&err, bump_allocator());             # so that its message is not refused too
+        same = same && raasta_path_batcher_with_max_active(&b, 3) == RAASTA_ERR_NONE;
+        calls = 0;
+        refused_call = k;
+        var before = refusals;
+        for (var i = 0; i < 6; i += 1) {
+            answers[i] = 0;
+            var to = i + 6 * (i == 5);
+            var id = ask(&b, &g, 0, i, 11, to, i >> 1);
+            if (id == 0 - 1 - RAASTA_ERR_OUT_OF_MEMORY) {
+                refusals = refusals + 1;
+                same = same && raasta_path_batcher_request_count(&b) == i;
+                id = ask(&b, &g, 0, i, 11, to, i >> 1);
+            }
+            same = same && id == i;
+        }
+        raasta_nav_grid_set_walkable(&g, 0, 4, 0);
+        for (var frames = 0; frames < 60 && raasta_path_batcher_request_count(&b) > 0; frames += 1) {
+            var left = raasta_path_batcher_request_count(&b);
+            var e = raasta_path_batcher_process(&b, &g, 90, &own, &err);
+            if (e != RAASTA_ERR_NONE) {
+                refusals = refusals + 1;
+                same = same && e == RAASTA_ERR_OUT_OF_MEMORY && says(&err, e, "a batch of path requests") == 1;
+            }
+            same = same && raasta_path_batcher_request_count(&b) + own.len == left;
+            for (var i = 0; i < own.len; i += 1) {
+                var r: *RaastaBatchedResult = _raasta_batched_result_at(own.ptr + i * sizeof(RaastaBatchedResult));
+                answers[r.id] = answers[r.id] + 1;
+                var lost = r.id == 4 || r.id == 5;
+                same = same && r.result.status == NONE * lost + FOUND * (1 - lost);
+                same = same && (lost == 1 || r.result.waypoints.len > 11);
+            }
+        }
+        for (var i = 0; i < 6; i += 1) { same = same && answers[i] == 1; }
+        same = same && refusals - before == (k > 0 && calls >= k);
+        raasta_batched_results_drop(&own);
+        raasta_path_batcher_drop(&b);
+        raasta_nav_grid_drop(&g);
+    }
+    assert_eq(same, 1, "each refusal is told, and every request is answered once");
+    assert(refusals >= 20 && refusals < 59, "... whichever block it is");
+    return 0;
+}
+
+# A path that was found but could not be told is looked at again: the map may have changed by the next frame.
+fn untold() {
+    test_group("an answer that finds no memory");
+    var g: RaastaNavGrid;
+    var b: RaastaPathBatcher;
+    var own: RaastaBuf;
+    var a = allocator_new(&once_alloc, &once_realloc, &once_free, &once_reset, 0);
+    for (var closed = 0; closed < 3; closed += 1) {
+        grid(&g, 5, 3);
+        raasta_nav_grid_block_rect(&g, 1, 1, 3, 1);
+        batcher(&b, 1);
+        raasta_buf_init(&own, a);
+        assert_eq(ask(&b, &g, 0, 1, 4, 1, 0), 0, "a request");
+        calls = 0;
+        refused_call = 2;                                      # the first is the answer's record, and this its path
+        var e = raasta_path_batcher_process(&b, &g, 99, &own, 0);
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && own.len == 0 && calls == 2, "its path is found, and there is no room");
+        assert_eq(raasta_path_batcher_active_count(&b), 1, "... so it is still there");
+        if (closed > 0) { raasta_nav_grid_set_walkable(&g, 2, 0, 0); }
+        if (closed > 1) { raasta_nav_grid_set_walkable(&g, 2, 2, 0); }
+        e = raasta_path_batcher_process(&b, &g, 99, &own, 0);
+        assert(e == RAASTA_ERR_NONE && own.len == 1, "the next frame answers it");
+        var r: *RaastaPathResult = _raasta_batched_result_path(_raasta_batched_result_at(own.ptr));
+        if (closed < 2) {
+            assert(r.status == FOUND && good(r, &g, 0, 1, 4, 1, 1) == 1, "... by a path that can be walked then");
+        } else {
+            assert_eq(r.status, NONE, "... by none when none is left");
+        }
+        raasta_batched_results_drop(&own);
+        raasta_path_batcher_drop(&b);
+        raasta_nav_grid_drop(&g);
+    }
+    # That there is none can fail to be told as well, and is told once there is room. So it goes for each of the blocks.
+    grid(&g, 5, 3);
+    raasta_nav_grid_block_rect(&g, 2, 0, 2, 2);
+    var same = 1;
+    var refusals = 0;
+    for (var k = 1; k < 12; k += 1) {
+        refused_call = 0;
+        raasta_path_batcher_init(&b, a);
+        raasta_buf_init(&own, a);
+        same = same && ask(&b, &g, 0, 1, 4, 1, 0) == 0;
+        calls = 0;
+        refused_call = k;
+        var e = raasta_path_batcher_process(&b, &g, 99, &own, 0);
+        if (e != RAASTA_ERR_NONE) {
+            refusals = refusals + 1;
+            same = same && e == RAASTA_ERR_OUT_OF_MEMORY && own.len == 0 && calls == k;
+            e = raasta_path_batcher_process(&b, &g, 99, &own, 0);
+        }
+        same = same && e == RAASTA_ERR_NONE && own.len == 1;
+        if (same == 1) {
+            var r: *RaastaPathResult = _raasta_batched_result_path(_raasta_batched_result_at(own.ptr));
+            same = r.status == NONE && r.waypoints.len == 0;
+        }
+        raasta_batched_results_drop(&own);
+        raasta_path_batcher_drop(&b);
+    }
+    raasta_nav_grid_drop(&g);
+    assert_eq(same, 1, "no way is told as such, whichever block was refused first");
+    assert(refusals >= 6 && refusals < 11, "... of all that there are");
+    return 0;
+}
+
+# Whose the memory is, and copies of an answer.
+fn memory() {
+    test_group("whose memory it is");
+    var g: RaastaNavGrid;
+    var b: RaastaPathBatcher;
+    var own: RaastaBuf;
+    var copy: RaastaBatchedResult;
+    var a = fail_after_n_allocs(1000);
+    var c = fail_after_n_allocs(1000);
+    grid(&g, 10, 10);
+    raasta_path_batcher_init(&b, a);
+    raasta_buf_init(&own, c);
+    fl_fail_after(0);
+    ask(&b, &g, 0, 0, 9, 9, 0);
+    ask(&b, &g, 0, 0, 0, 9, 0);
+    assert(test_allocator_alloc_count(a) == 1 && test_allocator_alloc_count(c) == 0, "the queue is the batcher's");
+    var e = raasta_path_batcher_process(&b, &g, 9999, &own, 0);
+    assert(e == RAASTA_ERR_NONE && own.len == 2, "two answers, and nothing comes from the freelist");
+    fl_fail_after(0 - 1);
+    assert_eq(test_allocator_alloc_count(c), 3, "the answers and their list are the buffer's");
+    # A copy has its own path, and is good when the answers are gone.
+    var first: *RaastaBatchedResult = _raasta_batched_result_at(own.ptr + sizeof(RaastaBatchedResult));
+    assert(raasta_batched_result_clone(&copy, first) == RAASTA_ERR_NONE && copy.id == 1, "an answer is copied");
+    e = raasta_path_batcher_process(&b, &g, 9, &own, 0);
+    assert(e == RAASTA_ERR_NONE && own.len == 0 && own.cap > 0, "the next frame empties the list and keeps its block");
+    raasta_batched_results_drop(&own);
+    assert(own.ptr == 0 && copy.result.waypoints.len == 10, "the copy stays");
+    assert_eq(good(_raasta_batched_result_path(&copy), &g, 0, 0, 0, 9, 1), 1, "... with its path");
+    raasta_batched_result_drop(&copy);
+    assert(copy.id == 0 && copy.result.waypoints.ptr == 0 && copy.result.status == NONE, "until it is dropped");
+    # Without memory a copy is an empty answer.
+    ask(&b, &g, 0, 0, 9, 9, 0);
+    assert_eq(frame(&b, &g, 9999), 1, "an answer from the freelist");
+    copy.id = 7;
+    fl_fail_after(0);
+    e = raasta_batched_result_clone(&copy, answer(0));
+    fl_fail_after(0 - 1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && copy.id == 0 && copy.result.waypoints.len == 0, "no memory for a copy");
+    copy.id = 7;
+    raasta_batched_result_init(&copy, 0);
+    assert(copy.id == 0 && copy.result.status == NONE, "a new record is the answer that there is none");
+    # What is active keeps its memory until it is cancelled, forgotten or dropped.
+    raasta_path_batcher_drop(&b);
+    batcher(&b, 3);
+    assert_eq(frame(&b, &g, 0), 0, "the last answers go");
+    var live = fl_live_count();
+    for (var k = 0; k < 4; k += 1) { ask(&b, &g, 0, 0, 9, 9, 0); }
+    assert(frame(&b, &g, 3) == 0 && fl_live_count() == live + 14, "three searches of four blocks, and two lists");
+    raasta_path_batcher_cancel(&b, 1);
+    assert_eq(fl_live_count(), live + 10, "a search that is cancelled");
+    raasta_path_batcher_new(&b);
+    assert_eq(fl_live_count(), live + 2, "... or forgotten gives its blocks back");
+    raasta_path_batcher_drop(&b);
+    assert_eq(fl_live_count(), live, "... and the lists go with the batcher");
+    raasta_path_batcher_init(&b, 0);
+    for (var k = 0; k < 3; k += 1) { ask(&b, &g, 0, 0, 9, 9, 0); }
+    assert(frame(&b, &g, 3) == 0 && raasta_path_batcher_active_count(&b) == 3, "three that are active");
+    raasta_path_batcher_drop(&b);
+    assert_eq(fl_live_count(), live, "... go with it too");
+    # Whatever a new record's memory held before, who came first is served first.
+    for (var i = 0; i < sizeof(RaastaPathBatcher); i += 8) { store64(&b + i, 0x7FFFFFFFFFFFFFFF); }
+    raasta_path_batcher_init(&b, 0);
+    for (var k = 0; k < 3; k += 1) { assert_eq(ask(&b, &g, k, 0, k, 0, 0), k, "a request that is there already"); }
+    for (var k = 0; k < 3; k += 1) { assert(frame(&b, &g, 1) == 1 && told(0) == k, "one after the other"); }
+    raasta_path_batcher_drop(&b);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# Runs the groups with poisoned memory, which is what counts live blocks and finds stray writes.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&done, 0);
+    ported();
+    documents();
+    order();
+    refused();
+    random();
+    once();
+    untold();
+    memory();
+    raasta_batched_results_drop(&done);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

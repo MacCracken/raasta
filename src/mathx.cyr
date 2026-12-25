@@ -5,9 +5,15 @@
 # every target. `f64_sqrt`, `f64_floor`, `f64_ceil` and `f64_abs` are called as they are: the hardware's are exact or
 # rounded once.
 
-# The ends of Rust's i32.
+# The ends of Rust's i32, and the last of its u32.
 const _RAASTA_I32_MIN = -2147483648;
 const _RAASTA_I32_MAX = 2147483647;
+const _RAASTA_U32_MAX = 4294967295;
+
+# 1 when n is one of Rust's u32.
+#must_use
+#inline
+fn _raasta_is_u32(n): i64 { return n >= 0 && n <= _RAASTA_U32_MAX; }
 
 # cos x, correctly rounded: Rust's `x.cos()`.
 #must_use

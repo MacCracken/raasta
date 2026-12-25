@@ -1,0 +1,319 @@
+# incremental.cyr — a path that is looked for a little at a time: A* over a grid that stops when its budget is spent and
+# goes on at the next call.
+# spec: incremental.rs
+#
+# It expands the cells that raasta_nav_grid_find_path does, in the same order, however the work is split: over a grid
+# that stays as it is it finds the same path. The grid may change between two calls. A path that can no longer be
+# walked by the time it is found is not given: the search starts again on the grid as it is then (E13). What is found
+# after a change can be walked, and is a cheapest path only if nothing has changed since the search began, or began
+# again; and a cell that opens behind the search may be missed.
+
+# How a search stands. Append-only, never renumbered.
+enum RaastaIncrementalStatus {
+    # It has not ended: call raasta_incremental_grid_path_step again.
+    RAASTA_INCREMENTAL_STATUS_IN_PROGRESS = 0;
+    # A path was found.
+    RAASTA_INCREMENTAL_STATUS_FOUND = 1;
+    # There is no path.
+    RAASTA_INCREMENTAL_STATUS_NOT_FOUND = 2;
+}
+
+const _RAASTA_INCREMENTAL_STATUS_COUNT = 3;
+
+# The name of a status: Rust's variant name.
+#must_use
+#pure
+fn raasta_incremental_status_name(status): cstring {
+    match status {
+        RAASTA_INCREMENTAL_STATUS_IN_PROGRESS => { return "InProgress"; }
+        RAASTA_INCREMENTAL_STATUS_FOUND => { return "Found"; }
+        RAASTA_INCREMENTAL_STATUS_NOT_FOUND => { return "NotFound"; }
+        _ => { return "Unknown"; }
+    }
+    return "Unknown";
+}
+
+# 1 when the two are the same status: Rust's `==`.
+#must_use
+#pure
+fn raasta_incremental_status_eq(a, b): i64 {
+    return a == b;
+}
+
+# Appends the status as serde writes it. RAASTA_ERR_INVALID_PARAMETER for a number that is none.
+#must_use
+fn raasta_incremental_status_to_json(status, out: *RaastaBuf): i64 {
+    return _raasta_json_write_variant(status, &raasta_incremental_status_name, _RAASTA_INCREMENTAL_STATUS_COUNT, out);
+}
+
+# Reads the `n` bytes at `p` as serde reads an `IncrementalStatus`, into the word at `out`.
+#must_use
+fn raasta_incremental_status_from_json(out, p, n, err: *RaastaError): i64 {
+    return _raasta_json_read_variant(out, p, n, err, &raasta_incremental_status_name, _RAASTA_INCREMENTAL_STATUS_COUNT);
+}
+
+# ── the search ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# One search between two cells of one grid, and how it stands. `expanded` counts the cells that it has walked on from,
+# those of a search it gave up among them: what the budgets were spent on. Call raasta_incremental_grid_path_init on a
+# new record before anything else, and raasta_incremental_grid_path_drop when done with it.
+struct RaastaIncrementalGridPath {
+    start: RaastaGridPos;
+    goal: RaastaGridPos;
+    status;
+    expanded;
+    search: RaastaSearch;
+}
+
+# How many entries the open list can grow by when one cell is walked on from.
+const _RAASTA_INCREMENTAL_ENTRIES = 8;
+
+# The search inside `q`.
+#must_use
+#inline
+fn _raasta_incremental_search(q: *RaastaIncrementalGridPath): *RaastaSearch {
+    var p = q;
+    return p + offsetof(RaastaIncrementalGridPath, search);
+}
+
+# Makes `q` a search that has ended without a path, its memory to come from the Allocator `owner` (0: the freelist). It
+# frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_incremental_grid_path_init(q: *RaastaIncrementalGridPath, owner): i64 {
+    _raasta_search_init(_raasta_incremental_search(q), owner);
+    return _raasta_incremental_none(q);
+}
+
+# Frees what `q` holds and leaves it as raasta_incremental_grid_path_init does, with the same owner.
+fn raasta_incremental_grid_path_drop(q: *RaastaIncrementalGridPath): i64 {
+    _raasta_search_drop(_raasta_incremental_search(q));
+    return _raasta_incremental_none(q);
+}
+
+# Makes `q` a search from (0, 0) to there that has found nothing.
+fn _raasta_incremental_none(q: *RaastaIncrementalGridPath): i64 {
+    q.start.x = 0;
+    q.start.y = 0;
+    q.goal = q.start;
+    q.status = RAASTA_INCREMENTAL_STATUS_NOT_FOUND;
+    q.expanded = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner: a search that goes on by
+# itself. RAASTA_ERR_OUT_OF_MEMORY leaves `dst` as raasta_incremental_grid_path_init does.
+#must_use
+fn raasta_incremental_grid_path_clone(dst: *RaastaIncrementalGridPath, src: *RaastaIncrementalGridPath): i64 {
+    var from: *RaastaSearch = _raasta_incremental_search(src);
+    var to: *RaastaSearch = _raasta_incremental_search(dst);
+    var n = from.cost.len;
+    *dst = *src;
+    _raasta_search_init(to, from.cost.owner);
+    var e = _raasta_search_room(to, n);
+    if (e == RAASTA_ERR_NONE) {
+        e = _raasta_buf_clone(_raasta_search_list(to), _raasta_search_list(from), sizeof(RaastaOpen));
+    }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_incremental_grid_path_drop(dst);
+        return e;
+    }
+    memcpy(to.cost.ptr, from.cost.ptr, 8 * n);
+    memcpy(to.from.ptr, from.from.ptr, 8 * n);
+    memcpy(to.closed.ptr, from.closed.ptr, n);
+    to.cost.len = n;
+    to.from.len = n;
+    to.closed.len = n;
+    return e;
+}
+
+# Starts the search of `q` over `g`, or starts it again: nothing is reached but its start.
+#must_use
+fn _raasta_incremental_begin(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid): i64 {
+    var s: *RaastaSearch = _raasta_incremental_search(q);
+    var e = _raasta_search_towards(s, g, q.goal.x, q.goal.y, 1.0);                   # lit: the weight of plain A*
+    if (e != RAASTA_ERR_NONE) { return e; }
+    q.status = RAASTA_INCREMENTAL_STATUS_IN_PROGRESS;
+    return _raasta_search_start(s, g, q.start.x, q.start.y);
+}
+
+# 1 when both ends of `q` are open.
+#must_use
+fn _raasta_incremental_ends(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid): i64 {
+    return raasta_nav_grid_is_walkable(g, q.start.x, q.start.y) & raasta_nav_grid_is_walkable(g, q.goal.x, q.goal.y);
+}
+
+# Makes `q` a search over `g` from `start` to `goal`, in place of what it was. Nothing is searched yet.
+# RAASTA_ERR_INVALID_PARAMETER when an end is closed or off the grid, where Rust has `None`, and
+# RAASTA_ERR_OUT_OF_MEMORY, leave `q` as it was.
+#must_use
+fn raasta_incremental_grid_path_new(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid, start: *RaastaGridPos,
+  goal: *RaastaGridPos, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::incremental::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var fresh: RaastaIncrementalGridPath;
+    fresh.start = *start;                                               # the ends may be those of `q`
+    fresh.goal = *goal;
+    if (_raasta_incremental_ends(&fresh, g) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "an end that is closed or off the grid");
+    }
+    var s: *RaastaSearch = _raasta_incremental_search(q);
+    var e = _raasta_search_room(s, g.costs.len);
+    if (e == RAASTA_ERR_NONE) {
+        e = _raasta_buf_reserve(_raasta_search_list(s), _RAASTA_INCREMENTAL_ENTRIES, sizeof(RaastaOpen));
+    }
+    if (e != RAASTA_ERR_NONE) { return _raasta_search_end(e, err); }
+    q.start = fresh.start;
+    q.goal = fresh.goal;
+    q.expanded = 0;
+    return _raasta_incremental_begin(q, g);                             # there is room for all of it
+}
+
+# 1 when the way that was found can be walked over `g` as it is now.
+#must_use
+fn _raasta_incremental_stands(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid): i64 {
+    var ways = q.search.from.ptr;
+    var i = q.search.goal;
+    var before = load64(ways + 8 * i) - 1;
+    while (before >= 0) {
+        if (_raasta_nav_grid_may_step(g, before, i) == 0) { return 0; }
+        i = before;
+        before = load64(ways + 8 * i) - 1;
+    }
+    return _raasta_nav_grid_open(g, i);
+}
+
+# Walks on from up to `budget` cells, at least one. Memory is asked for before a cell is taken off the open list: when
+# there is none, `q` is as it was after the cell before, and can go on from there.
+#must_use
+fn _raasta_incremental_run(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid, budget): i64 {
+    var s: *RaastaSearch = _raasta_incremental_search(q);
+    var open: *RaastaBuf = _raasta_search_list(s);
+    if (g.width != s.width || g.costs.len != s.cost.len) {              # there is no going on over another grid
+        q.status = RAASTA_INCREMENTAL_STATUS_NOT_FOUND;
+        return RAASTA_ERR_NONE;
+    }
+    while (budget > 0) {
+        var e = _raasta_buf_reserve(open, open.len + _RAASTA_INCREMENTAL_ENTRIES, sizeof(RaastaOpen));
+        if (e != RAASTA_ERR_NONE) { return e; }
+        var i = _raasta_search_next(s);
+        if (i < 0) {
+            q.status = RAASTA_INCREMENTAL_STATUS_NOT_FOUND;
+            return e;
+        }
+        if (i == s.goal) {
+            if (_raasta_incremental_stands(q, g) == 1) {
+                q.status = RAASTA_INCREMENTAL_STATUS_FOUND;
+                return e;
+            }
+            if (_raasta_incremental_ends(q, g) == 0) {
+                q.status = RAASTA_INCREMENTAL_STATUS_NOT_FOUND;
+                return e;
+            }
+            e = _raasta_incremental_begin(q, g);
+            if (e != RAASTA_ERR_NONE) { return e; }
+            continue;                                                   # with the budget that is left
+        }
+        var refused, steps = _raasta_search_expand(s, g, i);
+        if (refused != RAASTA_ERR_NONE) { return refused; }
+        q.expanded = q.expanded + 1;
+        budget = budget - 1;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Takes the search up to `max_iterations` cells further, and writes how it stands then, a RaastaIncrementalStatus, to
+# the word at `status`. Once it has ended, or with a budget of 0, nothing happens. `g` is the grid that `q` was made
+# for, whatever has changed in it; over a grid of other sides the search ends without a path.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a budget that is no u32, and RAASTA_ERR_OUT_OF_MEMORY, leave `status` as it was. When
+# memory runs out what was done until then stays, and the next call goes on from there.
+#must_use
+fn raasta_incremental_grid_path_step(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid, max_iterations, status,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::incremental::step");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (_raasta_is_u32(max_iterations) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a budget that is no u32");
+    }
+    if (q.status == RAASTA_INCREMENTAL_STATUS_IN_PROGRESS && max_iterations > 0) {
+        var e = _raasta_incremental_run(q, g, max_iterations);
+        if (e != RAASTA_ERR_NONE) { return _raasta_search_end(e, err); }
+    }
+    store64(status, q.status);
+    return RAASTA_ERR_NONE;
+}
+
+# Has the end of the search looked at again by the next step, when a path was found that could not be told: the grid may
+# change until then.
+fn _raasta_incremental_untold(q: *RaastaIncrementalGridPath): i64 {
+    if (q.status != RAASTA_INCREMENTAL_STATUS_FOUND) { return RAASTA_ERR_NONE; }
+    var s: *RaastaSearch = _raasta_incremental_search(q);
+    q.status = RAASTA_INCREMENTAL_STATUS_IN_PROGRESS;
+    store8(s.closed.ptr + s.goal, 0);
+    var there: f64 = _raasta_search_cost(s, s.goal);
+    return _raasta_heap_push(_raasta_search_list(s), there, s.goal);    # where it was taken from, so there is room
+}
+
+# ── what it answers ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Writes the cell where the path starts to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_incremental_grid_path_start(q: *RaastaIncrementalGridPath, out: *RaastaGridPos): i64 {
+    *out = q.start;
+    return RAASTA_ERR_NONE;
+}
+
+# Writes the cell where it leads to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_incremental_grid_path_goal(q: *RaastaIncrementalGridPath, out: *RaastaGridPos): i64 {
+    *out = q.goal;
+    return RAASTA_ERR_NONE;
+}
+
+# How the search stands: a RaastaIncrementalStatus.
+#must_use
+fn raasta_incremental_grid_path_status(q: *RaastaIncrementalGridPath): i64 { return q.status; }
+
+# How many cells it has walked on from so far: what its budgets were spent on, before it started again too.
+#must_use
+fn raasta_incremental_grid_path_nodes_expanded(q: *RaastaIncrementalGridPath): i64 { return q.expanded; }
+
+# Makes `path`, a buffer of RaastaGridPos, the path that was found, both ends among its cells. It has no cell as long as
+# none is, where Rust has `None`. RAASTA_ERR_OUT_OF_MEMORY leaves `path` as it was.
+#must_use
+fn raasta_incremental_grid_path_path(q: *RaastaIncrementalGridPath, path: *RaastaBuf, err: *RaastaError): i64 {
+    if (q.status != RAASTA_INCREMENTAL_STATUS_FOUND) {
+        path.len = 0;
+        return RAASTA_ERR_NONE;
+    }
+    var s: *RaastaSearch = _raasta_incremental_search(q);
+    return _raasta_search_end(_raasta_search_path(s, s.goal, path), err);
+}
+
+# Makes `r` what the search has to say as a path in the world: RAASTA_PATH_STATUS_FOUND with the middles of the path's
+# cells on `g` and its length, RAASTA_PATH_STATUS_NOT_FOUND, or RAASTA_PATH_STATUS_PENDING while it has not ended. The
+# path was good when it was found. RAASTA_ERR_OUT_OF_MEMORY leaves `r` as it was.
+#must_use
+fn raasta_incremental_grid_path_to_path_result(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid, r: *RaastaPathResult,
+  err: *RaastaError): i64 {
+    if (q.status == RAASTA_INCREMENTAL_STATUS_IN_PROGRESS) { return _raasta_path_empty(r, RAASTA_PATH_STATUS_PENDING); }
+    if (q.status != RAASTA_INCREMENTAL_STATUS_FOUND) { return _raasta_path_empty(r, RAASTA_PATH_STATUS_NOT_FOUND); }
+    var s: *RaastaSearch = _raasta_incremental_search(q);
+    var points: *RaastaBuf = _raasta_path_points(r);
+    var n = _raasta_search_steps(s, s.goal);
+    var e = _raasta_buf_reserve(points, n, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return _raasta_search_end(e, err); }
+    var cell: RaastaGridPos;
+    var i = s.goal;
+    for (var p = points.ptr + (n - 1) * sizeof(HVec2f); p >= points.ptr; p += 0 - sizeof(HVec2f)) {
+        cell.x = i % s.width;
+        cell.y = i / s.width;
+        raasta_nav_grid_grid_to_world(g, &cell, _raasta_vec2_at(p));
+        i = load64(s.from.ptr + 8 * i) - 1;
+    }
+    points.len = n;
+    r.status = RAASTA_PATH_STATUS_FOUND;
+    r.length = _raasta_path_length(points.ptr, n);
+    return e;
+}

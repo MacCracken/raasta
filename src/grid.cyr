@@ -71,16 +71,23 @@ fn raasta_grid_pos_to_json(p: *RaastaGridPos, out: *RaastaBuf): i64 {
     return e;
 }
 
+# The node `v` as a cell, at `out`. What is there after a read that failed is of no use.
+fn _raasta_json_cell(r: *RaastaJson, v, out: *RaastaGridPos): i64 {
+    var at = _raasta_json_struct(r, v, 2);
+    out.x = _raasta_json_i32(r, _raasta_json_field(r, at, 0, "x"));
+    out.y = _raasta_json_i32(r, _raasta_json_field(r, at, 1, "y"));
+    return 0;
+}
+
 # Reads the `n` bytes at `p` as serde reads a `GridPos`.
 #must_use
 fn raasta_grid_pos_from_json(out: *RaastaGridPos, p, n, err: *RaastaError): i64 {
     var r: RaastaJson;
-    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
-    var x = _raasta_json_i32(&r, _raasta_json_field(&r, v, 0, "x"));
-    var y = _raasta_json_i32(&r, _raasta_json_field(&r, v, 1, "y"));
+    var cell: RaastaGridPos;
+    _raasta_json_cell(&r, _raasta_json_open(&r, p, n, err), &cell);
     var e = _raasta_json_close(&r);
-    if (e != RAASTA_ERR_NONE) { return e; }
-    return raasta_grid_pos_new(out, x, y);
+    if (e == RAASTA_ERR_NONE) { *out = cell; }
+    return e;
 }
 
 # ── the grid ────────────────────────────────────────────────────────────────────────────────────────────────────────

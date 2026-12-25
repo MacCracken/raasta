@@ -1,0 +1,215 @@
+# parity_batch.cyr — the replay of the golden modules `incremental` and `batch`, for tests/parity.tcyr: searches that
+# are spread over frames, alone and in a batch. scripts/oracle/emit/incremental.py and batch.py say how a row is
+# written.
+
+# Records the variant `name` of an enum: `text` is `<Enum>.<Variant>`.
+fn _par_got_variant(kind: cstring, name: cstring): i64 {
+    var text: RaastaBuf;
+    raasta_buf_init(&text, bump_allocator());
+    var e = _raasta_buf_cstr(&text, kind) | _raasta_buf_cstr(&text, ".") | _raasta_buf_cstr(&text, name);
+    if (e != RAASTA_ERR_NONE) { return 0; }
+    return _par_got_bytes(101, text.ptr, text.len);
+}
+
+# One change of the map, its name at input k and its arguments behind it. Returns the input after them, or 0 when the
+# act is no change.
+fn _par_change(g: *RaastaNavGrid, k): i64 {
+    var p = _par_i(k);
+    var n = load64(&_par_in_len + 8 * k);
+    if (_par_eq(p, n, "open") == 1) {
+        raasta_nav_grid_set_walkable(g, _par_i(k + 1), _par_i(k + 2), _par_i(k + 3));
+        return k + 4;
+    }
+    if (_par_eq(p, n, "cost") == 1) {
+        raasta_nav_grid_set_cost(g, _par_i(k + 1), _par_i(k + 2), _par_h(k + 3));
+        return k + 4;
+    }
+    if (_par_eq(p, n, "diagonal") == 1) {
+        g.allow_diagonal = _par_i(k + 1);
+        return k + 2;
+    }
+    return 0;
+}
+
+# Goes on with the search over `g`, and records how it stands then. Returns the code.
+fn _par_incremental_step(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid, budget): i64 {
+    var status = 0 - 1;
+    var e = raasta_incremental_grid_path_step(q, g, budget, &status, 0);
+    if (status != raasta_incremental_grid_path_status(q)) { return RAASTA_ERR_INVALID_PARAMETER; }
+    _par_got_variant("IncrementalStatus", raasta_incremental_status_name(status));
+    _par_got(118, raasta_incremental_grid_path_nodes_expanded(q));
+    _par_got(118, q.search.open.len);
+    return e;
+}
+
+# Records the result of the search over a map like `g` whose cells are `size` wide: its status, length and points.
+fn _par_incremental_result(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid, size: f32): i64 {
+    var other: RaastaNavGrid;
+    var r: RaastaPathResult;
+    raasta_nav_grid_init(&other, 0);
+    raasta_path_result_init(&r, 0);
+    var e = raasta_nav_grid_try_new(&other, g.width, g.height, size, 0);
+    if (e == RAASTA_ERR_NONE) { e = raasta_incremental_grid_path_to_path_result(q, &other, &r, 0); }
+    _par_got_variant("PathStatus", raasta_path_status_name(r.status));
+    _par_got(104, load32(&r + offsetof(RaastaPathResult, length)));
+    _par_got(118, r.waypoints.len);
+    for (var k = 0; k < 2 * r.waypoints.len; k += 1) { _par_got(104, load32(r.waypoints.ptr + 4 * k)); }
+    raasta_path_result_drop(&r);
+    raasta_nav_grid_drop(&other);
+    return e;
+}
+
+# One act on a search. Returns the input after it, or a number past them all for one that is not known or has failed.
+fn _par_incremental_act(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid, k): i64 {
+    var p = _par_i(k);
+    var n = load64(&_par_in_len + 8 * k);
+    var e = RAASTA_ERR_NONE;
+    var next = _par_change(g, k);
+    if (next > 0) { return next; }
+    next = PAR_MAX + 1;
+    if (_par_eq(p, n, "step") == 1) {
+        e = _par_incremental_step(q, g, _par_i(k + 1));
+        next = k + 2;
+    } elif (_par_eq(p, n, "over") == 1) {
+        var other: RaastaNavGrid;
+        raasta_nav_grid_init(&other, 0);
+        e = raasta_nav_grid_try_new(&other, _par_i(k + 2), _par_i(k + 3), 1.0, 0);
+        if (e == RAASTA_ERR_NONE) { e = _par_incremental_step(q, &other, _par_i(k + 1)); }
+        raasta_nav_grid_drop(&other);
+        next = k + 4;
+    } elif (_par_eq(p, n, "path") == 1) {
+        var path: RaastaBuf;
+        raasta_buf_init(&path, 0);
+        e = raasta_incremental_grid_path_path(q, &path, 0);
+        _par_got_path(&path);
+        raasta_buf_drop(&path);
+        next = k + 1;
+    } elif (_par_eq(p, n, "result") == 1) {
+        e = _par_incremental_result(q, g, _par_h(k + 1));
+        next = k + 2;
+    }
+    if (e != RAASTA_ERR_NONE) { return PAR_MAX + 1; }
+    return next;
+}
+
+# incremental: a search made, and what is done with it.
+fn _par_incremental(fp, n): i64 {
+    if (_par_eq(fp, n, "IncrementalGridPath") == 0) { return 0; }
+    var g: RaastaNavGrid;
+    var q: RaastaIncrementalGridPath;
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    raasta_incremental_grid_path_init(&q, 0);
+    var k = _par_ground(&g, 0);
+    if (k >= 0) {
+        var e = _par_cell(&a, k) | _par_cell(&b, k + 2);
+        if (e == RAASTA_ERR_NONE) { e = raasta_incremental_grid_path_new(&q, &g, &a, &b, 0); }
+        k = k + 4;
+        if (e == RAASTA_ERR_INVALID_PARAMETER) { _par_got(110, 0); }
+        while (e == RAASTA_ERR_NONE && k < _par_in_n) { k = _par_incremental_act(&q, &g, k); }
+        if (k != _par_in_n) { _par_got_n = 0; }
+    }
+    raasta_incremental_grid_path_drop(&q);
+    raasta_nav_grid_drop(&g);
+    return 1;
+}
+
+# ── batch ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Records the answer `a`: its id, status, length, and the cells of its path, which leads over `g`.
+fn _par_batch_answer(a: *RaastaBatchedResult, g: *RaastaNavGrid): i64 {
+    var r: *RaastaPathResult = _raasta_batched_result_path(a);
+    var path: RaastaBuf;
+    var cell: RaastaGridPos;
+    raasta_buf_init(&path, 0);
+    _par_got(105, a.id);
+    _par_got_variant("PathStatus", raasta_path_status_name(r.status));
+    var at = r;
+    _par_got(104, load32(at + offsetof(RaastaPathResult, length)));
+    for (var k = 0; k < r.waypoints.len; k += 1) {
+        var on = raasta_nav_grid_world_to_grid(g, _raasta_vec2_at(r.waypoints.ptr + k * sizeof(HVec2f)), &cell);
+        if (on == 0 || _raasta_buf_append(&path, &cell, 1, sizeof(RaastaGridPos)) != RAASTA_ERR_NONE) { return 0; }
+    }
+    _par_got_path(&path);
+    return raasta_buf_drop(&path);
+}
+
+# Records the requests that are left: `id:cells` for each active one, and the ids of those that wait.
+fn _par_batch_left(b: *RaastaPathBatcher): i64 {
+    var active: RaastaBuf;
+    var queued: RaastaBuf;
+    raasta_buf_init(&active, bump_allocator());
+    raasta_buf_init(&queued, bump_allocator());
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < raasta_path_batcher_active_count(b); k += 1) {
+        var a: *RaastaBatchActive = _raasta_batch_active_at(b.active.ptr + k * sizeof(RaastaBatchActive));
+        if (k > 0) { e = e | _raasta_buf_cstr(&active, ","); }
+        e = e | _raasta_buf_int(&active, a.id) | _raasta_buf_cstr(&active, ":");
+        e = e | _raasta_buf_int(&active, raasta_incremental_grid_path_nodes_expanded(_raasta_batch_query(a)));
+    }
+    for (var k = 0; k < raasta_path_batcher_queued_count(b); k += 1) {
+        var w: *RaastaBatchWaiting = _raasta_batch_waiting_at(b.queued.ptr + k * sizeof(RaastaBatchWaiting));
+        if (k > 0) { e = e | _raasta_buf_cstr(&queued, ","); }
+        e = e | _raasta_buf_int(&queued, w.request.id);
+    }
+    if (e != RAASTA_ERR_NONE) { return 0; }
+    return _par_got_bytes(115, active.ptr, active.len) | _par_got_bytes(115, queued.ptr, queued.len);
+}
+
+# One act on a batcher. Returns the input after it, or a number past them all for one that is not known or has failed.
+fn _par_batch_act(b: *RaastaPathBatcher, g: *RaastaNavGrid, done: *RaastaBuf, k): i64 {
+    var p = _par_i(k);
+    var n = load64(&_par_in_len + 8 * k);
+    var next = _par_change(g, k);
+    if (next > 0) { return next; }
+    if (_par_eq(p, n, "ask") == 1) {
+        var from: RaastaGridPos;
+        var to: RaastaGridPos;
+        var id = 0 - 1;
+        if ((_par_cell(&from, k + 1) | _par_cell(&to, k + 3)) != RAASTA_ERR_NONE) { return PAR_MAX + 1; }
+        var e = raasta_path_batcher_enqueue(b, &from, &to, _par_i(k + 5), g, &id, 0);
+        if (e == RAASTA_ERR_NONE) { _par_got(105, id); } else { _par_got(110, 0); }
+        return k + 6;
+    }
+    if (_par_eq(p, n, "cancel") == 1) {
+        _par_got(105, raasta_path_batcher_cancel(b, _par_i(k + 1)));
+        return k + 2;
+    }
+    if (_par_eq(p, n, "clear") == 1) {
+        raasta_path_batcher_clear(b);
+        return k + 1;
+    }
+    if (_par_eq(p, n, "frame") == 0) { return PAR_MAX + 1; }
+    if (raasta_path_batcher_process(b, g, _par_i(k + 1), done, 0) != RAASTA_ERR_NONE) { return PAR_MAX + 1; }
+    _par_got(118, done.len);
+    for (var i = 0; i < done.len; i += 1) {
+        _par_batch_answer(_raasta_batched_result_at(done.ptr + i * sizeof(RaastaBatchedResult)), g);
+    }
+    _par_batch_left(b);
+    return k + 2;
+}
+
+# batch: a batcher made, and what is done with it.
+fn _par_batch(fp, n): i64 {
+    if (_par_eq(fp, n, "PathBatcher") == 0) { return 0; }
+    var g: RaastaNavGrid;
+    var b: RaastaPathBatcher;
+    var done: RaastaBuf;
+    raasta_path_batcher_init(&b, 0);
+    raasta_buf_init(&done, 0);
+    var k = _par_ground(&g, 0);
+    if (k >= 0) {
+        var e = RAASTA_ERR_NONE;
+        if (load64(&_par_in_kind + 8 * k) == 110) { raasta_path_batcher_new(&b); } else {
+            e = raasta_path_batcher_with_max_active(&b, _par_i(k));
+        }
+        b.next_id = _par_i(k + 1);
+        k = k + 2;
+        while (e == RAASTA_ERR_NONE && k < _par_in_n) { k = _par_batch_act(&b, &g, &done, k); }
+        if (e != RAASTA_ERR_NONE || k != _par_in_n) { _par_got_n = 0; }
+    }
+    raasta_batched_results_drop(&done);
+    raasta_path_batcher_drop(&b);
+    raasta_nav_grid_drop(&g);
+    return 1;
+}

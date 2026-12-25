@@ -232,6 +232,13 @@ fn _raasta_json_i32(r: *RaastaJson, v): i64 {
     return _raasta_json_not(r, v, "expected a 32-bit integer");
 }
 
+# The node `v` as a u32: a number without a point or an exponent, and not -0.
+fn _raasta_json_u32(r: *RaastaJson, v): i64 {
+    var n = bayan_json_v_int(v);
+    if (bayan_json_v_is_int(v) && _raasta_is_u32(n) == 1) { return n; }
+    return _raasta_json_not(r, v, "expected a 32-bit count");
+}
+
 # The node `v` as a boolean: 1 or 0.
 fn _raasta_json_bool(r: *RaastaJson, v): i64 {
     if (bayan_json_v_is_bool(v)) { return bayan_json_v_bool(v); }

@@ -53,6 +53,8 @@ modules = [
     "src/query.cyr",
     "src/influence.cyr",
     "src/dstar.cyr",
+    "src/incremental.cyr",
+    "src/batch.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

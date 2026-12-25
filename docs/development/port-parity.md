@@ -580,6 +580,56 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Searches spread over frames, M3 part 2
+
+**The model changed in three places before it was transcribed**, none of which changes a path:
+
+- the number of cells expanded goes on over a new start (E13), so it never falls while a search runs;
+- the batcher's ids start again at 0 after 2³² − 1, as 1.1.0's do, and who came first is kept apart from the id;
+- each active request takes its share off the budget. The shares are never more than all of it, so 1.1.0's guard against going below 0 is not needed.
+
+**Do the sweeps see a search that is wrong?** 51 faults, one at a time, in the model: 50 are found. The other lets a budget of 0 count as a step over a
+map of other sides, which a golden row and the suite pin. The sweep `requests` was made sharper for this. It keeps its own record now of
+who asked first and how urgently, and asks of each frame: does a budget get used, are no more active than may be, does the most urgent request
+that waits start first, and is none started in vain. In 64,872 cases 0 are wrong. In 4 of them the path is not the cheapest, all on maps that changed while the
+search ran: the documentation asks for a path that can be walked, and E13 gives that.
+
+**Planted faults: 179 of 180 are caught** in `incremental`, `batch` and what `grid_search` gained for them, by the golden rows, the two suites and the
+fuzzer. An untouched copy passes. The one that is left changes no answer: a frame that takes 1 off its budget for each request, not the request's share. The shares are
+never more than the budget, so it ends with the last request either way.
+
+The first round caught 168. **The other eleven were gaps in the suites**, and are caught now:
+
+- a copy of a search that forgets which cells are closed, or how much it holds (four): each copy was made on ground where no cell is reached twice, and
+  none was given a larger search while memory ran out;
+- one block of a copy, or of a new search, that is refused while the next is not (two);
+- that there is no path, when the frame has no room to say so: it was never the first answer of a frame;
+- an answer's id after it is made new, and after a copy that found no memory (two), in a record that held 0 before as well;
+- a batcher that is dropped while requests are active, and one that is made in memory that held something (two).
+
+The suites' own allocator fills each block with ones now: a cell that nobody wrote about is closed, and its way in leads off the grid.
+
+**The gate** passed whole. Of its 46 planted faults 45 were caught as they should be. The other, a suite that asserts nothing, was caught too, but
+`gates_faults.py` still waited for the number of suites that there were before this part. It counts them now, and the fault was planted again.
+
+**The nine twins that waited for a quiet host are timed**, in five runs with a load of 0.3 to 1.5 and the floor at 12 to 13 ns. The first run was about 6 %
+faster than the other four, and the record holds the least, as it does for the others. "P6" is its loop on the same core in the same runs:
+
+| Bench | Cyrius, ns | against Rust | against P6 |
+|---|---:|---:|---:|
+| `theta_50x50` | 59,048 | 1.3 | 0.73 |
+| `theta_50x50_obstacles` | 208,497 | 1.7 | 0.95 |
+| `lazy_theta_50x50` | 30,880 | 2.7 | — |
+| `flow_field_20x20` | 60,808 | 2.9 | 1.59 |
+| `flow_field_50x50` | 459,495 | 2.7 | 1.47 |
+| `influence_stamp_circle` ² | 1,648 | 2.7 | 0.86 |
+| `influence_decay_100x100` ² | 1,774 | 2.4 | 0.92 |
+| `dstar_compute_50x50` | 5,331,000 | 2.1 | 1.37 |
+| `dstar_replan_50x50` ¹ | 5,279,000 | 2.4 | 1.36 |
+
+¹ and ² mark the Rust rows that are no baselines ([the record](../benchmarks-rust-v-cyrius.md)). The port's own `dstar_mend_50x50`, which closes one cell and mends
+the search, takes 211,994 ns: a twenty-fifth of a new search. 1.1.0 has no bench of `incremental` or `batch`.
+
 ## D\* Lite, M3 part 1
 
 **The model changed in four places before it was transcribed.** None of them changes an answer of the search itself:
@@ -652,7 +702,7 @@ whether a document's cell size is a NaN, which no document can say.
 **A search without an estimate still works one out**, times 0. Skipping it takes 7 to 9 % off a flow field and puts 3 % on A\* over 50 × 50 cells, in six
 runs of each version in turn on a busy host. So it stays.
 
-**Not timed for the record yet**: the host was busy, with a load of 12 to 130. Within the same runs `flow_field_50x50` takes 24 times what
+**Not timed for the record then** ([M3 part 2](#searches-spread-over-frames-m3-part-2) has the times): the host was busy, with a load of 12 to 130. Within the same runs `flow_field_50x50` takes 24 times what
 `grid_astar_50x50` does, where Rust's record has 30. Beside P6's loops the flow fields take 1.35 and 1.38 times as long, since they run the search
 that all share and P6 had one of their own; a circle takes 0.86 times and decay 0.97.
 
@@ -678,7 +728,7 @@ A ninth in the first round was a check that did nothing: sight looked at its las
 nothing. Sight has no effect, so the answers are the same, bit for bit. Four runs of each version, in turn on a busy
 host: `theta_50x50` takes 0.82 times as long, by the medians, and the other two twins as long as before.
 
-**Not timed for the record yet.** The host was busy, with a load of 17 to 30: the floor was 16 to 31 ns, which is 12 when it is quiet. What can be
+**Not timed for the record then** ([M3 part 2](#searches-spread-over-frames-m3-part-2) has the times). The host was busy, with a load of 17 to 30: the floor was 16 to 31 ns, which is 12 when it is quiet. What can be
 said is what the same five runs say of each other: `theta_50x50` takes 3.2 times what `grid_astar_50x50` does, `lazy_theta_50x50` 1.7 times, and
 `theta_50x50_obstacles` 2.0 times what A\* does on that map, where Rust's record has 7.9, 2.1 and 3.5. Beside P6's loops the two of Theta\* take 0.67
 and 0.97 times as long.

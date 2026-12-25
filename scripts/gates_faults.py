@@ -29,6 +29,7 @@ FEW = [("scripts/gates.sh", "truth_check.py --self-test", "truth_check.py --self
        ("scripts/gates.sh", "sweep.py --jobs", "sweep.py --only clusters --jobs"),
        ("scripts/gates.sh", "sweep.py --undo --first", "sweep.py --undo hpa_walls --first")]
 LAST_SUITE = "    test_hisab_orientation();\n"
+SUITES = len(list((ROOT / "tests").rglob("*.tcyr")))
 # As many functions as src/ has, which halves the coverage however large the library grows.
 IDLE = "# idle.cyr — functions that nothing calls.\n" + "".join(
     f"\n# The number {k}.\n#must_use\n#pure\nfn raasta_idle_{k}(): i64 {{\n    return {k};\n}}\n"
@@ -96,7 +97,7 @@ FAULTS = [
     ("reference", "a constant that is not the generator's", [("src/constants.cyr", "6.283185307179586", "6.283185307179587")], "gen-committed"),
     ("suites", "an answer that is not the reference's", [("src/heap.cyr", "return a.idx < b.idx;", "return a.idx > b.idx;")], "test-elf "),
     ("suites", "an assertion that does not hold", [("tests/raasta.tcyr", "assert_eq(vec_len(v), 1", "assert_eq(vec_len(v), 2")], "test-elf "),
-    ("suites", "a suite that asserts nothing", [("tests/empty.tcyr", None, "alloc_init();\nsys_exit_group(0);\n")], "test-elf (13 of 14 suites"),
+    ("suites", "a suite that asserts nothing", [("tests/empty.tcyr", None, "alloc_init();\nsys_exit_group(0);\n")], f"test-elf ({SUITES} of {SUITES + 1} suites"),
     ("suites", "a warning in a suite", [in_suite("    var a: f32 = 1.5;\n    var b: f64 = 2.5;\n    var c: f64 = b * a;\n    assert_eq(f64_eq(c, c), 1, \"it is itself\");\n")],
      "test-elf ("),
     ("suites", "an answer that is another on PE", [in_suite("    #ifdef CYRIUS_TARGET_WIN\n    println(\"another\");\n    #endif\n")],

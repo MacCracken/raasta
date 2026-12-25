@@ -35,7 +35,8 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M2 part 4: `grid_theta`, with line of sight | done 2026-12-24 |
 | M2 part 5: `grid_flow` and `influence`, and the close of M2 | done 2026-12-24 |
 | M3 part 1: `dstar` | done 2026-12-25 |
-| M3 parts 2 and 3: `incremental` and `batch`; `hpa`, and the close of M3 | — |
+| M3 part 2: `incremental` and `batch` | done 2026-12-25 |
+| M3 part 3: `hpa`, and the close of M3 | — |
 | M4–M9 | — |
 
 The split of M0 to M3 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
@@ -285,8 +286,8 @@ written** (plan §5).
   15,920 in eleven modules.
 - **23 more of `grid.rs`'s tests** are ported, and 3 bench twins. The suite `grid_theta.tcyr`, a fifth fuzzer, and `tests/legs.cyr`, which defines sight
   and a leg's cost a second time, by the cells that a segment meets.
-- **Speed**: not in the record yet. Other work kept the host busy (load 17 to 30, and the floor at 16 to 31 ns where a quiet host has 12), so
-  the three twins wait for a quiet one. Within the same runs Theta\* takes 3.2 times what A\* does over open ground, Lazy Theta\* 1.7, and Theta\* among
+- **Speed**: in the record since M3 part 2. Other work kept the host busy (load 17 to 30, and the floor at 16 to 31 ns where a quiet host has 12), so
+  the three twins waited for a quiet one. Within the same runs Theta\* takes 3.2 times what A\* does over open ground, Lazy Theta\* 1.7, and Theta\* among
   walls 2.0; in Rust's record that is 7.9, 2.1 and 3.5.
 - **Planted faults**: 96 of 104 in the module; the other eight change no answer. In the gate 46 of 46. See [`port-parity.md`](port-parity.md).
 
@@ -303,7 +304,7 @@ written** (plan §5).
 - **Golden rows**: 482 flow fields in `grid_search`, and the module `influence` with 896; 17,298 in twelve modules.
 - **The last 7 of `grid.rs`'s tests** are ported, all 17 of `influence.rs`'s, and 4 bench twins. The suites `grid_flow.tcyr` and `influence.tcyr`, a sixth
   and a seventh fuzzer, and influence maps among the documents that `json.fcyr` damages.
-- **Speed**: not in the record yet. The host is still busy, so these four twins wait beside Theta\*'s three. Within one run a flow field over 50 × 50
+- **Speed**: in the record since M3 part 2. The host was still busy, so these four twins waited beside Theta\*'s three. Within one run a flow field over 50 × 50
   cells takes 24 times what A\* takes across them; in Rust's record that is 30.
 - **Planted faults**: 141 of 146 in the two modules and in what `grid` and `json` gained; the other five change no answer. In the gate 46 of 46. See
   [`port-parity.md`](port-parity.md). The gate's run with the spans caught `influence.tcyr` without the logging module, as it did two suites in part 2.
@@ -321,11 +322,28 @@ written** (plan §5).
 - **Golden rows**: the module `dstar` with 454, each a search through a script of changes and moves; 17,752 in thirteen modules.
 - **All 19 of `dstar.rs`'s tests** are ported, and its 2 bench twins, beside one of the port's own that mends a search. The suite `dstar.tcyr`, and an eighth
   fuzzer.
-- **Speed**: not in the record yet, for the host is still busy: nine twins wait for a quiet one. Within one run a closed cell is mended in a twentieth of
+- **Speed**: in the record since M3 part 2. The host was still busy, so nine twins waited for a quiet one. Within one run a closed cell is mended in a twentieth of
   the time that a new search takes.
 - **Planted faults**: 150 of 161 in the module; the other eleven change no answer. In the gate 46 of 46, 44 of them in a first run and
   two once they named a module that has not landed. That run also met two time limits on a busy host, and the whole gate then passed. See
   [`port-parity.md`](port-parity.md).
+
+### M3 part 2, 2026-12-25
+
+- **`incremental`**: an A\* search that takes a budget of cells at each call. When it finds a path it asks whether each step of it can still be walked on
+  the map as it is now, and starts again if not (E13).
+- **`batch`**: requests for paths by urgency and then by arrival (rows 36 and 8), a few of them active at a time, each with an equal share of a frame's budget.
+- **Memory is asked for before anything changes.** Where it is refused in the middle of a frame, the answers so far are good and every other
+  request goes on at the next call. A path that was found and could not be told is looked at again, on the map as it is then.
+- **Two small differences** are new (ADR 005 rows 118 and 119): codes where 1.1.0 has `None`, and a buffer of the caller's for a frame's answers. No new
+  choice came up.
+- **The model** was tightened in three places before it was transcribed, and the sweep of the batcher judges the order and the budget of each frame now:
+  563,675 cases in all, 0 wrong. 51 faults planted in the model: 50 are found, and a golden row pins the other.
+- **Golden rows**: `incremental` with 488 and `batch` with 580; 18,820 in fifteen modules.
+- **All 28 of the two files' tests** are ported; neither has a bench. The suites `incremental.tcyr` and `batch.tcyr`, and a ninth fuzzer for both.
+- **The nine bench twins that waited for a quiet host are timed**: 1.3 to 2.9 times Rust's record.
+- **Planted faults**: 179 of 180 in the modules; the other changes no answer. The first round caught 168, which showed eleven gaps in the suites.
+  In the gate 46 of 46, one of them once `gates_faults.py` counted the suites by itself. The whole gate passed. See [`port-parity.md`](port-parity.md).
 
 ## Open questions
 
@@ -349,17 +367,18 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Thirteen suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (17,202 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+Fifteen suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (18,270 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
 runs out, `json.fcyr` damages 105,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition. `grid_theta.fcyr` does the same for sight, legs and the paths at any angle over 4,000 more. `grid_flow.fcyr` holds the fields over 6,000 grids to least costs found by trying every step, and `influence.fcyr` keeps 3,000 maps
-beside a plain list of their values. `dstar.fcyr` changes 3,000 grids under an agent that moves, and holds each path and step to a plain solver.
+beside a plain list of their values. `dstar.fcyr` changes 3,000 grids under an agent that moves, and holds each path and step to a plain solver. `batch.fcyr` runs 900 rounds of searches and batches over maps that change,
+with memory that runs out, and holds each answer to a plain solver.
 `raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr` and `dstar.bcyr` hold the bench twins.
 
-The Rust test ledger stands at 189 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 24 have their twins.
+The Rust test ledger stands at 217 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 24 have their twins.
 
 ## Dependencies
 
@@ -376,4 +395,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M3 part 2, `incremental` and `batch`, on the maintainer's word; then `hpa` and the close of M3. The nine bench twins that wait for a quiet host are owed.
+M3 part 3, `hpa` and the close of M3, on the maintainer's word. M4 needs their answers to E20 to E23.

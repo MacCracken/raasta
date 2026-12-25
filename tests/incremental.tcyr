@@ -1,0 +1,698 @@
+# incremental.tcyr — the search that is spread over frames: the tests of 1.1.0's incremental.rs, and what the port adds:
+# a map that changes between two frames, copies, and memory that runs out in the middle and is asked for again. Values
+# are parity.tcyr's; here every path is held to the least cost that a solver without order finds (tests/walks.cyr).
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/incremental.cyr"
+include "tests/walks.cyr"
+
+const GOING = RAASTA_INCREMENTAL_STATUS_IN_PROGRESS;
+const FOUND = RAASTA_INCREMENTAL_STATUS_FOUND;
+const NONE = RAASTA_INCREMENTAL_STATUS_NOT_FOUND;
+const ANY = 4294967295;            # the largest budget there is
+
+var from: RaastaGridPos = RaastaGridPos { 0, 0 };
+var to: RaastaGridPos = RaastaGridPos { 0, 0 };
+var way: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };             # the last path that was asked for
+var plain: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };           # and what raasta_nav_grid_find_path has for the same ends
+var off_x: i64[4] = { 6, 0, -1, 0 };                       # cells beside a grid of 6 by 4, one on each side
+var off_y: i64[4] = { 0, 4, 0, -1 };
+
+# Makes `g` a new grid with cells of 1.
+fn grid(g: *RaastaNavGrid, width, height): i64 {
+    raasta_nav_grid_init(g, 0);
+    assert_eq(raasta_nav_grid_try_new(g, width, height, 1.0, 0), RAASTA_ERR_NONE, "a new grid");
+    return 0;
+}
+
+# Gives `q`, which is initialized, a search over `g` from (x, y) to (to_x, to_y). Returns the code.
+fn begin(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid, x, y, to_x, to_y): i64 {
+    var e = raasta_grid_pos_new(&from, x, y) | raasta_grid_pos_new(&to, to_x, to_y);
+    assert_eq(e, RAASTA_ERR_NONE, "two cells");
+    return raasta_incremental_grid_path_new(q, g, &from, &to, 0);
+}
+
+# Makes `q` a new record with such a search.
+fn search(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid, x, y, to_x, to_y): i64 {
+    raasta_incremental_grid_path_init(q, 0);
+    assert_eq(begin(q, g, x, y, to_x, to_y), RAASTA_ERR_NONE, "a new search");
+    return 0;
+}
+
+# Goes on with a budget, and returns the status, or -1 for a call that failed or says another than the record.
+fn step(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid, budget): i64 {
+    var status = 0 - 1;
+    if (raasta_incremental_grid_path_step(q, g, budget, &status, 0) != RAASTA_ERR_NONE) { return 0 - 1; }
+    if (status != raasta_incremental_grid_path_status(q)) { return 0 - 1; }
+    return status;
+}
+
+# How many cells `q` has walked on from.
+fn spent(q: *RaastaIncrementalGridPath): i64 { return raasta_incremental_grid_path_nodes_expanded(q); }
+
+# Asks for the path. Returns how many cells it has.
+fn walk(q: *RaastaIncrementalGridPath): i64 {
+    assert_eq(raasta_incremental_grid_path_path(q, &way, 0), RAASTA_ERR_NONE, "a path is asked for");
+    return way.len;
+}
+
+# 1 when the last path can be walked over `g` between the ends of `q`, and with `least` at the least cost there is.
+fn good(q: *RaastaIncrementalGridPath, g: *RaastaNavGrid, least): i64 {
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    raasta_incremental_grid_path_start(q, &a);
+    raasta_incremental_grid_path_goal(q, &b);
+    var cost: f64 = walk_price(g, &way, &a, &b);
+    if (cost < 0.0 || f64_is_finite(cost) == 0) { return 0; }
+    if (least == 0) { return 1; }
+    var best: f64 = walk_least(g, &a, &b);
+    return best >= 0.0 && walk_same(cost, best) == 1;
+}
+
+# 1 when the last path is what the grid's own search finds.
+fn same_as_grid(g: *RaastaNavGrid): i64 {
+    if (raasta_nav_grid_find_path(g, &from, &to, &plain, 0) != RAASTA_ERR_NONE) { return 0; }
+    return plain.len == way.len && memeq(plain.ptr, way.ptr, way.len * sizeof(RaastaGridPos)) == 1;
+}
+
+# 1 when `b` holds the text `s`.
+fn reads(b: *RaastaBuf, s: cstring): i64 {
+    return b.len == strlen(s) && memeq(b.ptr, s, b.len) == 1;
+}
+
+# incremental.rs, over a grid of 10 by 10 cells unless it says otherwise.
+fn ported() {
+    test_group("1.1.0's tests");
+    var g: RaastaNavGrid;
+    var q: RaastaIncrementalGridPath;
+    var r: RaastaPathResult;
+    raasta_path_result_init(&r, 0);
+    grid(&g, 10, 10);
+    # rust src/incremental.rs: incremental_finds_path, incremental_to_path_result_found
+    search(&q, &g, 0, 0, 9, 9);
+    assert(step(&q, &g, 1000) == FOUND && walk(&q) == 10 && good(&q, &g, 1) == 1, "from corner to corner at once");
+    var e = raasta_incremental_grid_path_to_path_result(&q, &g, &r, 0);
+    var length: f64 = r.length;
+    var nine: f64 = 9.0 * _RAASTA_SQRT_2;
+    assert(e == RAASTA_ERR_NONE && r.status == RAASTA_PATH_STATUS_FOUND && r.waypoints.len == 10, "... in the world");
+    assert(f64_abs(length - nine) < 0.000001, "... and its length");
+    raasta_incremental_grid_path_drop(&q);
+    # rust src/incremental.rs: incremental_nodes_expanded, incremental_step_zero_budget_expands_nothing
+    search(&q, &g, 0, 0, 9, 9);
+    assert_eq(spent(&q), 0, "nothing is searched before the first step");
+    assert(step(&q, &g, 0) == GOING && spent(&q) == 0, "... or by a budget of 0");
+    assert(step(&q, &g, 5) == GOING && spent(&q) == 5, "a budget is what it says");
+    raasta_incremental_grid_path_drop(&q);
+    # rust src/incremental.rs: incremental_same_start_goal
+    search(&q, &g, 5, 5, 5, 5);
+    assert(step(&q, &g, 1) == FOUND && walk(&q) == 1 && good(&q, &g, 1) == 1, "to where it starts");
+    raasta_incremental_grid_path_drop(&q);
+    # rust src/incremental.rs: incremental_no_path
+    raasta_nav_grid_block_rect(&g, 5, 0, 5, 9);
+    search(&q, &g, 0, 0, 9, 9);
+    assert(step(&q, &g, 10000) == NONE && walk(&q) == 0, "behind a wall there is no path");
+    e = raasta_incremental_grid_path_to_path_result(&q, &g, &r, 0);
+    assert(e == RAASTA_ERR_NONE && r.status == RAASTA_PATH_STATUS_NOT_FOUND, "... in the world");
+    assert_eq(r.waypoints.len, 0, "... either");
+    raasta_incremental_grid_path_drop(&q);
+    # rust src/incremental.rs: incremental_unwalkable_start, incremental_unwalkable_goal
+    raasta_nav_grid_clear(&g);
+    raasta_nav_grid_set_walkable(&g, 0, 0, 0);
+    raasta_incremental_grid_path_init(&q, 0);
+    assert_eq(begin(&q, &g, 0, 0, 9, 9), RAASTA_ERR_INVALID_PARAMETER, "no search from a closed cell");
+    assert_eq(begin(&q, &g, 9, 9, 0, 0), RAASTA_ERR_INVALID_PARAMETER, "... or to one");
+    raasta_nav_grid_drop(&g);
+    # rust src/incremental.rs: incremental_multi_step
+    grid(&g, 20, 20);
+    search(&q, &g, 0, 0, 19, 19);
+    var steps = 1;
+    while (step(&q, &g, 10) == GOING) { steps = steps + 1; }
+    assert(steps > 1 && walk(&q) == 20 && good(&q, &g, 1) == 1, "a budget of 10 at a time takes several frames");
+    raasta_incremental_grid_path_drop(&q);
+    raasta_nav_grid_drop(&g);
+    # rust src/incremental.rs: incremental_to_path_result_pending
+    grid(&g, 50, 50);
+    search(&q, &g, 0, 0, 49, 49);
+    assert_eq(step(&q, &g, 1), GOING, "one cell of many");
+    e = raasta_incremental_grid_path_to_path_result(&q, &g, &r, 0);
+    assert(e == RAASTA_ERR_NONE && r.status == RAASTA_PATH_STATUS_PENDING && r.waypoints.len == 0, "is no path yet");
+    var none: f64 = r.length;
+    assert(none == 0.0 && walk(&q) == 0, "... and has no length");
+    raasta_incremental_grid_path_drop(&q);
+    raasta_nav_grid_drop(&g);
+    # rust src/incremental.rs: incremental_matches_regular_path
+    grid(&g, 15, 15);
+    raasta_nav_grid_block_rect(&g, 5, 3, 5, 5);
+    search(&q, &g, 0, 0, 14, 14);
+    assert(step(&q, &g, 100000) == FOUND && walk(&q) > 0 && same_as_grid(&g) == 1, "the grid's own path");
+    raasta_incremental_grid_path_drop(&q);
+    raasta_nav_grid_drop(&g);
+    # rust src/incremental.rs: incremental_step_with_mismatched_grid_does_not_panic
+    var big: RaastaNavGrid;
+    grid(&g, 2, 1);
+    grid(&big, 2, 2);
+    search(&q, &g, 0, 0, 1, 0);
+    assert(step(&q, &big, 10) == NONE && walk(&q) == 0, "over a grid of other sides it ends");
+    raasta_incremental_grid_path_drop(&q);
+    raasta_nav_grid_drop(&big);
+    raasta_nav_grid_drop(&g);
+    # rust src/incremental.rs: incremental_cheap_cells_stay_optimal
+    grid(&g, 5, 3);
+    g.allow_diagonal = 0;
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 4, 0, 0.1);
+    search(&q, &g, 0, 1, 4, 1);
+    assert(step(&q, &g, 1000) == FOUND && walk(&q) == 7 && good(&q, &g, 1) == 1, "by the cheap row");
+    raasta_incremental_grid_path_drop(&q);
+    raasta_nav_grid_drop(&g);
+    raasta_path_result_drop(&r);
+    return 0;
+}
+
+# The status by its name, its number and its document.
+fn statuses() {
+    test_group("the status");
+    var out: RaastaBuf;
+    var back = 7;
+    raasta_buf_init(&out, 0);
+    # rust src/incremental.rs: incremental_status_serde_roundtrip
+    var e = raasta_incremental_status_to_json(GOING, &out);
+    assert(e == RAASTA_ERR_NONE && reads(&out, "\"InProgress\"") == 1, "is written by its name");
+    e = raasta_incremental_status_from_json(&back, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && raasta_incremental_status_eq(back, GOING) == 1, "... and read by it");
+    assert(GOING == 0 && FOUND == 1 && NONE == 2 && raasta_incremental_status_eq(FOUND, NONE) == 0, "three numbers");
+    assert_streq(raasta_incremental_status_name(FOUND), "Found", "a name");
+    assert_streq(raasta_incremental_status_name(NONE), "NotFound", "another");
+    assert_streq(raasta_incremental_status_name(3), "Unknown", "none for a number past them");
+    var n = out.len;
+    e = raasta_incremental_status_to_json(3, &out) & raasta_incremental_status_to_json(0 - 1, &out);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && out.len == n, "which is not written either");
+    raasta_buf_drop(&out);
+    return 0;
+}
+
+# However the work is split, the same cells are gone through and the same path is found.
+fn split() {
+    test_group("the same search in any number of frames");
+    var g: RaastaNavGrid;
+    var q: RaastaIncrementalGridPath;
+    var same = 1;
+    var ways = 0;
+    var asked = 0;
+    raasta_incremental_grid_path_init(&q, 0);
+    rolls = 12;
+    for (var k = 0; k < 400; k += 1) {
+        raasta_nav_grid_init(&g, 0);
+        assert(rolled_grid(&g, k & 1) == RAASTA_ERR_NONE, "a random grid");
+        g.allow_diagonal = k % 3 > 0;
+        var ax = rolled(g.width);
+        var ay = rolled(g.height);
+        var bx = rolled(g.width);
+        var by = rolled(g.height);
+        if (begin(&q, &g, ax, ay, bx, by) == RAASTA_ERR_NONE) {
+            asked = asked + 1;
+            var stands = step(&q, &g, ANY);
+            var cells = spent(&q);
+            var n = walk(&q);
+            same = same && same_as_grid(&g) == 1 && stands == NONE - (n > 0) && (n == 0 || good(&q, &g, 1) == 1);
+            ways = ways + (n > 0);
+            var budget = 1 + rolled(9);
+            same = same && begin(&q, &g, ax, ay, bx, by) == RAASTA_ERR_NONE;
+            var budgets = 0;
+            while (step(&q, &g, budget) == GOING) {
+                budgets = budgets + budget;
+                same = same && spent(&q) == budgets && walk(&q) == 0;
+            }
+            same = same && raasta_incremental_grid_path_status(&q) == stands && walk(&q) == n && same_as_grid(&g) == 1;
+            same = same && spent(&q) == cells && cells - budgets < budget;
+        }
+        raasta_nav_grid_drop(&g);
+    }
+    raasta_incremental_grid_path_drop(&q);
+    assert_eq(same, 1, "the path, the cells and the end");
+    assert(asked > 150 && ways > 100 && ways < asked, "... with a path and without");
+    return 0;
+}
+
+# A lane round a wall: two ways from (0, 1) to (4, 1), over the top and under it.
+fn lane(g: *RaastaNavGrid, q: *RaastaIncrementalGridPath): i64 {
+    grid(g, 5, 3);
+    raasta_nav_grid_block_rect(g, 1, 1, 3, 1);
+    search(q, g, 0, 1, 4, 1);
+    assert_eq(step(q, g, 8), GOING, "all but the goal is behind it");
+    return 0;
+}
+
+# The map changes between two frames: what is found can be walked at that time, whatever closed behind the search (E13).
+fn changing() {
+    test_group("a map that changes under it");
+    var g: RaastaNavGrid;
+    var q: RaastaIncrementalGridPath;
+    # The way it would have come by has closed: 1.1.0 gives a path through the wall.
+    lane(&g, &q);
+    raasta_nav_grid_set_walkable(&g, 2, 0, 0);
+    assert(step(&q, &g, 2) == GOING && walk(&q) == 0, "a path through a wall is none");
+    assert(step(&q, &g, ANY) == FOUND && walk(&q) == 7 && good(&q, &g, 1) == 1, "... and the way round it is found");
+    assert(spent(&q) > 10, "what was spent before counts too");
+    raasta_incremental_grid_path_drop(&q);
+    raasta_nav_grid_drop(&g);
+    # Both ways, either end, and an end that closes and opens again.
+    lane(&g, &q);
+    raasta_nav_grid_block_rect(&g, 2, 0, 2, 2);
+    assert(step(&q, &g, ANY) == NONE && walk(&q) == 0, "with both ways closed there is none");
+    raasta_incremental_grid_path_drop(&q);
+    raasta_nav_grid_drop(&g);
+    for (var k = 0; k < 2; k += 1) {
+        lane(&g, &q);
+        raasta_nav_grid_set_walkable(&g, 4 * k, 1, 0);
+        assert(step(&q, &g, ANY) == NONE && walk(&q) == 0, "with an end closed there is none");
+        raasta_incremental_grid_path_drop(&q);
+        raasta_nav_grid_drop(&g);
+    }
+    # A cost that cannot be paid, and one that can.
+    lane(&g, &q);
+    raasta_nav_grid_set_cost(&g, 2, 0, F32_INFINITY);
+    assert(step(&q, &g, ANY) == FOUND && walk(&q) == 7 && good(&q, &g, 1) == 1, "round a cell that costs infinity");
+    raasta_incremental_grid_path_drop(&q);
+    raasta_nav_grid_drop(&g);
+    lane(&g, &q);
+    raasta_nav_grid_set_cost(&g, 0, 1, F32_INFINITY);
+    assert(step(&q, &g, ANY) == FOUND && walk(&q) == 7, "but a start of that cost is not entered");
+    raasta_incremental_grid_path_drop(&q);
+    raasta_nav_grid_drop(&g);
+    # Steps that are no longer allowed: a corner that is now cut, and diagonals at all.
+    for (var k = 0; k < 3; k += 1) {
+        grid(&g, 6, 6);
+        search(&q, &g, 0, 0, 5, 5);
+        assert_eq(step(&q, &g, 4), GOING, "along the diagonal");
+        if (k == 0) { g.allow_diagonal = 0; } else { raasta_nav_grid_set_walkable(&g, k, 3 - k, 0); }
+        assert(step(&q, &g, ANY) == FOUND && walk(&q) == 11 - 4 * (k > 0), "a path as it may be walked now");
+        assert_eq(good(&q, &g, 1), 1, "... and no other");
+        raasta_incremental_grid_path_drop(&q);
+        raasta_nav_grid_drop(&g);
+    }
+    # Once it is found it stays, and says what was so then.
+    lane(&g, &q);
+    assert(step(&q, &g, ANY) == FOUND && walk(&q) == 7, "a path that is found");
+    raasta_nav_grid_set_walkable(&g, 4, 1, 0);
+    assert(step(&q, &g, 9) == FOUND && walk(&q) == 7, "... is not looked for again");
+    raasta_incremental_grid_path_drop(&q);
+    raasta_nav_grid_drop(&g);
+    # Random maps that change after every frame.
+    var sound = 1;
+    var ways = 0;
+    var again = 0;
+    raasta_incremental_grid_path_init(&q, 0);
+    rolls = 5;
+    for (var k = 0; k < 600; k += 1) {
+        raasta_nav_grid_init(&g, 0);
+        assert(rolled_grid(&g, k & 1) == RAASTA_ERR_NONE, "a random grid");
+        var cells = g.width * g.height;
+        var e = begin(&q, &g, rolled(g.width), rolled(g.height), rolled(g.width), rolled(g.height));
+        var stands = NONE;
+        if (e == RAASTA_ERR_NONE) { stands = GOING; }
+        for (var frames = 0; stands == GOING && frames < 2000; frames += 1) {
+            stands = step(&q, &g, 1 + rolled(12));
+            if (stands != GOING) { break; }
+            var x = rolled(g.width);
+            var y = rolled(g.height);
+            if (rolled(2) == 0) { raasta_nav_grid_set_walkable(&g, x, y, 1 - raasta_nav_grid_is_walkable(&g, x, y)); }
+            if (rolled(9) == 0) { g.allow_diagonal = 1 - g.allow_diagonal; }
+        }
+        sound = sound && stands > GOING;
+        if (stands == FOUND) {
+            ways = ways + 1;
+            sound = sound && walk(&q) > 0 && good(&q, &g, 0) == 1;
+            again = again + (spent(&q) > cells);
+        }
+        raasta_nav_grid_drop(&g);
+    }
+    raasta_incremental_grid_path_drop(&q);
+    assert_eq(sound, 1, "every path that is found can be walked");
+    assert(ways > 100 && again > 0, "... and some were searched for more than once");
+    return 0;
+}
+
+# 1 when `err` has the code and the message.
+fn says(err: *RaastaError, code, why: cstring): i64 {
+    if (err.code != code || err.msg.len != strlen(why)) { return 0; }
+    return memeq(err.msg.ptr, why, err.msg.len);
+}
+
+# What no search is made for, and what it is not given.
+fn refused() {
+    test_group("what is refused");
+    var g: RaastaNavGrid;
+    var other: RaastaNavGrid;
+    var q: RaastaIncrementalGridPath;
+    var err: RaastaError;
+    var p: RaastaGridPos;
+    raasta_error_init(&err, 0);
+    grid(&g, 6, 4);
+    # A record that no search was made in, over whatever the memory held.
+    for (var k = 0; k < sizeof(RaastaIncrementalGridPath); k += 8) { store64(&q + k, -1); }
+    raasta_incremental_grid_path_init(&q, 0);
+    raasta_incremental_grid_path_start(&q, &p);
+    raasta_incremental_grid_path_goal(&q, &from);
+    assert(p.x == 0 && p.y == 0 && from.x == 0 && from.y == 0, "an empty record starts nowhere");
+    assert(step(&q, &g, 5) == NONE && walk(&q) == 0 && spent(&q) == 0, "... and finds nothing");
+    # Ends that are off the grid, on each side of it, or closed, leave the search that was.
+    assert_eq(begin(&q, &g, 1, 1, 5, 3), RAASTA_ERR_NONE, "a search in it");
+    assert_eq(step(&q, &g, 2), GOING, "... that has begun");
+    raasta_nav_grid_set_walkable(&g, 3, 0, 0);
+    for (var k = 0; k < 10; k += 1) {
+        var e = raasta_grid_pos_new(&p, 3, 0);
+        if (k < 8) { e = raasta_grid_pos_new(&p, off_x[k & 3], off_y[k & 3]); }
+        assert_eq(e, RAASTA_ERR_NONE, "a cell that is no end");
+        if ((k & 4) == 0 && k != 9) {
+            e = raasta_incremental_grid_path_new(&q, &g, &p, &to, &err);
+        } else {
+            e = raasta_incremental_grid_path_new(&q, &g, &from, &p, &err);
+        }
+        assert_eq(e, RAASTA_ERR_INVALID_PARAMETER, "is refused");
+        assert_eq(says(&err, e, "an end that is closed or off the grid"), 1, "... and it says so");
+    }
+    raasta_incremental_grid_path_goal(&q, &p);
+    assert(raasta_grid_pos_eq(&p, &to) == 1 && spent(&q) == 2, "the search stays");
+    # A budget that is no u32.
+    var status = 7;
+    var e = raasta_incremental_grid_path_step(&q, &g, 0 - 1, &status, &err);
+    assert_eq(e, RAASTA_ERR_INVALID_PARAMETER, "a budget below 0 is refused");
+    assert_eq(says(&err, e, "a budget that is no u32"), 1, "... and it says so");
+    e = raasta_incremental_grid_path_step(&q, &g, ANY + 1, &status, 0);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && status == 7, "... or past the last u32, with the status as it was");
+    assert(step(&q, &g, ANY) == FOUND && walk(&q) == 5 && good(&q, &g, 1) == 1, "and it goes on");
+    e = raasta_incremental_grid_path_step(&q, &g, 0 - 1, &status, 0);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && status == 7, "one that has ended refuses it too");
+    # A search made from the ends of the one before it, the other way round.
+    var own = &q;
+    var last = own + offsetof(RaastaIncrementalGridPath, goal);
+    e = raasta_incremental_grid_path_new(&q, &g, last, own + offsetof(RaastaIncrementalGridPath, start), 0);
+    raasta_incremental_grid_path_start(&q, &p);
+    assert(e == RAASTA_ERR_NONE && p.x == 5 && p.y == 3, "its own ends can be given");
+    assert(spent(&q) == 0 && step(&q, &g, ANY) == FOUND, "... to a new search");
+    assert(walk(&q) == 5 && good(&q, &g, 1) == 1, "... which leads back");
+    # Grids of other sides, one of them with as many cells; what has ended does not look at them.
+    for (var k = 0; k < 4; k += 1) {
+        grid(&other, 4 + (k == 1) * 2 + (k == 3) * 2, 6 - (k == 1) - (k == 2) * 2 - (k == 3) * 2);
+        assert_eq(step(&q, &other, 9), FOUND, "a path that was found stays");
+        assert_eq(begin(&q, &g, 1, 1, 5, 3), RAASTA_ERR_NONE, "a new search");
+        assert_eq(step(&q, &other, 0), GOING, "a budget of 0 looks at nothing");
+        if (k < 3) {
+            assert(step(&q, &other, 9) == NONE && step(&q, &g, 9) == NONE, "another grid ends it for good");
+        } else {
+            assert_eq(step(&q, &other, ANY), FOUND, "a grid of the same sides does not");
+        }
+        assert_eq(begin(&q, &g, 1, 1, 5, 3), RAASTA_ERR_NONE, "a search once more");
+        assert_eq(step(&q, &g, ANY), FOUND, "... that ends");
+        raasta_nav_grid_drop(&other);
+    }
+    raasta_incremental_grid_path_drop(&q);
+    assert(q.status == NONE && q.search.cost.ptr == 0 && step(&q, &g, 9) == NONE, "once dropped it is empty");
+    raasta_nav_grid_drop(&g);
+    raasta_error_drop(&err);
+    return 0;
+}
+
+var calls = 0;                     # of the Allocator below
+var refused_call = 0;              # the one of them that gets nothing
+
+# An Allocator over the freelist that refuses one call and serves the next, as no hook of the freelist does. Its blocks
+# are full of ones, so that a cell nobody wrote about is closed and its way in leads off the grid.
+fn once_alloc(state, size): i64 {
+    calls = calls + 1;
+    if (calls == refused_call) { return 0; }
+    var p = fl_alloc(size);
+    if (p != 0) { memset(p, 1, size); }
+    return p;
+}
+
+# Gives a block back.
+fn once_free(state, p): i64 { return fl_free(p); }
+
+# Refuses to let a block grow in place: a buffer never asks for that.
+fn once_realloc(state, p, old_size, new_size): i64 { return 0; }
+
+# Gives nothing back at once: a buffer never asks for that either.
+fn once_reset(state): i64 { return 0; }
+
+# A copy goes on by itself.
+fn copies() {
+    test_group("a copy");
+    var g: RaastaNavGrid;
+    var q: RaastaIncrementalGridPath;
+    var c: RaastaIncrementalGridPath;
+    grid(&g, 7, 3);                                            # 21 cells: no whole number of words
+    raasta_nav_grid_block_rect(&g, 2, 1, 4, 1);
+    search(&q, &g, 0, 1, 6, 1);
+    assert_eq(step(&q, &g, 6), GOING, "a search that has begun");
+    assert_eq(raasta_incremental_grid_path_clone(&c, &q), RAASTA_ERR_NONE, "is copied");
+    assert(spent(&c) == 6 && step(&c, &g, 0) == GOING, "where it stands");
+    assert(step(&q, &g, ANY) == FOUND && walk(&q) == 7 && same_as_grid(&g) == 1, "the first goes on");
+    assert_eq(spent(&c), 6, "... and the copy does not");
+    raasta_incremental_grid_path_drop(&q);
+    # The copy starts again in the memory it has, down to the last cell; its open list alone may have to grow.
+    raasta_nav_grid_set_walkable(&g, 3, 0, 0);
+    var open: *RaastaBuf = _raasta_search_list(_raasta_incremental_search(&c));
+    assert_eq(_raasta_buf_reserve(open, 40, sizeof(RaastaOpen)), RAASTA_ERR_NONE, "room for the open list");
+    fl_fail_after(0);
+    assert_eq(step(&c, &g, ANY), FOUND, "the copy goes on when the first is gone, and takes no memory");
+    fl_fail_after(0 - 1);
+    assert(walk(&c) == 7 && good(&c, &g, 1) == 1, "... by the way that is open");
+    assert_eq(raasta_incremental_grid_path_clone(&q, &c), RAASTA_ERR_NONE, "a search that has ended is copied");
+    raasta_incremental_grid_path_drop(&c);
+    assert(step(&q, &g, 5) == FOUND && walk(&q) == 7 && good(&q, &g, 1) == 1, "... with its path");
+    raasta_incremental_grid_path_drop(&q);
+    # One without a search, and one that finds no memory.
+    raasta_incremental_grid_path_init(&q, 0);
+    assert_eq(raasta_incremental_grid_path_clone(&c, &q), RAASTA_ERR_NONE, "an empty one is copied too");
+    assert_eq(step(&c, &g, 5), NONE, "... and has ended");
+    assert_eq(begin(&q, &g, 0, 1, 6, 1), RAASTA_ERR_NONE, "a search");
+    var live = fl_live_count();
+    for (var k = 0; k < 4; k += 1) {
+        for (var i = 0; i < sizeof(RaastaIncrementalGridPath); i += 8) { store64(&c + i, -1); }
+        fl_fail_after(k);
+        var e = raasta_incremental_grid_path_clone(&c, &q);
+        fl_fail_after(0 - 1);
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && c.status == NONE && c.search.cost.ptr == 0, "no memory for a copy");
+        assert_eq(fl_live_count(), live, "... which leaves nothing behind");
+    }
+    raasta_incremental_grid_path_drop(&q);
+    raasta_nav_grid_drop(&g);
+    everywhere();
+    return 0;
+}
+
+# A search is copied after every cell that it goes through, on ground where some cells are reached twice: each copy ends
+# as the first does, by the same path to the last cell of the grid and after as many cells.
+fn everywhere() {
+    var g: RaastaNavGrid;
+    var q: RaastaIncrementalGridPath;
+    var c: RaastaIncrementalGridPath;
+    var sure: RaastaBuf;
+    raasta_buf_init(&sure, 0);
+    grid(&g, 9, 7);
+    for (var i = 0; i < 63; i += 1) {
+        var price: f64 = f64_from(1 + i * 5 % 7);
+        raasta_nav_grid_set_cost(&g, i % 9, i / 9, f32_from(price));
+    }
+    var a = allocator_new(&once_alloc, &once_realloc, &once_free, &once_reset, 0);
+    raasta_incremental_grid_path_init(&q, a);
+    refused_call = 0;
+    assert_eq(begin(&q, &g, 0, 0, 8, 6), RAASTA_ERR_NONE, "a search over dear and cheap ground");
+    assert(step(&q, &g, ANY) == FOUND && walk(&q) > 8 && good(&q, &g, 1) == 1, "is made");
+    var cells = spent(&q);
+    var n = way.len;
+    assert_eq(_raasta_buf_append(&sure, way.ptr, n, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "its path");
+    assert_eq(begin(&q, &g, 0, 0, 8, 6), RAASTA_ERR_NONE, "... and made again");
+    var same = 1;
+    var copied = 0;
+    while (raasta_incremental_grid_path_status(&q) == GOING) {
+        same = same && raasta_incremental_grid_path_clone(&c, &q) == RAASTA_ERR_NONE && step(&c, &g, ANY) == FOUND;
+        same = same && spent(&c) == cells && walk(&c) == n;
+        same = same && memeq(way.ptr, sure.ptr, n * sizeof(RaastaGridPos)) == 1;
+        raasta_incremental_grid_path_drop(&c);
+        copied = copied + 1;
+        step(&q, &g, 1);
+    }
+    assert(same == 1 && copied == cells + 1, "a copy ends as the first, wherever it was made");
+    # One block that is refused, and the next that is not.
+    for (var k = 1; k < 5; k += 1) {
+        calls = 0;
+        refused_call = k;
+        var e = raasta_incremental_grid_path_clone(&c, &q);
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && calls == k && c.status == NONE, "a copy without one of its blocks");
+        assert(c.search.cost.ptr == 0 && c.search.open.ptr == 0, "... holds none");
+    }
+    refused_call = 0;
+    raasta_incremental_grid_path_drop(&q);
+    raasta_buf_drop(&sure);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# Memory that runs out at any point: the call says so, what was done stays, and the end is the one with memory enough.
+fn memory() {
+    test_group("memory that runs out, and whose it is");
+    var g: RaastaNavGrid;
+    var small: RaastaNavGrid;
+    var q: RaastaIncrementalGridPath;
+    var c: RaastaIncrementalGridPath;
+    var err: RaastaError;
+    var sure: RaastaBuf;
+    var r: RaastaPathResult;
+    raasta_buf_init(&sure, 0);
+    grid(&g, 24, 24);
+    grid(&small, 5, 5);
+    raasta_nav_grid_block_rect(&g, 7, 0, 7, 20);
+    raasta_nav_grid_block_rect(&g, 15, 3, 15, 23);
+    search(&q, &g, 0, 0, 23, 23);
+    assert(step(&q, &g, ANY) == FOUND && walk(&q) > 24 && good(&q, &g, 1) == 1, "round two walls");
+    var cells = spent(&q);
+    var n = way.len;
+    assert_eq(_raasta_buf_append(&sure, way.ptr, n, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "the path");
+    # A smaller search in its memory, and then a larger one again, which finds none for each of its blocks.
+    raasta_incremental_grid_path_drop(&q);
+    var a = allocator_new(&once_alloc, &once_realloc, &once_free, &once_reset, 0);
+    var same = 1;
+    var refusals = 0;
+    for (var k = 1; k < 24; k += 1) {
+        raasta_incremental_grid_path_init(&q, a);
+        raasta_path_result_init(&r, a);
+        raasta_error_init(&err, bump_allocator());             # so that its message is not refused too
+        refused_call = 0;
+        same = same && begin(&q, &small, 0, 0, 4, 4) == RAASTA_ERR_NONE && step(&q, &small, 1) == GOING;
+        if ((k & 1) == 0) {                                    # a copy has less room, and so more to ask for
+            same = same && raasta_incremental_grid_path_clone(&c, &q) == RAASTA_ERR_NONE;
+            raasta_incremental_grid_path_drop(&q);
+            q = c;
+        }
+        calls = 0;
+        refused_call = k;
+        var before = refusals;
+        var why = "a search over a grid";
+        var e = raasta_grid_pos_new(&from, 0, 0) | raasta_grid_pos_new(&to, 23, 23);
+        e = raasta_incremental_grid_path_new(&q, &g, &from, &to, &err);
+        if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+            refusals = refusals + 1;
+            same = same && says(&err, e, why) == 1 && step(&q, &small, ANY) == FOUND;
+            same = same && walk(&q) == 5 && good(&q, &small, 1) == 1;
+            e = raasta_incremental_grid_path_new(&q, &g, &from, &to, 0);
+        }
+        same = same && e == RAASTA_ERR_NONE;
+        var status = 7;
+        var done = 0;
+        while (status == 7 || status == GOING) {
+            status = 7;
+            raasta_error_init(&err, bump_allocator());
+            e = raasta_incremental_grid_path_step(&q, &g, 40, &status, &err);
+            if (e != RAASTA_ERR_NONE) {
+                refusals = refusals + 1;
+                same = same && e == RAASTA_ERR_OUT_OF_MEMORY && says(&err, e, why) == 1 && status == 7;
+                same = same && q.status == GOING && spent(&q) < done + 40;
+            }
+            done = spent(&q);
+        }
+        same = same && status == FOUND && done == cells && walk(&q) == n;
+        same = same && memeq(way.ptr, sure.ptr, n * sizeof(RaastaGridPos)) == 1;
+        e = raasta_incremental_grid_path_to_path_result(&q, &g, &r, &err);
+        if (e != RAASTA_ERR_NONE) {
+            refusals = refusals + 1;
+            same = same && says(&err, e, why) == 1 && r.waypoints.len == 0;
+            same = same && r.status == RAASTA_PATH_STATUS_NOT_FOUND;
+            e = raasta_incremental_grid_path_to_path_result(&q, &g, &r, 0);
+        }
+        same = same && e == RAASTA_ERR_NONE && r.waypoints.len == n && refusals - before == (calls >= k);
+        raasta_path_result_drop(&r);
+        raasta_incremental_grid_path_drop(&q);
+    }
+    assert_eq(same, 1, "each refusal is told once, and nothing is lost by it");
+    assert(refusals >= 6 && refusals < 23, "... whichever block it is");
+    # A new record that finds no memory for one of its four blocks is still a new record.
+    for (var k = 0; k < 4; k += 1) {
+        raasta_incremental_grid_path_init(&q, 0);
+        raasta_error_init(&err, bump_allocator());
+        var e = raasta_grid_pos_new(&from, 1, 1) | raasta_grid_pos_new(&to, 4, 4);
+        fl_fail_after(k);
+        e = raasta_incremental_grid_path_new(&q, &small, &from, &to, &err);
+        fl_fail_after(0 - 1);
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && says(&err, e, "a search over a grid") == 1, "no memory to begin with");
+        assert(q.status == NONE && q.start.x == 0 && q.goal.x == 0, "... and nothing is begun");
+        raasta_incremental_grid_path_drop(&q);
+    }
+    # A path that finds no memory leaves the one there is; and without memory at all a search that is under way waits.
+    var e = raasta_grid_pos_new(&from, 0, 0) | raasta_grid_pos_new(&to, 23, 23);
+    search(&q, &g, 0, 0, 23, 23);
+    assert_eq(step(&q, &g, ANY), FOUND, "a path");
+    raasta_buf_drop(&way);
+    assert_eq(_raasta_buf_append(&way, sure.ptr, 3, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "another of three cells");
+    raasta_error_init(&err, bump_allocator());
+    fl_fail_after(0);
+    e = raasta_incremental_grid_path_path(&q, &way, &err);
+    fl_fail_after(0 - 1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && way.len == 3, "no memory for a path");
+    assert_eq(says(&err, e, "a search over a grid"), 1, "... and it says so");
+    # A search over ground like the last one's takes none, whatever becomes of it.
+    fl_fail_after(0);
+    e = begin(&q, &g, 0, 0, 23, 23);
+    assert(e == RAASTA_ERR_NONE && step(&q, &g, cells - 1) == GOING, "a second search takes no memory");
+    raasta_nav_grid_set_walkable(&g, 7, 21, 0);
+    assert_eq(step(&q, &g, ANY), FOUND, "... and neither does starting again");
+    fl_fail_after(0 - 1);
+    assert(walk(&q) > 0 && good(&q, &g, 1) == 1 && spent(&q) > cells, "... by a new way");
+    raasta_incremental_grid_path_drop(&q);
+    # All that it holds is its own Allocator's, and what is asked for goes to the one who asks.
+    a = fail_after_n_allocs(1000);
+    raasta_incremental_grid_path_init(&q, a);
+    raasta_path_result_init(&r, a);
+    fl_fail_after(0);
+    assert_eq(begin(&q, &g, 0, 0, 23, 23), RAASTA_ERR_NONE, "a search takes nothing from the freelist");
+    assert_eq(step(&q, &g, 50), GOING, "... and neither does a step");
+    var blocks = test_allocator_alloc_count(a);
+    assert_eq(raasta_incremental_grid_path_clone(&c, &q), RAASTA_ERR_NONE, "... for a copy either");
+    assert_eq(step(&c, &g, ANY), FOUND, "... which goes on");
+    assert(blocks >= 4 && test_allocator_alloc_count(a) >= blocks + 4, "but from their own");
+    e = raasta_incremental_grid_path_to_path_result(&c, &g, &r, 0);
+    assert(e == RAASTA_ERR_NONE && r.waypoints.len > 24, "... and what a result is made in");
+    fl_fail_after(0 - 1);
+    raasta_incremental_grid_path_drop(&c);
+    raasta_path_result_drop(&r);
+    raasta_incremental_grid_path_drop(&q);
+    raasta_buf_drop(&sure);
+    raasta_nav_grid_drop(&small);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# Runs the groups with poisoned memory, which is what counts live blocks and finds stray writes.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&way, 0);
+    raasta_buf_init(&plain, 0);
+    ported();
+    statuses();
+    split();
+    changing();
+    refused();
+    copies();
+    memory();
+    raasta_buf_drop(&way);
+    raasta_buf_drop(&plain);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);
