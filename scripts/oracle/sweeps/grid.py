@@ -29,8 +29,8 @@ def ground(rng, rules, most=11, kinds=COSTS, walls=(0, .15, .3), diagonal=.8):
     return g
 
 
-def exactly(g):
-    return truth.Grid((g.width, g.height), g.open, g.costs if g.non_unit else None, g.allow_diagonal)
+def exactly(g, diagonal=None):
+    return truth.Grid((g.width, g.height), g.open, g.costs if g.non_unit else None, g.allow_diagonal if diagonal is None else diagonal)
 
 
 def some_cell(rng, g, off=.06):
@@ -227,18 +227,19 @@ def entered(exact, a, b):
 
 @sweep(12)
 def replans(rng, rules, t):
-    """D* Lite through a run of changes, with the start moving: every step and path against the map as it is."""
+    """D* Lite through a run of changes, with the start moving: every step and path against the map as it is, and the steps that were
+    allowed when the search was made. A path is as good after an early stop: what it runs through is settled before the start is."""
     for _ in range(26):
         g = ground(rng, rules, 9)
         a, b = some_cell(rng, g, 0), some_cell(rng, g, 0)
         lazy, search = rng.random() < .6, dstar.DStarLite(g, a, b)
         for _ in range(7):
+            g.allow_diagonal = rng.random() < .5
             search.compute_path(lazy)
-            exact, says = exactly(g), f"{'lazy' if lazy else 'full'}: {drawn(g, a, b)}"
+            exact, says = exactly(g, search.diagonal), f"{'lazy' if lazy else 'full'}: {drawn(g, a, b)}"
             assert not search.capped, says
             t.judge("next_step", says, step_from, exact, a, b, search.next_step())
-            if not lazy:
-                t.judge("path", says, exact.judge, search.path(), a, b)
+            t.judge("path, after an early stop" if lazy else "path", says, exact.judge, search.path(), a, b)
             to = search.next_step()
             if to and rng.random() < .5:
                 a = to
@@ -290,7 +291,8 @@ def fine_costs(rng, rules, t):
 
 @sweep(12)
 def lazy_replans(rng, rules, t):
-    """The early stop of D* Lite on unit ground, where ties of its keys are the rule: a cell on the way closes, and then another."""
+    """The early stop of D* Lite on unit ground, where ties of its keys are the rule. An agent walks some steps, and then a cell on its
+    way closes, or a road appears somewhere that is cheaper than any ground before it: each time over what the stops before left undone."""
     for _ in range(420):
         g = ground(rng, rules, 10, ("unit",), (.1, .25), 1.0)
         a, b = some_cell(rng, g, 0), some_cell(rng, g, 0)
@@ -301,16 +303,50 @@ def lazy_replans(rng, rules, t):
         for _ in range(3):
             for _ in range(rng.choice((0, 1, 2))):
                 to = search.next_step()
-                a = to if to and to != b else a
-            search.set_start(a)
+                if to is None or to == b:
+                    break
+                a = to
+                search.set_start(a)
+                if rng.random() < .5:
+                    search.compute_path(True)
             way = g.find_path(a, b) or ()
             if len(way) < 4:
                 break
-            c = rng.choice(way[2:-1])
+            if rng.random() < .3:
+                x, y, price = rng.randrange(g.width), rng.randrange(g.height), M.f32(g.min_cost * rng.choice((.1, .5, .8)))
+                for c in [(x, k) for k in range(g.height)] if rng.random() < .5 else [(k, y) for k in range(g.width)]:
+                    g.set_cost(*c, price)
+                    search.update_cell(c)
+            else:
+                c = rng.choice(way[2:-1])
+                g.set_walkable(*c, False)
+                search.update_cell(c)
+            search.compute_path(True)
+            t.judge("next_step", drawn(g, a, b), step_from, exactly(g), a, b, search.next_step())
+
+
+@sweep(6)
+def carried_off(rng, rules, t):
+    """The early stop where the start is set down anywhere, once or twice, before a cell on its way closes: what was left undone is in
+    order for another start, and has to be weighed against what is new. It takes wide and open maps for that to matter often."""
+    for _ in range(45):
+        g = ground(rng, rules, 24, ("unit",), (.05, .1), 1.0)
+        a, b = some_cell(rng, g, 0), some_cell(rng, g, 0)
+        g.set_walkable(*b, True)
+        search = dstar.DStarLite(g, a, b)
+        search.compute_path(True)
+        for _ in range(4):
+            for _ in range(rng.choice((1, 2))):
+                a = some_cell(rng, g, 0)
+                search.set_start(a)
+            way = g.find_path(a, b) or ()
+            if len(way) < 4:
+                continue
+            c = rng.choice(way[1:-1])
             g.set_walkable(*c, False)
             search.update_cell(c)
             search.compute_path(True)
-            t.judge("next_step", drawn(g, a, b), step_from, exactly(g), a, b, search.next_step())
+            t.judge("path", drawn(g, a, b), exactly(g).judge, search.path(), a, b)
 
 
 @sweep(4)
@@ -327,7 +363,9 @@ def arrivals(rng, rules, t):
         exact, a, b = exactly(g), (0, rng.randrange(h)), (w - 1, rng.randrange(h))
         says = f"doors of {door:.3g}: {drawn(g, a, b)}"
         search = dstar.DStarLite(g, a, b)
+        g.allow_diagonal = rng.random() < .5                    # which changes nothing for a search that is made
         search.compute_path()
+        assert not search.capped, says
         t.judge("path", says, exact.judge, search.path(), a, b)
         walk = [a]
         while walk[-1] != b and len(walk) < 4 * exact.n:

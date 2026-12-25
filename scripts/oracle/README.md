@@ -67,6 +67,7 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 | `grid_search` | 4,971 | A, S | the paths of A\*, of its partial, weighted, fringe and bidirectional variants, connected components, and the search inside a rectangle with its costs, 2,151 rows of which three in four have cells of several costs and one in six a cell of infinite cost; 854 of jump point search; 1,484 of line of sight, what a leg costs, Theta\* and Lazy Theta\*; and 482 flow fields |
 | `query` | 158 | S | the paths of several searches that share one query record, over the same map and over others |
 | `influence` | 896 | A, B, S | influence maps made and refused; scripts of edits, circles and decays with the values that follow, the greatest and the least; places in the world; and documents, whole and damaged |
+| `dstar` | 454 | S | D\* Lite through scripts of cells that open, close and change their cost, of moves of the start, and of both ways to compute, with the step and the path after each; some of them with costs so far apart that the grid's A\* answers |
 
 `tests/parity.tcyr` replays every module that `modules.txt` lists but `logging`, which is `tests/logging.tcyr`'s, and fails on a row it does not know. `gen.py` also writes two files that are
 committed: `src/constants.cyr` and `tests/parity_const.cyr`.

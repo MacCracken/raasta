@@ -2177,7 +2177,7 @@ def self_test(only, asked):
                 return f"fault {k} ({name}): its text occurs {text.count(old)} times"
             path.write_text(text.replace(old, new), encoding="utf-8")
             out = subprocess.run([sys.executable, "-I", "-B", str(root_ / "truth_check.py"), "--only", by, "--jobs", "1"],
-                                 capture_output=True, text=True, timeout=600)
+                                 capture_output=True, text=True, timeout=1800)
         said = [line for line in out.stdout.splitlines() if line.startswith("FAILED")]
         if out.returncode != 1 or not said:
             return f"fault {k} ({name}, {new.strip()[:60]!r}) passes {by}"

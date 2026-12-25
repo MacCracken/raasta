@@ -31,7 +31,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from emit import grid as emit_grid, grid_search as emit_search, json as emit_json, logging as emit_logging  # noqa: E402
+from emit import dstar as emit_dstar, grid as emit_grid, grid_search as emit_search, json as emit_json, logging as emit_logging  # noqa: E402
 from emit import influence as emit_influence, path as emit_path, query as emit_query  # noqa: E402
 from model import num as N  # noqa: E402
 from model.grid import to_i32  # noqa: E402
@@ -205,7 +205,7 @@ def text_rows():
 # Every committed generated file: path → its text's maker. literals.py reads this table.
 COMMITTED = {"src/constants.cyr": constants_file, "tests/parity_const.cyr": parity_const}
 MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit, emit_logging.emit, emit_grid.emit,
-           emit_search.emit, emit_query.emit, emit_influence.emit)
+           emit_search.emit, emit_query.emit, emit_influence.emit, emit_dstar.emit)
 
 
 def committed():

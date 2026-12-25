@@ -1,0 +1,89 @@
+# parity_dstar.cyr — the replay of the golden module `dstar`, for tests/parity.tcyr: a search that is kept while its
+# grid changes. scripts/oracle/emit/dstar.py says how a row is written.
+
+# Tells `d` of the cell (x, y) of `g`.
+fn _par_dstar_told(d: *RaastaDStarLite, g: *RaastaNavGrid, x, y): i64 {
+    var p: RaastaGridPos;
+    return raasta_grid_pos_new(&p, x, y) | raasta_dstar_lite_update_cell(d, g, &p, 0);
+}
+
+# Records what computing gave: the cost of the way from the start, the entries that are left, and whether `d` gave up.
+fn _par_dstar_state(d: *RaastaDStarLite): i64 {
+    var c: f64 = _raasta_dstar_cost(d, d.start);
+    if (f64_is_finite(c) == 1) { _par_got(102, load64(&c)); } else { _par_got(110, 0); }
+    if (d.by_grid == 1) { _par_got(118, 0); } else { _par_got(118, d.queue.len); }
+    return _par_got(105, d.by_grid);
+}
+
+# One act, its name at input k and its arguments behind it. Returns the input after them, or a number past them all for
+# a name this suite does not know and for an act that failed.
+fn _par_dstar_act(d: *RaastaDStarLite, g: *RaastaNavGrid, k): i64 {
+    var p = _par_i(k);
+    var n = load64(&_par_in_len + 8 * k);
+    var at: RaastaGridPos;
+    var e = RAASTA_ERR_NONE;
+    var next = PAR_MAX + 1;
+    if (_par_eq(p, n, "open") == 1) {
+        raasta_nav_grid_set_walkable(g, _par_i(k + 1), _par_i(k + 2), _par_i(k + 3));
+        e = _par_dstar_told(d, g, _par_i(k + 1), _par_i(k + 2));
+        next = k + 4;
+    } elif (_par_eq(p, n, "cost") == 1) {
+        raasta_nav_grid_set_cost(g, _par_i(k + 1), _par_i(k + 2), _par_h(k + 3));
+        e = _par_dstar_told(d, g, _par_i(k + 1), _par_i(k + 2));
+        next = k + 4;
+    } elif (_par_eq(p, n, "rect_cost") == 1) {
+        var y = _par_i(k + 1);
+        raasta_nav_grid_set_cost_rect(g, _par_i(k + 2), y, _par_i(k + 3), y, _par_h(k + 4));
+        for (var x = _par_i(k + 2); x <= _par_i(k + 3); x += 1) { e = e | _par_dstar_told(d, g, x, y); }
+        next = k + 5;
+    } elif (_par_eq(p, n, "diagonal") == 1) {
+        g.allow_diagonal = _par_i(k + 1);
+        next = k + 2;
+    } elif (_par_eq(p, n, "start") == 1) {
+        e = _par_cell(&at, k + 1);
+        raasta_dstar_lite_set_start(d, &at);
+        next = k + 3;
+    } elif (_par_eq(p, n, "full") == 1) {
+        e = raasta_dstar_lite_compute_path(d, g, 0);
+        _par_dstar_state(d);
+        next = k + 1;
+    } elif (_par_eq(p, n, "lazy") == 1) {
+        e = raasta_dstar_lite_compute_path_lazy(d, g, 0);
+        _par_dstar_state(d);
+        next = k + 1;
+    } elif (_par_eq(p, n, "step") == 1) {
+        var found = 0;
+        e = raasta_dstar_lite_next_step(d, g, &at, &found, 0);
+        _par_got_cell(found, &at);
+        next = k + 1;
+    } elif (_par_eq(p, n, "path") == 1) {
+        var path: RaastaBuf;
+        raasta_buf_init(&path, 0);
+        e = raasta_dstar_lite_path(d, g, &path, 0);
+        _par_got_path(&path);
+        raasta_buf_drop(&path);
+        next = k + 1;
+    }
+    if (e != RAASTA_ERR_NONE) { return PAR_MAX + 1; }
+    return next;
+}
+
+# dstar: a search made, and what is done with it.
+fn _par_dstar(fp, n): i64 {
+    if (_par_eq(fp, n, "DStarLite") == 0) { return 0; }
+    var g: RaastaNavGrid;
+    var d: RaastaDStarLite;
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    raasta_dstar_lite_init(&d, 0);
+    var k = _par_ground(&g, 0);
+    if (k >= 0) {
+        var e = _par_cell(&a, k) | _par_cell(&b, k + 2) | raasta_dstar_lite_new(&d, &g, &a, &b, 0);
+        k = k + 4;
+        while (e == RAASTA_ERR_NONE && k < _par_in_n) { k = _par_dstar_act(&d, &g, k); }
+        if (e != RAASTA_ERR_NONE || k != _par_in_n) { _par_got_n = 0; }
+    }
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    return 1;
+}

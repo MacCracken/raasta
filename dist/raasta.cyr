@@ -3719,3 +3719,612 @@ fn raasta_influence_map_from_json(out: *RaastaInfluenceMap, p, n, err: *RaastaEr
     out.values = values;
     return e;
 }
+
+# --- dstar.cyr ---
+
+# dstar.cyr — D* Lite: a cheapest path to one goal that is mended when the grid changes or the agent moves, and not
+# looked for anew.
+# spec: dstar.rs
+#
+# It searches from the goal backwards, and keeps for every cell what the way from there costs. After a change of the
+# grid only the cells are gone through again whose cost changes with it. Costs run on in f64 (ADR 007), neighbours come
+# in the grid's order, and entries leave the queue in one order that is total (ADR 008): so of several cheapest paths it
+# always gives the same one, on every target.
+#
+# A search belongs to one grid, which every call takes: change the grid, tell the search each cell that was changed by
+# raasta_dstar_lite_update_cell, and then compute. Any other use of the grid is free in between.
+
+# One search. For each cell, by the grid's index, `cost` has what the way to the goal costs, an f64, or infinity where
+# none is known, and `ahead` the same as its neighbours have it now: the least of a step to one of them and that one's
+# `cost`. Where the two differ the cell has an entry in `queue`, a heap of RaastaDStarNode; an entry whose cell has been
+# settled since is passed over. `moved` grows with the way the start has made, so that entries from before still are
+# in order, and `least` is the grid's least cost that they were made with.
+#
+# `by_grid` is 1 once the search has given up: a step was so short beside the cost of the way that the sum did not grow,
+# and cells can then hold each other's costs up where no way leads to the goal. The grid's A* answers from there on
+# (E14).
+#
+# Call raasta_dstar_lite_init on a new record before anything else, and raasta_dstar_lite_drop when done with it.
+struct RaastaDStarLite {
+    start;
+    goal;
+    width;
+    height;
+    allow_diagonal;
+    by_grid;
+    moved: f64;
+    least: f64;
+    cost: RaastaBuf;
+    ahead: RaastaBuf;
+    queue: RaastaBuf;
+}
+
+# An entry of the queue: the cell's cost with the estimate from the start, the cost alone, and the cell's index.
+struct RaastaDStarNode { key: f64; cost: f64; idx: i64; }
+
+# The early stop looks at entries up to this much past the start's own: far more than the rounding of a key can come to,
+# and far less than any step that matters (G1). An entry that ties with the start's has to be looked at.
+const _RAASTA_DSTAR_MARGIN = 1.000000001;                               # lit: 1 + 10⁻⁹
+
+# How many entries the change of one cell can bring: its own and one for each cell round it.
+const _RAASTA_DSTAR_ENTRIES = 9;
+
+# ── the queue ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The entry at address p.
+#must_use
+#inline
+fn _raasta_dstar_at(p): *RaastaDStarNode { return p; }
+
+# Whether entry a leaves the queue before b: by the key, then by the cost, then by the index, the lower first.
+#must_use
+#inline
+fn _raasta_dstar_before(a: *RaastaDStarNode, b: *RaastaDStarNode): i64 {
+    if (a.key != b.key) { return a.key < b.key; }
+    if (a.cost != b.cost) { return a.cost < b.cost; }
+    return a.idx < b.idx;
+}
+
+# Adds the entry `own` to the queue `h`, which has room for it.
+fn _raasta_dstar_push(h: *RaastaBuf, own: *RaastaDStarNode): i64 {
+    var base = h.ptr;
+    var i = h.len;
+    h.len = i + 1;
+    while (i > 0) {
+        var up = (i - 1) >> 1;
+        var above: *RaastaDStarNode = _raasta_dstar_at(base + up * sizeof(RaastaDStarNode));
+        if (_raasta_dstar_before(own, above) == 0) { break; }
+        *_raasta_dstar_at(base + i * sizeof(RaastaDStarNode)) = *above;
+        i = up;
+    }
+    *_raasta_dstar_at(base + i * sizeof(RaastaDStarNode)) = *own;
+    return 0;
+}
+
+# Takes the first entry out of the queue `h`, which has one, and puts it at `out`.
+fn _raasta_dstar_pop(h: *RaastaBuf, out: *RaastaDStarNode): i64 {
+    var n = h.len - 1;
+    var base = h.ptr;
+    h.len = n;
+    *out = *_raasta_dstar_at(base);
+    var last: RaastaDStarNode;
+    last = *_raasta_dstar_at(base + n * sizeof(RaastaDStarNode));
+    var i = 0;
+    while (1) {
+        var c = 2 * i + 1;
+        if (c >= n) { break; }
+        var down: *RaastaDStarNode = _raasta_dstar_at(base + c * sizeof(RaastaDStarNode));
+        if (c + 1 < n) {
+            var right: *RaastaDStarNode = _raasta_dstar_at(base + (c + 1) * sizeof(RaastaDStarNode));
+            if (_raasta_dstar_before(right, down) == 1) {
+                c = c + 1;
+                down = right;
+            }
+        }
+        if (_raasta_dstar_before(&last, down) == 1) { break; }
+        *_raasta_dstar_at(base + i * sizeof(RaastaDStarNode)) = *down;
+        i = c;
+    }
+    *_raasta_dstar_at(base + i * sizeof(RaastaDStarNode)) = last;
+    return 0;
+}
+
+# ── the record ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The buffer inside `d` at its field's offset.
+#must_use
+#inline
+fn _raasta_dstar_buf(d: *RaastaDStarLite, offset): *RaastaBuf {
+    var p = d;
+    return p + offset;
+}
+
+# Makes `d` a search over no grid, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_dstar_lite_init(d: *RaastaDStarLite, owner): i64 {
+    raasta_buf_init(_raasta_dstar_buf(d, offsetof(RaastaDStarLite, cost)), owner);
+    raasta_buf_init(_raasta_dstar_buf(d, offsetof(RaastaDStarLite, ahead)), owner);
+    raasta_buf_init(_raasta_dstar_buf(d, offsetof(RaastaDStarLite, queue)), owner);
+    return _raasta_dstar_shape(d, 0, 0, 1);
+}
+
+# Frees what `d` holds and leaves it as raasta_dstar_lite_init does, with the same owner.
+fn raasta_dstar_lite_drop(d: *RaastaDStarLite): i64 {
+    raasta_buf_drop(_raasta_dstar_buf(d, offsetof(RaastaDStarLite, cost)));
+    raasta_buf_drop(_raasta_dstar_buf(d, offsetof(RaastaDStarLite, ahead)));
+    raasta_buf_drop(_raasta_dstar_buf(d, offsetof(RaastaDStarLite, queue)));
+    return _raasta_dstar_shape(d, 0, 0, 1);
+}
+
+# Gives `d` its sides and its steps, and an empty queue. The ends are the caller's to set.
+fn _raasta_dstar_shape(d: *RaastaDStarLite, width, height, allow_diagonal): i64 {
+    d.width = width;
+    d.height = height;
+    d.allow_diagonal = allow_diagonal;
+    d.start = 0;
+    d.goal = 0;
+    d.by_grid = 0;
+    d.moved = 0.0;
+    d.least = 1.0;                                                      # lit: a grid's least cost until one is lower
+    d.queue.len = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# The index of the cell `p`, or -1 when it is off the grid that `d` was made for.
+#must_use
+fn _raasta_dstar_index(d: *RaastaDStarLite, p: *RaastaGridPos): i64 {
+    if (p.x < 0 || p.y < 0 || p.x >= d.width || p.y >= d.height) { return 0 - 1; }
+    return p.y * d.width + p.x;
+}
+
+# Writes the cell with index i to `out`.
+fn _raasta_dstar_cell(d: *RaastaDStarLite, i, out: *RaastaGridPos): i64 {
+    out.x = 0;
+    out.y = 0;
+    if (d.width > 0) {
+        out.x = i % d.width;
+        out.y = i / d.width;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# The least cost of the way from the cell with index i to the goal, as far as it is known.
+#must_use
+#inline
+fn _raasta_dstar_cost(d: *RaastaDStarLite, i): f64 {
+    var c: f64 = load64(d.cost.ptr + 8 * i);
+    return c;
+}
+
+# The same as the cells round it have it now.
+#must_use
+#inline
+fn _raasta_dstar_ahead(d: *RaastaDStarLite, i): f64 {
+    var c: f64 = load64(d.ahead.ptr + 8 * i);
+    return c;
+}
+
+# Makes `view` the grid `g`, whose cells it shares and does not own, with the steps that were allowed when `d` was made.
+# RAASTA_ERR_INVALID_PARAMETER when `g` has other sides than the grid that `d` was made for, or `d` was made for none.
+#must_use
+fn _raasta_dstar_ground(d: *RaastaDStarLite, g: *RaastaNavGrid, view: *RaastaNavGrid, err: *RaastaError): i64 {
+    if (d.width == 0 || g.width != d.width || g.height != d.height) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a grid of other sides than the search was made for");
+    }
+    *view = *g;
+    view.allow_diagonal = d.allow_diagonal;
+    return RAASTA_ERR_NONE;
+}
+
+# The code e, with the message for a search that ran out of memory.
+fn _raasta_dstar_end(e, err: *RaastaError): i64 {
+    if (e == RAASTA_ERR_NONE) { return e; }
+    return _raasta_fail(err, e, "a search that is mended");
+}
+
+# Makes `d` a search over `g` from `start` to `goal`, in place of what it was. Nothing is searched yet. The ends may be
+# closed, and there is no path as long as one is. Diagonal steps are allowed as they are in `g` now, whatever it says
+# later. RAASTA_ERR_INVALID_PARAMETER when an end is off the grid, and RAASTA_ERR_OUT_OF_MEMORY, leave `d` as it was.
+#must_use
+fn raasta_dstar_lite_new(d: *RaastaDStarLite, g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::dstar::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var from = _raasta_nav_grid_index(g, start.x, start.y);
+    var to = _raasta_nav_grid_index(g, goal.x, goal.y);
+    if (from < 0 || to < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "an end that is off the grid"); }
+    var n = g.costs.len;
+    var costs: *RaastaBuf = _raasta_dstar_buf(d, offsetof(RaastaDStarLite, cost));
+    var ahead: *RaastaBuf = _raasta_dstar_buf(d, offsetof(RaastaDStarLite, ahead));
+    var queue: *RaastaBuf = _raasta_dstar_buf(d, offsetof(RaastaDStarLite, queue));
+    var e = _raasta_buf_reserve(costs, n, 8);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(ahead, n, 8); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(queue, _RAASTA_DSTAR_ENTRIES, sizeof(RaastaDStarNode)); }
+    if (e != RAASTA_ERR_NONE) { return _raasta_dstar_end(e, err); }
+    _raasta_dstar_shape(d, g.width, g.height, g.allow_diagonal);
+    d.start = from;
+    d.goal = to;
+    d.least = g.min_cost;
+    costs.len = n;
+    ahead.len = n;
+    _raasta_fill_words(costs.ptr, load64(&F64_INFINITY), n);
+    _raasta_fill_words(ahead.ptr, load64(&F64_INFINITY), n);
+    var nothing: f64 = 0.0;
+    store64(ahead.ptr + 8 * to, load64(&nothing));
+    var own: RaastaDStarNode;
+    _raasta_dstar_entry(d, to, &own);
+    _raasta_dstar_push(queue, &own);
+    return e;
+}
+
+# ── the search ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# What is left to walk at the least between the cells with index i and j.
+#must_use
+#inline
+fn _raasta_dstar_estimate(d: *RaastaDStarLite, i, j): f64 {
+    var w = d.width;
+    var far: f64 = _raasta_octile(_raasta_apart(i % w, j % w), _raasta_apart(i / w, j / w));
+    return far * d.least;
+}
+
+# Writes the entry that the cell with index i has now to `out`.
+fn _raasta_dstar_entry(d: *RaastaDStarLite, i, out: *RaastaDStarNode): i64 {
+    var c: f64 = _raasta_dstar_cost(d, i);
+    var a: f64 = _raasta_dstar_ahead(d, i);
+    if (a < c) { c = a; }
+    var left: f64 = _raasta_dstar_estimate(d, d.start, i);
+    out.key = (c + left) + d.moved;
+    out.cost = c;
+    out.idx = i;
+    return 0;
+}
+
+# Works out `ahead` for the cell with index i from the cells round it, and gives it an entry where that is not its
+# `cost`; there has to be room for one. `d.by_grid` is 1 after a step that adds nothing to the cost of the way.
+fn _raasta_dstar_refresh(d: *RaastaDStarLite, g: *RaastaNavGrid, c: *RaastaCells, i): i64 {
+    var at = d.ahead.ptr + 8 * i;
+    if (i != d.goal) {
+        var best: f64 = F64_INFINITY;
+        if (_raasta_nav_grid_open(g, i) == 1) {
+            var w = d.width;
+            var costs = d.cost.ptr;
+            var prices = g.costs.ptr;
+            var steps = _raasta_nav_grid_steps(g, c, i % w, i / w);
+            var length: f64 = 1.0;
+            for (var k = 0; k < 8; k += 1) {
+                if (((steps >> k) & 1) == 0) { continue; }
+                if (k >= 4) { length = _RAASTA_SQRT_2; }
+                var j = _raasta_dstar_beside(w, i, k);
+                var held: f32 = load32(prices + 4 * j);
+                var price: f64 = held;
+                var rest: f64 = load64(costs + 8 * j);
+                var there: f64 = length * price + rest;
+                if (there == rest && f64_is_finite(there) == 1) { d.by_grid = 1; }
+                if (there < best) { best = there; }
+            }
+        }
+        store64(at, load64(&best));
+    }
+    if (_raasta_dstar_settled(d, i) == 0) {
+        var own: RaastaDStarNode;
+        _raasta_dstar_entry(d, i, &own);
+        _raasta_dstar_push(_raasta_dstar_buf(d, offsetof(RaastaDStarLite, queue)), &own);
+    }
+    return 0;
+}
+
+# The index that step k leads to from the cell with index i, in rows of w cells.
+#must_use
+#inline
+fn _raasta_dstar_beside(w, i, k): i64 {
+    return i + (_raasta_step_y(0, k)) * w + _raasta_step_x(0, k);
+}
+
+# 1 when the cost of the cell with index i is the one that the cells round it have. A cost that is worked out twice from
+# the same numbers is the same number, so nothing less than equal will do (G17).
+#must_use
+#inline
+fn _raasta_dstar_settled(d: *RaastaDStarLite, i): i64 {
+    var c: f64 = _raasta_dstar_cost(d, i);
+    var a: f64 = _raasta_dstar_ahead(d, i);
+    return c == a;
+}
+
+# Refreshes the cells one step from the one with index i.
+fn _raasta_dstar_refresh_round(d: *RaastaDStarLite, g: *RaastaNavGrid, c: *RaastaCells, i): i64 {
+    var w = d.width;
+    var steps = _raasta_nav_grid_steps(g, c, i % w, i / w);
+    for (var k = 0; k < 8; k += 1) {
+        if (((steps >> k) & 1) == 1) { _raasta_dstar_refresh(d, g, c, _raasta_dstar_beside(w, i, k)); }
+    }
+    return 0;
+}
+
+# Makes room in the queue for all that one cell can bring.
+#must_use
+fn _raasta_dstar_room(d: *RaastaDStarLite): i64 {
+    var queue: *RaastaBuf = _raasta_dstar_buf(d, offsetof(RaastaDStarLite, queue));
+    if ((queue.len + _RAASTA_DSTAR_ENTRIES) * sizeof(RaastaDStarNode) <= queue.cap) { return RAASTA_ERR_NONE; }
+    return _raasta_buf_reserve(queue, queue.len + _RAASTA_DSTAR_ENTRIES, sizeof(RaastaDStarNode));
+}
+
+# Makes every entry anew when `g` has cheaper ground than they were made for: an estimate must not be too long. Those of
+# settled cells are left out, so there are no more than before.
+fn _raasta_dstar_rescale(d: *RaastaDStarLite, g: *RaastaNavGrid): i64 {
+    var now: f64 = g.min_cost;
+    if (now >= d.least) { return 0; }
+    d.least = now;
+    var queue: *RaastaBuf = _raasta_dstar_buf(d, offsetof(RaastaDStarLite, queue));
+    var n = queue.len;
+    queue.len = 0;
+    for (var k = 0; k < n; k += 1) {
+        var i = load64(queue.ptr + k * sizeof(RaastaDStarNode) + offsetof(RaastaDStarNode, idx));
+        if (_raasta_dstar_settled(d, i) == 1) { continue; }
+        var own: RaastaDStarNode;
+        _raasta_dstar_entry(d, i, &own);
+        _raasta_dstar_push(queue, &own);                    # among the first k, which have been read
+    }
+    return 0;
+}
+
+# 1 when the start's cost can no longer change: it is settled, and every entry comes after its own.
+#must_use
+fn _raasta_dstar_arrived(d: *RaastaDStarLite): i64 {
+    if (_raasta_dstar_settled(d, d.start) == 0) { return 0; }
+    var own: RaastaDStarNode;
+    _raasta_dstar_entry(d, d.start, &own);
+    var first: *RaastaDStarNode = _raasta_dstar_at(d.queue.ptr);
+    return first.key > own.key * _RAASTA_DSTAR_MARGIN;
+}
+
+# Settles cells until the queue is empty, or with `lazy` until the start is settled. Memory is asked for before an entry
+# is taken, so when it is refused nothing is half done, and the next call goes on from there.
+#must_use
+fn _raasta_dstar_run(d: *RaastaDStarLite, g: *RaastaNavGrid, lazy, err: *RaastaError): i64 {
+    var view: RaastaNavGrid;
+    var e = _raasta_dstar_ground(d, g, &view, err);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var all: RaastaCells;
+    _raasta_nav_grid_all(&view, &all);
+    var queue: *RaastaBuf = _raasta_dstar_buf(d, offsetof(RaastaDStarLite, queue));
+    _raasta_dstar_rescale(d, &view);
+    # A cell is settled twice at the most, once dearer and once cheaper. The limit is far past that: a net for rounding
+    # that no search has been seen to need, and the grid's A* is under it.
+    var left = 4 * d.cost.len + 64;
+    while (queue.len > 0 && d.by_grid == 0) {
+        if (lazy == 1 && _raasta_dstar_arrived(d) == 1) { break; }
+        e = _raasta_dstar_room(d);
+        if (e != RAASTA_ERR_NONE) { return _raasta_dstar_end(e, err); }
+        var first: RaastaDStarNode;
+        var now: RaastaDStarNode;
+        _raasta_dstar_pop(queue, &first);
+        var i = first.idx;
+        _raasta_dstar_entry(d, i, &now);
+        if (first.key < now.key || (first.key == now.key && first.cost < now.cost)) {
+            _raasta_dstar_push(queue, &now);                            # its cost or the start has changed since
+            continue;
+        }
+        if (_raasta_dstar_settled(d, i) == 1) { continue; }
+        left = left - 1;
+        if (left < 0) {
+            d.by_grid = 1;
+            break;
+        }
+        var c: f64 = _raasta_dstar_cost(d, i);
+        var a: f64 = _raasta_dstar_ahead(d, i);
+        if (c > a) {
+            store64(d.cost.ptr + 8 * i, load64(&a));
+        } else {
+            store64(d.cost.ptr + 8 * i, load64(&F64_INFINITY));
+            _raasta_dstar_refresh(d, &view, &all, i);
+        }
+        _raasta_dstar_refresh_round(d, &view, &all, i);
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Finds the cheapest path, or mends it: the cost of the way to the goal is right for every cell afterwards. Call it once
+# `d` is made, and after raasta_dstar_lite_update_cell or raasta_dstar_lite_set_start.
+#
+# RAASTA_ERR_INVALID_PARAMETER when `g` has other sides than the grid that `d` was made for. After
+# RAASTA_ERR_OUT_OF_MEMORY the next call goes on where this one stopped; until one succeeds there is no answer to rely
+# on.
+#must_use
+fn raasta_dstar_lite_compute_path(d: *RaastaDStarLite, g: *RaastaNavGrid, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::dstar::compute_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_dstar_run(d, g, 0, err);
+}
+
+# raasta_dstar_lite_compute_path, but it stops as soon as the cost from the start is right, which is all that
+# raasta_dstar_lite_next_step needs. What it leaves undone is done by a later call, if it is needed then.
+#must_use
+fn raasta_dstar_lite_compute_path_lazy(d: *RaastaDStarLite, g: *RaastaNavGrid, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::dstar::compute_path_lazy");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_dstar_run(d, g, 1, err);
+}
+
+# Tells `d` that the cell `pos` of `g` was opened, closed or given another cost. Call it for each cell that was changed,
+# and then compute; a cell off the grid changes nothing. RAASTA_ERR_INVALID_PARAMETER when `g` has other sides than the
+# grid that `d` was made for. After RAASTA_ERR_OUT_OF_MEMORY `d` does not know of the change, and has to be told again.
+#must_use
+fn raasta_dstar_lite_update_cell(d: *RaastaDStarLite, g: *RaastaNavGrid, pos: *RaastaGridPos, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::dstar::update_cell");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var view: RaastaNavGrid;
+    var e = _raasta_dstar_ground(d, g, &view, err);
+    var i = _raasta_dstar_index(d, pos);
+    if (e != RAASTA_ERR_NONE || i < 0 || d.by_grid == 1) { return e; }
+    e = _raasta_dstar_room(d);
+    if (e != RAASTA_ERR_NONE) { return _raasta_dstar_end(e, err); }
+    var all: RaastaCells;
+    _raasta_nav_grid_all(&view, &all);
+    _raasta_dstar_refresh(d, &view, &all, i);
+    _raasta_dstar_refresh_round(d, &view, &all, i);
+    return e;
+}
+
+# Moves the start to `new_start`, as the agent moves; the goal stays. A cell off the grid is passed over. Compute
+# afterwards: that settles only what the move calls for.
+fn raasta_dstar_lite_set_start(d: *RaastaDStarLite, new_start: *RaastaGridPos): i64 {
+    var i = _raasta_dstar_index(d, new_start);
+    if (i < 0) { return 0; }
+    var way: f64 = _raasta_dstar_estimate(d, d.start, i);
+    d.moved = d.moved + way;
+    d.start = i;
+    return 0;
+}
+
+# ── the answers ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The index of the cell to walk to from the one with index i, by the least cost of the step and of the way from there,
+# or -1 when no way is known. Cells whose bit is set at `seen`, unless that is 0, are left out.
+#must_use
+fn _raasta_dstar_best(d: *RaastaDStarLite, g: *RaastaNavGrid, i, seen): i64 {
+    var all: RaastaCells;
+    _raasta_nav_grid_all(g, &all);
+    var w = d.width;
+    var steps = _raasta_nav_grid_steps(g, &all, i % w, i / w);
+    var best = 0 - 1;
+    var least: f64 = F64_INFINITY;
+    var length: f64 = 1.0;
+    for (var k = 0; k < 8; k += 1) {
+        if (((steps >> k) & 1) == 0) { continue; }
+        if (k >= 4) { length = _RAASTA_SQRT_2; }
+        var j = _raasta_dstar_beside(w, i, k);
+        if (seen != 0 && ((load64(seen + 8 * (j >> 6)) >> (j & 63)) & 1) == 1) { continue; }
+        var held: f32 = load32(g.costs.ptr + 4 * j);
+        var price: f64 = held;
+        var rest: f64 = _raasta_dstar_cost(d, j);
+        var there: f64 = length * price + rest;
+        if (there < least) {
+            least = there;
+            best = j;
+        }
+    }
+    return best;
+}
+
+# 1 when a way from the start to the goal is known.
+#must_use
+fn _raasta_dstar_known(d: *RaastaDStarLite, g: *RaastaNavGrid): i64 {
+    var c: f64 = _raasta_dstar_cost(d, d.start);
+    return f64_is_finite(c) == 1 && _raasta_nav_grid_open(g, d.goal) == 1;
+}
+
+# Makes `path` what the grid's A* finds from the start to the goal.
+#must_use
+fn _raasta_dstar_by_grid(d: *RaastaDStarLite, g: *RaastaNavGrid, path: *RaastaBuf, err: *RaastaError): i64 {
+    var from: RaastaGridPos;
+    var to: RaastaGridPos;
+    var q: RaastaSearch;
+    _raasta_dstar_cell(d, d.start, &from);
+    _raasta_dstar_cell(d, d.goal, &to);
+    _raasta_search_init(&q, d.cost.owner);
+    var e = _raasta_search_astar(&q, g, &from, &to, 1.0, path, err);          # lit: the weight of plain A*
+    _raasta_search_drop(&q);
+    return e;
+}
+
+# Writes the cell to walk to from the start to `out`, which is the goal itself for a start that is there, and 1 to the
+# i64 at `found`; or 0, with `out` as it was, when there is no path. After either way to compute it is the first step of
+# a cheapest path.
+#
+# RAASTA_ERR_INVALID_PARAMETER when `g` has other sides than the grid that `d` was made for. It needs memory only once
+# `d` has given up because of a cell whose cost is some 10¹⁵ times another's; then it searches the grid at each call.
+# After any error `out` and `found` are as they were.
+#must_use
+fn raasta_dstar_lite_next_step(d: *RaastaDStarLite, g: *RaastaNavGrid, out: *RaastaGridPos, found,
+  err: *RaastaError): i64 {
+    var view: RaastaNavGrid;
+    var e = _raasta_dstar_ground(d, g, &view, err);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var to = 0 - 1;
+    if (d.by_grid == 1) {
+        var way: RaastaBuf;
+        raasta_buf_init(&way, d.cost.owner);
+        e = _raasta_dstar_by_grid(d, &view, &way, err);
+        if (way.len == 1) { to = d.goal; }
+        if (way.len > 1) { to = _raasta_dstar_index(d, _raasta_grid_pos_at(way.ptr + sizeof(RaastaGridPos))); }
+        raasta_buf_drop(&way);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    } elif (_raasta_dstar_known(d, &view) == 1) {
+        to = d.goal;
+        if (d.start != d.goal) { to = _raasta_dstar_best(d, &view, d.start, 0); }
+    }
+    store64(found, to >= 0);
+    if (to >= 0) { _raasta_dstar_cell(d, to, out); }
+    return e;
+}
+
+# Makes `path`, a buffer of RaastaGridPos, a cheapest path from the start to the goal, both among its cells. It has no
+# cell when there is none. Compute before it, either way: what a path runs through is settled before the start is.
+#
+# RAASTA_ERR_INVALID_PARAMETER when `g` has other sides than the grid that `d` was made for, and
+# RAASTA_ERR_OUT_OF_MEMORY, leave `path` as it was.
+#must_use
+fn raasta_dstar_lite_path(d: *RaastaDStarLite, g: *RaastaNavGrid, path: *RaastaBuf, err: *RaastaError): i64 {
+    var view: RaastaNavGrid;
+    var e = _raasta_dstar_ground(d, g, &view, err);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    if (d.by_grid == 1) { return _raasta_dstar_by_grid(d, &view, path, err); }
+    if (_raasta_dstar_known(d, &view) == 0) {
+        path.len = 0;
+        return e;
+    }
+    var way: RaastaBuf;
+    var seen: RaastaBuf;
+    raasta_buf_init(&way, d.cost.owner);
+    raasta_buf_init(&seen, d.cost.owner);
+    e = _raasta_dstar_follow(d, &view, &way, &seen);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(path, way.len, sizeof(RaastaGridPos)); }
+    if (e == RAASTA_ERR_NONE) {
+        if (way.len > 0) { memcpy(path.ptr, way.ptr, way.len * sizeof(RaastaGridPos)); }
+        path.len = way.len;
+    }
+    raasta_buf_drop(&way);
+    raasta_buf_drop(&seen);
+    return _raasta_dstar_end(e, err);
+}
+
+# Fills `way` with the cells from the start to the goal, from each to the best that was not walked through yet, or
+# leaves it without any when that comes to an end elsewhere. `seen` gets a bit for each cell.
+#must_use
+fn _raasta_dstar_follow(d: *RaastaDStarLite, g: *RaastaNavGrid, way: *RaastaBuf, seen: *RaastaBuf): i64 {
+    var words = (d.cost.len + 63) >> 6;
+    var e = _raasta_buf_reserve(seen, words, 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    _raasta_fill_words(seen.ptr, 0, words);
+    var i = d.start;
+    while (i >= 0) {
+        var at: RaastaGridPos;
+        _raasta_dstar_cell(d, i, &at);
+        e = _raasta_buf_append(way, &at, 1, sizeof(RaastaGridPos));
+        if (e != RAASTA_ERR_NONE || i == d.goal) { return e; }
+        var word = seen.ptr + 8 * (i >> 6);
+        store64(word, load64(word) | 1 << (i & 63));
+        i = _raasta_dstar_best(d, g, i, seen.ptr);
+    }
+    way.len = 0;
+    return e;
+}
+
+# Writes the cell that the search starts from now to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_dstar_lite_start(d: *RaastaDStarLite, out: *RaastaGridPos): i64 {
+    return _raasta_dstar_cell(d, d.start, out);
+}
+
+# Writes the goal to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_dstar_lite_goal(d: *RaastaDStarLite, out: *RaastaGridPos): i64 {
+    return _raasta_dstar_cell(d, d.goal, out);
+}

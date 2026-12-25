@@ -583,6 +583,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-25**: M3 is taken in three parts: D\* Lite; the incremental search and the batcher; HPA\*, with the milestone's close. The first is done, and
+  brought up no choice.
 - **2026-12-24**: M2 is done: its surface is carried whole, 89 items, its 156 tests are ported and its 22 benches have their twins. The fifth part, flow
   fields and influence maps, brought up no choice.
 - **2026-12-24**: the maintainer took E29 as proposed: "A is fine".

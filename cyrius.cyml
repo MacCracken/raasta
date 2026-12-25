@@ -52,6 +52,7 @@ modules = [
     "src/grid_flow.cyr",
     "src/query.cyr",
     "src/influence.cyr",
+    "src/dstar.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

@@ -1,0 +1,104 @@
+# dstar.bcyr — the twins of 1.1.0's benches of D* Lite, and what they leave out: a search that is mended.
+#
+# 1.1.0's `dstar_replan_50x50` makes a new search at each call, over a grid with one cell closed: its twin does too. The
+# port's own `dstar_mend_50x50` closes that cell or opens it again and computes, as an agent does whose map changes. A
+# call frees what it makes, as Rust's does. The other half of a time in docs/benchmarks-rust-v-cyrius.md is the floor, a
+# loop with nothing in it, which is printed last. A call that finds no path, or one of other cells, fails the harness.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/dstar.cyr"
+
+enum What {
+    COMPUTE = 0;
+    MEND = 1;
+    NOTHING = 2;
+}
+
+var bad = 0;
+var cells = 0;                     # of all paths together
+var from: RaastaGridPos = RaastaGridPos { 0, 0 };
+var to: RaastaGridPos = RaastaGridPos { 49, 49 };
+var middle: RaastaGridPos = RaastaGridPos { 25, 25 };
+var kept: *RaastaDStarLite = 0;    # the search that is mended
+
+# Computes and takes the path of `d`.
+fn walk(d: *RaastaDStarLite, g: *RaastaNavGrid): i64 {
+    var out: RaastaBuf;
+    raasta_buf_init(&out, 0);
+    var e = raasta_dstar_lite_compute_path(d, g, 0) | raasta_dstar_lite_path(d, g, &out, 0);
+    if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
+    cells = cells + out.len;
+    raasta_buf_drop(&out);
+    return 0;
+}
+
+# One call.
+fn call(what, g: *RaastaNavGrid): i64 {
+    if (what == COMPUTE) {
+        var d: RaastaDStarLite;
+        raasta_dstar_lite_init(&d, 0);
+        if (raasta_dstar_lite_new(&d, g, &from, &to, 0) != RAASTA_ERR_NONE) { bad = bad + 1; }
+        walk(&d, g);
+        raasta_dstar_lite_drop(&d);
+    }
+    if (what == MEND) {
+        var open = raasta_nav_grid_is_walkable(g, middle.x, middle.y);
+        raasta_nav_grid_set_walkable(g, middle.x, middle.y, 1 - open);
+        if (raasta_dstar_lite_update_cell(kept, g, &middle, 0) != RAASTA_ERR_NONE) { bad = bad + 1; }
+        walk(kept, g);
+    }
+    return 0;
+}
+
+# Times calls whose paths have `each` cells for every two of them, in windows of `n`. The least window is the figure to
+# take, for other work on the host only ever adds to one.
+fn time_calls(name: cstring, what, g: *RaastaNavGrid, windows, n, each): i64 {
+    cells = 0;
+    var b = bench_new(name);
+    for (var w = 0; w < windows; w += 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n; i += 1) { call(what, g); }
+        bench_batch_stop(b, n);
+    }
+    if (cells * 2 != windows * n * each) { bad = bad + 1; }
+    return bench_report(b);
+}
+
+# Times both twins and the port's own.
+fn main(): i64 {
+    alloc_init();
+    var g: RaastaNavGrid;
+    raasta_nav_grid_init(&g, 0);
+    if (raasta_nav_grid_try_new(&g, 50, 50, 1.0, 0) != RAASTA_ERR_NONE) { bad = bad + 1; }
+
+    # rust benches/benchmarks.rs: dstar_compute_50x50
+    time_calls("dstar_compute_50x50", COMPUTE, &g, 60, 2, 100);
+
+    var d: RaastaDStarLite;
+    kept = &d;
+    raasta_dstar_lite_init(kept, 0);
+    if (raasta_dstar_lite_new(kept, &g, &from, &to, 0) != RAASTA_ERR_NONE) { bad = bad + 1; }
+    walk(kept, &g);
+    time_calls("dstar_mend_50x50", MEND, &g, 60, 4, 102);
+    raasta_dstar_lite_drop(kept);
+
+    # rust benches/benchmarks.rs: dstar_replan_50x50
+    raasta_nav_grid_set_walkable(&g, 25, 25, 0);
+    time_calls("dstar_replan_50x50", COMPUTE, &g, 60, 2, 104);
+
+    time_calls("the floor: a call that asks nothing", NOTHING, &g, 20, 100000, 0);
+    raasta_nav_grid_drop(&g);
+    return bad > 0;
+}
+
+var r = main();
+sys_exit_group(r);

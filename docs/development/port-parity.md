@@ -580,6 +580,56 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## D\* Lite, M3 part 1
+
+**The model changed in four places before it was transcribed.** None of them changes an answer of the search itself:
+
+- once it has given up (E14), computing and telling it of a change do nothing more, and nothing takes that back but a new search;
+- at the cap on expansions, which no input has reached, it gives up too, where 1.1.0 stops with cells unsettled;
+- the grid's A\* answers with the steps that were allowed when the search was made, as the search itself does;
+- asking for a step or a path changes nothing: only working out a cell's cost can make it give up.
+
+**Do the sweeps see a search that is wrong?** 43 faults, one at a time, in the model: 37 are found. The other six change no answer: no
+estimate at all, or one from the goal, which only make it settle more; the start's own check and the cells already walked through, which are nets; a cap
+half as large; and the last of several equal steps, which the golden rows fix. The first round showed **two gaps**. A search that forgets how far its
+start has moved was found once or never, and one that keeps its old order when cheaper ground appears never:
+
+- the new sweep `carried_off` sets the start down anywhere on wide, open maps, and closes a cell on its way. The ways to forget a move give
+  28 to 32 wrong paths of 769. The scene was chosen by measuring 60 kinds: on maps 10 cells wide they give one wrong path in 300;
+- `lazy_replans` lays roads now that are cheaper than any ground before them.
+
+The path after an early stop is judged as well as the step. The whole sweep has 508,154 cases, 0 wrong, and each of the three repairs is still needed.
+
+**Planted faults: 150 of 161 are caught** in `dstar`, by the golden rows, the suite and the fuzzer. An untouched copy passes. The eleven that are left change no
+answer:
+
+- the queue's way down looks one place past its end, where the entry that is being put back still lies (two of them);
+- a row below 0 is not asked about: the index that comes of it is below 0 as well;
+- the grid's least cost is taken over when computing starts, and not when the search is made;
+- the costs that the neighbours have start with whatever the memory held (two): each is worked out before it is used;
+- the early stop does not ask whether the start is settled: if it is not, its own entry comes first;
+- the cap on expansions is half as large, or gone;
+- two entries with the same key and another cost, of which the older is taken for the newer;
+- a cell whose two costs are equal is taken for one that got cheaper, but such a cell was passed over just before.
+
+The first round caught 131 of 160. **Seventeen of the others were gaps in the suite**, and are caught now: memory that is refused once and then
+given, which no hook of the freelist does; whose the memory is that a path is made in; a record over memory that was not empty, and one that was
+dropped; a path that is asked for before a change is worked in; the queue's room for nine entries; and the grid's A\* after giving up, on maps where
+nothing is dear any more. One was **a check that did nothing**, which is gone.
+
+**The agent of the suite walks along a strip of 32 by 8 cells.** On 30 by 30 the plain solver that judges each step made the suite the
+slowest there is: 26 s of processor time under qemu with `--bounds`, now 9. A short way will not do: on 18 by 18 to (17, 12) the suite no longer sees that the
+margin of the early stop is gone (row 31), since the rounding of the keys does not add up to it. Of 632 walks that were tried 38 show it, and on the
+strip one to each of the four goals tried does. By itself the suite sees 124 of the 161 faults, and saw 123 before.
+
+**The gate needed two changes.** Two of its planted faults said that `dstar.rs` had landed, which is no fault any more: they name `debug_draw.rs` now, a
+module of M8. And the self-test of the solvers waits 1,800 s for a planted fault, not 600: the limit is there for one that never ends, and a host with a
+load of 97 reached it with nothing wrong.
+
+**Time**, within one run on a busy host (load 65 to 97 on 16 threads): a change of one cell in the middle of 50 × 50 is mended, with its path, in a
+twentieth of what a new search takes (0.52 ms against 11.0). 1.1.0 has no bench of that: its `dstar_replan_50x50` makes a new search. The twin
+takes 1.2 to 1.5 times what P6's loop takes on the same core.
+
 ## Flow fields and influence maps, M2 part 5
 
 **Do the sweeps see a field or a map that is wrong?** 33 faults, one at a time, in the model: 32 are found. The other opens a closed cell again, which

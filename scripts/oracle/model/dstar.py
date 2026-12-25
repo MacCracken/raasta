@@ -1,4 +1,8 @@
-"""The port's D* Lite (dstar.rs): costs from every cell to the goal, repaired when cells change. A heap entry is (k1, k2, index)."""
+"""The port's D* Lite (dstar.rs): costs from every cell to the goal, repaired when cells change. A heap entry is (k1, k2, index).
+
+It relies on every step adding to the cost. Where a finite sum does not exceed g, cells can hold each other's costs up with no way to the
+goal, and no comparison of g finds one (E14). The search notices that when it looks at the step, gives up, and from then on every answer is
+the grid's A*'s. It gives up at the cap on expansions too, which no proper input has reached."""
 from heapq import heapify, heappop, heappush
 from math import inf, isinf
 
@@ -13,7 +17,7 @@ class DStarLite:
         n = grid.width * grid.height
         self.g, self.rhs, self.km, self.scale = [inf] * n, [inf] * n, 0.0, grid.min_cost
         self.grid, self.capped, self.expanded = grid, False, 0
-        self.absorbed = False                                   # a step has vanished in a sum: g no longer falls along a path
+        self.absorbed = False                                   # it has given up, and the grid's A* answers
         self.rhs[self.goal] = 0.0
         self.heap = [self._entry(self.goal)]
 
@@ -27,38 +31,39 @@ class DStarLite:
         g, rhs = self.g[i], self.rhs[i]
         return g == rhs or not self.rules.dstar_exact and abs(g - rhs) <= 2.0 ** -23
 
-    def _neighbours(self, i):
-        """As the grid's, but with the diagonals allowed when the search was made."""
+    def _as_made(self, ask):
+        """What `ask` finds on the grid with the steps that were allowed when the search was made."""
         grid = self.grid
         now, grid.allow_diagonal = grid.allow_diagonal, self.diagonal
-        out = [(grid.index(x, y), step) for x, y, step in grid.neighbours(*grid.cell(i))]
+        out = ask()
         grid.allow_diagonal = now
         return out
 
+    def _neighbours(self, i):
+        grid = self.grid
+        return self._as_made(lambda: [(grid.index(x, y), step) for x, y, step in grid.neighbours(*grid.cell(i))])
+
     def _through(self, i):
-        """[(neighbour, cost of the way to the goal through it)]. Where a finite sum does not exceed g, cells can hold each other's
-        costs up with no way to the goal, and no comparison of g finds one. From then on the answers come from the grid's A*."""
-        e, out = self.rules.e, []
-        for j, step in self._neighbours(i):
-            cost = e(e(step * self.grid.costs[j]) + self.g[j])
-            if cost == self.g[j] and not isinf(cost):
-                self.absorbed = self.rules.dstar_absorbed
-            out.append((j, cost))
-        return out
+        """[(neighbour, cost of the way to the goal through it)]."""
+        e = self.rules.e
+        return [(j, e(e(step * self.grid.costs[j]) + self.g[j])) for j, step in self._neighbours(i)]
 
     def _by_grid(self):
-        return self.grid.find_path(self.grid.cell(self.start), self.grid.cell(self.goal))
+        return self._as_made(lambda: self.grid.find_path(self.grid.cell(self.start), self.grid.cell(self.goal)))
 
     def _update(self, i):
         if i != self.goal:
-            self.rhs[i] = min((c for _, c in self._through(i)), default=inf) if self.grid.open[i] else inf
+            ways = self._through(i) if self.grid.open[i] else []
+            if any(c == self.g[j] and not isinf(c) for j, c in ways):
+                self.absorbed = self.rules.dstar_absorbed
+            self.rhs[i] = min((c for _, c in ways), default=inf)
         if not self._agree(i):
             heappush(self.heap, self._entry(i))
 
     def update_cell(self, cell):
         """The cell's cost or walkability has changed. Call it for each changed cell, then compute."""
         i = self.grid.index(*cell)
-        if i is not None:
+        if i is not None and not self.absorbed:
             self._update(i)
             for j, _ in self._neighbours(i):
                 self._update(j)
@@ -72,12 +77,14 @@ class DStarLite:
 
     def compute_path(self, lazy=False):
         """`lazy`: stop once the start is settled, which is enough for one step."""
+        if self.absorbed:
+            return
         if self.grid.min_cost < self.scale:                     # cheaper ground has appeared: every key is made again
             self.scale = self.grid.min_cost
             self.heap = [self._entry(i) for *_, i in self.heap if not self._agree(i)]
             heapify(self.heap)
         left = 4 * len(self.g) + 64
-        while self.heap:
+        while self.heap and not self.absorbed:
             if lazy:
                 k1, k2, _ = self._entry(self.start)
                 if self.rules.dstar_margin:
@@ -96,6 +103,7 @@ class DStarLite:
             left, self.expanded = left - 1, self.expanded + 1
             if left < 0:
                 self.capped = True                              # no proper input reaches this: the sweep looks for one
+                self.absorbed = self.rules.dstar_absorbed
                 break
             if self.g[i] > self.rhs[i]:
                 self.g[i] = self.rhs[i]

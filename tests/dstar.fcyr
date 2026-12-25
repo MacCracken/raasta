@@ -1,0 +1,212 @@
+# dstar.fcyr — D* Lite over random grids that change while an agent moves, under `cyrius fuzz --poison=ab --bounds`.
+#
+# After every few changes the path and the step it gives are held to the least cost that a solver without order finds
+# (walks.cyr), whether the search was computed whole or stopped early. Memory that runs out is asked for again, and
+# then nothing is different; what an answer is written to stays as it was. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/dstar.cyr"
+include "tests/walks.cyr"
+
+const SEARCHES = 3000;
+const TURNS = 5;
+const SIDE = 11;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var gave_up = 0;                   # searches that the grid's A* answered for in the end
+var refusals = 0;                  # calls that memory was refused to
+var ways = 0;                      # answers with a path
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# A cost of the kind that a grid has: all alike, of a few, of any, of any size at all, or now and then an infinite one.
+fn some_cost(kind): f64 {
+    var cost: f64 = 1.0;
+    if (kind == 1) { cost = f64_from(1 + below(8)) / 4.0; }
+    if (kind == 2) { cost = f64_from(1 + below(1000000)) / 1000.0; }
+    if (kind == 3) {
+        for (var k = below(12); k > 0; k += -1) { cost = cost * 1000.0; }
+    }
+    if (kind == 4 && below(4) == 0) { cost = F32_INFINITY; }
+    return cost;
+}
+
+# Changes the cell (x, y) in one way or another.
+fn change(g: *RaastaNavGrid, x, y, kind): i64 {
+    var what = below(3);
+    if (what < 2) { raasta_nav_grid_set_walkable(g, x, y, what); } else {
+        raasta_nav_grid_set_cost(g, x, y, some_cost(kind));
+    }
+    return 0;
+}
+
+# Lets memory run out at some point of the next call, one time in three.
+fn starve(): i64 {
+    if (below(3) == 0) { fl_fail_after(below(4)); }
+    return 0;
+}
+
+# 1 when the call that gave the code e has to be made again, for want of memory; that it gives no other is held.
+fn again(e): i64 {
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_NONE) { return 0; }
+    expect(e == RAASTA_ERR_OUT_OF_MEMORY, "nothing is refused but for memory");
+    refusals = refusals + 1;
+    return 1;
+}
+
+# Computes, whole or `lazy`, as often as it takes.
+fn compute(d: *RaastaDStarLite, g: *RaastaNavGrid, lazy): i64 {
+    var e = RAASTA_ERR_OUT_OF_MEMORY;
+    while (e != RAASTA_ERR_NONE) {
+        starve();
+        if (lazy == 1) { e = raasta_dstar_lite_compute_path_lazy(d, g, 0); } else {
+            e = raasta_dstar_lite_compute_path(d, g, 0);
+        }
+        if (again(e) == 1 && e != RAASTA_ERR_OUT_OF_MEMORY) { return 0; }
+    }
+    return 0;
+}
+
+# Holds the path and the step that `d` gives to the least cost there is from `a` to `b`.
+fn judge(d: *RaastaDStarLite, g: *RaastaNavGrid, a: *RaastaGridPos, b: *RaastaGridPos): i64 {
+    var path: RaastaBuf;
+    var next = RaastaGridPos { 77, 78 };
+    var found = 79;
+    raasta_buf_init(&path, 0);
+    if (_raasta_buf_append(&path, a, 1, sizeof(RaastaGridPos)) != RAASTA_ERR_NONE) { expect(0, "a cell"); }
+    if (_raasta_buf_append(&path, b, 1, sizeof(RaastaGridPos)) != RAASTA_ERR_NONE) { expect(0, "a cell"); }
+    starve();
+    var e = raasta_dstar_lite_path(d, g, &path, 0);
+    if (again(e) == 1) {
+        expect(path.len == 2 && raasta_grid_pos_eq(walk_at(&path, 1), b) == 1, "a path stays when memory runs out");
+        if (raasta_dstar_lite_path(d, g, &path, 0) != RAASTA_ERR_NONE) { expect(0, "a path"); }
+    }
+    starve();
+    e = raasta_dstar_lite_next_step(d, g, &next, &found, 0);
+    if (again(e) == 1) {
+        expect(d.by_grid == 1, "a step takes memory only once the search has given up");
+        expect(next.x == 77 && next.y == 78 && found == 79, "an answer stays when memory runs out");
+        if (raasta_dstar_lite_next_step(d, g, &next, &found, 0) != RAASTA_ERR_NONE) { expect(0, "a step"); }
+    }
+    var least: f64 = walk_least(g, a, b);
+    if (least < 0.0) {
+        expect(path.len == 0 && found == 0 && next.x == 77, "no path and no step where no way is");
+    } else {
+        ways = ways + 1;
+        var cost: f64 = walk_price(g, &path, a, b);
+        expect(cost >= 0.0 && walk_same(cost, least), "a cheapest path");
+        expect(found == 1, "a step where a way is");
+        if (raasta_grid_pos_eq(a, b) == 1) {
+            expect(raasta_grid_pos_eq(&next, b), "the goal is its own next step");
+        } else {
+            var rest: f64 = walk_least(g, &next, b);
+            var one: f64 = walk_step(g, a.x, a.y, next.x, next.y);
+            var held = walk_may_step(g, a.x, a.y, next.x, next.y) == 1 && rest >= 0.0;
+            expect(held && walk_same(one + rest, least), "a step on a cheapest path");
+        }
+    }
+    raasta_buf_drop(&path);
+    return 0;
+}
+
+# One search, from its grid to its end, in the record `d` of the one before it.
+fn one_search(d: *RaastaDStarLite): i64 {
+    var g: RaastaNavGrid;
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    var p: RaastaGridPos;
+    raasta_nav_grid_init(&g, 0);
+    if (raasta_nav_grid_try_new(&g, 1 + below(SIDE), 1 + below(SIDE), 1.0, 0) != RAASTA_ERR_NONE) {
+        return expect(0, "a small grid");
+    }
+    var diagonal = below(3) > 0;
+    var closed = below(40);
+    var kind = below(5);
+    var n = g.width * g.height;
+    g.allow_diagonal = diagonal;
+    for (var i = 0; i < n; i += 1) {
+        if (below(100) < closed) { raasta_nav_grid_set_walkable(&g, i % g.width, i / g.width, 0); }
+        raasta_nav_grid_set_cost(&g, i % g.width, i / g.width, some_cost(kind));
+    }
+    a.x = below(g.width);
+    a.y = below(g.height);
+    b.x = below(g.width);
+    b.y = below(g.height);
+    starve();
+    var e = raasta_dstar_lite_new(d, &g, &a, &b, 0);
+    if (again(e) == 1 && raasta_dstar_lite_new(d, &g, &a, &b, 0) != RAASTA_ERR_NONE) { expect(0, "a search"); }
+    for (var turn = 0; turn < TURNS; turn += 1) {
+        var changes = 0;
+        if (turn > 0) { changes = below(6); }
+        for (var k = 0; k < changes; k += 1) {
+            p.x = below(g.width + 2) - 1;                                   # off the grid at times
+            p.y = below(g.height + 2) - 1;
+            change(&g, p.x, p.y, kind);
+            starve();
+            e = raasta_dstar_lite_update_cell(d, &g, &p, 0);
+            if (again(e) == 1 && raasta_dstar_lite_update_cell(d, &g, &p, 0) != RAASTA_ERR_NONE) {
+                expect(0, "a change");
+            }
+        }
+        if (below(2) == 0) {
+            a.x = below(g.width);
+            a.y = below(g.height);
+            raasta_dstar_lite_set_start(d, &a);
+        }
+        g.allow_diagonal = below(2);                                        # the search keeps to its own
+        compute(d, &g, below(2));
+        g.allow_diagonal = diagonal;
+        judge(d, &g, &a, &b);
+    }
+    gave_up = gave_up + d.by_grid;
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var d: RaastaDStarLite;
+    raasta_dstar_lite_init(&d, 0);
+    for (var i = 0; i < SEARCHES; i += 1) {
+        one_search(&d);
+        if (i % 7 == 0) { raasta_dstar_lite_drop(&d); }
+    }
+    raasta_dstar_lite_drop(&d);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(gave_up > 50 && refusals > 500 && ways > SEARCHES, "every kind of search is among them");
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

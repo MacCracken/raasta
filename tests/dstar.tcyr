@@ -1,0 +1,759 @@
+# dstar.tcyr — D* Lite: the tests of 1.1.0's dstar.rs, and what the port adds: memory that runs out and is asked for
+# again, grids that do not fit, and costs so far apart that the search gives up. Values are parity.tcyr's; here every
+# path and step is held to the least cost that a solver without order finds (tests/walks.cyr).
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/dstar.cyr"
+include "tests/walks.cyr"
+
+var from: RaastaGridPos = RaastaGridPos { 0, 0 };
+var to: RaastaGridPos = RaastaGridPos { 0, 0 };
+var way: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };             # the last path that was asked for
+var test_costs: f32[6] = { 0.5, 1.0, 1.0, 1.0, 2.0, 5.0 }; # 1.1.0's, for its random changes
+var off_x: i64[4] = { 6, 0, -1, 0 };                       # cells beside a grid of 6 by 4, one on each side
+var off_y: i64[4] = { 0, 4, 0, -1 };
+
+# Makes `g` a new grid with cells of 1.
+fn grid(g: *RaastaNavGrid, width, height): i64 {
+    raasta_nav_grid_init(g, 0);
+    assert_eq(raasta_nav_grid_try_new(g, width, height, 1.0, 0), RAASTA_ERR_NONE, "a new grid");
+    return 0;
+}
+
+# Makes `d` a new search over `g` from (x, y) to (to_x, to_y).
+fn search(d: *RaastaDStarLite, g: *RaastaNavGrid, x, y, to_x, to_y): i64 {
+    raasta_dstar_lite_init(d, 0);
+    var e = raasta_grid_pos_new(&from, x, y) | raasta_grid_pos_new(&to, to_x, to_y);
+    e = e | raasta_dstar_lite_new(d, g, &from, &to, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a new search");
+    return 0;
+}
+
+# Computes, and asks for the path. Returns how many cells it has.
+fn walk(d: *RaastaDStarLite, g: *RaastaNavGrid): i64 {
+    var e = raasta_dstar_lite_compute_path(d, g, 0) | raasta_dstar_lite_path(d, g, &way, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a path is looked for");
+    return way.len;
+}
+
+# Opens or closes the cell (x, y), and tells `d`.
+fn put(d: *RaastaDStarLite, g: *RaastaNavGrid, x, y, open): i64 {
+    var p: RaastaGridPos;
+    raasta_nav_grid_set_walkable(g, x, y, open);
+    var e = raasta_grid_pos_new(&p, x, y) | raasta_dstar_lite_update_cell(d, g, &p, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a cell is opened or closed");
+    return 0;
+}
+
+# Gives the cell (x, y) another cost, and tells `d`.
+fn price(d: *RaastaDStarLite, g: *RaastaNavGrid, x, y, cost: f32): i64 {
+    var p: RaastaGridPos;
+    raasta_nav_grid_set_cost(g, x, y, cost);
+    var e = raasta_grid_pos_new(&p, x, y) | raasta_dstar_lite_update_cell(d, g, &p, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a cell gets another cost");
+    return 0;
+}
+
+# Moves the start of `d` to (x, y).
+fn move(d: *RaastaDStarLite, x, y): i64 {
+    assert_eq(raasta_grid_pos_new(&from, x, y), RAASTA_ERR_NONE, "a cell");
+    return raasta_dstar_lite_set_start(d, &from);
+}
+
+# 1 when `path` leads from the start of `d` to its goal at the least cost there is, or has no cell and there is no way.
+fn best(d: *RaastaDStarLite, g: *RaastaNavGrid, path: *RaastaBuf): i64 {
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    raasta_dstar_lite_start(d, &a);
+    raasta_dstar_lite_goal(d, &b);
+    var least: f64 = walk_least(g, &a, &b);
+    if (path.len == 0) { return least < 0.0; }
+    var cost: f64 = walk_price(g, path, &a, &b);
+    return least >= 0.0 && walk_same(cost, least) == 1;
+}
+
+# 1 when the last path has the cell (x, y).
+fn through(x, y): i64 {
+    for (var k = 0; k < way.len; k += 1) {
+        var p: *RaastaGridPos = walk_at(&way, k);
+        if (p.x == x && p.y == y) { return 1; }
+    }
+    return 0;
+}
+
+# 1 when a step can be asked for, and is the second cell of a cheapest path or the goal itself.
+fn steps(d: *RaastaDStarLite, g: *RaastaNavGrid): i64 {
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    var next: RaastaGridPos;
+    var found = 7;
+    raasta_dstar_lite_start(d, &a);
+    raasta_dstar_lite_goal(d, &b);
+    if (raasta_dstar_lite_next_step(d, g, &next, &found, 0) != RAASTA_ERR_NONE) { return 0; }
+    var least: f64 = walk_least(g, &a, &b);
+    if (found == 0) { return least < 0.0; }
+    if (found != 1 || least < 0.0) { return 0; }
+    if (raasta_grid_pos_eq(&a, &b) == 1) { return raasta_grid_pos_eq(&next, &b); }
+    if (walk_may_step(g, a.x, a.y, next.x, next.y) == 0) { return 0; }
+    var one: f64 = walk_step(g, a.x, a.y, next.x, next.y);
+    var rest: f64 = walk_least(g, &next, &b);
+    return rest >= 0.0 && walk_same(one + rest, least) == 1;
+}
+
+# dstar.rs, over a grid of 10 by 10 cells unless it says otherwise.
+fn ported() {
+    test_group("1.1.0's tests");
+    var g: RaastaNavGrid;
+    var d: RaastaDStarLite;
+    # rust src/dstar.rs: dstar_basic_path, dstar_replan_after_block
+    grid(&g, 10, 10);
+    search(&d, &g, 0, 0, 9, 9);
+    assert(walk(&d, &g) == 10 && best(&d, &g, &way) == 1, "from corner to corner");
+    put(&d, &g, 5, 5, 0);
+    assert(walk(&d, &g) == 12 && best(&d, &g, &way) == 1 && through(5, 5) == 0, "... and past a cell that has closed");
+    raasta_dstar_lite_drop(&d);
+    # rust src/dstar.rs: dstar_cost_change
+    raasta_nav_grid_clear(&g);
+    search(&d, &g, 0, 0, 9, 9);
+    walk(&d, &g);
+    for (var y = 3; y < 7; y += 1) {
+        for (var x = 3; x < 7; x += 1) { price(&d, &g, x, y, 100.0); }
+    }
+    assert(walk(&d, &g) > 10 && best(&d, &g, &way) == 1 && through(4, 4) == 0, "round ground that has become dear");
+    raasta_dstar_lite_drop(&d);
+    # rust src/dstar.rs: dstar_complete_wall_off
+    raasta_nav_grid_clear(&g);
+    search(&d, &g, 0, 0, 9, 9);
+    walk(&d, &g);
+    for (var y = 0; y < 10; y += 1) { put(&d, &g, 5, y, 0); }
+    assert_eq(walk(&d, &g), 0, "behind a wall there is no path");
+    raasta_dstar_lite_drop(&d);
+    # rust src/dstar.rs: dstar_replan_long_detour_is_not_truncated
+    raasta_nav_grid_clear(&g);
+    search(&d, &g, 0, 0, 9, 9);
+    walk(&d, &g);
+    for (var y = 1; y < 10; y += 1) { put(&d, &g, 5, y, 0); }
+    assert(walk(&d, &g) > 10 && best(&d, &g, &way) == 1, "a long way round is found whole");
+    raasta_dstar_lite_drop(&d);
+    # rust src/dstar.rs: dstar_replan_after_unblock
+    raasta_nav_grid_clear(&g);
+    raasta_nav_grid_block_rect(&g, 5, 0, 5, 8);
+    search(&d, &g, 0, 0, 9, 0);
+    var before = walk(&d, &g);
+    assert(before > 10 && best(&d, &g, &way) == 1, "round a wall");
+    put(&d, &g, 5, 0, 1);
+    assert(walk(&d, &g) == 10 && best(&d, &g, &way) == 1, "... and through a gap that has opened");
+    raasta_dstar_lite_drop(&d);
+    # rust src/dstar.rs: dstar_around_obstacle
+    raasta_nav_grid_clear(&g);
+    raasta_nav_grid_block_rect(&g, 5, 0, 5, 7);
+    search(&d, &g, 0, 0, 9, 0);
+    assert(walk(&d, &g) > 10 && best(&d, &g, &way) == 1, "round a shorter one");
+    raasta_dstar_lite_drop(&d);
+    # rust src/dstar.rs: dstar_same_start_goal
+    raasta_nav_grid_clear(&g);
+    search(&d, &g, 5, 5, 5, 5);
+    assert(walk(&d, &g) == 1 && through(5, 5) == 1, "to where it starts");
+    raasta_dstar_lite_drop(&d);
+    # rust src/dstar.rs: dstar_set_start
+    search(&d, &g, 0, 0, 9, 9);
+    walk(&d, &g);
+    move(&d, 2, 2);
+    assert(walk(&d, &g) == 8 && best(&d, &g, &way) == 1, "from where the agent has gone");
+    raasta_dstar_lite_drop(&d);
+    # rust src/dstar.rs: dstar_unwalkable_start_no_path, dstar_unwalkable_goal_no_path
+    raasta_nav_grid_set_walkable(&g, 0, 0, 0);
+    search(&d, &g, 0, 0, 9, 9);
+    assert(walk(&d, &g) == 0 && steps(&d, &g) == 1, "from a closed cell");
+    raasta_dstar_lite_drop(&d);
+    search(&d, &g, 9, 9, 0, 0);
+    assert(walk(&d, &g) == 0 && steps(&d, &g) == 1, "to a closed cell");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    # rust src/dstar.rs: dstar_blocked_no_path
+    grid(&g, 10, 1);
+    raasta_nav_grid_set_walkable(&g, 5, 0, 0);
+    search(&d, &g, 0, 0, 9, 0);
+    assert_eq(walk(&d, &g), 0, "along a row that is closed");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    # rust src/dstar.rs: dstar_sequential_updates, dstar_moving_start_along_path
+    grid(&g, 20, 20);
+    search(&d, &g, 0, 0, 19, 19);
+    walk(&d, &g);
+    var sound = 1;
+    for (var k = 0; k < 5; k += 1) {
+        put(&d, &g, 10, k * 3, 0);
+        walk(&d, &g);
+        sound = sound && best(&d, &g, &way) == 1;
+        for (var m = 0; m <= k; m += 1) { sound = sound && through(10, m * 3) == 0; }
+    }
+    assert_eq(sound, 1, "one change after the other");
+    move(&d, 5, 5);
+    assert(walk(&d, &g) >= 15 && best(&d, &g, &way) == 1, "... and then a move");
+    raasta_dstar_lite_drop(&d);
+    # rust src/dstar.rs: dstar_highly_dynamic
+    raasta_nav_grid_clear(&g);
+    search(&d, &g, 0, 0, 19, 19);
+    walk(&d, &g);
+    for (var k = 0; k < 10; k += 1) { put(&d, &g, k * 2, 10, 0); }
+    assert(walk(&d, &g) > 20 && best(&d, &g, &way) == 1, "past every other cell of a row");
+    for (var k = 0; k < 10; k += 1) { put(&d, &g, k * 2, 10, 1); }
+    assert(walk(&d, &g) == 20 && best(&d, &g, &way) == 1, "... which open again");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    # rust src/dstar.rs: dstar_large_grid
+    grid(&g, 100, 100);
+    search(&d, &g, 0, 0, 99, 99);
+    assert_eq(walk(&d, &g), 100, "over 10,000 cells");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# Walks from (0, 0) to (31, 7) by one step at a time. Each third cell it would walk to closes, and opens again at the
+# next such one when `again` is 1. Returns 1 when it arrives and 0 when no way is left, or -1 for a step that is not on
+# a cheapest path.
+fn errand(d: *RaastaDStarLite, g: *RaastaNavGrid, again): i64 {
+    var next: RaastaGridPos;
+    var shut: RaastaGridPos;
+    var found = 1;
+    var arrives = 0;
+    var shuts = 0;
+    search(d, g, 0, 0, 31, 7);
+    for (var made = 1; made < 400 && found == 1 && arrives == 0; made += 1) {
+        var e = raasta_dstar_lite_compute_path_lazy(d, g, 0);
+        if (e != RAASTA_ERR_NONE || steps(d, g) == 0) { return 0 - 1; }
+        e = raasta_dstar_lite_next_step(d, g, &next, &found, 0);
+        if (e != RAASTA_ERR_NONE) { return 0 - 1; }
+        if (found == 0) { break; }
+        if (made % 3 == 0 && raasta_grid_pos_eq(&next, &to) == 0) {
+            if (again == 1 && shuts > 0) { put(d, g, shut.x, shut.y, 1); }
+            put(d, g, next.x, next.y, 0);
+            shut = next;
+            shuts = shuts + 1;
+        } else {
+            move(d, next.x, next.y);
+        }
+        arrives = raasta_grid_pos_eq(&from, &to);
+    }
+    raasta_dstar_lite_drop(d);
+    if (found == 1 && arrives == 0) { return 0 - 1; }
+    return arrives;
+}
+
+# The two of 1.1.0's tests that stop early, and an agent that lives on nothing else.
+fn early() {
+    test_group("the early stop");
+    var g: RaastaNavGrid;
+    var d: RaastaDStarLite;
+    # rust src/dstar.rs: dstar_cheap_cells_keep_lazy_search_optimal
+    grid(&g, 5, 3);
+    g.allow_diagonal = 0;
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 4, 0, 0.1);
+    search(&d, &g, 0, 1, 4, 1);
+    var e = raasta_dstar_lite_compute_path_lazy(&d, &g, 0) | raasta_dstar_lite_path(&d, &g, &way, 0);
+    assert(e == RAASTA_ERR_NONE && way.len == 7 && best(&d, &g, &way) == 1, "along a cheap row");
+    raasta_dstar_lite_drop(&d);
+    # rust src/dstar.rs: dstar_cost_drop_after_init_rescales_heuristic
+    raasta_nav_grid_clear(&g);
+    search(&d, &g, 0, 1, 4, 1);
+    e = raasta_dstar_lite_compute_path_lazy(&d, &g, 0) | raasta_dstar_lite_path(&d, &g, &way, 0);
+    assert(e == RAASTA_ERR_NONE && way.len == 5, "straight on");
+    for (var x = 0; x < 5; x += 1) { price(&d, &g, x, 0, 0.1); }
+    e = raasta_dstar_lite_compute_path_lazy(&d, &g, 0) | raasta_dstar_lite_path(&d, &g, &way, 0);
+    assert(e == RAASTA_ERR_NONE && way.len == 7 && best(&d, &g, &way) == 1, "... until a row beside it becomes cheap");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    # It leaves work undone, which a whole search then does.
+    grid(&g, 30, 30);
+    search(&d, &g, 12, 12, 15, 15);
+    assert_eq(raasta_dstar_lite_compute_path_lazy(&d, &g, 0), RAASTA_ERR_NONE, "a short way over a large grid");
+    assert(d.queue.len > 0 && steps(&d, &g) == 1, "... is settled before the grid is");
+    var left = d.queue.len;
+    assert_eq(raasta_dstar_lite_compute_path_lazy(&d, &g, 0), RAASTA_ERR_NONE, "asked again");
+    assert_eq(d.queue.len, left, "... it has nothing to do");
+    walk(&d, &g);
+    var far: f64 = _raasta_dstar_cost(&d, 0);
+    assert(d.queue.len == 0 && f64_is_finite(far) == 1, "a whole search leaves nothing");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    # An agent that asks for one step at a time, while each third cell it would walk to closes in front of it. It shuts
+    # itself off behind those, unless each opens again when the next one closes. A long way: on a short one the rounding
+    # of the keys does not add up to what the margin of the early stop is for.
+    grid(&g, 32, 8);
+    assert_eq(errand(&d, &g, 0), 0, "each step is a best one, until there is no way left");
+    raasta_nav_grid_clear(&g);
+    assert_eq(errand(&d, &g, 1), 1, "... and up to the goal where there always is one");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# 1.1.0's random grids, changed three times over: as cheap as the solver's path, and found when there is one.
+fn random() {
+    test_group("random changes");
+    # rust src/dstar.rs: dstar_matches_astar_after_random_updates
+    var g: RaastaNavGrid;
+    var d: RaastaDStarLite;
+    rolls = 0x00D57A71;
+    var sound = 1;
+    var ways = 0;
+    for (var round = 0; round < 150; round += 1) {
+        var w = 4 + rolled(10);
+        var h = 4 + rolled(10);
+        grid(&g, w, h);
+        g.allow_diagonal = rolled(3) != 0;
+        for (var i = 0; i < w * h; i += 1) {
+            if (rolled(100) < 20) { raasta_nav_grid_set_walkable(&g, i % w, i / w, 0); }
+            if (round % 2 == 1) { raasta_nav_grid_set_cost(&g, i % w, i / w, test_costs[rolled(6)]); }
+        }
+        var x = rolled(w);
+        var y = rolled(h);
+        var to_x = rolled(w);
+        search(&d, &g, x, y, to_x, rolled(h));
+        for (var turn = 0; turn < 4; turn += 1) {
+            var changes = 0;
+            if (turn > 0) { changes = 1 + rolled(6); }
+            for (var k = 0; k < changes; k += 1) {
+                x = rolled(w);
+                y = rolled(h);
+                var what = rolled(3);
+                if (what < 2) { put(&d, &g, x, y, what); } else { price(&d, &g, x, y, test_costs[rolled(6)]); }
+            }
+            ways = ways + (walk(&d, &g) > 0);
+            sound = sound && best(&d, &g, &way) == 1 && steps(&d, &g) == 1;
+        }
+        raasta_dstar_lite_drop(&d);
+        raasta_nav_grid_drop(&g);
+    }
+    assert_eq(sound, 1, "every path and every step is a cheapest one");
+    assert(ways > 300 && ways < 600, "... on maps that have one and maps that do not");
+    return 0;
+}
+
+# 1 when `err` has the code and the message, and no error that a call without it does not give.
+fn says(err: *RaastaError, code, why: cstring): i64 {
+    if (err.code != code || err.msg.len != strlen(why)) { return 0; }
+    return memeq(err.msg.ptr, why, err.msg.len);
+}
+
+# What a search is not made for, what it is told of cells that are not there, and what it is asked too soon.
+fn refused() {
+    test_group("what is refused, and what is passed over");
+    var g: RaastaNavGrid;
+    var other: RaastaNavGrid;
+    var d: RaastaDStarLite;
+    var err: RaastaError;
+    var p: RaastaGridPos;
+    var next = RaastaGridPos { 3, 4 };
+    var found = 7;
+    raasta_error_init(&err, 0);
+    grid(&g, 6, 4);
+    # A record that no search was made in, over whatever the memory held.
+    for (var k = 0; k < sizeof(RaastaDStarLite); k += 8) { store64(&d + k, -1); }
+    raasta_dstar_lite_init(&d, 0);
+    assert(d.start == 0 && d.goal == 0 && d.by_grid == 0 && d.moved == 0.0 && d.queue.len == 0, "it is empty");
+    raasta_dstar_lite_start(&d, &p);
+    assert(p.x == 0 && p.y == 0, "it has the first cell for a start");
+    move(&d, 0, 0);
+    var sides = "a grid of other sides than the search was made for";
+    var e = raasta_dstar_lite_compute_path(&d, &g, &err);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && says(&err, e, sides) == 1, "it cannot be computed");
+    grid(&other, 0, 0);
+    e = raasta_dstar_lite_next_step(&d, &other, &next, &found, 0);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && found == 7 && next.x == 3, "... or asked, over no cells either");
+    raasta_nav_grid_drop(&other);
+    # Ends that are off the grid, on each side of it, leave the search that was.
+    e = raasta_grid_pos_new(&from, 1, 1) | raasta_grid_pos_new(&to, 5, 3);
+    e = e | raasta_dstar_lite_new(&d, &g, &from, &to, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a search in it");
+    assert(walk(&d, &g) == 5 && best(&d, &g, &way) == 1, "... is one like any other");
+    var n = way.len;
+    for (var k = 0; k < 8; k += 1) {
+        e = raasta_grid_pos_new(&p, off_x[k & 3], off_y[k & 3]);
+        assert_eq(e, RAASTA_ERR_NONE, "a cell off the grid");
+        if (k < 4) {
+            e = raasta_dstar_lite_new(&d, &g, &p, &to, &err);
+        } else {
+            e = raasta_dstar_lite_new(&d, &g, &from, &p, &err);
+        }
+        assert(e == RAASTA_ERR_INVALID_PARAMETER && says(&err, e, "an end that is off the grid") == 1, "is no end");
+        raasta_dstar_lite_set_start(&d, &p);
+        assert_eq(raasta_dstar_lite_update_cell(&d, &g, &p, 0), RAASTA_ERR_NONE, "is no news either");
+    }
+    raasta_dstar_lite_start(&d, &p);
+    raasta_dstar_lite_goal(&d, &next);
+    assert(raasta_grid_pos_eq(&p, &from) == 1 && raasta_grid_pos_eq(&next, &to) == 1, "the ends are as they were");
+    assert_eq(walk(&d, &g), n, "... and so is the path");
+    # Grids of other sides, one of them with as many cells.
+    for (var k = 0; k < 3; k += 1) {
+        grid(&other, 4 + (k == 1) * 2, 6 - (k == 1) - (k == 2) * 2);
+        e = raasta_dstar_lite_compute_path(&d, &other, 0);
+        e = e & raasta_dstar_lite_compute_path_lazy(&d, &other, 0);
+        e = e & raasta_dstar_lite_update_cell(&d, &other, &from, 0);
+        found = 7;
+        e = e & raasta_dstar_lite_next_step(&d, &other, &next, &found, 0);
+        e = e & raasta_dstar_lite_path(&d, &other, &way, &err);
+        assert(e == RAASTA_ERR_INVALID_PARAMETER && found == 7 && way.len == n, "another grid is refused");
+        assert_eq(says(&err, e, sides), 1, "... and it says so");
+        raasta_nav_grid_drop(&other);
+    }
+    assert(walk(&d, &g) == n && best(&d, &g, &way) == 1, "the search goes on over its own");
+    raasta_dstar_lite_drop(&d);
+    assert_eq(raasta_dstar_lite_compute_path(&d, &g, 0), RAASTA_ERR_INVALID_PARAMETER, "once dropped it is none");
+    raasta_nav_grid_drop(&g);
+    # A path that is asked for before the news is worked in: it walks up to the cell that has closed, and no further.
+    grid(&g, 7, 1);
+    search(&d, &g, 0, 0, 6, 0);
+    assert_eq(walk(&d, &g), 7, "along a row");
+    put(&d, &g, 4, 0, 0);
+    e = raasta_dstar_lite_path(&d, &g, &way, 0);
+    assert(e == RAASTA_ERR_NONE && way.len == 0, "a way that has come to an end is no path");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# A step is lost in the sum beside a cost as great as an f32's: the grid's A* answers from there on (E14).
+fn given_up() {
+    test_group("costs too far apart");
+    var g: RaastaNavGrid;
+    var d: RaastaDStarLite;
+    var next: RaastaGridPos;
+    var found = 0;
+    grid(&g, 9, 5);
+    raasta_nav_grid_block_rect(&g, 3, 0, 3, 4);
+    raasta_nav_grid_set_walkable(&g, 3, 2, 1);
+    search(&d, &g, 0, 0, 8, 4);
+    walk(&d, &g);
+    assert(d.by_grid == 0 && best(&d, &g, &way) == 1, "a door of cost 1");
+    price(&d, &g, 3, 2, 1000000000000.0);
+    walk(&d, &g);
+    assert(d.by_grid == 0 && best(&d, &g, &way) == 1, "a dear one");
+    price(&d, &g, 3, 2, F32_MAX);
+    walk(&d, &g);
+    assert(d.by_grid == 1 && best(&d, &g, &way) == 1, "past the dearest there is, the search gives up");
+    var made = 0;
+    var sound = 1;
+    while (raasta_grid_pos_eq(&from, &to) == 0 && made < 40) {
+        sound = sound && steps(&d, &g) == 1;
+        var e = raasta_dstar_lite_next_step(&d, &g, &next, &found, 0) | raasta_dstar_lite_compute_path_lazy(&d, &g, 0);
+        if (e != RAASTA_ERR_NONE || found == 0) { break; }
+        move(&d, next.x, next.y);
+        made = made + 1;
+    }
+    assert(sound == 1 && raasta_grid_pos_eq(&from, &to) == 1, "... and an agent arrives all the same");
+    assert(steps(&d, &g) == 1 && walk(&d, &g) == 1, "... and stays there");
+    move(&d, 0, 0);
+    var entries = d.queue.len;
+    put(&d, &g, 3, 2, 0);
+    assert_eq(d.queue.len, entries, "it takes no note of what it is told any more");
+    assert(walk(&d, &g) == 0 && steps(&d, &g) == 1, "through a closed door there is no way");
+    # The steps are those of when it was made, whoever answers.
+    put(&d, &g, 3, 2, 1);
+    g.allow_diagonal = 0;
+    var e2 = raasta_dstar_lite_path(&d, &g, &way, 0);
+    var n = way.len;
+    g.allow_diagonal = 1;
+    assert(e2 == RAASTA_ERR_NONE && n > 0 && walk(&d, &g) == n && best(&d, &g, &way) == 1, "its steps stay the same");
+    assert_eq(raasta_dstar_lite_new(&d, &g, &from, &to, 0), RAASTA_ERR_NONE, "a new search in the same record");
+    assert_eq(d.by_grid, 0, "... begins afresh");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    # What answers from then on finds the cheapest paths on any map, once nothing on it is dear any more.
+    grid(&g, 16, 16);
+    search(&d, &g, 0, 0, 15, 15);
+    for (var k = 1; k < 4; k += 1) { price(&d, &g, k & 1, k >> 1, F32_MAX); }
+    walk(&d, &g);
+    assert_eq(d.by_grid, 1, "a start behind the dearest ground");
+    for (var k = 1; k < 4; k += 1) { price(&d, &g, k & 1, k >> 1, 1.0); }
+    rolls = 0x00D57A72;
+    sound = 1;
+    var ways = 0;
+    for (var turn = 0; turn < 60; turn += 1) {
+        for (var k = 0; k < 256; k += 1) { raasta_nav_grid_set_walkable(&g, k % 16, k / 16, rolled(100) >= 25); }
+        ways = ways + (walk(&d, &g) > 0);
+        sound = sound && best(&d, &g, &way) == 1 && steps(&d, &g) == 1;
+    }
+    assert(sound == 1 && ways > 15 && ways < 60, "... is given the cheapest path on every other map");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    # Steps of a grid that changes its mind, before there is any reason to give up.
+    grid(&g, 6, 6);
+    search(&d, &g, 0, 0, 5, 5);
+    g.allow_diagonal = 0;
+    assert_eq(walk(&d, &g), 6, "it goes on by diagonal steps");
+    g.allow_diagonal = 1;
+    assert_eq(best(&d, &g, &way), 1, "... as it was made to");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# A grid of 24 by 24 with two walls, and a search over it.
+fn walled(d: *RaastaDStarLite, g: *RaastaNavGrid): i64 {
+    grid(g, 24, 24);
+    raasta_nav_grid_block_rect(g, 7, 0, 7, 20);
+    raasta_nav_grid_block_rect(g, 15, 3, 15, 23);
+    return search(d, g, 0, 0, 23, 23);
+}
+
+var calls = 0;                     # of the Allocator below
+var refused_call = 0;              # the one of them that gets nothing
+
+# An Allocator over the freelist that refuses one call and serves the next, as no hook of the freelist does.
+fn once_alloc(state, size): i64 {
+    calls = calls + 1;
+    if (calls == refused_call) { return 0; }
+    return fl_alloc(size);
+}
+
+# Gives a block back.
+fn once_free(state, p): i64 { return fl_free(p); }
+
+# Refuses to let a block grow in place: a buffer never asks for that.
+fn once_realloc(state, p, old_size, new_size): i64 { return 0; }
+
+# Gives nothing back at once: a buffer never asks for that either.
+fn once_reset(state): i64 { return 0; }
+
+# Makes a search, computes it and takes its path while one block after the other is refused, just once: whoever asks
+# again gets it, and the path is the one that it is with memory enough.
+fn once() {
+    test_group("one block that is refused");
+    var g: RaastaNavGrid;
+    var d: RaastaDStarLite;
+    var path: RaastaBuf;
+    var a = allocator_new(&once_alloc, &once_realloc, &once_free, &once_reset, 0);
+    walled(&d, &g);
+    walk(&d, &g);
+    raasta_dstar_lite_drop(&d);
+    var refusals = 0;
+    var same = 1;
+    for (var k = 1; k < 40; k += 1) {
+        raasta_dstar_lite_init(&d, a);
+        raasta_buf_init(&path, a);
+        calls = 0;
+        refused_call = k;
+        var before = refusals;
+        var e = raasta_dstar_lite_new(&d, &g, &from, &to, 0);
+        if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+            refusals = refusals + 1;
+            e = raasta_dstar_lite_new(&d, &g, &from, &to, 0);
+        }
+        same = same && e == RAASTA_ERR_NONE;
+        e = raasta_dstar_lite_compute_path(&d, &g, 0);
+        if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+            refusals = refusals + 1;
+            e = raasta_dstar_lite_compute_path(&d, &g, 0);
+        }
+        same = same && e == RAASTA_ERR_NONE;
+        e = raasta_dstar_lite_path(&d, &g, &path, 0);
+        if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+            refusals = refusals + 1;
+            same = same && path.len == 0;
+            e = raasta_dstar_lite_path(&d, &g, &path, 0);
+        }
+        same = same && e == RAASTA_ERR_NONE && refusals - before == (calls >= k);
+        same = same && path.len == way.len && memeq(path.ptr, way.ptr, way.len * sizeof(RaastaGridPos)) == 1;
+        raasta_buf_drop(&path);
+        raasta_dstar_lite_drop(&d);
+    }
+    raasta_nav_grid_drop(&g);
+    assert_eq(same, 1, "each is told, and nothing is lost by it");
+    assert(refusals >= 10 && refusals < 39, "... whichever block it is");
+    return 0;
+}
+
+# Refuses each allocation in turn, and asks whose the memory is.
+fn memory() {
+    test_group("memory that runs out, and whose it is");
+    var g: RaastaNavGrid;
+    var small: RaastaNavGrid;
+    var d: RaastaDStarLite;
+    var sure: RaastaBuf;
+    var err: RaastaError;
+    var p: RaastaGridPos;
+    var why = "a search that is mended";
+    raasta_buf_init(&sure, 0);
+    raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
+    walled(&d, &g);
+    walk(&d, &g);
+    var n = way.len;
+    assert(best(&d, &g, &way) == 1 && _raasta_buf_append(&sure, way.ptr, n, sizeof(RaastaGridPos)) == 0, "the path");
+    raasta_dstar_lite_drop(&d);
+    # Computing: it stops where memory is refused and goes on from there, at whatever block that is.
+    var e = 0;
+    var tries = 0;
+    var same = 1;
+    for (var k = 0; k < 20; k += 1) {
+        search(&d, &g, 0, 0, 23, 23);
+        raasta_error_init(&err, bump_allocator());
+        fl_fail_after(k);
+        e = raasta_dstar_lite_compute_path(&d, &g, &err);
+        fl_fail_after(0 - 1);
+        if (e != RAASTA_ERR_NONE) {
+            tries = tries + 1;
+            same = same && e == RAASTA_ERR_OUT_OF_MEMORY && says(&err, e, why) == 1;
+        }
+        same = same && walk(&d, &g) == n && memeq(way.ptr, sure.ptr, n * sizeof(RaastaGridPos)) == 1;
+        raasta_dstar_lite_drop(&d);
+    }
+    assert_eq(same, 1, "a search that is stopped by it ends as one that is not");
+    assert(tries >= 4 && tries < 20, "... at every point where memory can run out");
+    # A change that it could not be told of is told again.
+    raasta_nav_grid_set_walkable(&g, 7, 5, 1);
+    search(&d, &g, 0, 0, 23, 23);
+    raasta_nav_grid_set_walkable(&g, 7, 5, 0);
+    e = raasta_grid_pos_new(&p, 7, 5);
+    fl_fail_after(0);
+    e = raasta_dstar_lite_update_cell(&d, &g, &p, &err);
+    fl_fail_after(0 - 1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && d.queue.len == 1 && says(&err, e, why) == 1, "no memory for a change");
+    e = raasta_dstar_lite_update_cell(&d, &g, &p, 0);
+    assert(e == RAASTA_ERR_NONE && walk(&d, &g) == n && best(&d, &g, &way) == 1, "... which is told again");
+    # A path, which the buffer keeps until there is another.
+    tries = 0;
+    same = 1;
+    for (var k = 0; k < 20; k += 1) {
+        var path: RaastaBuf;
+        raasta_buf_init(&path, 0);
+        same = same && _raasta_buf_append(&path, sure.ptr, 3, sizeof(RaastaGridPos)) == RAASTA_ERR_NONE;
+        raasta_error_init(&err, bump_allocator());
+        fl_fail_after(k);
+        e = raasta_dstar_lite_path(&d, &g, &path, &err);
+        fl_fail_after(0 - 1);
+        var wanted = n;
+        if (e != RAASTA_ERR_NONE) {
+            tries = tries + 1;
+            wanted = 3;
+            same = same && e == RAASTA_ERR_OUT_OF_MEMORY && says(&err, e, why) == 1;
+        }
+        same = same && path.len == wanted && memeq(path.ptr, sure.ptr, wanted * sizeof(RaastaGridPos)) == 1;
+        raasta_buf_drop(&path);
+    }
+    assert(same == 1 && tries >= 3 && tries < 20, "a path is whole, or the one that was");
+    # A new search that has no memory leaves the one there is.
+    grid(&small, 5, 5);
+    raasta_dstar_lite_drop(&d);
+    search(&d, &small, 0, 0, 4, 4);
+    walk(&d, &small);
+    for (var k = 0; k < 2; k += 1) {
+        fl_fail_after(k);
+        e = raasta_dstar_lite_new(&d, &g, &p, &p, &err);
+        fl_fail_after(0 - 1);
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && says(&err, e, why) == 1, "no memory for a larger search");
+        assert(walk(&d, &small) == 5 && steps(&d, &small) == 1, "... and the small one goes on");
+    }
+    # The third of its blocks, when the other two are there already.
+    raasta_buf_drop(_raasta_dstar_buf(&d, offsetof(RaastaDStarLite, queue)));
+    fl_fail_after(0);
+    e = raasta_dstar_lite_new(&d, &small, &from, &to, 0);
+    fl_fail_after(0 - 1);
+    assert_eq(e, RAASTA_ERR_OUT_OF_MEMORY, "a search without a queue is not made");
+    raasta_dstar_lite_drop(&d);
+    # Room for all that one change can bring: nine entries, when neither the cell nor any round it is settled.
+    search(&d, &small, 0, 0, 4, 4);
+    walk(&d, &small);
+    for (var k = 0; k < 25; k += 1) { price(&d, &small, k % 5, k / 5, 2.0); }
+    n = d.queue.len;
+    d.queue.cap = (n + 8) * sizeof(RaastaDStarNode);           # one too few
+    price(&d, &small, 2, 2, 3.0);
+    assert(d.queue.len == n + 9 && d.queue.len * sizeof(RaastaDStarNode) <= d.queue.cap, "a change finds room");
+    assert(walk(&d, &small) == 6 && best(&d, &small, &way) == 1, "... and none of it is lost");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_clear(&small);
+    # A step needs none, but once the search has given up.
+    search(&d, &small, 0, 0, 4, 4);
+    price(&d, &small, 2, 2, 3.0);
+    walk(&d, &small);
+    fl_fail_after(0);
+    assert_eq(steps(&d, &small), 1, "a step takes no memory");
+    fl_fail_after(0 - 1);
+    raasta_nav_grid_set_cost_rect(&small, 1, 0, 1, 4, F32_MAX);
+    for (var y = 0; y < 5; y += 1) { price(&d, &small, 1, y, F32_MAX); }
+    walk(&d, &small);
+    assert(d.by_grid == 1 && best(&d, &small, &way) == 1, "a wall of the greatest cost");
+    tries = 0;
+    same = 1;
+    for (var k = 0; k < 12; k += 1) {
+        var next = RaastaGridPos { 9, 9 };
+        var found = 7;
+        fl_fail_after(k);
+        e = raasta_dstar_lite_next_step(&d, &small, &next, &found, &err);
+        fl_fail_after(0 - 1);
+        if (e != RAASTA_ERR_NONE) {
+            tries = tries + 1;
+            same = same && e == RAASTA_ERR_OUT_OF_MEMORY && err.code == e && found == 7 && next.x == 9;
+        } else {
+            same = same && found == 1 && next.x <= 1;
+        }
+    }
+    assert(same == 1 && tries >= 4 && tries < 12, "... and then it says when there is none, and nothing else");
+    raasta_dstar_lite_drop(&d);
+    # All that a search holds is its own Allocator's.
+    var a = fail_after_n_allocs(1000);
+    raasta_dstar_lite_init(&d, a);
+    var live = fl_live_count();
+    e = raasta_grid_pos_new(&from, 0, 0) | raasta_grid_pos_new(&to, 23, 23);
+    e = e | raasta_dstar_lite_new(&d, &g, &from, &to, 0);
+    var blocks = test_allocator_alloc_count(a);
+    assert(e == RAASTA_ERR_NONE && blocks == 3 && fl_live_count() == live, "its three blocks are its own");
+    e = raasta_dstar_lite_compute_path(&d, &g, 0);
+    blocks = test_allocator_alloc_count(a);
+    assert(e == RAASTA_ERR_NONE && blocks > 3 && fl_live_count() == live, "... and what its queue grows by");
+    var path: RaastaBuf;
+    var next: RaastaGridPos;
+    var found = 0;
+    raasta_buf_init(&path, a);
+    fl_fail_after(0);
+    e = raasta_dstar_lite_path(&d, &g, &path, 0);
+    assert(e == RAASTA_ERR_NONE && best(&d, &g, &path) == 1, "... and what a path is made in");
+    raasta_nav_grid_set_cost_rect(&g, 7, 21, 7, 23, F32_MAX);
+    for (var y = 21; y < 24; y += 1) { price(&d, &g, 7, y, F32_MAX); }
+    e = raasta_dstar_lite_compute_path(&d, &g, 0) | raasta_dstar_lite_path(&d, &g, &path, 0);
+    assert(e == RAASTA_ERR_NONE && d.by_grid == 1 && best(&d, &g, &path) == 1, "... by the grid's A* too");
+    e = raasta_dstar_lite_next_step(&d, &g, &next, &found, 0);
+    assert(e == RAASTA_ERR_NONE && found == 1, "... and a step");
+    fl_fail_after(0 - 1);
+    raasta_buf_drop(&path);
+    raasta_dstar_lite_drop(&d);
+    raasta_buf_drop(&sure);
+    raasta_nav_grid_drop(&small);
+    raasta_nav_grid_drop(&g);
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# Runs the groups with poisoned memory, which is what counts live blocks and finds stray writes.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&way, 0);
+    ported();
+    early();
+    random();
+    refused();
+    given_up();
+    once();
+    memory();
+    raasta_buf_drop(&way);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

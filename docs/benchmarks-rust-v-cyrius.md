@@ -55,8 +55,8 @@ Figures are ns per call. "—" is a twin not yet landed, and "— ³" one that h
 | `weighted_astar_50x50_w2` | 7,391 | 21,855 |
 | `connected_components_50x50` | 146,590 | 149,217 |
 | `query_object_50x50` | 7,628 | 19,994 |
-| `dstar_compute_50x50` | 2,512,400 | — |
-| `dstar_replan_50x50` ¹ | 2,233,000 | — |
+| `dstar_compute_50x50` | 2,512,400 | — ³ |
+| `dstar_replan_50x50` ¹ | 2,233,000 | — ³ |
 | `navmesh_path_costs_100` | 2,682 | — |
 | `navmesh_path_filtered_100` | 3,477 | — |
 | `navmesh_path_carved_100` | 2,871 | — |

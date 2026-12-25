@@ -5,13 +5,13 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**170 of 744 tests, 22 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**189 of 744 tests, 24 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
 | M1 | 14 of 14 |  |  |
 | M2 | 156 of 156 | 22 of 22 |  |
-| M3 | 0 of 77 | 0 of 4 |  |
+| M3 | 19 of 77 | 2 of 4 |  |
 | M4 | 0 of 160 | 0 of 15 |  |
 | M5 | 0 of 62 | 0 of 2 |  |
 | M6 | 0 of 72 | 0 of 3 |  |
@@ -130,25 +130,25 @@
 | `src/debug_draw.rs` | `empty_mesh_no_output` | M8 | — |
 | `src/debug_draw.rs` | `debug_draw_serde_roundtrip` | M8 | — |
 | `src/debug_draw.rs` | `draw_flow_field_short_field_does_not_panic` | M8 | — |
-| `src/dstar.rs` | `dstar_basic_path` | M3 | — |
-| `src/dstar.rs` | `dstar_blocked_no_path` | M3 | — |
-| `src/dstar.rs` | `dstar_replan_after_block` | M3 | — |
-| `src/dstar.rs` | `dstar_replan_after_unblock` | M3 | — |
-| `src/dstar.rs` | `dstar_same_start_goal` | M3 | — |
-| `src/dstar.rs` | `dstar_set_start` | M3 | — |
-| `src/dstar.rs` | `dstar_around_obstacle` | M3 | — |
-| `src/dstar.rs` | `dstar_sequential_updates` | M3 | — |
-| `src/dstar.rs` | `dstar_moving_start_along_path` | M3 | — |
-| `src/dstar.rs` | `dstar_highly_dynamic` | M3 | — |
-| `src/dstar.rs` | `dstar_cost_change` | M3 | — |
-| `src/dstar.rs` | `dstar_large_grid` | M3 | — |
-| `src/dstar.rs` | `dstar_complete_wall_off` | M3 | — |
-| `src/dstar.rs` | `dstar_unwalkable_start_no_path` | M3 | — |
-| `src/dstar.rs` | `dstar_unwalkable_goal_no_path` | M3 | — |
-| `src/dstar.rs` | `dstar_replan_long_detour_is_not_truncated` | M3 | — |
-| `src/dstar.rs` | `dstar_cheap_cells_keep_lazy_search_optimal` | M3 | — |
-| `src/dstar.rs` | `dstar_cost_drop_after_init_rescales_heuristic` | M3 | — |
-| `src/dstar.rs` | `dstar_matches_astar_after_random_updates` | M3 | — |
+| `src/dstar.rs` | `dstar_basic_path` | M3 | `tests/dstar.tcyr:117` |
+| `src/dstar.rs` | `dstar_blocked_no_path` | M3 | `tests/dstar.tcyr:182` |
+| `src/dstar.rs` | `dstar_replan_after_block` | M3 | `tests/dstar.tcyr:117` |
+| `src/dstar.rs` | `dstar_replan_after_unblock` | M3 | `tests/dstar.tcyr:147` |
+| `src/dstar.rs` | `dstar_same_start_goal` | M3 | `tests/dstar.tcyr:162` |
+| `src/dstar.rs` | `dstar_set_start` | M3 | `tests/dstar.tcyr:167` |
+| `src/dstar.rs` | `dstar_around_obstacle` | M3 | `tests/dstar.tcyr:156` |
+| `src/dstar.rs` | `dstar_sequential_updates` | M3 | `tests/dstar.tcyr:189` |
+| `src/dstar.rs` | `dstar_moving_start_along_path` | M3 | `tests/dstar.tcyr:189` |
+| `src/dstar.rs` | `dstar_highly_dynamic` | M3 | `tests/dstar.tcyr:204` |
+| `src/dstar.rs` | `dstar_cost_change` | M3 | `tests/dstar.tcyr:124` |
+| `src/dstar.rs` | `dstar_large_grid` | M3 | `tests/dstar.tcyr:214` |
+| `src/dstar.rs` | `dstar_complete_wall_off` | M3 | `tests/dstar.tcyr:133` |
+| `src/dstar.rs` | `dstar_unwalkable_start_no_path` | M3 | `tests/dstar.tcyr:173` |
+| `src/dstar.rs` | `dstar_unwalkable_goal_no_path` | M3 | `tests/dstar.tcyr:173` |
+| `src/dstar.rs` | `dstar_replan_long_detour_is_not_truncated` | M3 | `tests/dstar.tcyr:140` |
+| `src/dstar.rs` | `dstar_cheap_cells_keep_lazy_search_optimal` | M3 | `tests/dstar.tcyr:259` |
+| `src/dstar.rs` | `dstar_cost_drop_after_init_rescales_heuristic` | M3 | `tests/dstar.tcyr:267` |
+| `src/dstar.rs` | `dstar_matches_astar_after_random_updates` | M3 | `tests/dstar.tcyr:304` |
 | `src/error.rs` | `display_grid_overflow` | M1 | `tests/foundation.tcyr:192` |
 | `src/error.rs` | `display_empty_mesh` | M1 | `tests/foundation.tcyr:195` |
 | `src/error.rs` | `display_invalid_cell_size` | M1 | `tests/foundation.tcyr:199` |
@@ -801,8 +801,8 @@
 | `benches/benchmarks.rs` | `weighted_astar_50x50_w2` | M2 | `tests/grid.bcyr:124` |
 | `benches/benchmarks.rs` | `connected_components_50x50` | M2 | `tests/grid.bcyr:147` |
 | `benches/benchmarks.rs` | `query_object_50x50` | M2 | `tests/grid.bcyr:132` |
-| `benches/benchmarks.rs` | `dstar_compute_50x50` | M3 | — |
-| `benches/benchmarks.rs` | `dstar_replan_50x50` | M3 | — |
+| `benches/benchmarks.rs` | `dstar_compute_50x50` | M3 | `tests/dstar.bcyr:83` |
+| `benches/benchmarks.rs` | `dstar_replan_50x50` | M3 | `tests/dstar.bcyr:94` |
 | `benches/benchmarks.rs` | `navmesh_path_costs_100` | M4 | — |
 | `benches/benchmarks.rs` | `navmesh_path_filtered_100` | M4 | — |
 | `benches/benchmarks.rs` | `navmesh_path_carved_100` | M4 | — |

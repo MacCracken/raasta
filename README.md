@@ -6,7 +6,7 @@ Built on [hisab](https://github.com/MacCracken/hisab) for math. Used by [kiran](
 
 ## Status
 
-**Raasta is being ported from Rust to Cyrius, and so far its foundation has landed, and all of the 2D grid: A\* and its variants, jump point search, Theta\*, flow fields and influence maps.** It ships as 2.0.0. Progress is in [`state.md`](docs/development/state.md), and the [port plan](docs/development/raasta-port-plan.md) says what comes when.
+**Raasta is being ported from Rust to Cyrius, and so far its foundation has landed, all of the 2D grid (A\* and its variants, jump point search, Theta\*, flow fields and influence maps), and D\* Lite.** It ships as 2.0.0. Progress is in [`state.md`](docs/development/state.md), and the [port plan](docs/development/raasta-port-plan.md) says what comes when.
 
 Until then, use the Rust crate. 1.1.0 is the final Rust release; it stays on crates.io and receives no new features. Its examples are in [its README](rust-old/README.md) and [its usage guide](rust-old/docs/guides/usage.md).
 
