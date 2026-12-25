@@ -156,6 +156,11 @@ def judge_parts(points, parts, whole=None):
     plane.judge_parts(whole or plane.ccw(exact), [[exact[i] for i in part] for part in parts])
 
 
+def judge_merge(points, parts, whole):
+    judge_parts(points, parts, whole)
+    plane.judge_joined([point(p) for p in points], parts)
+
+
 @sweep(12)
 def outlines(rng, rules, t):
     """Triangles, convex parts and their neighbours of every kind of simple outline, wherever it lies and however small it is."""
@@ -167,8 +172,8 @@ def outlines(rng, rules, t):
         triangles = model.triangulate(ring, rules)
         t.judge("triangulate", says, judge, judge_triangles, ring, points, triangles)
         whole = plane.ccw([point(p) for p in points])
-        parts = model.merge_convex(ring, triangles, rules)
-        t.judge("merge_convex", says, judge, judge_parts, ring, parts, whole)
+        parts = model.merge_convex(ring, triangles or [], rules)
+        t.judge("merge_convex", says, judge, judge_merge, ring, parts, whole)
         mesh = model.NavMesh.bake(points, rules)
         t.judge("bake", says, judge, judge_bake, mesh, whole)
 
@@ -179,6 +184,8 @@ def judge(fn, *args):
 
 
 def judge_triangles(ring, points, triangles):
+    if triangles is None:
+        raise Wrong("a simple outline is refused")
     if len(triangles) != len(points) - 2:
         raise Wrong(f"{len(triangles)} triangles of {len(points)} vertices")
     judge_parts(ring, triangles, plane.ccw([point(p) for p in points]))
@@ -224,7 +231,72 @@ def patches(rng, rules, t):
                 raise Wrong("overlap")
             if sum(map(plane.area2, polys)) != sum(plane.area2([exact[i] for i in tri]) for tri in triangles):
                 raise Wrong("another area")
+            plane.judge_joined(exact, parts)
         t.judge("merge_convex, points inside", f"{points} {triangles}", judge, ground)
+
+
+@sweep(6)
+def tangled(rng, rules, t):
+    """Outlines that may touch or cross themselves, or lie on one line. What is refused is not simple; what is not has triangles that all
+    run counter-clockwise and add up to the outline's area, and convex parts that do."""
+    for _ in range(900):
+        n, side = rng.randint(3, 9), rng.choice((2, 3, 3, 4, 6))
+        points = [(float(rng.randint(0, side)), float(rng.randint(0, side) if rng.random() < .95 else 0)) for _ in range(n)]
+        if rng.random() < .4:                                   # one that is simple at first, with a vertex pulled somewhere else
+            points = [tuple(float(round(c)) for c in p) for p in outline(rng, (0, 1))]
+            points[rng.randrange(len(points))] = rng.choice(points)
+        ring = [p for k, p in enumerate(points) if p != points[k - 1]]
+        exact = [point(p) for p in ring]
+
+        def whole():
+            got = model.triangulate(points, rules)
+            level = len(ring) < 3 or all(plane.orient(exact[0], exact[1], p) == 0 for p in exact)
+            if got is None:
+                if level or plane.is_simple(exact) and plane.area2(exact):
+                    raise Wrong("refused")
+                return
+            if level or not got:
+                if got or not level:
+                    raise Wrong(f"{got}")
+                return
+            sizes = [plane.area2([point(points[i]) for i in tri]) for tri in got]
+            if len(got) != len(ring) - 2 or min(sizes) <= 0:
+                raise Wrong(f"{got}, with areas {[float(a) for a in sizes]}")
+            if sum(sizes) != abs(plane.area2(exact)):
+                raise Wrong(f"{got} cover {float(sum(sizes))}, not {float(abs(plane.area2(exact)))}")
+        t.judge("triangulate, tangled", f"{points}", judge, whole)
+
+        def parts():
+            polys = [[exact_of[i] for i in part] for part in model.merge_convex(points, model.triangulate(points, rules) or [], rules)]
+            if any(not plane.is_convex(p) for p in polys):
+                raise Wrong(f"not convex: {polys}")
+            if polys and sum(map(plane.area2, polys)) != abs(plane.area2(exact)):
+                raise Wrong("another area")
+        exact_of = [point(p) for p in points]
+        t.judge("merge_convex, tangled", f"{points}", judge, parts)
+
+
+@sweep(4)
+def heaps(rng, rules, t):
+    """Triangles thrown on a heap: they overlap, or lie on the same side of an edge; some have no area, and some name a vertex twice. What is
+    merged is convex, and the sum of the areas is as it was. In one heap of five some run clockwise, and the sum says nothing."""
+    for _ in range(1500):
+        points = [(float(rng.randint(0, 4)), float(rng.randint(0, 4))) for _ in range(rng.randint(4, 7))]
+        exact = [point(p) for p in points]
+        triangles, any_way = [], rng.random() < .2
+        for _ in range(rng.randint(2, 7)):
+            tri = rng.sample(range(len(points)), 3) if rng.random() < .97 else rng.choices(range(len(points)), k=3)
+            if plane.orient(*(exact[i] for i in tri)) < 0 and not (any_way and rng.random() < .5):
+                tri.reverse()
+            triangles.append(tuple(tri))
+
+        def ground():
+            parts = [[exact[i] for i in part] for part in model.merge_convex(points, triangles, rules)]
+            if any(len(p) > 3 and not plane.is_convex(p) for p in parts):
+                raise Wrong(f"not convex: {parts}")
+            if not any_way and sum(map(plane.area2, parts)) != sum(plane.area2([exact[i] for i in tri]) for tri in triangles):
+                raise Wrong("another area")
+        t.judge("merge_convex, on a heap", f"{points} {triangles}", judge, ground)
 
 
 # ── points ──────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -445,14 +517,14 @@ def odd_inputs(rng, rules, t):
     def says(label, got, want):
         t.add("odd inputs", wrong="" if got == want else f"{label}: {got}, not {want}", says=label)
     line = [(0.0, 0.0), (1.0, 1.0), (2.0, 2.0), (3.0, 3.0)]
-    for name, points in (("nothing", []), ("a point", line[:1]), ("two points", line[:2]), ("a line", line), ("a line and back", line + line[1:3][::-1]),
-                         ("one point again and again", line[:1] * 5), ("a NaN", [(0.0, 0.0), (1.0, NAN), (1.0, 1.0)]),
-                         ("an infinity", [(0.0, 0.0), (INF, 0.0), (1.0, 1.0)])):
-        says(f"triangulate {name}", model.triangulate(points, rules), [])
+    for name, points, want in (("nothing", [], []), ("a point", line[:1], []), ("two points", line[:2], []), ("a line", line, []),
+                               ("a line and back", line + line[1:3][::-1], []), ("one point again and again", line[:1] * 5, []),
+                               ("a NaN", [(0.0, 0.0), (1.0, NAN), (1.0, 1.0)], None), ("an infinity", [(0.0, 0.0), (INF, 0.0), (1.0, 1.0)], None)):
+        says(f"triangulate {name}", model.triangulate(points, rules), want)
         says(f"bake {name}", len(model.NavMesh.bake(points, rules).polys), 0)
     corner = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (2.0, 1.0), (2.0, 2.0), (1.0, 2.0), (1.0, 1.0), (0.0, 1.0)]
     hole = [(0.0, 0.0), (6.0, 0.0), (6.0, 6.0), (0.0, 6.0), (0.0, 0.0), (2.0, 2.0), (2.0, 4.0), (4.0, 4.0), (4.0, 2.0), (2.0, 2.0)]
-    says("two squares that touch, and a hole on a slit", [model.triangulate(p, rules) for p in (corner, hole)], [[], []])
+    says("two squares that touch, and a hole on a slit", [model.triangulate(p, rules) for p in (corner, hole)], [None, None])
     empty, here = model.NavMesh(rules), (.5, .5)
     says("nowhere", [empty.find_poly_at(here), empty.closest_point(here), empty.raycast(here, (1.0, 0.0)), empty.random_point(.5, .5, .5),
                      empty.find_path(here, here), empty.find_path_partial(here, here)], [None] * 6)
@@ -785,7 +857,8 @@ def simplified(rng, rules, t):
 # E1 changes what a centroid is, so the searches judge it by the costs it gives.
 for rule, names in {
     "f64": "spots mesh_paths", "exact_signs": "outlines spots scales", "own_origin": "middles near_ties", "area_centroid": "mesh_paths",
-    "zero_tests": "outlines spots chances sleeves simplified", "whole_outline": "odd_inputs", "no_spikes": "patches",
+    "zero_tests": "outlines spots chances sleeves simplified", "whole_outline": "odd_inputs tangled", "no_spikes": "patches heaps",
+    "once_round": "tangled heaps",
     "every_border": "mesh_paths carved", "cost_checked": "mesh_paths odd_inputs", "walk_to_links": "mesh_paths",
     "nearest_end": "mesh_paths far_beside", "partial_charged": "mesh_paths", "overlap_blocks": "carved", "finite_only": "spots",
     "on_the_mesh": "spots chances", "whole_border": "strung", "exact_border": "strung", "far_border": "crossings",

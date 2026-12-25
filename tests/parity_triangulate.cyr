@@ -1,0 +1,149 @@
+# parity_triangulate.cyr — the replay of the golden module `triangulate`, for tests/parity.tcyr: the exact sign,
+# outlines cut into triangles, and triangles joined into convex polygons. scripts/oracle/emit/triangulate.py says how a
+# row is written.
+
+# Input k as an f64.
+#must_use
+fn _par_f(k): f64 { return load64(&_par_in_val + 8 * k); }
+
+# The points that input k spells, 16 hexadecimal digits for each, as HVec2f records in `out`. Returns their number, or
+# -1 when it is no text of that kind.
+#must_use
+fn _par_vectors(k, out: *RaastaBuf): i64 {
+    var len = 0;
+    var text = _par_in_text(k, &len);
+    if (text == 0 || len % 16 != 0) { return -1; }
+    if (_raasta_buf_reserve(out, len / 16, sizeof(HVec2f)) != RAASTA_ERR_NONE) { return -1; }
+    for (var i = 0; i < len / 8; i += 1) {
+        var bits = 0;
+        for (var j = 0; j < 8; j += 1) {
+            var d = load8(text + 8 * i + j);
+            if (d >= 48 && d <= 57) { d = d - 48; } elif (d >= 97 && d <= 102) { d = d - 87; } else { return -1; }
+            bits = bits << 4 | d;
+        }
+        store32(out.ptr + 4 * i, bits);
+    }
+    out.len = len / 16;
+    return out.len;
+}
+
+# The triangles that input k spells, `a,b,c|a,b,c`, as RaastaTriangle records in `out`. Returns their number, or -1 when
+# it is no text of that kind.
+#must_use
+fn _par_triangles(k, out: *RaastaBuf): i64 {
+    var len = 0;
+    var text = _par_in_text(k, &len);
+    if (text == 0) { return -1; }
+    if (_raasta_buf_reserve(out, len, 8) != RAASTA_ERR_NONE) { return -1; }
+    var words = 0;
+    var i = 0;
+    while (i < len) {
+        var end = i;
+        while (end < len && load8(text + end) != 44 && load8(text + end) != 124) { end = end + 1; }
+        store8(text + end, 0);
+        store64(out.ptr + 8 * words, atoi(text + i));
+        words = words + 1;
+        i = end + 1;
+    }
+    if (words % 3 != 0) { return -1; }
+    out.len = words / 3;
+    return out.len;
+}
+
+# Records what a refusal is written as when `e` is one, and returns 1; 0 when it is none.
+fn _par_got_refusal(e): i64 {
+    if (e == RAASTA_ERR_NONE) { return 0; }
+    var name = raasta_error_name(e);
+    _par_got_bytes(69, name, strlen(name));
+    return 1;
+}
+
+# Records polygons as text: the words at `at`, those of polygon k up to the place that is the word k at `ends`, or three
+# for each where `ends` is 0.
+fn _par_got_polys(at, ends, n): i64 {
+    var text: RaastaBuf;
+    raasta_buf_init(&text, bump_allocator());
+    var e = RAASTA_ERR_NONE;
+    var i = 0;
+    for (var k = 0; k < n; k += 1) {
+        var end = 3 * k + 3;
+        if (ends != 0) { end = load64(ends + 8 * k); }
+        for (var first = i; i < end; i += 1) {
+            if (i > first) { e = e | _raasta_buf_cstr(&text, ","); }
+            if (i == first && k > 0) { e = e | _raasta_buf_cstr(&text, "|"); }
+            e = e | _raasta_buf_int(&text, load64(at + 8 * i));
+        }
+    }
+    if (e != RAASTA_ERR_NONE) { return 0; }
+    return _par_got_bytes(115, text.ptr, text.len);
+}
+
+# Records points as text.
+fn _par_got_points(at, n): i64 {
+    var text = alloc(16 * n + 1);
+    if (text == 0) { return 0; }
+    for (var i = 0; i < 16 * n; i += 1) {
+        var d = (load32(at + i / 8 * 4) >> (4 * (7 - i % 8))) & 15;
+        if (d < 10) { store8(text + i, d + 48); } else { store8(text + i, d + 87); }
+    }
+    return _par_got_bytes(115, text, 16 * n);
+}
+
+# Makes `p` the point (x, y). Returns 1 when it is that exactly.
+#must_use
+fn _par_narrow(p: *HVec2f, x: f64, y: f64): i64 {
+    p.x = x;
+    p.y = y;
+    var kept_x: f64 = p.x;
+    var kept_y: f64 = p.y;
+    return kept_x == x && kept_y == y;
+}
+
+# orientation: the sign, by each of the ways to ask for it that can take the coordinates.
+fn _par_orientation(): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    var c: HVec2f;
+    var ax: f64 = _par_f(0);
+    var ay: f64 = _par_f(1);
+    var bx: f64 = _par_f(2);
+    var by: f64 = _par_f(3);
+    var cx: f64 = _par_f(4);
+    var cy: f64 = _par_f(5);
+    var s = _raasta_side(ax, ay, bx, by, cx, cy);
+    var narrow = _par_narrow(&a, ax, ay) + _par_narrow(&b, bx, by) + _par_narrow(&c, cx, cy);
+    if (narrow == 3 && _raasta_turn(&a, &b, &c) != s) { return _par_got(105, 99); }
+    return _par_got(105, s);
+}
+
+# triangulate: the sign, the triangles, their points, and the convex parts.
+fn _par_triangulate(fp, n): i64 {
+    if (_par_eq(fp, n, "orientation") == 1) { return 1 + _par_orientation(); }
+    var cut = _par_eq(fp, n, "triangulate");
+    var spread = _par_eq(fp, n, "triangulate_points");
+    if (cut + spread + _par_eq(fp, n, "merge_convex") == 0) { return 0; }
+    var points: RaastaBuf;
+    var triangles: RaastaBuf;
+    var out: RaastaBuf;
+    var ends: RaastaBuf;
+    raasta_buf_init(&points, 0);
+    raasta_buf_init(&triangles, 0);
+    raasta_buf_init(&out, 0);
+    raasta_buf_init(&ends, 0);
+    var many = _par_vectors(0, &points);
+    if (many >= 0 && cut == 1) {
+        var e = raasta_triangulate(points.ptr, many, &out, 0);
+        if (_par_got_refusal(e) == 0) { _par_got_polys(out.ptr, 0, out.len); }
+    } elif (many >= 0 && spread == 1) {
+        var e = raasta_triangulate_points(points.ptr, many, &out, 0);
+        if (_par_got_refusal(e) == 0) { _par_got_points(out.ptr, out.len); }
+    } elif (many >= 0 && _par_triangles(1, &triangles) >= 0) {
+        var e = raasta_merge_convex(points.ptr, many, triangles.ptr, triangles.len, &out, &ends, 0);
+        if (_par_got_refusal(e) == 0) { _par_got_polys(out.ptr, ends.ptr, ends.len); }
+    }
+    raasta_buf_drop(&points);
+    raasta_buf_drop(&triangles);
+    raasta_buf_drop(&out);
+    raasta_buf_drop(&ends);
+    return 1;
+}

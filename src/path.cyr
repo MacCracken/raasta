@@ -163,8 +163,8 @@ fn _raasta_path_length(p, n): f32 {
     return once;
 }
 
-# Gives `r` the status and a copy of the `n` HVec2f records at `points`, and measures them. The points may lie among its
-# own: then there is room for them already, and nothing moves away.
+# Gives `r` the status and a copy of the `n` HVec2f records at `points`, and measures them. The points may be some of
+# those it has: then there is room for them already, and nothing moves away.
 #must_use
 fn _raasta_path_set(r: *RaastaPathResult, status, points, n, err: *RaastaError): i64 {
     var b: *RaastaBuf = _raasta_path_points(r);

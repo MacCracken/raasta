@@ -41,6 +41,7 @@ class Rules:
     zero_tests: bool = True         # M20, M22 to M25: what is tested for zero is compared with zero, at every scale
     whole_outline: bool = True      # an outline that runs out of ears is refused, not half covered (P4)
     no_spikes: bool = True          # a merged polygon that turns back on itself is not convex (P4)
+    once_round: bool = True         # nor is one that goes round twice, or that hides a corner behind a point that is there twice
     every_border: bool = True       # a point on a border is in every polygon it touches, for a search (P4)
     cost_checked: bool = True       # M29: a NaN cost is refused, and a negative one is free
     walk_to_links: bool = True      # E6: the walk to an off-mesh link and from it is charged

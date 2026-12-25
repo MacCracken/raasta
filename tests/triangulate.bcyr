@@ -1,0 +1,92 @@
+# triangulate.bcyr — the twin of 1.1.0's bench of triangulation: a round outline of twenty corners.
+#
+# A call frees what it makes, as Rust's does. The times in docs/benchmarks-rust-v-cyrius.md hold the loop itself too,
+# whose own time is printed last. Another number of triangles, or other ones, fail the harness.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+
+enum What {
+    EARS = 0;
+    NOTHING = 1;
+}
+
+const CORNERS = 20;
+
+var bad = 0;
+var count = 0;                     # a digest of all triangles
+var outline: i64[CORNERS];         # HVec2f records
+
+# Puts 1.1.0's corners in place, f32 arithmetic and all.
+fn build(): i64 {
+    var full: f32 = _RAASTA_TAU;
+    for (var i = 0; i < CORNERS; i += 1) {
+        var wide: f64 = full;
+        var times: f32 = wide * f64_from(i);
+        wide = times;
+        var angle: f32 = wide / 20.0;
+        wide = angle;
+        var s, c = _raasta_sin_cos(wide);
+        var x: f32 = c;
+        var y: f32 = s;
+        var p: *HVec2f = _raasta_vec2_at(&outline + 8 * i);
+        wide = x;
+        p.x = wide * 10.0;
+        wide = y;
+        p.y = wide * 10.0;
+    }
+    return 0;
+}
+
+# One call.
+fn call(what): i64 {
+    if (what == EARS) {
+        var out: RaastaBuf;
+        raasta_buf_init(&out, 0);
+        if (raasta_triangulate(&outline, CORNERS, &out, 0) != RAASTA_ERR_NONE) { bad = bad + 1; }
+        var last: *RaastaTriangle = _raasta_triangle_at(out.ptr + (out.len - 1) * sizeof(RaastaTriangle));
+        count = count + 10000 * out.len + 100 * last.a + last.b;
+        raasta_buf_drop(&out);
+    }
+    return 0;
+}
+
+# Times calls that count `each`, in windows of `n`. The least window is the figure to take, for other work on the host
+# only ever adds to one.
+fn time_calls(name: cstring, what, windows, n, each): i64 {
+    count = 0;
+    var b = bench_new(name);
+    for (var w = 0; w < windows; w += 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n; i += 1) { call(what); }
+        bench_batch_stop(b, n);
+    }
+    if (count != windows * n * each) {
+        bad = bad + 1;
+        print_num(count / (windows * n));
+        println(" is what a call counts");
+    }
+    return bench_report(b);
+}
+
+# Times the twin.
+fn main(): i64 {
+    alloc_init();
+    build();
+
+    # rust benches/benchmarks.rs: triangulate_20gon
+    time_calls("triangulate_20gon", EARS, 200, 500, 181718);
+
+    time_calls("the floor: a call that asks nothing", NOTHING, 20, 100000, 0);
+    return bad > 0;
+}
+
+var r = main();
+sys_exit_group(r);

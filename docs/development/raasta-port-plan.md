@@ -3,7 +3,7 @@
 > **ACCEPTED, 2026-12-21**: the maintainer took D1–D21 (§0.2) and E1–E8 (§3.4) as proposed. Drafted 2026-12-20, and reviewed
 > 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). **M0 began on 2026-12-22**; [`state.md`](state.md) says how far it is.
 > Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it. E10–E14 were accepted on 2026-12-22, and E15–E19 on 2026-12-23. E20–E23
-> were found on 2026-12-23 and are open; M4 needs them. E24 to E27 were found and accepted on 2026-12-24. So were E28 and E29.
+> were found on 2026-12-23 and accepted on 2026-12-25. E24 to E27 were found and accepted on 2026-12-24. So were E28 and E29.
 >
 > **The goal**, in the maintainer's words (2026-12-20): "Rust is taken as functionality and features - accuracy is the
 > oracle. Moving away from Rust do not make oracles in that language. Bridges can be held until after primary port
@@ -305,10 +305,10 @@ accepted form, and 1.1.0's as an option. The measured differences are rows 53 to
 | E18 | `set_goal` to a goal without a path returns `false`, but keeps the new goal beside the old polygons. The corridor's string then ends outside its last polygon | **Leave the corridor as it was**, its goal included | as now, and document that a failed call spoils the corridor |
 | E19 | `triangulate` and `bake` ask for a simple outline. One that touches or crosses itself can run out of ears: two squares joined at a corner give **half a mesh without a word**, and a hole on a slit gives none | **Report it**: `RAASTA_ERR_INVALID_PARAMETER` and no triangles. The ear cutter knows when it is stuck, so this costs nothing. An outline that crosses itself and still has ears to cut is not noticed | return the part that was cut, as now |
 
-**Found by P4 on the radius, 2026-12-23: OPEN, the maintainer's to accept.** E3 says what a radius does; these say in what form it comes
-out. The model has the proposed form. The measured differences are rows 58 to 67 of [ADR 005](../adr/005-port-api-divergences.md).
+**Found by P4 on the radius, 2026-12-23, and accepted by the maintainer, 2026-12-25.** E3 says what a radius does; these say in what form it comes
+out. The model has the accepted form. The measured differences are rows 58 to 67 of [ADR 005](../adr/005-port-api-divergences.md).
 
-| # | Question | Proposed | Otherwise |
+| # | Question | Accepted | Not chosen |
 |---|---|---|---|
 | E20 | Ground that keeps its distance from walls is not convex: corners cut arcs out of it, and a wall's end can split it. What does `erode_navmesh` return for a polygon like that? | **Several convex polygons, with new ids in a row**, each with the cost and layer of the one it comes from. 1.1.0 already gives new ids when a polygon vanishes | the largest convex piece alone. One polygon stays one, and good ground is given up, doors among it |
 | E21 | How is a portal too narrow for the agent reported, when the path comes back as well? | **As the clearance the string really keeps**, through an out-pointer that may be 0. It equals the radius when there is room, so one comparison answers the question, and otherwise it says how large an agent would fit. It is 0 without a radius or without a string | an error code or a flag beside the path, which does not say how much is missing |
@@ -361,7 +361,7 @@ It is row 105 of [ADR 005](../adr/005-port-api-divergences.md), and `surface_par
 | M1 | `error`, `logging`, `path`, `lib` *(plus math, memory, heap and JSON parts)* | 187 | 14 | `constants` (generated), `mathx`, `owned`, `heap`, `error`, `json`, `logging`, `path` |
 | M2 | `grid`, `query`, `influence` | 1,858 | 156 | `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence` |
 | M3 | `dstar`, `incremental`, `hpa`, `batch` | 1,361 | 77 | one each |
-| M4 | `triangulate`, `offmesh`, `mesh`, `smooth`, `corridor` | 2,053 | 160 | `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `smooth`, `corridor` |
+| M4 | `triangulate`, `offmesh`, `mesh`, `smooth`, `corridor` | 2,053 | 160 | `plane`, `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `smooth`, `corridor` |
 | M5 | `mesh3d`, `tiled`, `multilayer` | 1,231 | 62 | one each |
 | M6 | `region_mesh`, `collider_nav`, `heightfield`, `voxel` | 1,405 | 72 | one each |
 | M7 | `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo`, `crowd` | 1,191 | 145 | one each |
@@ -583,6 +583,11 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-25**: M4's first part is done: triangulation, and the exact sign that the mesh modules share. It brought up no choice. Its
+  differences from 1.1.0 are ADR 005 rows 122 to 124.
+- **2026-12-25**: M4 is taken in five parts: `triangulate`; `mesh`, with its polygons, baking, queries and formats; `offmesh` and the searches; erosion
+  and carving; string pulling and corridors, with the milestone's close.
+- **2026-12-25**: the maintainer: "Take all as proposed", to E20–E23.
 - **2026-12-25**: M3 is done: its surface is carried whole, 110 items, its 77 tests are ported and its 4 benches have their twins. The third part, HPA\*,
   brought up no choice. M4 needs the maintainer's answers to E20 to E23.
 - **2026-12-25**: M3's second part is done: the incremental search and the batcher. It brought up no choice. The nine bench twins that waited for a quiet

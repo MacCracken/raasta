@@ -1,0 +1,68 @@
+# plane.cyr — on which side of a line a point lies: the exact sign that decides every structure on a mesh (D9, ADR 005
+# row 43).
+# own: 1.1.0 has glam's `perp_dot` in f32, and compares it with small numbers
+#
+# hisab's orient2d_sign gives the sign exactly, but as a call for each it makes a loop over a mesh's edges up to six
+# times as long. P5 measured this form instead: two products and their difference, inline, whose sign is taken where
+# rounding cannot have changed it; then the zeros that need no arithmetic, of which meshes made of cells are full; and
+# hisab for the rest.
+
+# Twice what the rounding of a determinant of two products can come to, for each unit of their sizes: 2^-50.
+const _RAASTA_SIDE_ROUNDING = 0.00000000000000088817841970012523233890533447265625;
+
+# The sign of l - r, two rounded products, where rounding cannot have changed it, and otherwise 0. The least normal f64
+# covers products that lose digits below it.
+#must_use
+#inline
+fn _raasta_side_clear(l: f64, r: f64): i64 {
+    var d: f64 = l - r;
+    var most: f64 = f64_add(_RAASTA_SIDE_ROUNDING * (f64_abs(l) + f64_abs(r)), F64_TINY);
+    if (d > most) { return 1; }
+    if (d < -most) { return -1; }
+    return 0;
+}
+
+# 1 when c lies left of the line from a to b, -1 when right of it, 0 when on it, exactly. The coordinates must be
+# finite: with one that is not, the answer means nothing.
+#must_use
+#inline
+fn _raasta_side(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): i64 {
+    var s = _raasta_side_clear((bx - ax) * (cy - ay), (cx - ax) * (by - ay));
+    if (s != 0) { return s; }
+    return _raasta_side_near(ax, ay, bx, by, cx, cy);
+}
+
+# _raasta_side for a c so near the line that f64 arithmetic cannot tell.
+#must_use
+fn _raasta_side_near(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64): i64 {
+    # Three points on an upright or a level line, or two that are one.
+    if ((ax == bx && (bx == cx || ay == by)) || (ay == by && by == cy)) { return 0; }
+    if ((cx == ax && cy == ay) || (cx == bx && cy == by)) { return 0; }
+    var refused, s = orient2d_sign(ax, ay, bx, by, cx, cy);
+    if (refused != 0) { return 0; }
+    return s;
+}
+
+# _raasta_side for the vectors a, b and c.
+#must_use
+fn _raasta_turn(a: *HVec2f, b: *HVec2f, c: *HVec2f): i64 {
+    var ax: f64 = a.x;
+    var ay: f64 = a.y;
+    var bx: f64 = b.x;
+    var by: f64 = b.y;
+    var cx: f64 = c.x;
+    var cy: f64 = c.y;
+    return _raasta_side(ax, ay, bx, by, cx, cy);
+}
+
+# 1 when every coordinate of the `n` HVec2f records at `points` is finite.
+#must_use
+fn _raasta_all_finite(points, n): i64 {
+    for (var k = 0; k < n; k += 1) {
+        var at: *HVec2f = _raasta_vec2_at(points + k * sizeof(HVec2f));
+        var x: f64 = at.x;
+        var y: f64 = at.y;
+        if (f64_is_finite(x) == 0 || f64_is_finite(y) == 0) { return 0; }
+    }
+    return 1;
+}

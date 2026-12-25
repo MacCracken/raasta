@@ -1,0 +1,548 @@
+# triangulate.tcyr — outlines cut into triangles, and triangles joined into convex polygons: the tests of 1.1.0's
+# triangulate.rs, and what the port adds, which is the exact sign, refusals, and memory that is owned, can run out, and
+# is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+
+const MOST = 64;
+
+var outline: i64[MOST];                                    # HVec2f records
+var corners = 0;                                           # how many of them count
+var tris: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var polys: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var ends: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# Adds the corner (x, y) to the outline.
+fn at(x: f64, y: f64): i64 {
+    var p: *HVec2f = _raasta_vec2_at(&outline + 8 * corners);
+    p.x = x;
+    p.y = y;
+    corners = corners + 1;
+    return 0;
+}
+
+# Makes the outline a rectangle from (x, y) on.
+fn box(x: f64, y: f64, w: f64, h: f64): i64 {
+    corners = 0;
+    at(x, y);
+    at(x + w, y);
+    at(x + w, y + h);
+    return at(x, y + h);
+}
+
+# Makes the outline 1.1.0's L.
+fn ell(): i64 {
+    corners = 0;
+    at(0.0, 0.0);
+    at(2.0, 0.0);
+    at(2.0, 1.0);
+    at(1.0, 1.0);
+    at(1.0, 2.0);
+    return at(0.0, 2.0);
+}
+
+# Makes the outline a round one of n corners.
+fn round(n, r: f64): i64 {
+    corners = 0;
+    for (var i = 0; i < n; i += 1) {
+        var s, c = _raasta_sin_cos(_RAASTA_TAU * f64_from(i) / f64_from(n));
+        at(c * r, s * r);
+    }
+    return 0;
+}
+
+# Turns the outline round.
+fn reverse(): i64 {
+    for (var i = 0; i < corners / 2; i += 1) {
+        var p = outline[i];
+        outline[i] = outline[corners - 1 - i];
+        outline[corners - 1 - i] = p;
+    }
+    return 0;
+}
+
+# Cuts the outline, which has to go well, and returns the number of its triangles.
+fn cut(): i64 {
+    assert_eq(raasta_triangulate(&outline, corners, &tris, 0), RAASTA_ERR_NONE, "an outline");
+    return tris.len;
+}
+
+# Joins the triangles, which has to go well, and returns the number of polygons.
+fn join(): i64 {
+    var e = raasta_merge_convex(&outline, corners, tris.ptr, tris.len, &polys, &ends, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a merge");
+    return ends.len;
+}
+
+# Twice the area of the polygon of the n vertices whose indices are at p.
+fn twice(p, n): f64 {
+    var sum: f64 = 0.0;
+    var o: *HVec2f = _raasta_vec2_at(&outline + 8 * load64(p));
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    for (var k = 1; k + 1 < n; k += 1) {
+        var a: *HVec2f = _raasta_vec2_at(&outline + 8 * load64(p + 8 * k));
+        var b: *HVec2f = _raasta_vec2_at(&outline + 8 * load64(p + 8 * k + 8));
+        var ax: f64 = a.x;
+        var ay: f64 = a.y;
+        var bx: f64 = b.x;
+        var by: f64 = b.y;
+        sum = sum + (ax - ox) * (by - oy) - (bx - ox) * (ay - oy);
+    }
+    return sum;
+}
+
+# The area of all triangles; -1 when one of them has none, runs clockwise, or names a vertex past the outline's.
+fn area(): f64 {
+    var sum: f64 = 0.0;
+    for (var k = 0; k < tris.len; k += 1) {
+        var t: *RaastaTriangle = _raasta_triangle_at(tris.ptr + k * sizeof(RaastaTriangle));
+        if (t.a < 0 || t.b < 0 || t.c < 0 || t.a >= corners || t.b >= corners || t.c >= corners) { return -1.0; }
+        var one: f64 = twice(t, 3);
+        if (one <= 0.0) { return -1.0; }
+        sum = sum + one / 2.0;
+    }
+    return sum;
+}
+
+# Where polygon k begins in `polys`.
+fn first(k): i64 {
+    if (k == 0) { return 0; }
+    return load64(ends.ptr + 8 * k - 8);
+}
+
+# How many corners polygon k has.
+fn size(k): i64 { return load64(ends.ptr + 8 * k) - first(k); }
+
+# 1 when every corner of every polygon lies left of each of its edges, or on it.
+fn convex(): i64 {
+    for (var k = 0; k < ends.len; k += 1) {
+        var p = polys.ptr + 8 * first(k);
+        var n = size(k);
+        for (var i = 0; i < n; i += 1) {
+            var a: *HVec2f = _raasta_vec2_at(&outline + 8 * load64(p + 8 * i));
+            var b: *HVec2f = _raasta_vec2_at(&outline + 8 * load64(p + 8 * ((i + 1) % n)));
+            for (var j = 0; j < n; j += 1) {
+                if (_raasta_turn(a, b, _raasta_vec2_at(&outline + 8 * load64(p + 8 * j))) < 0) { return 0; }
+            }
+        }
+    }
+    return 1;
+}
+
+# triangulate.rs, `triangulate`.
+fn ported_triangles() {
+    test_group("1.1.0's tests of triangles");
+    # rust src/triangulate.rs: triangle_passthrough
+    corners = 0;
+    at(0.0, 0.0);
+    at(1.0, 0.0);
+    at(0.5, 1.0);
+    assert_eq(cut(), 1, "a triangle is one");
+    # rust src/triangulate.rs: square_two_triangles
+    box(0.0, 0.0, 1.0, 1.0);
+    assert_eq(cut(), 2, "a square is two");
+    # rust src/triangulate.rs: pentagon
+    round(5, 1.0);
+    assert_eq(cut(), 3, "five corners make three");
+    # rust src/triangulate.rs: concave_l_shape
+    ell();
+    assert(cut() == 4 && area() == 3.0, "an L is four, each with an area");
+    # rust src/triangulate.rs: cw_polygon_handled
+    box(0.0, 0.0, 1.0, 1.0);
+    reverse();
+    assert(cut() == 2 && area() == 1.0, "a clockwise square is two that are not");
+    # rust src/triangulate.rs: degenerate_too_few
+    corners = 0;
+    assert_eq(cut(), 0, "nothing has none");
+    at(0.0, 0.0);
+    assert_eq(cut(), 0, "a point has none");
+    at(1.0, 1.0);
+    assert_eq(cut(), 0, "two points have none");
+    # rust src/triangulate.rs: triangulate_points_returns_vertices
+    box(0.0, 0.0, 1.0, 1.0);
+    var points: RaastaBuf;
+    raasta_buf_init(&points, 0);
+    var e = raasta_triangulate_points(&outline, corners, &points, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a square's triangles as points");
+    var known = 0;
+    for (var k = 0; k < points.len; k += 1) {
+        for (var i = 0; i < 4; i += 1) {
+            if (load64(points.ptr + 8 * k) == outline[i]) { known = known + 1; }
+        }
+    }
+    assert(points.len == 6 && known == 6, "... are three of its corners each");
+    raasta_buf_drop(&points);
+    # rust src/triangulate.rs: all_indices_valid
+    corners = 0;
+    at(0.0, 0.0);
+    at(3.0, 0.0);
+    at(3.0, 1.0);
+    at(2.0, 1.0);
+    at(2.0, 2.0);
+    at(0.0, 2.0);
+    assert(cut() == 4 && area() == 5.0, "every index is a vertex's");
+    # rust src/triangulate.rs: large_convex_polygon
+    round(20, 10.0);
+    assert(cut() == 18 && area() > 309.0 && area() < 309.02, "twenty corners make eighteen");
+    # rust src/triangulate.rs: closed_ring_input_is_fully_triangulated
+    box(0.0, 0.0, 2.0, 2.0);
+    at(0.0, 0.0);
+    var used = 0;
+    assert(cut() == 2 && area() == 4.0, "a ring that is closed again");
+    for (var k = 0; k < 6; k += 1) {
+        if (load64(tris.ptr + 8 * k) == 4) { used = 1; }
+    }
+    assert_eq(used, 0, "... and the corner that closes it is not used");
+    # rust src/triangulate.rs: consecutive_duplicates_are_skipped
+    corners = 0;
+    at(0.0, 0.0);
+    at(4.0, 0.0);
+    at(4.0, 0.0);
+    at(4.0, 4.0);
+    at(0.0, 4.0);
+    assert(cut() == 2 && area() == 16.0, "a corner that is there twice");
+    # rust src/triangulate.rs: cw_triangle_is_returned_ccw
+    corners = 0;
+    at(0.0, 0.0);
+    at(0.0, 3.0);
+    at(3.0, 0.0);
+    assert(cut() == 1 && area() == 4.5, "a clockwise triangle is turned");
+    return 0;
+}
+
+# triangulate.rs, `merge_convex`.
+fn ported_parts() {
+    test_group("1.1.0's tests of convex parts");
+    # rust src/triangulate.rs: merge_square_triangles
+    box(0.0, 0.0, 1.0, 1.0);
+    cut();
+    assert(join() == 1 && size(0) == 4, "two triangles are a square again");
+    # rust src/triangulate.rs: merge_concave_stays_split
+    ell();
+    cut();
+    assert(join() > 1 && ends.len < tris.len && convex() == 1, "an L stays in parts, and each is convex");
+    # rust src/triangulate.rs: merge_empty
+    assert_eq(raasta_merge_convex(0, 0, 0, 0, &polys, &ends, 0), RAASTA_ERR_NONE, "a merge of nothing");
+    assert(polys.len == 0 && ends.len == 0, "... is nothing");
+    # rust src/triangulate.rs: merge_single_triangle
+    corners = 0;
+    at(0.0, 0.0);
+    at(1.0, 0.0);
+    at(0.5, 1.0);
+    cut();
+    assert(join() == 1 && size(0) == 3, "a triangle alone stays one");
+    # rust src/triangulate.rs: merge_convex_polygon_fully_merges
+    round(6, 1.0);
+    assert_eq(cut(), 4, "six corners make four");
+    assert(join() == 1 && size(0) == 6 && convex() == 1, "... which are six corners again");
+    return 0;
+}
+
+# The answers whose bits parity.tcyr has for outlines as they should be, in places that the golden rows cannot reach.
+fn far_and_small() {
+    test_group("where 1.1.0 loses the sign");
+    # Row 45: what is below 1.2e-7 was no area.
+    box(0.0, 0.0, 0.0001, 0.0001);
+    assert_eq(cut(), 2, "a square with sides of a ten-thousandth");
+    assert(join() == 1 && size(0) == 4, "... and it is one again");
+    box(1000000.0, -1000000.0, 0.25, 0.25);
+    assert(cut() == 2 && area() == 0.0625, "a small square a million away");
+    box(0.0, 0.0, 1.0, 1.0);
+    at(-0.0, -0.0);
+    assert_eq(cut(), 2, "a zero of the other sign closes the ring");
+    return 0;
+}
+
+# 1 when `err` is a RAASTA_ERR_INVALID_PARAMETER with that text. It is forgotten then.
+fn refused(err: *RaastaError, e, why: cstring): i64 {
+    var good = e == RAASTA_ERR_INVALID_PARAMETER && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    raasta_error_drop(err);
+    return good;
+}
+
+# Cuts the outline, which has to be refused for that reason and to leave no triangle.
+fn cannot(why: cstring): i64 {
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    var points: RaastaBuf;
+    raasta_buf_init(&points, 0);
+    var had = _raasta_buf_reserve(&points, 3, 8) | _raasta_buf_reserve(&tris, 3, 24);
+    points.len = 3;
+    tris.len = 3;
+    var good = had == RAASTA_ERR_NONE;
+    good = good & refused(&err, raasta_triangulate(&outline, corners, &tris, &err), why);
+    good = good & refused(&err, raasta_triangulate_points(&outline, corners, &points, &err), why);
+    good = good & (tris.len == 0) & (points.len == 0);
+    good = good & (raasta_triangulate(&outline, corners, &tris, 0) == RAASTA_ERR_INVALID_PARAMETER);
+    raasta_buf_drop(&points);
+    return good;
+}
+
+# Joins the triangle (a, b, c), which has to be refused for that reason and to leave no polygon.
+fn cannot_join(a, b, c, count, why: cstring): i64 {
+    var t: i64[3];
+    t[0] = a;
+    t[1] = b;
+    t[2] = c;
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    var had = _raasta_buf_reserve(&polys, 3, 8) | _raasta_buf_reserve(&ends, 1, 8);
+    polys.len = 3;
+    ends.len = 1;
+    var e = raasta_merge_convex(&outline, corners, &t, count, &polys, &ends, &err);
+    var good = had == RAASTA_ERR_NONE && polys.len == 0 && ends.len == 0;
+    return good & refused(&err, e, why);
+}
+
+# What is refused, and what is only empty.
+fn refusals() {
+    test_group("what is refused");
+    var touches = "an outline that touches or crosses itself";
+    box(0.0, 0.0, 1.0, 1.0);
+    corners = -1;
+    assert_eq(cannot("a count of vertices below 0"), 1, "fewer than no vertices");
+    # Two squares that touch at a corner: 1.1.0 returned one of them.
+    corners = 0;
+    at(0.0, 0.0);
+    at(1.0, 0.0);
+    at(1.0, 1.0);
+    at(2.0, 1.0);
+    at(2.0, 2.0);
+    at(1.0, 2.0);
+    at(1.0, 1.0);
+    at(0.0, 1.0);
+    assert_eq(cannot(touches), 1, "two squares that touch at a corner");
+    # The last three corners run clockwise, or lie on a line: 1.1.0 returned them.
+    corners = 0;
+    at(2.0, 0.0);
+    at(1.0, 1.0);
+    at(1.0, 0.0);
+    at(2.0, 1.0);
+    at(0.0, 1.0);
+    assert_eq(cannot(touches), 1, "a last triangle without area");
+    # The lowest vertex is the end of a spike.
+    corners = 0;
+    at(0.0, 0.0);
+    at(4.0, 0.0);
+    at(4.0, 4.0);
+    at(2.0, 0.0);
+    assert_eq(cannot(touches), 1, "a spike at the lowest vertex");
+    box(0.0, 0.0, 1.0, 1.0);
+    at(0.0, F64_NAN);
+    assert_eq(cannot("a vertex that is not finite"), 1, "a NaN");
+    box(0.0, 0.0, 1.0, 1.0);
+    outline[1] = load32(&F32_INFINITY);
+    assert_eq(cannot("a vertex that is not finite"), 1, "an infinite x");
+    corners = 0;
+    for (var i = 0; i < 6; i += 1) { at(f64_from(i * 5 % 6), f64_from(i * 5 % 6)); }
+    assert_eq(cut(), 0, "corners on a line have no triangle, and that is no error");
+
+    box(0.0, 0.0, 1.0, 1.0);
+    assert_eq(cannot_join(0, 1, 4, 1, "a triangle's vertex that is none"), 1, "an index past the vertices");
+    assert_eq(cannot_join(0, -1, 2, 1, "a triangle's vertex that is none"), 1, "an index below 0");
+    assert_eq(cannot_join(0, 1, 2, -1, "a count of triangles below 0"), 1, "fewer than no triangles");
+    at(F64_NAN, 0.0);
+    assert_eq(cannot_join(0, 1, 2, 1, "a vertex that is not finite"), 1, "a NaN");
+    corners = -1;
+    assert_eq(cannot_join(0, 1, 2, 1, "a count of vertices below 0"), 1, "fewer than no vertices");
+    return 0;
+}
+
+# Triangles that are in no order, and triangles all round a point.
+fn order() {
+    test_group("merges that are no outline's");
+    # A strip of three squares.
+    corners = 0;
+    for (var x = 0; x < 4; x += 1) { at(f64_from(x), 0.0); }
+    for (var x = 0; x < 4; x += 1) { at(f64_from(x), 1.0); }
+    tris.len = 0;
+    for (var x = 2; x >= 0; x -= 1) {
+        var t: i64[6];
+        t[0] = x;
+        t[1] = x + 1;
+        t[2] = x + 5;
+        t[3] = x;
+        t[4] = x + 5;
+        t[5] = x + 4;
+        assert_eq(_raasta_buf_append(&tris, &t, 2, sizeof(RaastaTriangle)), RAASTA_ERR_NONE, "two triangles");
+    }
+    assert(join() == 1 && size(0) == 8 && convex() == 1, "three squares in a row are one");
+    # The six corners round a point: 1.1.0 can leave a polygon that turns back on itself (row 52).
+    round(6, 1.0);
+    at(0.0, 0.0);
+    tris.len = 0;
+    for (var i = 0; i < 6; i += 1) {
+        var f: i64[3];
+        f[0] = i;
+        f[1] = (i + 1) % 6;
+        f[2] = 6;
+        assert_eq(_raasta_buf_append(&tris, &f, 1, sizeof(RaastaTriangle)), RAASTA_ERR_NONE, "a triangle");
+    }
+    assert(join() == 2 && convex() == 1 && size(0) + size(1) == 10, "six triangles round a point are two halves");
+    return 0;
+}
+
+var given = 0;                     # blocks that the Allocator below handed out
+
+# Hands out a block of the freelist, and counts it.
+fn count_alloc(state, n): i64 {
+    given = given + 1;
+    return fl_alloc(n);
+}
+
+# Takes a block back.
+fn count_free(state, p): i64 { return fl_free(p); }
+
+# Makes the outline the corners of eight triangles that share nothing, and `tris` those triangles.
+fn apart(): i64 {
+    corners = 0;
+    tris.len = 0;
+    for (var i = 0; i < 8; i += 1) {
+        var t: i64[3];
+        for (var j = 0; j < 3; j += 1) { t[j] = corners + j; }
+        at(f64_from(2 * i), 0.0);
+        at(f64_from(2 * i + 1), 0.0);
+        at(f64_from(2 * i), 1.0);
+        if (_raasta_buf_append(&tris, &t, 1, sizeof(RaastaTriangle)) != RAASTA_ERR_NONE) { return 0; }
+    }
+    return 1;
+}
+
+# 1 when `err` is a RAASTA_ERR_OUT_OF_MEMORY with that text, and `e` is its code.
+fn starved(err: *RaastaError, e, why: cstring): i64 {
+    if (e != RAASTA_ERR_OUT_OF_MEMORY || err.code != e || err.msg.len != strlen(why)) { return 0; }
+    return memeq(err.msg.ptr, why, err.msg.len);
+}
+
+# Each allocation is refused in turn: what was there stays.
+fn memory() {
+    test_group("memory that runs out");
+    var points: RaastaBuf;
+    var err: RaastaError;
+    raasta_buf_init(&points, 0);
+    raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
+    raasta_buf_drop(&tris);
+    raasta_buf_drop(&polys);
+    raasta_buf_drop(&ends);
+    var live = fl_live_count();
+    var good = 1;
+    var short: i64[3];                                         # how often each of the three had too little
+    short[0] = 0;
+    short[1] = 0;
+    short[2] = 0;
+    for (var k = 0; k < 6; k += 1) {
+        # A square's answers are there first.
+        box(0.0, 0.0, 1.0, 1.0);
+        good = good && cut() == 2 && join() == 1;
+        good = good && raasta_triangulate_points(&outline, corners, &points, 0) == RAASTA_ERR_NONE;
+        var had: i64[12];
+        memcpy(&had, tris.ptr, 48);
+        memcpy(&had + 48, points.ptr, 48);
+
+        round(40, 10.0);
+        fl_fail_after(k);
+        var e = raasta_triangulate(&outline, corners, &tris, &err);
+        fl_fail_after(0 - 1);
+        if (e != RAASTA_ERR_NONE) {
+            short[0] = short[0] + 1;
+            good = good && starved(&err, e, "an outline's triangles") == 1;
+            good = good && tris.len == 2 && memeq(tris.ptr, &had, 48) == 1;
+        }
+        fl_fail_after(k);
+        e = raasta_triangulate_points(&outline, corners, &points, &err);
+        fl_fail_after(0 - 1);
+        if (e != RAASTA_ERR_NONE) {
+            short[1] = short[1] + 1;
+            good = good && starved(&err, e, "an outline's triangles") == 1;
+            good = good && points.len == 6 && memeq(points.ptr, &had + 48, 48) == 1;
+        }
+
+        good = good && apart() == 1;
+        memcpy(&had, polys.ptr, 32);
+        fl_fail_after(k);
+        e = raasta_merge_convex(&outline, corners, tris.ptr, tris.len, &polys, &ends, &err);
+        fl_fail_after(0 - 1);
+        if (e != RAASTA_ERR_NONE) {
+            short[2] = short[2] + 1;
+            good = good && starved(&err, e, "the convex parts of a mesh") == 1;
+            good = good && polys.len == 4 && memeq(polys.ptr, &had, 32) == 1;
+            good = good && ends.len == 1 && load64(ends.ptr) == 4;
+        } else {
+            good = good && polys.len == 24 && ends.len == 8;
+        }
+        raasta_buf_drop(&tris);
+        raasta_buf_drop(&polys);
+        raasta_buf_drop(&ends);
+        raasta_buf_drop(&points);
+        good = good && fl_live_count() == live;
+    }
+    assert_eq(good, 1, "a refused call leaves what was there, and holds nothing");
+    assert(short[0] == 2 && short[1] == 3 && short[2] == 3, "each of the blocks was refused");
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# The caller's allocator gives the answers' memory, once: a second call of the same size takes none for them.
+fn owners() {
+    test_group("whose memory the answers are");
+    var own = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    raasta_buf_init(&tris, own);
+    raasta_buf_init(&polys, own);
+    raasta_buf_init(&ends, own);
+    round(30, 5.0);
+    cut();
+    assert_eq(given, 1, "one block for the triangles");
+    join();
+    assert_eq(given, 3, "... and one each for the polygons and their ends");
+    var tight = tris.cap == 28 * sizeof(RaastaTriangle) && polys.cap == 30 * 8 && ends.cap == 32;
+    assert_eq(tight, 1, "... with no more room than they need");
+    cut();
+    join();
+    assert_eq(given, 3, "a second time none");
+    var points: RaastaBuf;
+    raasta_buf_init(&points, own);
+    assert_eq(raasta_triangulate_points(&outline, corners, &points, 0), RAASTA_ERR_NONE, "the same as points");
+    assert_eq(given, 4, "one block for the points, and none of the caller's for the work");
+    raasta_buf_drop(&points);
+    raasta_buf_drop(&tris);
+    raasta_buf_drop(&polys);
+    raasta_buf_drop(&ends);
+    raasta_buf_init(&tris, 0);
+    raasta_buf_init(&polys, 0);
+    raasta_buf_init(&ends, 0);
+    return 0;
+}
+
+# Every group.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    ported_triangles();
+    ported_parts();
+    far_and_small();
+    refusals();
+    order();
+    memory();
+    owners();
+    raasta_buf_drop(&tris);
+    raasta_buf_drop(&polys);
+    raasta_buf_drop(&ends);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

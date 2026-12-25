@@ -56,6 +56,8 @@ modules = [
     "src/incremental.cyr",
     "src/batch.cyr",
     "src/hpa.cyr",
+    "src/plane.cyr",
+    "src/triangulate.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

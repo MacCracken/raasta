@@ -37,7 +37,7 @@ Figures are ns per call. "—" is a twin not yet landed, and "— ³" one that h
 | `navmesh_path_1000_polys` | 29,097 | — |
 | `navmesh_bake_square` | 1,426 | — |
 | `navmesh_bake_l_shape` | 2,486 | — |
-| `triangulate_20gon` | 661 | — |
+| `triangulate_20gon` | 661 | — ³ |
 | `funnel_smooth_20_points` | 69.0 | — |
 | `steer_seek` | folded | — |
 | `steer_arrive` | folded | — |

@@ -247,7 +247,7 @@ cases seek out walls and narrow places, so that is no rate for a real map. **Eac
 rows 45 and 58 to 61). The published examples come out right.
 
 **New, found by no audit**: `smooth_path` takes portals for walls and does not see the walls beside its corridor (row 62), and eroded
-polygons keep neighbours that they no longer meet (row 63). Four choices are the maintainer's, E20 to E23 (plan §3.4, rows 64 to 67).
+polygons keep neighbours that they no longer meet (row 63). Four choices were the maintainer's, E20 to E23 (plan §3.4, rows 64 to 67), and are taken as proposed.
 
 **What the sweep asks.** Of an eroded mesh: that every piece is convex, on the old ground and off every wall by the radius; that no more
 is lost than the arcs explain; and that pieces list each other exactly where they meet. Of a string: that it stays in its corridor, keeps
@@ -579,6 +579,51 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
+
+## Triangulation, M4 part 1
+
+**Three things came out of writing the Cyrius twin, and went into the model first**:
+
+- **The last three corners.** The ears are cut until three corners are left, and nobody asked which way those turn. An outline that crosses itself could so end with
+  a clockwise triangle, or one without area, and pass for a good one. They have to turn left now (ADR 005 row 123). With that the areas add up whenever an answer is given.
+- **A polygon that goes round twice** turns left at every corner, and is not convex. Triangles that overlap can be joined into one; an outline's own cannot (row 124).
+- **Two triangles that share an edge without length** share a point. Joining them gave a result with an edge that neither had, which the port's table of
+  edges has no place for. A search for rows that a planted fault would change found it: 22 of 40,000 heaps of triangles. They are left apart now, and in
+  40,000 heaps no join makes an edge that is new.
+
+**Of 4,000 random outlines** of three to nine corners on whole numbers, most of which cross or touch themselves:
+
+| | Cut | Refused | A line | A triangle clockwise or without area | Areas that do not add up |
+|---|---:|---:|---:|---:|---:|
+| 1.1.0's rules | 2,875 | 0 | 1,125 | 1,045 | 753 |
+| the port's | 991 | 2,841 | 168 | 0 | 0 |
+
+"A line" is an empty answer. 1.1.0 gives it too when it finds no ear at all, and so does not tell the two apart.
+
+**The sign's filter** needs the least normal number in its bound (P5), and no golden row asked for it. Products just above f64's range lose digits, and then a difference larger than
+rounding explains has the wrong sign: once in 60,000 triples of that size. Four such triples are rows now. The model lacked it too, and its signs are compared with fractions
+whenever rows are made.
+
+**Do the sweeps see a fault?** 34, one at a time, in the model: 30 are found. The first round found 26, and showed that nothing held joined polygons to their promise: a merge
+that gives up after one pass, or that forgets the new polygon's edges, still gives convex parts. They are held to it now. Golden rows pin three of the other four (which ear comes
+next, the edge without length, and a filter without a bound), and a triangle joined with itself never gives anything convex.
+
+**Planted faults: 165 of 180 are caught** in `plane` and `triangulate`, by the golden rows, the suite and the fuzzer. An untouched copy passes. The fifteen that are left change
+no answer: a step that only saves time, where the one after it finds the same (eight); a bound that is half as wide, and still wide enough (one); equal
+indices, which are the same whichever is taken (one); one more try of an ear that has just been refused (one); counting where a polygon starts to fall instead of where it starts to rise,
+and letting through one that does neither, which turns back on itself (two); and which outermost corner tells how the outline runs (two). An outline that is cut into left turns alone
+turns left at each of those, and any other is refused either way; 60,000 outlines agree.
+
+The first round caught 146 of the 179 that could be planted. **Ten were gaps**, and are caught now: products below f64's range (four), an outline whose only ear is the last one
+tried, which edge a merge goes back to after a join (two), and memory: how much the answers take, and whose the work is done in (three). Seven more changed nothing because the code
+that they changed did nothing. It is gone.
+
+**The literal checker had a hole.** `# own:` in a file's header says that its float literals are the port's own. It was looked for in every line, and a sentence in the middle of `path.cyr`
+began with it, so that file was never checked. Only the header counts now, and a case in the checker's self-test holds it to that. The file had nothing to report.
+
+**Not timed for the record yet**, as with HPA\*: the host is busy, with a load of 16 to 53.
+
+**The gate** passed whole at the first run, on x86_64, PE (wine) and aarch64 (qemu), and its 46 planted faults are caught as they should be.
 
 ## HPA\*, M3 part 3
 

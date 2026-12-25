@@ -14,10 +14,13 @@ from .rules import EPSILON, M, PORT
 # ── triangulation ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 def triangulate(verts, rules=PORT):
-    """Triangles as triples of indices, counter-clockwise, by cutting ears; [] for an outline without area, or refused because no ear is
-    left to cut, as only one that crosses or touches itself can end."""
+    """Triangles as triples of indices, counter-clockwise, by cutting ears; [] for an outline on one line, or of fewer than three vertices
+    that differ from the last. None is an outline that is refused (E19): with a vertex that is not finite, or one that touches or crosses itself
+    and runs out of ears."""
     e = rules.e
-    if len(verts) < 3 or rules.finite_only and not finite(*verts):
+    if rules.finite_only and not finite(*verts):
+        return None
+    if len(verts) < 3:
         return []
 
     def same(i, j):
@@ -36,8 +39,9 @@ def triangulate(verts, rules=PORT):
     if way < 0:
         ring.reverse()
     elif way == 0 and rules.exact_signs:
-        return []
-    if len(ring) == 3:
+        flat = all(orient_sign(verts[ring[0]], verts[ring[1]], verts[i]) == 0 for i in ring)
+        return [] if flat or not rules.whole_outline else None
+    if len(ring) == 3:                                          # `winding` has asked for its sign
         return [tuple(ring)]
     out, i, turns = [], 0, len(ring) ** 2
     while len(ring) > 3 and turns:
@@ -50,10 +54,10 @@ def triangulate(verts, rules=PORT):
                 i = 0
         else:
             i = (i + 1) % len(ring)
+    if rules.whole_outline and (len(ring) > 3 or corner(*(verts[i] for i in ring), rules) <= 0):
+        return None
     if len(ring) == 3:
         out.append(tuple(ring))
-    elif rules.whole_outline:
-        return []
     return out
 
 
@@ -111,7 +115,10 @@ def merge_convex(verts, triangles, rules=PORT):
 
 
 def _join(verts, one, two, edge, rules):
-    """The polygon of two that share an edge, from the vertex after it in the first; None when it is not convex."""
+    """The polygon of two that share an edge, from the vertex after it in the first; None when it is not convex, or when the edge has no
+    length: then they share a point, and no border."""
+    if rules.once_round and verts[edge[0]] == verts[edge[1]]:
+        return None
     def at(poly):
         return next(i for i in range(len(poly)) if tuple(sorted((poly[i], poly[(i + 1) % len(poly)]))) == edge)
     i, j = at(one), at(two)
@@ -122,9 +129,16 @@ def _join(verts, one, two, edge, rules):
 
 
 def _is_convex(verts, poly, rules):
-    least = 0.0 if rules.zero_tests else -EPSILON
-    for k in range(len(poly)):
-        a, b, c = (verts[poly[(k + d) % len(poly)]] for d in range(3))
+    """Whether every corner turns left or goes straight on, and the polygon goes round once: from edges that lead down, or level to the
+    left, it comes to one that does not exactly once. A point that follows an equal one is passed over."""
+    least, points = 0.0 if rules.zero_tests else -EPSILON, [verts[i] for i in poly]
+    if rules.once_round:
+        points = [p for k, p in enumerate(points) if p != points[k - 1]]
+        up = [(a[1], a[0]) < (b[1], b[0]) for a, b in zip(points, points[1:] + points[:1])]
+        if sum(up[k] and not up[k - 1] for k in range(len(up))) != 1:
+            return False
+    for k in range(len(points)):
+        a, b, c = (points[(k + d) % len(points)] for d in range(3))
         s = corner(a, b, c, rules)
         if s < least:
             return False
@@ -228,7 +242,7 @@ class NavMesh:
     @classmethod
     def bake(cls, outline, rules=PORT):
         mesh = cls(rules)
-        parts = merge_convex(outline, triangulate(outline, rules), rules)
+        parts = merge_convex(outline, triangulate(outline, rules) or [], rules)
         owners = {}
         for k, part in enumerate(parts):
             for a, b in zip(part, part[1:] + part[:1]):

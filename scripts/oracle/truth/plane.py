@@ -127,6 +127,20 @@ def judge_parts(outline, parts):
         raise Wrong(f"covers {float(covered / whole):.6g} of the outline")
 
 
+def judge_joined(points, parts):
+    """No two of `parts`, lists of indices, share an edge over which they could still be joined into one that is convex."""
+    owner = {side: k for k, part in enumerate(parts) for side in zip(part, part[1:] + part[:1])}
+    for (a, b), k in owner.items():
+        r = owner.get((b, a), k)
+        if r <= k or points[a] == points[b]:
+            continue
+        one, two = parts[k], parts[r]
+        i, j = one.index(b), two.index(a)
+        both = [points[v] for v in one[i:] + one[:i] + (two[j:] + two[:j])[1:-1]]
+        if is_convex(both) and is_simple([p for n, p in enumerate(both) if p != both[n - 1]]):
+            raise Wrong(f"parts {k} and {r} could be joined: {parts}")
+
+
 def inner_point(poly):
     """A point strictly inside a convex polygon."""
     for a, b in zip(poly[1:], poly[2:]):

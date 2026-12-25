@@ -14,7 +14,7 @@ def orient_sign(a, b, c):
     """1 when c lies left of a → b, −1 when right, 0 when on that line. The points must be finite."""
     left, right = (b[0] - a[0]) * (c[1] - a[1]), (c[0] - a[0]) * (b[1] - a[1])
     det = left - right
-    if abs(det) > 2.0 ** -50 * (abs(left) + abs(right)):
+    if abs(det) > 2.0 ** -50 * (abs(left) + abs(right)) + 2.0 ** -1022:     # the last for products that lose digits below f64's range
         return 1 if det > 0 else -1
     (ax, ay), (bx, by), (cx, cy) = ((Fraction(x), Fraction(y)) for x, y in (a, b, c))
     det = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)

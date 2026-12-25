@@ -76,12 +76,13 @@ def check_module(name, text, spec=None):
     problems = []
     lits = cyr_literals(text)
     used = {value(t) for _, _, t, _ in lits}
-    if re.search(r"^# own: \S", text, re.M):
+    header = re.match(r"(?:#.*\n)*", text)[0]                   # further down, a comment's line may begin with the word
+    if re.search(r"^# own: \S", header, re.M):
         for n, _, t, _ in lits:
             if Fraction(t.replace("_", "")) != Fraction(M.from_decimal(t.replace("_", ""))):
                 problems.append(f"{name}:{n}: {t} is not a binary64 exactly, in a file of its own literals")
         return problems, used
-    m = re.search(r"^# spec: (.+)$", text, re.M)
+    m = re.search(r"^# spec: (.+)$", header, re.M)
     files = [f.strip() for f in m.group(1).split(",")] if m else []
     if spec is None and any(f not in R.FILES for f in files):
         return [f"{name}: `# spec:` names a file the spec has not: {files}"], set()
@@ -120,7 +121,8 @@ def self_test():
         ("fn raasta_map_decay(x: f64): f64 {\n    return 0.9 * x;\n}\n", 1),                       # neither header
         ("# own: a kernel\nfn k(x: f64): f64 {\n    return 2.001953125 * x;\n}\n", 0),
         ("# own: a kernel\nfn k(x: f64): f64 {\n    return 2.002 * x;\n}\n", 1),                   # rounded
-        ("# own:\nfn k(x: f64): f64 {\n    return 0.5 * x;\n}\n", 1)]                              # no reason given
+        ("# own:\nfn k(x: f64): f64 {\n    return 0.5 * x;\n}\n", 1),                              # no reason given
+        (head + "\n# the points are its\n# own: they stay\nfn k(x: f64): f64 {\n    return 3.5 * x;\n}\n", 1)]   # not in the header
     for k, (text, want) in enumerate(cases):
         got, _ = check_module("case", text, spec)
         if len(got) != want:

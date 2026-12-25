@@ -20,7 +20,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M0 part 3: the reference solvers of plan §3.1, each checked against a second method | done 2026-12-22 |
 | M0 part 4a: the model of the grid modules and their conflict sweep (P4) | done 2026-12-22 |
 | M0 part 4b: the same for the navmeshes, string pulling and corridors, without a radius | done 2026-12-22 |
-| M0 part 4c: what an agent's radius does: erosion, and string pulling round corners (E3) | done 2026-12-23; E20 to E23 are open |
+| M0 part 4c: what an agent's radius does: erosion, and string pulling round corners (E3) | done 2026-12-23 |
 | M0 part 4d: 3D, tiled and layered navmeshes | done 2026-12-24 |
 | M0 part 4e: steering, ORCA and crowds | done 2026-12-24 |
 | M0 part 4f: baking and carving, and the closed forms' bound | done 2026-12-24 |
@@ -37,9 +37,11 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M3 part 1: `dstar` | done 2026-12-25 |
 | M3 part 2: `incremental` and `batch` | done 2026-12-25 |
 | M3 part 3: `hpa`, and the close of M3 | done 2026-12-25 |
-| M4–M9 | — |
+| M4 part 1: `triangulate`, and the sign that the mesh modules share | done 2026-12-25 |
+| M4 parts 2 to 5: `mesh`; `offmesh` and the searches; erosion and carving; string pulling and corridors, and the close of M4 | — |
+| M5–M9 | — |
 
-The split of M0 to M3 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
+The split of M0 to M4 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
 written** (plan §5).
 
 ### M0 part 1, 2026-12-22
@@ -117,7 +119,7 @@ written** (plan §5).
 - **The model** of `erode_navmesh`, and of `funnel_portals` and `smooth_path` with a radius: `model/erode.py`, `pull.py`.
 - **The sweep** (`sweeps/radius.py`): 4,295 new cases, 0 wrong; 269,012 in all, with four added to the navmeshes'. Each of the 5 new repairs is needed: 43 with the others.
 - **M1, M2, M4, M5 and the rest of M24 are confirmed** (ADR 005 rows 45 and 58 to 61), and two more conflicts are found (rows 62 and 63).
-- **Four choices are put to the maintainer**: E20 to E23 (plan §3.4).
+- **Four choices were put to the maintainer**: E20 to E23 (plan §3.4), taken as proposed on 2026-12-25.
 - **82 of 86 planted faults are caught**; the other four change no answer that can be called wrong. New seeds found five mistakes of the model
   that no fault could show, each in one string or two among some 36,000 checks. They are repaired, and each has a fixed case.
 - No Cyrius source changed.
@@ -368,12 +370,29 @@ written** (plan §5).
   In the gate 46 of 46. The whole gate passed. See [`port-parity.md`](port-parity.md).
 - **M3 is complete**: 110 of 110 items of its surface, 77 of 77 of its tests, and 4 of 4 of its benches.
 
+### M4 part 1, 2026-12-25
+
+- **`triangulate`**: a simple outline cut into triangles by its ears, and triangles joined into convex polygons, which is what baking is made of.
+- **`plane`** holds the exact sign that every module of a mesh decides by. What a float filter can decide is decided inline; zeros that need no arithmetic
+  come next, and hisab's `orient2d_sign` has the rest (ADR 007).
+- **Three small differences** are new (ADR 005 rows 122 to 124): codes and buffers in place of `Vec`s and a panic; an outline whose last three corners do
+  not turn left is refused, as one that runs out of ears is (E19); and a joined polygon has to go round once. No new choice came up.
+- **How it is done differs, and the answers do not**: a linked ring in place of a list that is shortened at every ear; the search for an ear gives up after
+  one round without any, where 1.1.0 counts to the square of the corners; and a join is followed by a look at the new polygon's edges, not at all again.
+- **The sweeps** have two new ones, `tangled` for outlines that may cross themselves and `heaps` for triangles that overlap, and joined polygons are held to
+  what is promised of them: that no two of them could still be joined. 16,800 cases in the two, 0 wrong.
+- **Golden rows**: `triangulate` with 3,346, of which 742 are signs; 23,152 in seventeen modules.
+- **All 17 of `triangulate.rs`'s tests** are ported, and its bench twin. The suite `triangulate.tcyr`, and an eleventh fuzzer.
+- **The literal checker had a hole**: a comment in the middle of `path.cyr` that began with `# own:` switched it off for the whole file. Only the header
+  counts now. The file had no literal that it should have reported.
+- **Speed**: not in the record yet, as with HPA\*'s twins: other work keeps the host busy (load 16 to 53).
+- **Planted faults**: 165 of 180 in the two modules, and the other fifteen change no answer. In the model 30 of 34 are found by the sweeps; golden rows
+  pin three more, and one changes nothing. In the gate 46 of 46. The whole gate passed. See [`port-parity.md`](port-parity.md).
+
 ## Open questions
 
 - **For M8**: sakshi keeps one stack of spans for the whole process, so `parallel`'s workers must open none.
 
-- **E20 to E23**, needed by M4 (plan §3.4): an eroded polygon can become several; "too narrow" is reported as the clearance that is kept;
-  `smooth_path` uses the mesh's real walls; arcs in steps of 22.5°.
 - **E9**, needed by M7: does `separation` push harder when a neighbour is closer? Proposed: as it is, with the sentence
   corrected (plan §3.4).
 
@@ -390,18 +409,19 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch`, `hpa` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch`, `hpa`, `plane`, `triangulate` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Sixteen suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (19,256 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523), `hpa.tcyr` (211) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+Seventeen suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (22,602 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523), `hpa.tcyr` (211), `triangulate.tcyr` (104) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
 runs out, `json.fcyr` damages 105,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition. `grid_theta.fcyr` does the same for sight, legs and the paths at any angle over 4,000 more. `grid_flow.fcyr` holds the fields over 6,000 grids to least costs found by trying every step, and `influence.fcyr` keeps 3,000 maps
 beside a plain list of their values. `dstar.fcyr` changes 3,000 grids under an agent that moves, and holds each path and step to a plain solver. `batch.fcyr` runs 900 rounds of searches and batches over maps that change,
-with memory that runs out, and holds each answer to a plain solver. `hpa.fcyr` asks for paths over 1,300 graphs while their maps change, and holds each to what can be walked now.
-`raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr` and `hpa.bcyr` hold the bench twins.
+with memory that runs out, and holds each answer to a plain solver. `hpa.fcyr` asks for paths over 1,300 graphs while their maps change, and holds each to what can be walked now. `triangulate.fcyr` cuts 12,000 outlines, simple and tangled, and joins
+heaps of triangles, with memory that runs out, and holds the areas and the convexity to whole numbers.
+`raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr`, `hpa.bcyr` and `triangulate.bcyr` hold the bench twins.
 
-The Rust test ledger stands at 247 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 26 have their twins.
+The Rust test ledger stands at 264 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 27 have their twins.
 
 ## Dependencies
 
@@ -418,4 +438,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M4, the navmesh, on the maintainer's word. It needs their answers to E20 to E23.
+M4 part 2, `mesh`: its polygons, baking, queries and formats.

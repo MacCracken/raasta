@@ -5,14 +5,14 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**247 of 744 tests, 26 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**264 of 744 tests, 27 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
 | M1 | 14 of 14 |  |  |
 | M2 | 156 of 156 | 22 of 22 |  |
 | M3 | 77 of 77 | 4 of 4 |  |
-| M4 | 0 of 160 | 0 of 15 |  |
+| M4 | 17 of 160 | 1 of 15 |  |
 | M5 | 0 of 62 | 0 of 2 |  |
 | M6 | 0 of 72 | 0 of 3 |  |
 | M7 | 0 of 145 | 0 of 9 |  |
@@ -721,23 +721,23 @@
 | `src/tiled.rs` | `tiled_results_independent_of_hash_order` | M5 | — |
 | `src/tiled.rs` | `tiled_search_matches_global_graph_search` | M5 | — |
 | `src/tiled.rs` | `tiled_deserialized_mesh_rebuilds_its_query_index` | M5 | — |
-| `src/triangulate.rs` | `triangle_passthrough` | M4 | — |
-| `src/triangulate.rs` | `square_two_triangles` | M4 | — |
-| `src/triangulate.rs` | `pentagon` | M4 | — |
-| `src/triangulate.rs` | `concave_l_shape` | M4 | — |
-| `src/triangulate.rs` | `cw_polygon_handled` | M4 | — |
-| `src/triangulate.rs` | `degenerate_too_few` | M4 | — |
-| `src/triangulate.rs` | `triangulate_points_returns_vertices` | M4 | — |
-| `src/triangulate.rs` | `all_indices_valid` | M4 | — |
-| `src/triangulate.rs` | `large_convex_polygon` | M4 | — |
-| `src/triangulate.rs` | `merge_square_triangles` | M4 | — |
-| `src/triangulate.rs` | `merge_concave_stays_split` | M4 | — |
-| `src/triangulate.rs` | `merge_empty` | M4 | — |
-| `src/triangulate.rs` | `merge_single_triangle` | M4 | — |
-| `src/triangulate.rs` | `merge_convex_polygon_fully_merges` | M4 | — |
-| `src/triangulate.rs` | `closed_ring_input_is_fully_triangulated` | M4 | — |
-| `src/triangulate.rs` | `consecutive_duplicates_are_skipped` | M4 | — |
-| `src/triangulate.rs` | `cw_triangle_is_returned_ccw` | M4 | — |
+| `src/triangulate.rs` | `triangle_passthrough` | M4 | `tests/triangulate.tcyr:144` |
+| `src/triangulate.rs` | `square_two_triangles` | M4 | `tests/triangulate.tcyr:150` |
+| `src/triangulate.rs` | `pentagon` | M4 | `tests/triangulate.tcyr:153` |
+| `src/triangulate.rs` | `concave_l_shape` | M4 | `tests/triangulate.tcyr:156` |
+| `src/triangulate.rs` | `cw_polygon_handled` | M4 | `tests/triangulate.tcyr:159` |
+| `src/triangulate.rs` | `degenerate_too_few` | M4 | `tests/triangulate.tcyr:163` |
+| `src/triangulate.rs` | `triangulate_points_returns_vertices` | M4 | `tests/triangulate.tcyr:170` |
+| `src/triangulate.rs` | `all_indices_valid` | M4 | `tests/triangulate.tcyr:184` |
+| `src/triangulate.rs` | `large_convex_polygon` | M4 | `tests/triangulate.tcyr:193` |
+| `src/triangulate.rs` | `merge_square_triangles` | M4 | `tests/triangulate.tcyr:225` |
+| `src/triangulate.rs` | `merge_concave_stays_split` | M4 | `tests/triangulate.tcyr:229` |
+| `src/triangulate.rs` | `merge_empty` | M4 | `tests/triangulate.tcyr:233` |
+| `src/triangulate.rs` | `merge_single_triangle` | M4 | `tests/triangulate.tcyr:236` |
+| `src/triangulate.rs` | `merge_convex_polygon_fully_merges` | M4 | `tests/triangulate.tcyr:243` |
+| `src/triangulate.rs` | `closed_ring_input_is_fully_triangulated` | M4 | `tests/triangulate.tcyr:196` |
+| `src/triangulate.rs` | `consecutive_duplicates_are_skipped` | M4 | `tests/triangulate.tcyr:205` |
+| `src/triangulate.rs` | `cw_triangle_is_returned_ccw` | M4 | `tests/triangulate.tcyr:213` |
 | `src/voxel.rs` | `basic_3d_path` | M6 | — |
 | `src/voxel.rs` | `same_start_goal` | M6 | — |
 | `src/voxel.rs` | `blocked_path` | M6 | — |
@@ -793,7 +793,7 @@
 | `benches/benchmarks.rs` | `crowd_step_20_agents` | M7 | — |
 | `benches/benchmarks.rs` | `navmesh_bake_square` | M4 | — |
 | `benches/benchmarks.rs` | `navmesh_bake_l_shape` | M4 | — |
-| `benches/benchmarks.rs` | `triangulate_20gon` | M4 | — |
+| `benches/benchmarks.rs` | `triangulate_20gon` | M4 | `tests/triangulate.bcyr:84` |
 | `benches/benchmarks.rs` | `funnel_smooth_20_points` | M4 | — |
 | `benches/benchmarks.rs` | `lazy_theta_50x50` | M2 | `tests/grid.bcyr:140` |
 | `benches/benchmarks.rs` | `bidirectional_50x50` | M2 | `tests/grid.bcyr:124` |

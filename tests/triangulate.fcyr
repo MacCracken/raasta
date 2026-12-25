@@ -1,0 +1,325 @@
+# triangulate.fcyr — random outlines cut into triangles, and triangles joined, under
+# `cyrius fuzz --poison=ab --bounds`.
+#
+# The corners are whole numbers, scaled by a power of two, so whole numbers judge the answers exactly. A simple outline
+# is never refused. Whatever is not refused has two triangles fewer than corners, all counter-clockwise, and their areas
+# add up to the outline's. What is joined is convex and covers as much. Memory that runs out changes nothing. Values are
+# parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+
+const ROUNDS = 12000;
+const MOST = 96;                   # corners of an outline, those that repeat others among them
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # calls that memory was refused to
+var simple = 0;                    # outlines that are simple
+var tangles = 0;                   # others that were cut all the same
+var refused = 0;                   # and those that were not
+var joins = 0;                     # triangles that went into others
+
+var xs: i64[MOST];                 # the corners as whole numbers
+var ys: i64[MOST];
+var n = 0;
+var outline: i64[MOST];            # and as HVec2f records
+var tris: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var points: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var polys: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var ends: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Lets memory run out at some point of the next call, one time in four.
+fn starve(): i64 {
+    if (below(4) == 0) { fl_fail_after(below(4)); }
+    return 0;
+}
+
+# Memory is back. 1 when the call with the code `e` had too little and has to be made again.
+fn again(e): i64 {
+    fl_fail_after(0 - 1);
+    if (e != RAASTA_ERR_OUT_OF_MEMORY) { return 0; }
+    refusals = refusals + 1;
+    return 1;
+}
+
+# Adds a corner.
+fn at(x, y): i64 {
+    xs[n] = x;
+    ys[n] = y;
+    n = n + 1;
+    return 0;
+}
+
+# Twice the area of the triangle of three corners, below 0 when it runs clockwise.
+fn turn(a, b, c): i64 {
+    return (xs[b] - xs[a]) * (ys[c] - ys[a]) - (xs[c] - xs[a]) * (ys[b] - ys[a]);
+}
+
+# Which quarter of the plane a point other than the origin is in, counted from the right counter-clockwise.
+fn quarter(x, y): i64 {
+    if (x > 0 && y >= 0) { return 0; }
+    if (x <= 0 && y > 0) { return 1; }
+    if (x < 0) { return 2; }
+    return 3;
+}
+
+# 1 when the direction of (x, y) comes after that of (u, v), -1 when before, 0 when it is the same.
+fn after(x, y, u, v): i64 {
+    var by = quarter(x, y) - quarter(u, v);
+    if (by == 0) { by = u * y - x * v; }
+    return (by > 0) - (by < 0);
+}
+
+# Makes the outline a star about the origin: corners in every direction, sorted by it, no two in the same.
+fn star(): i64 {
+    n = 0;
+    at(1 + below(300), 0);
+    at(0, 1 + below(300));
+    at(0 - 1 - below(300), 0);
+    at(0, 0 - 1 - below(300));
+    for (var more = below(24); more > 0; more -= 1) {
+        var x = below(601) - 300;
+        var y = below(601) - 300;
+        if (x == 0 && y == 0) { continue; }
+        var k = 0;
+        while (k < n && after(x, y, xs[k], ys[k]) > 0) { k = k + 1; }
+        if (k < n && after(x, y, xs[k], ys[k]) == 0) { continue; }
+        for (var i = n; i > k; i -= 1) {
+            xs[i] = xs[i - 1];
+            ys[i] = ys[i - 1];
+        }
+        xs[k] = x;
+        ys[k] = y;
+        n = n + 1;
+    }
+    return 0;
+}
+
+# Makes the outline any few corners of a small square.
+fn tangle(): i64 {
+    n = 0;
+    var side = 2 + below(5);
+    for (var more = 3 + below(8); more > 0; more -= 1) { at(below(side), below(side)); }
+    return 0;
+}
+
+# Turns the outline round one time in two, says some corners twice, and closes it now and then.
+fn vary(): i64 {
+    var x: i64[MOST];
+    var y: i64[MOST];
+    var m = n;
+    var back = below(2);
+    for (var i = 0; i < m; i += 1) {
+        x[i] = xs[i];
+        y[i] = ys[i];
+    }
+    n = 0;
+    for (var i = 0; i < m; i += 1) {
+        var k = i;
+        if (back == 1) { k = m - 1 - i; }
+        at(x[k], y[k]);
+        if (below(9) == 0) { at(x[k], y[k]); }
+    }
+    if (below(4) == 0) { at(xs[0], ys[0]); }
+    return 0;
+}
+
+# Writes the corners as f32s, `scale` times as large, or that many times two smaller.
+fn place(): i64 {
+    var scale: f64 = 1.0;
+    for (var k = below(30); k > 0; k -= 1) { scale = scale * 0.5; }
+    if (below(3) == 0) { scale = 4096.0; }
+    for (var i = 0; i < n; i += 1) {
+        var p: *HVec2f = _raasta_vec2_at(&outline + 8 * i);
+        p.x = f64_from(xs[i]) * scale;
+        p.y = f64_from(ys[i]) * scale;
+    }
+    return 0;
+}
+
+# How many corners the outline has without those that repeat the one before them, the first coming after the last.
+fn different(): i64 {
+    var m = 0;
+    for (var i = 0; i < n; i += 1) {
+        var k = (i + n - 1) % n;
+        if (xs[i] != xs[k] || ys[i] != ys[k]) { m = m + 1; }
+    }
+    return m;
+}
+
+# Twice the area of the outline.
+fn whole(): i64 {
+    var sum = 0;
+    for (var i = 1; i + 1 < n; i += 1) { sum = sum + turn(0, i, i + 1); }
+    return sum;
+}
+
+# Twice the area of the triangles; -1 when one of them has none, runs clockwise, or names no corner.
+fn covered(): i64 {
+    var sum = 0;
+    for (var k = 0; k < tris.len; k += 1) {
+        var t: *RaastaTriangle = _raasta_triangle_at(tris.ptr + k * sizeof(RaastaTriangle));
+        if (t.a < 0 || t.b < 0 || t.c < 0 || t.a >= n || t.b >= n || t.c >= n) { return -1; }
+        var one = turn(t.a, t.b, t.c);
+        if (one <= 0) { return -1; }
+        sum = sum + one;
+    }
+    return sum;
+}
+
+# Joins the triangles, whose areas add up to half of `sum`, and holds the parts to what they have to be. One that was
+# joined to nothing may be a triangle of any kind when they are on a heap.
+fn parts(sum, heap): i64 {
+    var had = ends.len;
+    var words = polys.len;
+    starve();
+    var e = raasta_merge_convex(&outline, n, tris.ptr, tris.len, &polys, &ends, 0);
+    if (again(e) == 1) {
+        expect(ends.len == had && polys.len == words, "a merge without memory changes nothing");
+        e = raasta_merge_convex(&outline, n, tris.ptr, tris.len, &polys, &ends, 0);
+    }
+    expect(e == RAASTA_ERR_NONE, "a merge");
+    var left = sum;
+    var from = 0;
+    for (var k = 0; k < ends.len; k += 1) {
+        var end = load64(ends.ptr + 8 * k);
+        var m = end - from;
+        var p = polys.ptr + 8 * from;
+        expect(m >= 3 && end <= polys.len, "a part has three corners or more");
+        for (var i = 0; i < m && (m > 3 || heap == 0); i += 1) {
+            var a = load64(p + 8 * i);
+            var b = load64(p + 8 * ((i + 1) % m));
+            for (var j = 0; j < m; j += 1) {
+                if (turn(a, b, load64(p + 8 * j)) < 0) { expect(0, "a part is convex"); }
+            }
+        }
+        for (var i = 1; i + 1 < m; i += 1) {
+            left = left - turn(load64(p), load64(p + 8 * i), load64(p + 8 * i + 8));
+        }
+        from = end;
+    }
+    expect(left == 0, "the parts cover what the triangles do");
+    expect(from == polys.len && from == tris.len + 2 * ends.len, "a join costs two corners");
+    joins = joins + tris.len - ends.len;
+    return 0;
+}
+
+# An outline, cut and joined.
+fn outlines(): i64 {
+    var good = below(2);
+    if (good == 1) { star(); } else { tangle(); }
+    vary();
+    place();
+    var had = tris.len;
+    starve();
+    var e = raasta_triangulate(&outline, n, &tris, 0);
+    if (again(e) == 1) {
+        expect(tris.len == had, "a cut without memory changes nothing");
+        e = raasta_triangulate(&outline, n, &tris, 0);
+    }
+    var sum = whole();
+    if (sum < 0) { sum = 0 - sum; }
+    var spots = points.len;
+    starve();
+    var f = raasta_triangulate_points(&outline, n, &points, 0);
+    if (again(f) == 1) {
+        expect(points.len == spots, "nor does one for points");
+        f = raasta_triangulate_points(&outline, n, &points, 0);
+    }
+    expect(f == e && points.len == 3 * tris.len, "the points are those of the triangles");
+    for (var k = 0; k < points.len; k += 1) {
+        var i = load64(tris.ptr + 8 * k);
+        if (load64(points.ptr + 8 * k) != outline[i]) { expect(0, "... in the same order"); }
+    }
+    if (e != RAASTA_ERR_NONE) {
+        refused = refused + 1;
+        expect(good == 0 && e == RAASTA_ERR_INVALID_PARAMETER && tris.len == 0, "only a tangled outline is refused");
+        return 0;
+    }
+    if (tris.len > 0) {
+        expect(tris.len == different() - 2, "two triangles fewer than corners");
+        expect(covered() == sum, "they cover the outline");
+        if (good == 0) { tangles = tangles + 1; }
+    } else {
+        expect(good == 0 && sum == 0, "only what has no area has no triangles");
+    }
+    simple = simple + good;
+    return parts(sum, 0);
+}
+
+# Triangles that overlap, share edges in any number, or have no area; none of them runs clockwise.
+fn heaps(): i64 {
+    tangle();
+    place();
+    tris.len = 0;
+    var sum = 0;
+    for (var more = 1 + below(8); more > 0; more -= 1) {
+        var t: i64[3];
+        for (var j = 0; j < 3; j += 1) { t[j] = below(n); }
+        var one = turn(t[0], t[1], t[2]);
+        if (one < 0) {
+            var b = t[1];
+            t[1] = t[2];
+            t[2] = b;
+            one = 0 - one;
+        }
+        sum = sum + one;
+        expect(_raasta_buf_append(&tris, &t, 1, sizeof(RaastaTriangle)) == RAASTA_ERR_NONE, "a triangle");
+    }
+    return parts(sum, 1);
+}
+
+# Gives all memory back.
+fn forget(): i64 {
+    raasta_buf_drop(&tris);
+    raasta_buf_drop(&points);
+    raasta_buf_drop(&polys);
+    raasta_buf_drop(&ends);
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    for (var i = 0; i < ROUNDS; i += 1) {
+        if (i % 3 == 2) { heaps(); } else { outlines(); }
+        if (below(5) == 0) { forget(); }
+    }
+    forget();
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(simple > ROUNDS / 4 && refused > ROUNDS / 8 && refusals > ROUNDS / 5, "every kind of answer is among them");
+    expect(tangles > ROUNDS / 100 && joins > ROUNDS, "... and enough that is tangled, or joined");
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);
