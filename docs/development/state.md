@@ -32,7 +32,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M2 part 1: `grid`: cells, storage, costs, places, areas, the nearest open cell, JSON | done 2026-12-24 |
 | M2 part 2: `grid_search`: A\* and its variants, components, `RectSearch`; the bench twins of all of these | done 2026-12-24 |
 | M2 part 3: `grid_jps` and `query` | done 2026-12-24 |
-| M2 part 4: `grid_theta`, with line of sight | — |
+| M2 part 4: `grid_theta`, with line of sight | done 2026-12-24 |
 | M2 part 5: `grid_flow` and `influence`, and the close of M2 | — |
 | M3–M9 | — |
 
@@ -273,6 +273,21 @@ written** (plan §5).
 - **Speed**: jump points take 1.3 to 2.6 times Rust's record, and a query 2.6 times. [`port-parity.md`](port-parity.md) says when jump points pay.
 - **Planted faults**: 103 of 106 in the two modules; the other three change no answer. In the gate 46 of 46. See [`port-parity.md`](port-parity.md).
 
+### M2 part 4, 2026-12-24
+
+- **`grid_theta`**: line of sight, Theta\* and Lazy Theta\*, over the search that A\* uses. A leg costs its straight length on ground of cost 1 (E8),
+  and elsewhere what the cells it runs through cost (E11): both were settled with the model. It brought up no choice and no new difference.
+- **The model and the sweeps** had it all. 42 faults planted in the model: 32 give wrong answers, 6 make the routes worse, and the other four change
+  nothing that is promised.
+- **Golden rows**: 1,484 more in `grid_search`: 976 paths, sight from a cell to every other on 241 maps and 7 rows of pairs, and 260 rows of legs' costs;
+  15,920 in eleven modules.
+- **23 more of `grid.rs`'s tests** are ported, and 3 bench twins. The suite `grid_theta.tcyr`, a fifth fuzzer, and `tests/legs.cyr`, which defines sight
+  and a leg's cost a second time, by the cells that a segment meets.
+- **Speed**: not in the record yet. Other work kept the host busy (load 17 to 30, and the floor at 16 to 31 ns where a quiet host has 12), so
+  the three twins wait for a quiet one. Within the same runs Theta\* takes 3.2 times what A\* does over open ground, Lazy Theta\* 1.7, and Theta\* among
+  walls 2.0; in Rust's record that is 7.9, 2.1 and 3.5.
+- **Planted faults**: 96 of 104 in the module; the other eight change no answer. In the gate 46 of 46. See [`port-parity.md`](port-parity.md).
+
 ## Open questions
 
 - **For M8**: sakshi keeps one stack of spans for the whole process, so `parallel`'s workers must open none.
@@ -296,16 +311,16 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `query` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `query` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Nine suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (13,886 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `query.tcyr` (171) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
-runs out, `json.fcyr` damages 90,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition.
+Ten suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (15,370 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `query.tcyr` (171) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+runs out, `json.fcyr` damages 90,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition. `grid_theta.fcyr` does the same for sight, legs and the paths at any angle over 4,000 more.
 `raasta.bcyr` times the heap and a buffer, and `grid.bcyr` holds the bench twins.
 
-The Rust test ledger stands at 123 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 15 have their twins.
+The Rust test ledger stands at 146 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 18 have their twins.
 
 ## Dependencies
 
@@ -322,4 +337,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M2 part 4, `grid_theta` with line of sight, on the maintainer's word.
+M2 part 5, `grid_flow` and `influence` and the close of M2, on the maintainer's word. It needs an answer to E29.

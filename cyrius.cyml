@@ -48,6 +48,7 @@ modules = [
     "src/grid.cyr",
     "src/grid_search.cyr",
     "src/grid_jps.cyr",
+    "src/grid_theta.cyr",
     "src/query.cyr",
 ]
 

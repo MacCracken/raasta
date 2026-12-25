@@ -1,8 +1,8 @@
-"""The golden module `grid_search`: A* and its variants, jump point search, connected components, and the search inside a rectangle
-(grid.rs; Theta* and flow fields join with their parts).
+"""The golden module `grid_search`: A* and its variants, jump point search, line of sight, Theta* and Lazy Theta*, connected components,
+and the search inside a rectangle (grid.rs; flow fields join with their part).
 
 The values are the model's (model/grid.py), which `sweep.py --only grid/` holds to the truth: `least_paths`, `larger_maps`, `long_walks`,
-`degenerate`, and `rectangles` for `RectSearch`. Maps where every cell costs 1 and steps may be diagonal are few among those of the other
+`degenerate`, `rectangles` for `RectSearch`, and `sight`, `any_angle` and `weighted_legs` for the any-angle searches. Maps where every cell costs 1 and steps may be diagonal are few among those of the other
 searches, and jump points need them, so they have maps of their own. A row starts with its map: the sides; the cells row by row, `#` closed and `.` open; the
 costs row by row, `.` for 1 and else a letter, or no text at all where every cell costs 1; how many letters there are, and the cost of
 each from `a` on; and whether steps may be diagonal. The ends of the path follow, and what else the search is given.
@@ -202,6 +202,46 @@ def jumps(m, rng, found):
         m.row("NavGrid::find_path_jps", "S", map_tokens(g) + cells(a, b), [path_token(g.find_path_jps(a, b))])
 
 
+def sights(m, rng):
+    """`has_line_of_sight` from one cell to each of its map's, 1 or 0 for each, row by row; and to and from cells off the map."""
+    from sweeps.grid import some_cell
+    maps = [open_map(700, 1), open_map(1, 70), open_map(1, 1), of_rows(".#", "#."), of_rows("#.", ".#"), of_rows("...", ".#."), maze(20, 4, 2)]
+    long = open_map(130, 40)
+    for _ in range(90):
+        long.set_walkable(rng.randrange(130), rng.randrange(40), False)
+    maps += [long] * 4 + [unit_map(rng, k) for k in range(230)]
+    for g in maps:
+        a = some_cell(rng, g, 0)
+        m.row("NavGrid::has_line_of_sight, every cell", "A", map_tokens(g) + cells(a),
+              [G.s("".join(str(int(g.has_line_of_sight(a, g.cell(i)))) for i in range(g.width * g.height)))])
+    g = of_rows("...", "...")
+    for a, b in (((0, 0), (3, 1)), ((3, 1), (0, 0)), ((-1, 0), (2, 0)), ((0, 0), (0, 2)), ((0, -1), (0, 0)), ((LOW, LOW), (HIGH, HIGH)), ((3, 3), (3, 3))):
+        m.row("NavGrid::has_line_of_sight", "A", map_tokens(g) + cells(a, b), [G.i(g.has_line_of_sight(a, b))])
+
+
+def legs(m, rng, found):
+    """`line_cost` between a cell and others, whatever lies between: what a leg of Theta* costs, before it is rounded."""
+    maps = [g for g, _, _ in found if 1 < g.width * g.height <= 1200]
+    for k in range(260):
+        g = maps[k * 7 % len(maps)]
+        n = g.width * g.height
+        a = g.cell(rng.randrange(n))
+        ends = [c for c in (g.cell(rng.randrange(n)) for _ in range(9)) if c != a][:6]
+        if ends:
+            m.row("NavGrid::line_cost", "S", map_tokens(g) + cells(a, *ends), [G.f(g._line_cost(a, b)) for b in ends])
+
+
+def any_angles(m, rng, found):
+    from sweeps.grid import some_cell
+    more = [(maze(50, 4, 2), (0, 1), (49, 49)), (open_map(50, 50), (0, 0), (49, 49)), (open_map(40, 23), (39, 1), (3, 22))]
+    for k in range(200):
+        g = unit_map(rng, k)
+        more.append((g, some_cell(rng, g, .02), some_cell(rng, g, .02)))
+    for g, a, b in found + more:
+        for name in ("find_path_theta", "find_path_lazy_theta"):
+            m.row(f"NavGrid::{name}", "S", map_tokens(g) + cells(a, b), [path_token(getattr(g, name)(a, b))])
+
+
 def emit():
     m = G.Module("grid_search")
     rng = random.Random(1968)
@@ -209,4 +249,8 @@ def emit():
     searches(m, rng, found)
     rectangles(m, rng, found)
     jumps(m, random.Random(2011), found)
+    rng = random.Random(2010)
+    sights(m, rng)
+    legs(m, rng, found)
+    any_angles(m, rng, found)
     return m

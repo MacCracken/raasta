@@ -584,6 +584,7 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-24**: M2's fourth part is done: line of sight, Theta\* and Lazy Theta\*. It brought up no choice.
 - **2026-12-24**: M2's third part is done: jump point search, and `query`, which is the first module of M2 that is complete. It brought up one choice, put
   to the maintainer (E29).
 - **2026-12-24**: M2's second part is done: A\* and its variants, connected components and the search inside a rectangle, with the first 11 bench

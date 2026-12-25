@@ -1,0 +1,157 @@
+# grid_theta.fcyr — line of sight, the cost of a leg, and the searches at any angle over random grids, under
+# `cyrius fuzz --poison=ab --bounds`.
+#
+# Sight and cost are those of tests/legs.cyr, both ways between a cell and every other. A path is there exactly when a
+# way is; each of its cells sees the next, no leg crosses a cell of infinite cost, and the search's own cost is the sum
+# of its legs. Memory that runs out leaves a path as it was. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/grid_jps.cyr"
+include "src/grid_theta.cyr"
+include "tests/walks.cyr"
+include "tests/legs.cyr"
+
+const GRIDS = 4000;
+const SIDE = 11;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# A random grid: more or fewer cells closed, all of one cost, of a few, or of any, and now and then an infinite one.
+fn some_grid(g: *RaastaNavGrid): i64 {
+    raasta_nav_grid_init(g, 0);
+    if (raasta_nav_grid_try_new(g, 1 + below(SIDE), 1 + below(SIDE), 1.0, 0) != RAASTA_ERR_NONE) {
+        return expect(0, "a small grid");
+    }
+    g.allow_diagonal = below(3) > 0;
+    var closed = below(40);
+    var kind = below(4);
+    for (var i = 0; i < g.width * g.height; i += 1) {
+        var x = i % g.width;
+        var y = i / g.width;
+        if (below(100) < closed) { raasta_nav_grid_set_walkable(g, x, y, 0); }
+        if (kind == 1) { raasta_nav_grid_set_cost(g, x, y, f64_from(1 + below(8)) / 4.0); }
+        if (kind == 2) { raasta_nav_grid_set_cost(g, x, y, f64_from(1 + below(1000000)) / 1000.0); }
+        if (kind == 3 && below(5) == 0) { raasta_nav_grid_set_cost(g, x, y, 5.0); }
+        if (kind == 3 && below(20) == 0) { raasta_nav_grid_set_cost(g, x, y, F32_INFINITY); }
+    }
+    return 0;
+}
+
+# A cell of `g`, or now and then one just outside.
+fn some_cell(g: *RaastaNavGrid, p: *RaastaGridPos): i64 {
+    p.x = below(g.width);
+    p.y = below(g.height);
+    if (below(20) == 0) { p.x = p.x - g.width; }
+    if (below(20) == 0) { p.y = p.y + g.height; }
+    return 0;
+}
+
+# Sight and legs between one cell and each of the grid's.
+fn lines(g: *RaastaNavGrid): i64 {
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    some_cell(g, &a);
+    for (var i = 0; i < g.width * g.height; i += 1) {
+        b.x = i % g.width;
+        b.y = i / g.width;
+        var clear = leg_clear(g, a.x, a.y, b.x, b.y);
+        expect(raasta_nav_grid_has_line_of_sight(g, &a, &b) == clear, "a cell sees another past open cells");
+        expect(raasta_nav_grid_has_line_of_sight(g, &b, &a) == clear, "... and is seen by it");
+        if (_raasta_nav_grid_index(g, a.x, a.y) < 0 || raasta_grid_pos_eq(&a, &b) == 1) { continue; }
+        var leg: f64 = _raasta_nav_grid_leg(g, a.x, a.y, b.x, b.y);
+        var want: f64 = leg_cost(g, a.x, a.y, b.x, b.y);
+        expect(walk_same(leg, want), "a leg costs what the cells along it do");
+    }
+    return 0;
+}
+
+# Both searches between two cells. With `starve` memory runs out at some point.
+fn searches(g: *RaastaNavGrid, q: *RaastaSearch, starve): i64 {
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    var path: RaastaBuf;
+    some_cell(g, &a);
+    some_cell(g, &b);
+    if (below(30) == 0) { b = a; }
+    var least: f64 = walk_least(g, &a, &b);
+    for (var lazy = 0; lazy < 2; lazy += 1) {
+        raasta_buf_init(&path, 0);
+        if (_raasta_buf_append(&path, &b, 1, sizeof(RaastaGridPos)) != RAASTA_ERR_NONE) { expect(0, "a path"); }
+        if (starve == 1) { fl_fail_after(below(10)); }
+        # The goal lies in the path that the search is to write.
+        var e = RAASTA_ERR_NONE;
+        if (lazy == 1) {
+            e = raasta_nav_grid_find_path_lazy_theta(g, &a, path.ptr, &path, 0);
+        } else {
+            e = raasta_nav_grid_find_path_theta(g, &a, path.ptr, &path, 0);
+        }
+        fl_fail_after(0 - 1);
+        if (e != RAASTA_ERR_NONE) {
+            var same = path.len == 1 && raasta_grid_pos_eq(walk_at(&path, 0), &b) == 1;
+            expect(starve == 1 && e == RAASTA_ERR_OUT_OF_MEMORY && same, "a path stays when memory runs out");
+        } elif (least < 0.0) {
+            expect(path.len == 0, "there is no path without a way");
+        } else {
+            var price: f64 = legs_price(g, &path, &a, &b);
+            expect(price >= 0.0, "a path goes from cell to cell that sees it");
+            expect(_raasta_search_theta(q, g, &a, &b, lazy, &path, 0) == RAASTA_ERR_NONE, "the same search again");
+            if (path.len > 1) {
+                var own: f64 = _raasta_search_cost(q, q.goal);
+                expect(walk_same(own, price), "... which knows what its path costs");
+            }
+        }
+        raasta_buf_drop(&path);
+    }
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var g: RaastaNavGrid;
+    var q: RaastaSearch;
+    _raasta_search_init(&q, 0);
+    for (var i = 0; i < GRIDS; i += 1) {
+        some_grid(&g);
+        searches(&g, &q, i & 1);
+        lines(&g);
+        raasta_nav_grid_drop(&g);
+    }
+    _raasta_search_drop(&q);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

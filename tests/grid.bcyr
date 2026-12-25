@@ -1,6 +1,6 @@
 # grid.bcyr — the twins of 1.1.0's benches of a grid, on the same maps and with the same requests: here those of A*,
-# its variants, connected components, jump points, and a query that is kept. A call starts from an empty path and
-# frees it, as Rust's does.
+# its variants, connected components, jump points, a query that is kept, and the paths at any angle. A call starts
+# from an empty path and frees it, as Rust's does.
 #
 # The other half of a time in docs/benchmarks-rust-v-cyrius.md is the floor, a loop with nothing in it, which is printed
 # last. A search that fails to end fails the harness, and so does a call that finds more or fewer paths than there are.
@@ -16,6 +16,7 @@ include "src/logging.cyr"
 include "src/grid.cyr"
 include "src/grid_search.cyr"
 include "src/grid_jps.cyr"
+include "src/grid_theta.cyr"
 include "src/query.cyr"
 
 enum What {
@@ -27,7 +28,9 @@ enum What {
     COMPONENTS = 5;
     JUMPS = 6;
     QUERY = 7;
-    NOTHING = 8;
+    THETA = 8;
+    LAZY = 9;
+    NOTHING = 10;
 }
 
 const REQUESTS = 100;
@@ -74,6 +77,8 @@ fn call(what, g: *RaastaNavGrid): i64 {
         if (what == BOTH_ENDS) { e = raasta_nav_grid_find_path_bidirectional(g, a, b, &out, 0); }
         if (what == JUMPS) { e = raasta_nav_grid_find_path_jps(g, a, b, &out, 0); }
         if (what == QUERY) { e = raasta_grid_path_query_find_path(kept, g, a, b, &out, 0); }
+        if (what == THETA) { e = raasta_nav_grid_find_path_theta(g, a, b, &out, 0); }
+        if (what == LAZY) { e = raasta_nav_grid_find_path_lazy_theta(g, a, b, &out, 0); }
         if (what == COMPONENTS) { e = raasta_nav_grid_connected_components(g, &out, 0); }
         if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
         if (out.len > 0) { answers = answers + 1; }
@@ -124,6 +129,10 @@ fn main(): i64 {
     time_calls("query_object_50x50", QUERY, &g, 60, 20, 1);
     raasta_grid_path_query_drop(kept);
 
+    # rust benches/benchmarks.rs: theta_50x50, lazy_theta_50x50
+    time_calls("theta_50x50", THETA, &g, 60, 20, 1);
+    time_calls("lazy_theta_50x50", LAZY, &g, 60, 20, 1);
+
     # rust benches/benchmarks.rs: connected_components_50x50
     time_calls("connected_components_50x50", COMPONENTS, &g, 60, 1, 1);
 
@@ -147,6 +156,9 @@ fn main(): i64 {
 
     # rust benches/benchmarks.rs: jps_50x50_obstacles
     time_calls("jps_50x50_obstacles", JUMPS, &g, 60, 20, 1);
+
+    # rust benches/benchmarks.rs: theta_50x50_obstacles
+    time_calls("theta_50x50_obstacles", THETA, &g, 60, 4, 1);
 
     # rust benches/benchmarks.rs: grid_astar_100x100
     open_grid(&g, 100);

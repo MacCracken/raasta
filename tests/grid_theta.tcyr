@@ -1,0 +1,381 @@
+# grid_theta.tcyr — line of sight, Theta* and Lazy Theta*: 1.1.0's tests of them, and what the port adds, which is the
+# cost of a leg by the cells that it runs through, ends that lie in the path, and memory that is owned, can run out,
+# and is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/grid_jps.cyr"
+include "src/grid_theta.cyr"
+include "tests/walks.cyr"
+include "tests/legs.cyr"
+
+var at_start: RaastaGridPos = RaastaGridPos { 0, 0 };
+var at_goal: RaastaGridPos = RaastaGridPos { 0, 0 };
+var found: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };           # the last path that `walk` asked for
+
+# Makes `g` another grid with cells of 1, which has to be there.
+fn remade(g: *RaastaNavGrid, width, height): i64 {
+    assert_eq(raasta_nav_grid_try_new(g, width, height, 1.0, 0), RAASTA_ERR_NONE, "a new grid");
+    return 0;
+}
+
+# The same for a new record.
+fn grid(g: *RaastaNavGrid, width, height): i64 {
+    raasta_nav_grid_init(g, 0);
+    return remade(g, width, height);
+}
+
+# The cell (x, y) at `p`.
+fn cell(p: *RaastaGridPos, x, y): i64 {
+    assert_eq(raasta_grid_pos_new(p, x, y), RAASTA_ERR_NONE, "a cell");
+    return 0;
+}
+
+# 1 when (x, y) sees (to_x, to_y).
+fn sees(g: *RaastaNavGrid, x, y, to_x, to_y): i64 {
+    cell(&at_start, x, y);
+    cell(&at_goal, to_x, to_y);
+    return raasta_nav_grid_has_line_of_sight(g, &at_start, &at_goal);
+}
+
+# Theta*, or with `lazy` Lazy Theta*, between two cells.
+fn search(lazy, g: *RaastaNavGrid, a: *RaastaGridPos, b: *RaastaGridPos, path: *RaastaBuf, err: *RaastaError): i64 {
+    if (lazy == 1) { return raasta_nav_grid_find_path_lazy_theta(g, a, b, path, err); }
+    return raasta_nav_grid_find_path_theta(g, a, b, path, err);
+}
+
+# Asks one of them for a path from (x, y) to (to_x, to_y), which `found` then is. Returns how many cells it has.
+fn walk(lazy, g: *RaastaNavGrid, x, y, to_x, to_y): i64 {
+    cell(&at_start, x, y);
+    cell(&at_goal, to_x, to_y);
+    assert_eq(search(lazy, g, &at_start, &at_goal, &found, 0), RAASTA_ERR_NONE, "a search ends");
+    return found.len;
+}
+
+# What `found` costs, or -1 when it does not lead from the one end to the other by legs that may be walked.
+fn price(g: *RaastaNavGrid): f64 {
+    var c: f64 = legs_price(g, &found, &at_start, &at_goal);
+    return c;
+}
+
+# 1 when it leads there.
+fn leads(g: *RaastaNavGrid): i64 {
+    var c: f64 = price(g);
+    return c >= 0.0;
+}
+
+# 1 when cell k of `found` is (x, y).
+fn turns_at(k, x, y): i64 {
+    if (k >= found.len) { return 0; }
+    var p: *RaastaGridPos = walk_at(&found, k);
+    return p.x == x && p.y == y;
+}
+
+# Closes the cells (x, from) to (x, to).
+fn wall(g: *RaastaNavGrid, x, from, to): i64 {
+    return raasta_nav_grid_block_rect(g, x, from, x, to);
+}
+
+var rolls = 0;
+
+# The next number of 1.1.0's generator for its random grids, below n.
+fn rolled(n): i64 {
+    rolls = rolls * 6364136223846793005 + 1442695040888963407;
+    return (rolls >> 33) % n;
+}
+
+# grid.rs: line of sight.
+fn ported_sight() {
+    test_group("1.1.0's tests: line of sight");
+    var g: RaastaNavGrid;
+    grid(&g, 10, 10);
+    # rust src/grid.rs: los_open_grid
+    assert_eq(sees(&g, 0, 0, 9, 9), 1, "from corner to corner");
+    # rust src/grid.rs: los_horizontal
+    assert_eq(sees(&g, 0, 5, 9, 5), 1, "along a row");
+    # rust src/grid.rs: los_blocked_by_wall
+    raasta_nav_grid_set_walkable(&g, 5, 5, 0);
+    assert_eq(sees(&g, 0, 0, 9, 9), 0, "not through a closed cell");
+    # rust src/grid.rs: los_same_cell
+    remade(&g, 5, 5);
+    assert_eq(sees(&g, 2, 2, 2, 2), 1, "a cell sees itself");
+    # rust src/grid.rs: los_is_symmetric
+    remade(&g, 3, 2);
+    raasta_nav_grid_set_walkable(&g, 1, 1, 0);
+    assert_eq(sees(&g, 0, 0, 2, 1) + sees(&g, 2, 1, 0, 0), 0, "neither way through a cell that the line only cuts");
+    # rust src/grid.rs: los_does_not_squeeze_between_diagonal_blockers
+    remade(&g, 2, 2);
+    raasta_nav_grid_set_walkable(&g, 1, 0, 0);
+    raasta_nav_grid_set_walkable(&g, 0, 1, 0);
+    assert_eq(sees(&g, 0, 0, 1, 1) + sees(&g, 1, 1, 0, 0), 0, "nor between two closed corners");
+    # rust src/grid.rs: los_symmetric_on_random_grids
+    rolls = 0x01055eed;
+    var same = 0;
+    var clear = 0;
+    for (var i = 0; i < 300; i += 1) {
+        var w = 3 + rolled(12);
+        var h = 3 + rolled(12);
+        remade(&g, w, h);
+        var closed = 10 + rolled(30);
+        for (var k = 0; k < w * h; k += 1) {
+            if (rolled(100) < closed) { raasta_nav_grid_set_walkable(&g, k % w, k / w, 0); }
+        }
+        var x = rolled(w);
+        var y = rolled(h);
+        var to_x = rolled(w);
+        var to_y = rolled(h);
+        var there = sees(&g, x, y, to_x, to_y);
+        same = same + (there == sees(&g, to_x, to_y, x, y) && there == leg_clear(&g, x, y, to_x, to_y));
+        clear = clear + there;
+    }
+    assert_eq(same, 300, "on 300 random grids it is the same both ways, and right");
+    assert(clear > 30 && clear < 270, "... be it yes or no");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# grid.rs: what it tests of Theta* and of Lazy Theta* alike.
+fn ported_both(lazy) {
+    var g: RaastaNavGrid;
+    grid(&g, 10, 10);
+    # rust src/grid.rs: theta_open_grid, lazy_theta_basic
+    assert_eq(walk(lazy, &g, 0, 0, 9, 9), 2, "one leg from corner to corner");
+    assert(turns_at(0, 0, 0) == 1 && turns_at(1, 9, 9) == 1, "... which are its ends");
+    # rust src/grid.rs: theta_same_start_goal, lazy_theta_same_start_goal
+    assert_eq(walk(lazy, &g, 5, 5, 5, 5), 1, "to where it starts");
+    assert_eq(turns_at(0, 5, 5), 1, "... is that cell");
+    # rust src/grid.rs: lazy_theta_unwalkable
+    raasta_nav_grid_set_walkable(&g, 0, 0, 0);
+    assert_eq(walk(lazy, &g, 0, 0, 9, 9) + walk(lazy, &g, 9, 9, 0, 0), 0, "neither from a closed cell nor to one");
+    # rust src/grid.rs: theta_blocked, lazy_theta_blocked
+    remade(&g, 5, 1);
+    raasta_nav_grid_set_walkable(&g, 2, 0, 0);
+    assert_eq(walk(lazy, &g, 0, 0, 4, 0), 0, "nor past a closed cell of a row");
+    # rust src/grid.rs: theta_fewer_waypoints_than_astar, lazy_theta_fewer_waypoints_than_astar
+    var steps: RaastaBuf;
+    raasta_buf_init(&steps, 0);
+    remade(&g, 20, 20);
+    walk(lazy, &g, 0, 0, 19, 19);
+    assert_eq(raasta_nav_grid_find_path(&g, &at_start, &at_goal, &steps, 0), RAASTA_ERR_NONE, "a path by A*");
+    assert(found.len == 2 && steps.len == 20, "fewer cells than A* has, across the grid");
+    walk(lazy, &g, 0, 0, 19, 0);
+    assert_eq(raasta_nav_grid_find_path(&g, &at_start, &at_goal, &steps, 0), RAASTA_ERR_NONE, "another by A*");
+    assert(found.len == 2 && steps.len == 20, "... and along a row");
+    raasta_buf_drop(&steps);
+    # rust src/grid.rs: theta_with_wall, lazy_theta_around_obstacle
+    wall(&g, 10, 0, 17);
+    walk(lazy, &g, 0, 0, 19, 19);
+    assert(leads(&g) == 1 && found.len > 2, "around the end of a wall");
+    remade(&g, 10, 10);
+    wall(&g, 5, 0, 7);
+    walk(lazy, &g, 0, 0, 9, 0);
+    assert(leads(&g) == 1 && found.len > 2, "... and back up behind it");
+    # rust src/grid.rs: lazy_theta_goal_requires_line_of_sight
+    remade(&g, 3, 3);
+    raasta_nav_grid_set_walkable(&g, 1, 1, 0);
+    assert(walk(lazy, &g, 0, 0, 2, 2) > 2 && leads(&g) == 1, "each cell sees the next, the goal too");
+    # rust src/grid.rs: theta_respects_movement_costs, lazy_theta_respects_movement_costs
+    remade(&g, 10, 3);
+    raasta_nav_grid_set_cost_rect(&g, 5, 0, 5, 2, 100.0);
+    walk(lazy, &g, 0, 1, 9, 1);
+    assert_eq(leads(&g), 1, "through a column that costs much, for there is no other way");
+    for (var k = 0; k < found.len; k += 1) { assert_eq(turns_at(k, 5, 1), 0, "... without a turn there"); }
+    remade(&g, 10, 3);
+    raasta_nav_grid_set_cost(&g, 5, 1, 100.0);
+    walk(lazy, &g, 0, 1, 9, 1);
+    var c: f64 = price(&g);
+    assert(c > 9.0 && c < 9.5, "around one cell that costs much");
+    # rust src/grid.rs: lazy_theta_repair_charges_entered_cell
+    # 1.1.0 has 10.25 for the best, step by step. A leg by its cells costs less (ADR 005, row 39).
+    remade(&g, 3, 3);
+    raasta_nav_grid_set_cost(&g, 0, 0, 5.0);
+    raasta_nav_grid_set_cost(&g, 1, 0, 0.25);
+    raasta_nav_grid_set_cost(&g, 1, 1, 5.0);
+    raasta_nav_grid_set_cost(&g, 0, 2, 0.5);
+    raasta_nav_grid_set_cost(&g, 2, 2, 2.0);
+    raasta_nav_grid_set_walkable(&g, 2, 0, 0);
+    raasta_nav_grid_set_walkable(&g, 1, 2, 0);
+    walk(lazy, &g, 2, 1, 0, 0);
+    c = price(&g);
+    assert(walk_same(c, 3.8125 * f64_sqrt(5.0)) == 1 && c < 10.25, "a leg that is cheaper than the steps");
+    # rust src/grid.rs: cheap_cells_scale_theta_heuristic
+    remade(&g, 5, 3);
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 4, 0, 0.1);
+    walk(lazy, &g, 0, 1, 4, 1);
+    c = price(&g);
+    assert(c > 0.0 && c < 1.5, "along a cheap row");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# 1 when a leg between two cells of `g` costs `want`, but for rounding.
+fn costs(g: *RaastaNavGrid, x, y, to_x, to_y, want: f64): i64 {
+    var leg: f64 = _raasta_nav_grid_leg(g, x, y, to_x, to_y);
+    return walk_same(leg, want);
+}
+
+# What a leg costs, by hand.
+fn legs() {
+    test_group("the cost of a leg");
+    var g: RaastaNavGrid;
+    grid(&g, 6, 4);
+    assert(costs(&g, 0, 0, 3, 0, 3.0) == 1 && costs(&g, 5, 3, 1, 0, 5.0) == 1, "its length, where every cell costs 1");
+    raasta_nav_grid_set_cost(&g, 2, 0, 3.0);
+    raasta_nav_grid_set_cost(&g, 3, 0, 5.0);
+    assert_eq(costs(&g, 1, 0, 2, 0, 3.0), 1, "a step: the cell that it enters");
+    assert_eq(costs(&g, 2, 0, 1, 0, 1.0), 1, "... either way");
+    assert_eq(costs(&g, 1, 0, 3, 0, 8.0), 1, "along a row: half of the last, all between, and half of the last again");
+    assert_eq(costs(&g, 3, 0, 1, 0, 4.0), 1, "... and back");
+    assert_eq(costs(&g, 3, 3, 3, 0, 7.0), 1, "up a column");
+    assert_eq(costs(&g, 3, 0, 3, 3, 3.0), 1, "... and down");
+    assert_eq(costs(&g, 2, 1, 3, 0, 5.0 * f64_sqrt(2.0)), 1, "a step to a corner");
+    # From (1, 1) to (3, 0) the line leaves a column at 1/4 and 3/4 and its row at 1/2: a quarter in each of four cells.
+    var mean: f64 = 0.25 * (5.0 + 1.0 + 3.0 + 5.0);
+    assert_eq(costs(&g, 1, 1, 3, 0, mean * f64_sqrt(5.0)), 1, "across four cells");
+    assert_eq(costs(&g, 0, 0, 5, 0, 11.0), 1, "over both of them");
+    raasta_nav_grid_set_cost(&g, 2, 0, F32_INFINITY);
+    var c: f64 = _raasta_nav_grid_leg(&g, 1, 0, 3, 0);
+    assert_eq(f64_is_infinite(c), 1, "no end of it through a cell of infinite cost");
+    assert_eq(costs(&g, 2, 0, 1, 0, 1.0), 1, "... but out of one it is a step like another");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# What the golden rows cannot say.
+fn corners(lazy) {
+    var g: RaastaNavGrid;
+    var path: RaastaBuf;
+    grid(&g, 7, 5);
+    assert_eq(sees(&g, 0, 0, 7, 0) + sees(&g, 0, 5, 0, 0) + sees(&g, -1, 0, -1, 0), 0, "nothing sees off the grid");
+    raasta_nav_grid_set_walkable(&g, 3, 3, 0);
+    assert_eq(sees(&g, 3, 3, 3, 3), 0, "nor from a closed cell, itself neither");
+    # Both ends lie in the path that is written.
+    raasta_buf_init(&path, 0);
+    cell(&at_start, 6, 4);
+    cell(&at_goal, 0, 1);
+    assert_eq(_raasta_buf_append(&path, &at_start, 1, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "one end");
+    assert_eq(_raasta_buf_append(&path, &at_goal, 1, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "... the other");
+    var second = path.ptr + sizeof(RaastaGridPos);
+    assert_eq(search(lazy, &g, path.ptr, second, &path, 0), RAASTA_ERR_NONE, "a path over them");
+    var c: f64 = legs_price(&g, &path, &at_start, &at_goal);
+    assert(c >= 0.0, "... is a path between them");
+    # A path that was there goes when there is none.
+    wall(&g, 3, 0, 4);
+    assert_eq(search(lazy, &g, &at_start, &at_goal, &path, 0), RAASTA_ERR_NONE, "no way is no failure");
+    assert(path.len == 0 && path.cap > 0, "... and leaves the path without cells");
+    raasta_buf_drop(&path);
+    # Without diagonal steps the legs still run at any angle.
+    remade(&g, 7, 5);
+    g.allow_diagonal = 0;
+    assert_eq(walk(lazy, &g, 0, 0, 6, 4), 2, "one leg where steps may not be diagonal");
+    # A wall of cells of infinite cost, which are open: it is seen through, and not walked through.
+    raasta_nav_grid_set_cost_rect(&g, 3, 0, 3, 3, F32_INFINITY);
+    assert_eq(sees(&g, 0, 0, 6, 0), 1, "a cell of infinite cost is seen through");
+    walk(lazy, &g, 0, 0, 6, 0);
+    assert(found.len > 2 && leads(&g) == 1, "... and gone round");
+    assert_eq(walk(lazy, &g, 0, 0, 3, 0), 0, "... nor walked to");
+    walk(lazy, &g, 3, 0, 6, 0);
+    assert(found.len == 2 && leads(&g) == 1, "but a way may start in one");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# 1 when `err` says that memory ran out during a search.
+fn starved(err: *RaastaError): i64 {
+    var why = "a search over a grid";
+    if (err.code != RAASTA_ERR_OUT_OF_MEMORY || err.msg.len != strlen(why)) { return 0; }
+    return memeq(err.msg.ptr, why, err.msg.len);
+}
+
+# Refuses each allocation of both searches in turn: what was in the path stays there.
+fn memory(lazy) {
+    var g: RaastaNavGrid;
+    var path: RaastaBuf;
+    var err: RaastaError;
+    grid(&g, 30, 30);
+    for (var i = 0; i < 100; i += 1) { raasta_nav_grid_set_walkable(&g, i % 10 * 3 + 1, i / 10 * 3 + 1, 0); }
+    wall(&g, 15, 0, 28);
+    raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
+    walk(lazy, &g, 0, 0, 29, 0);
+    assert(found.len > 3 && leads(&g) == 1, "a way with some turns");
+    var tries = 0;
+    var whole = 1;
+    for (var k = 0; k < 40; k += 1) {
+        raasta_buf_init(&path, 0);
+        assert_eq(_raasta_buf_append(&path, &at_goal, 1, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "a path of one cell");
+        fl_fail_after(k);
+        var e = search(lazy, &g, &at_start, &at_goal, &path, &err);
+        fl_fail_after(0 - 1);
+        if (e == RAASTA_ERR_NONE) {
+            whole = whole && path.len == found.len && memeq(path.ptr, found.ptr, 8 * found.len) == 1;
+        } else {
+            tries = tries + 1;
+            whole = whole && starved(&err) == 1 && path.len == 1 && memeq(path.ptr, &at_goal, 8) == 1;
+        }
+        raasta_error_drop(&err);
+        raasta_buf_drop(&path);
+    }
+    assert_eq(whole, 1, "a search has its path, or says why not and leaves the one that was");
+    assert(tries > 4 && tries < 40, "... at every point where memory can run out");
+    # With room for the answer beforehand no later refusal hides one that a search passed over.
+    raasta_buf_init(&path, 0);
+    assert_eq(_raasta_buf_reserve(&path, 200, sizeof(RaastaGridPos)), RAASTA_ERR_NONE, "a path with room");
+    whole = 1;
+    for (var k = 0; k < 40; k += 1) {
+        path.len = 0;
+        fl_fail_after(k);
+        var e = search(lazy, &g, &at_start, &at_goal, &path, 0);
+        fl_fail_after(0 - 1);
+        if (e == RAASTA_ERR_NONE) {
+            whole = whole && path.len == found.len && memeq(path.ptr, found.ptr, 8 * found.len) == 1;
+        } else {
+            whole = whole && e == RAASTA_ERR_OUT_OF_MEMORY && path.len == 0;
+        }
+    }
+    assert_eq(whole, 1, "a refusal in the middle of a search ends it");
+    raasta_buf_drop(&path);
+    # The path is its Allocator's, and nothing else is.
+    var a = fail_after_n_allocs(1000);
+    raasta_buf_init(&path, a);
+    assert_eq(search(lazy, &g, &at_start, &at_goal, &path, 0), RAASTA_ERR_NONE, "a path");
+    assert_eq(test_allocator_alloc_count(a), 1, "... is the one block of its Allocator");
+    raasta_buf_drop(&path);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# Runs the groups with poisoned memory, which is what counts live blocks and finds stray writes.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&found, 0);
+    ported_sight();
+    test_group("1.1.0's tests: Theta*");
+    ported_both(0);
+    test_group("1.1.0's tests: Lazy Theta*");
+    ported_both(1);
+    legs();
+    test_group("ends, walls and angles");
+    corners(0);
+    corners(1);
+    test_group("memory that runs out, and whose it is");
+    memory(0);
+    memory(1);
+    raasta_buf_drop(&found);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

@@ -87,19 +87,52 @@ fn _par_rect(g: *RaastaNavGrid, k, path: *RaastaBuf): i64 {
     return 1;
 }
 
+# Line of sight and the cost of a leg, whose inputs after the map start at k: a cell, and others. With `every` the
+# answer is a text, 1 or 0 for each cell of the map.
+fn _par_lines(g: *RaastaNavGrid, k, every, cost): i64 {
+    var text: RaastaBuf;
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    if (_par_cell(&a, k) != RAASTA_ERR_NONE) { return 1; }
+    if (every == 1) {
+        raasta_buf_init(&text, bump_allocator());
+        for (var i = 0; i < g.width * g.height; i += 1) {
+            if (raasta_grid_pos_new(&b, i % g.width, i / g.width) != RAASTA_ERR_NONE) { return 1; }
+            var sees = raasta_nav_grid_has_line_of_sight(g, &a, &b);
+            if (raasta_nav_grid_has_line_of_sight(g, &b, &a) != sees) { return 1; }
+            if (_raasta_buf_int(&text, sees) != RAASTA_ERR_NONE) { return 1; }
+        }
+        return _par_got_bytes(115, text.ptr, text.len);
+    }
+    for (k = k + 2; k < _par_in_n; k += 2) {
+        if (_par_cell(&b, k) != RAASTA_ERR_NONE) { return 1; }
+        if (cost == 1) {
+            var leg: f64 = _raasta_nav_grid_leg(g, a.x, a.y, b.x, b.y);
+            _par_got(102, load64(&leg));
+        } else {
+            _par_got(105, raasta_nav_grid_has_line_of_sight(g, &a, &b));
+        }
+    }
+    return 1;
+}
+
 # grid_search: the function a row names, on the row's map.
 fn _par_search(fp, n): i64 {
     var paths = n > 18 && memeq(fp, "NavGrid::find_path", 18) == 1;
     if (_par_eq(fp, n, "NavGrid::find_path") == 1) { paths = 1; }
     var ids = _par_eq(fp, n, "NavGrid::connected_components");
     var rect = _par_eq(fp, n, "RectSearch::run");
-    if (paths == 0 && ids == 0 && rect == 0) { return 0; }
+    var every = _par_eq(fp, n, "NavGrid::has_line_of_sight, every cell");
+    var cost = _par_eq(fp, n, "NavGrid::line_cost");
+    var lines = every | cost | _par_eq(fp, n, "NavGrid::has_line_of_sight");
+    if (paths == 0 && ids == 0 && rect == 0 && lines == 0) { return 0; }
     var g: RaastaNavGrid;
     var out: RaastaBuf;
     raasta_buf_init(&out, 0);
     var k = _par_ground(&g, 0);
     var known = 1;
     if (k >= 0 && rect == 1) { _par_rect(&g, k, &out); }
+    if (k >= 0 && lines == 1) { _par_lines(&g, k, every, cost); }
     if (k >= 0 && ids == 1) {
         if (raasta_nav_grid_connected_components(&g, &out, 0) == RAASTA_ERR_NONE) { _par_got_ids(&out); }
     }
@@ -115,6 +148,10 @@ fn _par_search(fp, n): i64 {
             e = e | raasta_nav_grid_find_path_partial(&g, &a, &b, &out, 0);
         } elif (_par_eq(fp, n, "NavGrid::find_path_jps") == 1) {
             e = e | raasta_nav_grid_find_path_jps(&g, &a, &b, &out, 0);
+        } elif (_par_eq(fp, n, "NavGrid::find_path_theta") == 1) {
+            e = e | raasta_nav_grid_find_path_theta(&g, &a, &b, &out, 0);
+        } elif (_par_eq(fp, n, "NavGrid::find_path_lazy_theta") == 1) {
+            e = e | raasta_nav_grid_find_path_lazy_theta(&g, &a, &b, &out, 0);
         } elif (_par_eq(fp, n, "NavGrid::find_path_fringe") == 1) {
             e = e | raasta_nav_grid_find_path_fringe(&g, &a, &b, &out, 0);
         } elif (_par_eq(fp, n, "NavGrid::find_path_bidirectional") == 1) {

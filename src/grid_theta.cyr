@@ -1,0 +1,255 @@
+# grid_theta.cyr — line of sight over a grid, and the searches whose paths may run at any angle: Theta* and Lazy Theta*.
+# spec: grid.rs
+#
+# A path of theirs is a row of cells, each of which sees the next: a leg goes straight from centre to centre. On ground
+# where every cell costs 1 a leg costs its length; elsewhere each cell that it runs through charges its cost for the
+# length inside it. The paths are short, but not the shortest: neither search looks for a proof.
+
+# The length of a straight line over dx columns and dy rows.
+#must_use
+#inline
+fn _raasta_straight(dx, dy): f64 {
+    var a: f64 = f64_from(dx);
+    var b: f64 = f64_from(dy);
+    return f64_sqrt(a * a + b * b);
+}
+
+# 1 when the segment between the centres of the open cells (x, y) and (to_x, to_y) of `g` passes open cells only; where
+# it meets a corner, both cells beside that must be open too. All is in whole numbers.
+#must_use
+fn _raasta_nav_grid_sees(g: *RaastaNavGrid, x, y, to_x, to_y): i64 {
+    var nx = _raasta_apart(x, to_x);
+    var ny = _raasta_apart(y, to_y);
+    var along = _raasta_towards(to_x, x);
+    var down = _raasta_towards(to_y, y) * g.width;
+    var i = y * g.width + x;
+    # After ix columns and iy rows, where the segment leaves the column less where it leaves the row, (2·ix + 1)·ny less
+    # (2·iy + 1)·nx, in parts of 2·nx·ny.
+    var turn = ny - nx;
+    for (var left = nx + ny; left > 1; left -= 1) {                      # the last cell is known to be open
+        if (turn < 0) {
+            i = i + along;
+            turn = turn + 2 * ny;
+        } elif (turn > 0) {
+            i = i + down;
+            turn = turn - 2 * nx;
+        } else {
+            if (_raasta_nav_grid_open(g, i + along) == 0 || _raasta_nav_grid_open(g, i + down) == 0) { return 0; }
+            i = i + along + down;
+            turn = turn + 2 * (ny - nx);
+            left = left - 1;
+        }
+        if (_raasta_nav_grid_open(g, i) == 0) { return 0; }
+    }
+    return 1;
+}
+
+# 1 when `from` sees `to`: both are open cells, and the segment between their centres passes open cells only. It is the
+# same both ways. Where the segment meets a corner, both cells beside that must be open too, as for a diagonal step.
+#must_use
+fn raasta_nav_grid_has_line_of_sight(g: *RaastaNavGrid, from: *RaastaGridPos, to: *RaastaGridPos): i64 {
+    if (raasta_nav_grid_is_walkable(g, from.x, from.y) == 0) { return 0; }
+    if (raasta_nav_grid_is_walkable(g, to.x, to.y) == 0) { return 0; }
+    return _raasta_nav_grid_sees(g, from.x, from.y, to.x, to.y);
+}
+
+# What a leg costs between two different cells of `g`, whatever lies between them. The half cell at its start is charged
+# at the cost of the cell at its end, as a step charges the cell that it enters: a leg to the next cell costs what the
+# step does.
+#must_use
+fn _raasta_nav_grid_leg(g: *RaastaNavGrid, x, y, to_x, to_y): f64 {
+    var nx = _raasta_apart(x, to_x);
+    var ny = _raasta_apart(y, to_y);
+    var length: f64 = _raasta_straight(nx, ny);
+    if (g.non_unit_costs == 0) { return length; }
+    # The leg is `whole` parts long. It leaves a column at the parts right, right + 2·ny, …, and a row at over, over +
+    # 2·nx, …; one that keeps to its row or its column never leaves it before the end.
+    var whole = 2 * nx * ny;
+    var right = ny;
+    var over = nx;
+    var column = 2 * ny;
+    var row = 2 * nx;
+    if (ny == 0) {
+        whole = 2 * nx;
+        right = 1;
+        over = whole;
+        column = 2;
+    } elif (nx == 0) {
+        whole = 2 * ny;
+        right = whole;
+        over = 1;
+        row = 2;
+    }
+    var along = _raasta_towards(to_x, x);
+    var down = _raasta_towards(to_y, y) * g.width;
+    var i = y * g.width + x;
+    var first = right;
+    if (over < right) { first = over; }
+    var at = first;
+    var total: f64 = 0.0;
+    while (at < whole) {
+        # Out of the cell at `at`, through a side or a corner, and into the next up to where the leg leaves that.
+        if (right == at) {
+            i = i + along;
+            right = right + column;
+        }
+        if (over == at) {
+            i = i + down;
+            over = over + row;
+        }
+        var end = right;
+        if (over < end) { end = over; }
+        var inside = end - at;
+        if (end >= whole) { inside = whole - at + first; }
+        var held: f32 = load32(g.costs.ptr + 4 * i);
+        var price: f64 = held;
+        var share: f64 = f64_from(inside);
+        total = total + share * price;
+        at = end;
+    }
+    var parts: f64 = f64_from(whole);
+    return length * (total / parts);
+}
+
+# Goes on from the cell with index i to those one step from it, as _raasta_search_expand does, but each may be reached
+# from the cell before i on the way instead, by one leg: when that sees it, which with `lazy` is assumed, and the leg
+# costs no more than the step from i. The estimate is a straight line. The search is over the whole grid.
+#must_use
+fn _raasta_search_angle(q: *RaastaSearch, g: *RaastaNavGrid, i, lazy): i64 {
+    var w = g.width;
+    var x = i % w;
+    var y = i / w;
+    var steps = _raasta_nav_grid_steps(g, _raasta_search_cells(q), x, y);
+    var here: f64 = _raasta_search_cost(q, i);
+    var least: f64 = g.min_cost;
+    var length: f64 = 1.0;
+    var up = load64(q.from.ptr + 8 * i) - 1;
+    var up_x = 0;
+    var up_y = 0;
+    var before: f64 = 0.0;
+    if (up >= 0) {
+        up_x = up % w;
+        up_y = up / w;
+        before = _raasta_search_cost(q, up);
+    }
+    for (var k = 0; k < 8; k += 1) {
+        if (((steps >> k) & 1) == 0) { continue; }
+        var tx = _raasta_step_x(x, k);
+        var ty = _raasta_step_y(y, k);
+        var j = ty * w + tx;
+        if (load8(q.closed.ptr + j) == 1) { continue; }
+        if (k >= 4) { length = _RAASTA_SQRT_2; }
+        var held: f32 = load32(g.costs.ptr + 4 * j);
+        var price: f64 = held;
+        var there: f64 = here + length * price;
+        var old: f64 = _raasta_search_cost(q, j);
+        var by = i;
+        if (up >= 0) {
+            var leg: f64 = _raasta_nav_grid_leg(g, up_x, up_y, tx, ty);
+            var straight: f64 = before + leg;
+            if (g.non_unit_costs == 0 || straight <= there) {
+                # Nobody has to look along a leg that would change nothing.
+                if (straight >= old && there >= old) { continue; }
+                if (lazy == 1 || _raasta_nav_grid_sees(g, up_x, up_y, tx, ty) == 1) {
+                    there = straight;
+                    by = up;
+                }
+            }
+        }
+        if (there < old) {
+            store64(q.cost.ptr + 8 * j, load64(&there));
+            store64(q.from.ptr + 8 * j, by + 1);
+            var left: f64 = _raasta_straight(_raasta_apart(tx, q.goal_x), _raasta_apart(ty, q.goal_y));
+            var e = _raasta_heap_push(_raasta_search_list(q), there + left * least, j);
+            if (e != RAASTA_ERR_NONE) { return e; }
+        }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# The cell with index i was reached by a leg that nobody has looked along. When the cell before it does not see it, the
+# way comes from the cheapest closed cell one step from it instead: there is one, which opened it.
+fn _raasta_search_mend(q: *RaastaSearch, g: *RaastaNavGrid, i): i64 {
+    var w = g.width;
+    var x = i % w;
+    var y = i / w;
+    var up = load64(q.from.ptr + 8 * i) - 1;
+    if (up < 0 || _raasta_nav_grid_sees(g, up % w, up / w, x, y) == 1) { return 0; }
+    var steps = _raasta_nav_grid_steps(g, _raasta_search_cells(q), x, y);
+    var held: f32 = load32(g.costs.ptr + 4 * i);
+    var price: f64 = held;
+    var length: f64 = 1.0;
+    var least: f64 = F64_INFINITY;
+    for (var k = 0; k < 8; k += 1) {
+        if (((steps >> k) & 1) == 0) { continue; }
+        var j = _raasta_step_y(y, k) * w + _raasta_step_x(x, k);
+        if (load8(q.closed.ptr + j) == 0) { continue; }
+        if (k >= 4) { length = _RAASTA_SQRT_2; }
+        var from: f64 = _raasta_search_cost(q, j);
+        var there: f64 = from + length * price;
+        if (there < least) {
+            least = there;
+            up = j;
+        }
+    }
+    store64(q.cost.ptr + 8 * i, load64(&least));
+    store64(q.from.ptr + 8 * i, up + 1);
+    return 0;
+}
+
+# Theta* with the memory of `q`, or with `lazy` Lazy Theta*.
+#must_use
+fn _raasta_search_theta(q: *RaastaSearch, g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, lazy,
+  path: *RaastaBuf, err: *RaastaError): i64 {
+    var settled, e = _raasta_search_settled(g, start.x, start.y, goal.x, goal.y, path);
+    if (settled == 0) {
+        e = _raasta_search_towards(q, g, goal.x, goal.y, 1.0);              # lit: the start leaves first at any weight
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(q, g, start.x, start.y); }
+        while (e == RAASTA_ERR_NONE && q.found == 0) {
+            var i = _raasta_search_next(q);
+            if (i < 0) { break; }
+            if (lazy == 1) { _raasta_search_mend(q, g, i); }
+            if (i == q.goal) {
+                q.found = 1;
+            } else {
+                e = _raasta_search_angle(q, g, i, lazy);
+            }
+        }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_answer(q, path); }
+    }
+    return _raasta_search_end(e, err);
+}
+
+# Makes `path`, a buffer of RaastaGridPos, a path from `start` to `goal` by Theta*: the cells where it turns, each of
+# which sees the next, and both ends. It is short, and mostly not the shortest. Where costs differ, a way that turns
+# less is taken only when it costs no more than the steps would. `path` has no cell when there is no path, or when an
+# end is closed or off the grid. RAASTA_ERR_OUT_OF_MEMORY leaves it as it was. The two ends may lie in `path`.
+#must_use
+fn raasta_nav_grid_find_path_theta(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::grid::find_path_theta");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var q: RaastaSearch;
+    _raasta_search_init(&q, 0);
+    var e = _raasta_search_theta(&q, g, start, goal, 0, path, err);
+    _raasta_search_drop(&q);
+    return e;
+}
+
+# raasta_nav_grid_find_path_theta by Lazy Theta*, which looks along a leg only when it leaves the cell at its end, and
+# so along fewer. The path may be another one, and a little longer.
+#must_use
+fn raasta_nav_grid_find_path_lazy_theta(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos,
+  path: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::grid::find_path_lazy_theta");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var q: RaastaSearch;
+    _raasta_search_init(&q, 0);
+    var e = _raasta_search_theta(&q, g, start, goal, 1, path, err);
+    _raasta_search_drop(&q);
+    return e;
+}

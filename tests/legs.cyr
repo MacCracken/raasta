@@ -1,0 +1,94 @@
+# legs.cyr — what a path at any angle has to be, for the suite and the fuzzer of those searches. Sight and the cost of a
+# leg are defined here a second time, by the cells that a segment meets, each looked at alone; nothing walks along it.
+
+# 1 when the segment between the centres of two open cells touches no closed cell, its sides and corners included: every
+# corner of such a cell lies on the same side of the line. In half cells all numbers are whole.
+fn leg_clear(g: *RaastaNavGrid, x, y, to_x, to_y): i64 {
+    if (raasta_nav_grid_is_walkable(g, x, y) == 0 || raasta_nav_grid_is_walkable(g, to_x, to_y) == 0) { return 0; }
+    var dx = to_x - x;
+    var dy = to_y - y;
+    for (var k = 0; k < g.width * g.height; k += 1) {
+        var cx = k % g.width;
+        var cy = k / g.width;
+        var beside = (cx < x && cx < to_x) || (cx > x && cx > to_x) || (cy < y && cy < to_y) || (cy > y && cy > to_y);
+        if (beside == 1 || raasta_nav_grid_is_walkable(g, cx, cy) == 1) { continue; }
+        var more = 0;
+        var less = 0;
+        for (var c = 0; c < 4; c += 1) {
+            var side = dx * (2 * (cy - y) + 2 * (c & 1) - 1) - dy * (2 * (cx - x) + (c & 2) - 1);
+            if (side > 0) { more = more + 1; }
+            if (side < 0) { less = less + 1; }
+        }
+        if (more != 4 && less != 4) { return 0; }
+    }
+    return 1;
+}
+
+# How much of a leg over n columns, or rows, lies in the one that is k of them from its start: from one part to another,
+# of 2·n·`by` parts.
+fn leg_span(n, k, by): (i64, i64) {
+    if (n == 0) { return (0, 2 * by); }
+    var from = (2 * k - 1) * by;
+    if (from < 0) { from = 0; }
+    var to = (2 * k + 1) * by;
+    if (to > 2 * n * by) { to = 2 * n * by; }
+    return (from, to);
+}
+
+# What a leg between two different cells costs: in each cell its cost times the length inside it, but the cost of the
+# last cell for the first.
+fn leg_cost(g: *RaastaNavGrid, x, y, to_x, to_y): f64 {
+    var nx = to_x - x;
+    var ny = to_y - y;
+    var sx = 1;
+    var sy = 1;
+    if (nx < 0) {
+        nx = 0 - nx;
+        sx = -1;
+    }
+    if (ny < 0) {
+        ny = 0 - ny;
+        sy = -1;
+    }
+    var by_x = ny;
+    var by_y = nx;
+    if (ny == 0) { by_x = 1; }
+    if (nx == 0) { by_y = 1; }
+    var sum: f64 = 0.0;
+    var parts: f64 = 0.0;
+    for (var a = 0; a <= nx; a += 1) {
+        for (var b = 0; b <= ny; b += 1) {
+            var from, to = leg_span(nx, a, by_x);
+            var low, high = leg_span(ny, b, by_y);
+            if (low > from) { from = low; }
+            if (high < to) { to = high; }
+            if (from >= to) { continue; }
+            var price: f64 = raasta_nav_grid_cost(g, x + sx * a, y + sy * b);
+            if (a == 0 && b == 0) { price = raasta_nav_grid_cost(g, to_x, to_y); }
+            var share: f64 = f64_from(to - from);
+            sum = sum + share * price;
+            parts = parts + share;
+        }
+    }
+    var square: f64 = f64_from(nx * nx + ny * ny);
+    return f64_sqrt(square) * sum / parts;
+}
+
+# What `path` costs, or -1 when it does not lead from `start` to `goal` by legs that are clear and cross no cell of
+# infinite cost.
+fn legs_price(g: *RaastaNavGrid, path: *RaastaBuf, start: *RaastaGridPos, goal: *RaastaGridPos): f64 {
+    var none: f64 = -1.0;
+    var sum: f64 = 0.0;
+    if (path.len == 0) { return none; }
+    var a: *RaastaGridPos = walk_at(path, 0);
+    if (raasta_grid_pos_eq(a, start) == 0) { return none; }
+    for (var k = 1; k < path.len; k += 1) {
+        var b: *RaastaGridPos = walk_at(path, k);
+        if (raasta_grid_pos_eq(a, b) == 1 || leg_clear(g, a.x, a.y, b.x, b.y) == 0) { return none; }
+        var leg: f64 = leg_cost(g, a.x, a.y, b.x, b.y);
+        sum = sum + leg;
+        a = b;
+    }
+    if (raasta_grid_pos_eq(a, goal) == 0 || f64_is_finite(sum) == 0) { return none; }
+    return sum;
+}

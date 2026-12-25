@@ -15,7 +15,7 @@ a speedup carries its numbers here and in the CHANGELOG.
 same loop with a call that asks nothing: 12 ns. The load on 16 threads, on 2026-12-24, was 2 for A\*, its variants and the components, and 5 to 8
 for jump points and the query.
 
-Figures are ns per call. "—" is a twin not yet landed. What the twins are expected to take is P6's forecast, in
+Figures are ns per call. "—" is a twin not yet landed, and "— ³" one that has landed and waits for a quiet host. What the twins are expected to take is P6's forecast, in
 [`port-parity.md`](development/port-parity.md); a forecast never stands in this table.
 
 | Bench | Rust 1.1.0 | Cyrius |
@@ -27,8 +27,8 @@ Figures are ns per call. "—" is a twin not yet landed. What the twins are expe
 | `jps_50x50` | 13,673 | 19,828 |
 | `jps_100x100` | 52,261 | 70,057 |
 | `jps_50x50_obstacles` | 10,278 | 26,402 |
-| `theta_50x50` | 44,595 | — |
-| `theta_50x50_obstacles` | 121,440 | — |
+| `theta_50x50` | 44,595 | — ³ |
+| `theta_50x50_obstacles` | 121,440 | — ³ |
 | `flow_field_20x20` | 21,078 | — |
 | `flow_field_50x50` | 168,580 | — |
 | `navmesh_path_10_polys` | 424 | — |
@@ -49,7 +49,7 @@ Figures are ns per call. "—" is a twin not yet landed. What the twins are expe
 | `hpa_200x200_batch20` | 1,526,000 | — |
 | `hpa_build_200x200` | 5,192,500 | — |
 | `astar_200x200_batch20` | 58,492,000 | 179,341,000 |
-| `lazy_theta_50x50` | 11,622 | — |
+| `lazy_theta_50x50` | 11,622 | — ³ |
 | `bidirectional_50x50` | 6,892 | 24,752 |
 | `fringe_50x50` | 7,709 | 24,117 |
 | `weighted_astar_50x50_w2` | 7,391 | 21,855 |

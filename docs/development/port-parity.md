@@ -580,6 +580,33 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Paths at any angle, M2 part 4
+
+**Do the sweeps see a Theta\* that is wrong?** 42 faults, one at a time, in the model's sight, its cost of a leg and its two searches: 32 are found as
+wrong answers, in `sight`, `any_angle`, `weighted_legs` or `published`, and 6 more as routes that got longer or dearer. The four that are left change
+nothing that the documentation promises: Theta\* without an estimate, which only takes longer; the step instead of the leg where both cost the same,
+in either search; and Lazy Theta\* with an estimate by grid length. The golden rows hold the port to the model in all four.
+
+**Planted faults: 96 of 104 are caught** in `grid_theta`, 80 by its suite, 15 by the golden rows, and one only by the fuzzer: a way whose cell before is
+the one with index 0. A copy with a comment changed passes. The eight that are left change no answer:
+
+- a leg over ground of cost 1 has its cells counted one by one, and costs its length all the same;
+- a leg along a row, or a column, starts from another part where it would leave it, which it never does (twice);
+- a cell is looked at along a leg that would change nothing (three ways to say when);
+- another weight for a search whose estimate has none;
+- Theta\* too looks along each leg again when it leaves the cell at its end: it looked before.
+
+A ninth in the first round was a check that did nothing: sight looked at its last cell, which is known to be open. It is gone.
+
+**Looking less**: 1.1.0 looks along every leg and then compares costs. Here the leg's cost comes first, and nobody looks along one that would change
+nothing. Sight has no effect, so the answers are the same, bit for bit. Four runs of each version, in turn on a busy
+host: `theta_50x50` takes 0.82 times as long, by the medians, and the other two twins as long as before.
+
+**Not timed for the record yet.** The host was busy, with a load of 17 to 30: the floor was 16 to 31 ns, which is 12 when it is quiet. What can be
+said is what the same five runs say of each other: `theta_50x50` takes 3.2 times what `grid_astar_50x50` does, `lazy_theta_50x50` 1.7 times, and
+`theta_50x50_obstacles` 2.0 times what A\* does on that map, where Rust's record has 7.9, 2.1 and 3.5. Beside P6's loops the two of Theta\* take 0.67
+and 0.97 times as long.
+
 ## Jump points and queries, M2 part 3
 
 **Do the sweeps see a jump point search that is wrong?** They were written before the module, so this was asked of the model first: 18 faults, one at a

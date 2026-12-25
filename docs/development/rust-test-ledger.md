@@ -5,12 +5,12 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**123 of 744 tests, 15 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**146 of 744 tests, 18 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
 | M1 | 14 of 14 |  |  |
-| M2 | 109 of 156 | 15 of 22 |  |
+| M2 | 132 of 156 | 18 of 22 |  |
 | M3 | 0 of 77 | 0 of 4 |  |
 | M4 | 0 of 160 | 0 of 15 |  |
 | M5 | 0 of 62 | 0 of 2 |  |
@@ -226,28 +226,28 @@
 | `src/grid.rs` | `nearest_walkable_already_walkable` | M2 | `tests/grid.tcyr:245` |
 | `src/grid.rs` | `nearest_walkable_blocked` | M2 | `tests/grid.tcyr:250` |
 | `src/grid.rs` | `nearest_walkable_all_blocked` | M2 | `tests/grid.tcyr:256` |
-| `src/grid.rs` | `los_open_grid` | M2 | — |
-| `src/grid.rs` | `los_blocked_by_wall` | M2 | — |
-| `src/grid.rs` | `los_same_cell` | M2 | — |
-| `src/grid.rs` | `los_horizontal` | M2 | — |
-| `src/grid.rs` | `theta_open_grid` | M2 | — |
-| `src/grid.rs` | `theta_same_start_goal` | M2 | — |
-| `src/grid.rs` | `theta_blocked` | M2 | — |
-| `src/grid.rs` | `theta_fewer_waypoints_than_astar` | M2 | — |
-| `src/grid.rs` | `theta_with_wall` | M2 | — |
-| `src/grid.rs` | `theta_respects_movement_costs` | M2 | — |
+| `src/grid.rs` | `los_open_grid` | M2 | `tests/grid_theta.tcyr:100` |
+| `src/grid.rs` | `los_blocked_by_wall` | M2 | `tests/grid_theta.tcyr:104` |
+| `src/grid.rs` | `los_same_cell` | M2 | `tests/grid_theta.tcyr:107` |
+| `src/grid.rs` | `los_horizontal` | M2 | `tests/grid_theta.tcyr:102` |
+| `src/grid.rs` | `theta_open_grid` | M2 | `tests/grid_theta.tcyr:149` |
+| `src/grid.rs` | `theta_same_start_goal` | M2 | `tests/grid_theta.tcyr:152` |
+| `src/grid.rs` | `theta_blocked` | M2 | `tests/grid_theta.tcyr:158` |
+| `src/grid.rs` | `theta_fewer_waypoints_than_astar` | M2 | `tests/grid_theta.tcyr:162` |
+| `src/grid.rs` | `theta_with_wall` | M2 | `tests/grid_theta.tcyr:173` |
+| `src/grid.rs` | `theta_respects_movement_costs` | M2 | `tests/grid_theta.tcyr:185` |
 | `src/grid.rs` | `flow_field_with_costs` | M2 | — |
 | `src/grid.rs` | `jps_large_grid_with_maze` | M2 | `tests/grid_search.tcyr:386` |
 | `src/grid.rs` | `partial_path_blocked_goal` | M2 | `tests/grid_search.tcyr:204` |
 | `src/grid.rs` | `partial_path_unreachable_island` | M2 | `tests/grid_search.tcyr:209` |
 | `src/grid.rs` | `partial_path_reachable_returns_full` | M2 | `tests/grid_search.tcyr:196` |
 | `src/grid.rs` | `partial_path_unwalkable_start` | M2 | `tests/grid_search.tcyr:215` |
-| `src/grid.rs` | `lazy_theta_basic` | M2 | — |
-| `src/grid.rs` | `lazy_theta_same_start_goal` | M2 | — |
-| `src/grid.rs` | `lazy_theta_unwalkable` | M2 | — |
-| `src/grid.rs` | `lazy_theta_blocked` | M2 | — |
-| `src/grid.rs` | `lazy_theta_around_obstacle` | M2 | — |
-| `src/grid.rs` | `lazy_theta_fewer_waypoints_than_astar` | M2 | — |
+| `src/grid.rs` | `lazy_theta_basic` | M2 | `tests/grid_theta.tcyr:149` |
+| `src/grid.rs` | `lazy_theta_same_start_goal` | M2 | `tests/grid_theta.tcyr:152` |
+| `src/grid.rs` | `lazy_theta_unwalkable` | M2 | `tests/grid_theta.tcyr:155` |
+| `src/grid.rs` | `lazy_theta_blocked` | M2 | `tests/grid_theta.tcyr:158` |
+| `src/grid.rs` | `lazy_theta_around_obstacle` | M2 | `tests/grid_theta.tcyr:173` |
+| `src/grid.rs` | `lazy_theta_fewer_waypoints_than_astar` | M2 | `tests/grid_theta.tcyr:162` |
 | `src/grid.rs` | `fringe_empty_grid` | M2 | `tests/grid_search.tcyr:241` |
 | `src/grid.rs` | `fringe_same_start_goal` | M2 | `tests/grid_search.tcyr:249` |
 | `src/grid.rs` | `fringe_blocked_start` | M2 | `tests/grid_search.tcyr:254` |
@@ -281,20 +281,20 @@
 | `src/grid.rs` | `jps_finds_path_through_corner_rule` | M2 | `tests/grid_search.tcyr:400` |
 | `src/grid.rs` | `jps_falls_back_to_astar_on_non_uniform_costs` | M2 | `tests/grid_search.tcyr:406` |
 | `src/grid.rs` | `jps_matches_astar_on_random_grids` | M2 | `tests/grid_search.tcyr:477` |
-| `src/grid.rs` | `lazy_theta_goal_requires_line_of_sight` | M2 | — |
-| `src/grid.rs` | `lazy_theta_respects_movement_costs` | M2 | — |
-| `src/grid.rs` | `lazy_theta_repair_charges_entered_cell` | M2 | — |
+| `src/grid.rs` | `lazy_theta_goal_requires_line_of_sight` | M2 | `tests/grid_theta.tcyr:181` |
+| `src/grid.rs` | `lazy_theta_respects_movement_costs` | M2 | `tests/grid_theta.tcyr:185` |
+| `src/grid.rs` | `lazy_theta_repair_charges_entered_cell` | M2 | `tests/grid_theta.tcyr:196` |
 | `src/grid.rs` | `bidirectional_is_optimal_past_first_meeting` | M2 | `tests/grid_search.tcyr:322` |
 | `src/grid.rs` | `bidirectional_backward_charges_entered_cell` | M2 | `tests/grid_search.tcyr:330` |
 | `src/grid.rs` | `fringe_respects_movement_costs` | M2 | `tests/grid_search.tcyr:284` |
 | `src/grid.rs` | `cheap_cells_keep_searches_optimal` | M2 | `tests/grid_search.tcyr:467` |
-| `src/grid.rs` | `cheap_cells_scale_theta_heuristic` | M2 | — |
+| `src/grid.rs` | `cheap_cells_scale_theta_heuristic` | M2 | `tests/grid_theta.tcyr:209` |
 | `src/grid.rs` | `flow_field_follows_cheapest_route` | M2 | — |
 | `src/grid.rs` | `flow_field_matches_shortest_paths_on_random_grids` | M2 | — |
 | `src/grid.rs` | `flow_field_unwalkable_goal_is_all_zero` | M2 | — |
-| `src/grid.rs` | `los_is_symmetric` | M2 | — |
-| `src/grid.rs` | `los_does_not_squeeze_between_diagonal_blockers` | M2 | — |
-| `src/grid.rs` | `los_symmetric_on_random_grids` | M2 | — |
+| `src/grid.rs` | `los_is_symmetric` | M2 | `tests/grid_theta.tcyr:110` |
+| `src/grid.rs` | `los_does_not_squeeze_between_diagonal_blockers` | M2 | `tests/grid_theta.tcyr:114` |
+| `src/grid.rs` | `los_symmetric_on_random_grids` | M2 | `tests/grid_theta.tcyr:119` |
 | `src/grid.rs` | `region_edits_are_clamped_to_grid` | M2 | `tests/grid.tcyr:203` |
 | `src/grid.rs` | `set_cost_sanitizes_invalid_values` | M2 | `tests/grid_search.tcyr:177` |
 | `src/grid.rs` | `navgrid_deserialize_rejects_inconsistent_data` | M2 | `tests/grid.tcyr:319` |
@@ -766,41 +766,41 @@
 | `tests/integration.rs` | `corridor_smooth_pipeline` | M9 | — |
 | `src/lib.rs` | `doc 20` | M9 | — |
 | `src/mesh.rs` | `doc 1514` | M9 | — |
-| `benches/benchmarks.rs` | `grid_astar_10x10` | M2 | `tests/grid.bcyr:106` |
-| `benches/benchmarks.rs` | `grid_astar_50x50` | M2 | `tests/grid.bcyr:111` |
-| `benches/benchmarks.rs` | `grid_astar_100x100` | M2 | `tests/grid.bcyr:151` |
-| `benches/benchmarks.rs` | `grid_astar_50x50_obstacles` | M2 | `tests/grid.bcyr:141` |
+| `benches/benchmarks.rs` | `grid_astar_10x10` | M2 | `tests/grid.bcyr:111` |
+| `benches/benchmarks.rs` | `grid_astar_50x50` | M2 | `tests/grid.bcyr:116` |
+| `benches/benchmarks.rs` | `grid_astar_100x100` | M2 | `tests/grid.bcyr:163` |
+| `benches/benchmarks.rs` | `grid_astar_50x50_obstacles` | M2 | `tests/grid.bcyr:150` |
 | `benches/benchmarks.rs` | `flow_field_20x20` | M2 | — |
 | `benches/benchmarks.rs` | `flow_field_50x50` | M2 | — |
 | `benches/benchmarks.rs` | `navmesh_path_10_polys` | M4 | — |
 | `benches/benchmarks.rs` | `steer_seek` | M7 | — |
 | `benches/benchmarks.rs` | `steer_arrive` | M7 | — |
-| `benches/benchmarks.rs` | `grid_astar_batch_100` | M2 | `tests/grid.bcyr:130` |
+| `benches/benchmarks.rs` | `grid_astar_batch_100` | M2 | `tests/grid.bcyr:139` |
 | `benches/benchmarks.rs` | `navmesh_path_100_polys` | M4 | — |
 | `benches/benchmarks.rs` | `navmesh_path_500_polys` | M4 | — |
 | `benches/benchmarks.rs` | `navmesh_path_1000_polys` | M4 | — |
 | `benches/benchmarks.rs` | `avoid_obstacles_10` | M7 | — |
 | `benches/benchmarks.rs` | `agent_tick` | M7 | — |
-| `benches/benchmarks.rs` | `jps_50x50` | M2 | `tests/grid.bcyr:119` |
-| `benches/benchmarks.rs` | `jps_100x100` | M2 | `tests/grid.bcyr:156` |
-| `benches/benchmarks.rs` | `jps_50x50_obstacles` | M2 | `tests/grid.bcyr:148` |
+| `benches/benchmarks.rs` | `jps_50x50` | M2 | `tests/grid.bcyr:124` |
+| `benches/benchmarks.rs` | `jps_100x100` | M2 | `tests/grid.bcyr:168` |
+| `benches/benchmarks.rs` | `jps_50x50_obstacles` | M2 | `tests/grid.bcyr:157` |
 | `benches/benchmarks.rs` | `hpa_200x200_batch20` | M3 | — |
 | `benches/benchmarks.rs` | `hpa_build_200x200` | M3 | — |
-| `benches/benchmarks.rs` | `astar_200x200_batch20` | M2 | `tests/grid.bcyr:159` |
-| `benches/benchmarks.rs` | `theta_50x50` | M2 | — |
-| `benches/benchmarks.rs` | `theta_50x50_obstacles` | M2 | — |
+| `benches/benchmarks.rs` | `astar_200x200_batch20` | M2 | `tests/grid.bcyr:171` |
+| `benches/benchmarks.rs` | `theta_50x50` | M2 | `tests/grid.bcyr:132` |
+| `benches/benchmarks.rs` | `theta_50x50_obstacles` | M2 | `tests/grid.bcyr:160` |
 | `benches/benchmarks.rs` | `rvo_step_20_agents` | M7 | — |
 | `benches/benchmarks.rs` | `crowd_step_20_agents` | M7 | — |
 | `benches/benchmarks.rs` | `navmesh_bake_square` | M4 | — |
 | `benches/benchmarks.rs` | `navmesh_bake_l_shape` | M4 | — |
 | `benches/benchmarks.rs` | `triangulate_20gon` | M4 | — |
 | `benches/benchmarks.rs` | `funnel_smooth_20_points` | M4 | — |
-| `benches/benchmarks.rs` | `lazy_theta_50x50` | M2 | — |
-| `benches/benchmarks.rs` | `bidirectional_50x50` | M2 | `tests/grid.bcyr:111` |
-| `benches/benchmarks.rs` | `fringe_50x50` | M2 | `tests/grid.bcyr:111` |
-| `benches/benchmarks.rs` | `weighted_astar_50x50_w2` | M2 | `tests/grid.bcyr:111` |
-| `benches/benchmarks.rs` | `connected_components_50x50` | M2 | `tests/grid.bcyr:127` |
-| `benches/benchmarks.rs` | `query_object_50x50` | M2 | `tests/grid.bcyr:119` |
+| `benches/benchmarks.rs` | `lazy_theta_50x50` | M2 | `tests/grid.bcyr:132` |
+| `benches/benchmarks.rs` | `bidirectional_50x50` | M2 | `tests/grid.bcyr:116` |
+| `benches/benchmarks.rs` | `fringe_50x50` | M2 | `tests/grid.bcyr:116` |
+| `benches/benchmarks.rs` | `weighted_astar_50x50_w2` | M2 | `tests/grid.bcyr:116` |
+| `benches/benchmarks.rs` | `connected_components_50x50` | M2 | `tests/grid.bcyr:136` |
+| `benches/benchmarks.rs` | `query_object_50x50` | M2 | `tests/grid.bcyr:124` |
 | `benches/benchmarks.rs` | `dstar_compute_50x50` | M3 | — |
 | `benches/benchmarks.rs` | `dstar_replan_50x50` | M3 | — |
 | `benches/benchmarks.rs` | `navmesh_path_costs_100` | M4 | — |
@@ -820,7 +820,7 @@
 | `benches/benchmarks.rs` | `heightfield_bake_obstacles` | M6 | — |
 | `benches/benchmarks.rs` | `tiled_path_8x8_tiles_long` | M5 | — |
 | `benches/benchmarks.rs` | `tiled_path_32x32_tiles_short` | M5 | — |
-| `benches/benchmarks.rs` | `partial_path_50x50_blocked` | M2 | `tests/grid.bcyr:136` |
+| `benches/benchmarks.rs` | `partial_path_50x50_blocked` | M2 | `tests/grid.bcyr:145` |
 | `examples/basic.rs` | `main` | M9 | — |
 | `examples/navmesh.rs` | `main` | M9 | — |
 | `examples/rvo_crowd.rs` | `main` | M9 | — |
