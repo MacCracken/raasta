@@ -480,6 +480,9 @@ def clusters(rng, rules, t):
         graph = hpa.AbstractGraph(g, parts)
         exact = exactly(g)
         t.judge("entrances", f"clusters of {size}: {drawn(g)}", entrances, exact, size, parts.entrances, rules.hpa_walls)
+        t.judge("where clusters lie", f"clusters of {size} on {g.width}×{g.height}", placed, g, size, parts)
+        t.judge("nodes", f"clusters of {size}: {drawn(g)}", nodes, exact, parts, graph, rules.hpa_cheapest)
+        t.judge("edges", f"clusters of {size}: {drawn(g)}", edges, exact, size, graph)
         for _ in range(3):
             a, b = some_cell(rng, g), some_cell(rng, g)
             says, path = f"clusters of {size}: {drawn(g, a, b)}", graph.find_path(g, parts, a, b)
@@ -523,31 +526,87 @@ def entrances(exact, size, found, walls):
     return 0
 
 
+def placed(g, size, parts):
+    """Each cell in one cluster, and each cluster's corners those of its cells. Past the grid there is no cell between them."""
+    of = {}
+    for i in range(g.width * g.height):
+        of.setdefault(parts.cluster_of(g.cell(i)), []).append(g.cell(i))
+    if set(of) != {(x, y) for x in range(parts.wide) for y in range(parts.high)}:
+        raise Wrong(f"{parts.wide}×{parts.high} clusters, and cells in {len(of)}")
+    for name, cells in of.items():
+        low, high = (tuple(f(c[k] for c in cells) for k in (0, 1)) for f in (min, max))
+        if parts.cluster_bounds(name, g) != (low, high) or len(cells) != (high[0] - low[0] + 1) * (high[1] - low[1] + 1):
+            raise Wrong(f"{name} lies in {parts.cluster_bounds(name, g)}, not {low}, {high}")
+    for name in ((parts.wide, 0), (0, parts.high), (2 ** 32 - 1, 0), (2 ** 31, 2 ** 32 - 1)):
+        low, high = parts.cluster_bounds(name, g)
+        if (low[0] <= high[0] and low[1] <= high[1]) or max(low) > 2 ** 31 - 1 or high[0] >= g.width or high[1] >= g.height:
+            raise Wrong(f"{name}, which is none, lies in {low}, {high}")
+    return 0
+
+
+def nodes(exact, parts, graph, cheapest):
+    """Two for each entrance, a pair of its cells: the one that costs least to cross both ways, and of equals the nearest to the middle."""
+    if graph.node_count() != 2 * len(parts.entrances):
+        raise Wrong(f"{graph.node_count()} nodes for {len(parts.entrances)} entrances")
+    for k, (run, *sides) in enumerate(parts.entrances):
+        pair = tuple(graph.node_position(2 * k + i) for i in (0, 1))
+        if pair not in run or [graph.node_cluster(2 * k + i) for i in (0, 1)] != sides:
+            raise Wrong(f"{pair} is no pair of entrance {k}")
+        price = [sum(exact.cost[exact.index(c)] for c in p) for p in run] if cheapest else [0] * len(run)
+        near = [i for i, p in enumerate(price) if p == min(price)]
+        if pair != run[min(near, key=lambda i: (abs(i - len(run) // 2), i))]:
+            raise Wrong(f"entrance {k} is crossed at {pair}")
+    return 0
+
+
+def edges(exact, size, graph):
+    """From each node one to its partner, and one to every node of its cluster that a walk inside reaches, at the least that costs and by
+    a walk that costs so much. Returns by how much the worst is dearer."""
+    excess, count, one = 0, 0, exact.steps.one
+    for a, at in enumerate(graph.at):
+        found, inside = dict(graph.edges[a]), truth.cluster(at, size)
+        count += len(graph.edges[a])
+        least = exact.costs_from(at, inside)
+        want = {b: least[exact.index(p)] for b, p in enumerate(graph.at) if b != a and exact.index(p) in least and graph.home[b] == graph.home[a]}
+        want[a ^ 1] = one * exact.cost[exact.index(graph.at[a ^ 1])]
+        if set(found) != set(want):
+            raise Wrong(f"node {a} leads to {sorted(found)}, not {sorted(want)}")
+        for b, cost in found.items():
+            best = exact.steps.ratio(want[b])
+            excess = max(excess, abs(F(cost) - best) / (best or 1))
+            if b != a ^ 1:
+                excess = max(excess, exact.judge(graph.paths[a, b], at, graph.at[b], inside))
+    if graph.edge_count() != count:
+        raise Wrong(f"{graph.edge_count()} edges, not {count}")
+    return excess
+
+
 @sweep(6)
 def stale_clusters(rng, rules, t):
-    """HPA* on a map that changed after the build: never an illegal path; and none missed when cells were only closed."""
+    """HPA* on a map that changed after the build, or between the clusters and the graph: never an illegal path, and none missed. (1.1.0
+    documents that it may miss a way that was opened since.)"""
     for _ in range(50):
         g = ground(rng, rules, 12, ("unit", "quarters", "walls"))
         size = rng.choice((2, 3, 4, 6))
         parts = hpa.GridClusters(g, size)
+        for _ in range(rng.randint(1, 3) if rng.random() < .2 else 0):
+            altered(rng, g)
         graph = hpa.AbstractGraph(g, parts)
-        opened = False
+        few = rng.random() < .7                                 # most maps only lose ways
         for _ in range(rng.randint(1, 6)):
             c = some_cell(rng, g, 0)
-            if rng.random() < .75:
+            if not few:
+                altered(rng, g)
+            elif rng.random() < .75:
                 g.set_walkable(*c, False)
-            elif rng.random() < .5:
-                opened = opened or not g.walkable(*c)
-                g.set_walkable(*c, True)
-            else:
+            elif rng.random() < .8:
                 g.set_cost(*c, INF)
+            else:
+                g.allow_diagonal = False
         exact = exactly(g)
         for _ in range(4):
             a, b = some_cell(rng, g), some_cell(rng, g)
-            path = graph.find_path(g, parts, a, b)
-            if path is None and opened:
-                continue                                        # documented: an opening made after the build may be missed
-            t.judge("find_path, stale", f"clusters of {size}: {drawn(g, a, b)}", exact.judge, path, a, b, limit=None)
+            t.judge("find_path, stale", f"clusters of {size}: {drawn(g, a, b)}", exact.judge, graph.find_path(g, parts, a, b), a, b, limit=None)
 
 
 # ── places ──────────────────────────────────────────────────────────────────────────────────────────────────────────

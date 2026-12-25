@@ -1,0 +1,232 @@
+# hpa.fcyr — paths by way of clusters, over random grids that change after the build, under
+# `cyrius fuzz --poison=ab --bounds`.
+#
+# A path can always be walked over the grid as it is now. There is one exactly where the grid's A* has one, whatever has
+# closed or opened since the build, and it never costs less; between two cells of one cluster that are joined inside it,
+# it is the cheapest that stays there (walks.cyr). A copy gives the same answer. Memory that runs out changes nothing.
+# Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/hpa.cyr"
+include "tests/walks.cyr"
+
+const ROUNDS = 1300;
+const ASKS = 9;                    # questions a round
+const SIDE = 24;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # calls that memory was refused to
+var ways = 0;                      # answers with a path
+var none = 0;                      # and without
+var inside = 0;                    # answers that are the cheapest in a cluster
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# A cost of the kind that a grid has: all alike, of a few, of any, or now and then an infinite one.
+fn some_cost(kind): f64 {
+    var cost: f64 = 1.0;
+    if (kind == 1) { cost = f64_from(1 + below(8)) / 4.0; }
+    if (kind == 2) { cost = f64_from(1 + below(1000000)) / 1000.0; }
+    if (kind == 3 && below(5) == 0) { cost = F32_INFINITY; }
+    return cost;
+}
+
+# Lets memory run out at some point of the next call, one time in three.
+fn starve(): i64 {
+    if (below(3) == 0) { fl_fail_after(below(12)); }
+    return 0;
+}
+
+# 1 when the call that gave the code e has to be made again, for want of memory; that it gives no other is held.
+fn again(e): i64 {
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_NONE) { return 0; }
+    expect(e == RAASTA_ERR_OUT_OF_MEMORY, "nothing is refused but for memory");
+    refusals = refusals + 1;
+    return 1;
+}
+
+# Builds the clusters of `g` and the graph over them, and again where memory was refused.
+fn build(c: *RaastaGridClusters, h: *RaastaAbstractGraph, g: *RaastaNavGrid, size): i64 {
+    var wide = c.clusters_wide;
+    starve();
+    if (again(raasta_grid_clusters_build(c, g, size, 0)) == 1) {
+        expect(c.clusters_wide == wide, "clusters stay when there is no memory for others");
+        expect(raasta_grid_clusters_build(c, g, size, 0) == RAASTA_ERR_NONE, "clusters");
+    }
+    var nodes = h.nodes.len;
+    starve();
+    if (again(raasta_abstract_graph_build(h, g, c, 0)) == 1) {
+        expect(h.nodes.len == nodes, "a graph stays when there is no memory for another");
+        expect(raasta_abstract_graph_build(h, g, c, 0) == RAASTA_ERR_NONE, "a graph");
+    }
+    return expect(h.nodes.len == 2 * c.entrances.len, "two nodes for an entrance");
+}
+
+# 1 when `a` and `b` hold the same cells.
+fn alike(a: *RaastaBuf, b: *RaastaBuf): i64 {
+    return a.len == b.len && memeq(a.ptr, b.ptr, a.len * sizeof(RaastaGridPos)) == 1;
+}
+
+# One question, held to what the grid allows now.
+fn ask(c: *RaastaGridClusters, h: *RaastaAbstractGraph, g: *RaastaNavGrid, path: *RaastaBuf): i64 {
+    var a = RaastaGridPos { below(g.width + 1) - (below(9) == 0), below(g.height) };
+    var b = RaastaGridPos { below(g.width), below(g.height + 1) - (below(9) == 0) };
+    var before = path.len;
+    starve();
+    if (again(raasta_abstract_graph_find_path(h, g, c, &a, &b, path, 0)) == 1) {
+        expect(path.len == before, "a path stays when there is no memory for another");
+        expect(raasta_abstract_graph_find_path(h, g, c, &a, &b, path, 0) == RAASTA_ERR_NONE, "a path or none");
+    }
+    var best: RaastaBuf;
+    raasta_buf_init(&best, 0);
+    expect(raasta_nav_grid_find_path(g, &a, &b, &best, 0) == RAASTA_ERR_NONE, "A*");
+    if (path.len == 0) {
+        none = none + 1;
+        expect(best.len == 0, "a path where there is a way");
+        return raasta_buf_drop(&best);
+    }
+    ways = ways + 1;
+    var cost: f64 = walk_price(g, path, &a, &b);
+    var least: f64 = walk_price(g, &best, &a, &b);
+    raasta_buf_drop(&best);
+    expect(cost >= 0.0 && f64_is_finite(cost) == 1, "a path that can be walked now");
+    expect(cost >= least || walk_same(cost, least) == 1, "none that is cheaper than the least");
+    var home: RaastaClusterId;
+    var away: RaastaClusterId;
+    raasta_grid_clusters_cluster_of(c, &a, &home);
+    raasta_grid_clusters_cluster_of(c, &b, &away);
+    if (raasta_cluster_id_eq(&home, &away) == 1) {
+        var low: RaastaGridPos;
+        var high: RaastaGridPos;
+        expect(raasta_grid_clusters_cluster_bounds(c, &home, g, &low, &high) == RAASTA_ERR_NONE, "where it lies");
+        walk_costs(g, a.x, a.y, low.x, low.y, high.x, high.y);
+        least = walk_cost[b.y * g.width + b.x];
+        if (f64_is_finite(least) == 1) {
+            inside = inside + 1;
+            expect(walk_same(cost, least), "the cheapest inside a cluster");
+        }
+    }
+    return 0;
+}
+
+# Changes the grid in one way or another; with `closing` it only closes a cell.
+fn change(g: *RaastaNavGrid, kind, closing): i64 {
+    var x = below(g.width);
+    var y = below(g.height);
+    var what = below(8);
+    if (closing == 1 || what < 4) {
+        return raasta_nav_grid_set_walkable(g, x, y, 0);
+    }
+    if (what < 6) { raasta_nav_grid_set_walkable(g, x, y, 1); }
+    if (what == 6) { raasta_nav_grid_set_cost(g, x, y, some_cost(kind)); }
+    if (what == 7) { g.allow_diagonal = 1 - g.allow_diagonal; }
+    return 0;
+}
+
+# One grid: built, asked about, changed and asked about again.
+fn one_round(c: *RaastaGridClusters, h: *RaastaAbstractGraph, path: *RaastaBuf): i64 {
+    var g: RaastaNavGrid;
+    raasta_nav_grid_init(&g, 0);
+    if (raasta_nav_grid_try_new(&g, 1 + below(SIDE), 1 + below(SIDE), 1.0, 0) != RAASTA_ERR_NONE) {
+        return expect(0, "a small grid");
+    }
+    var closed = below(35);
+    var kind = below(4);
+    var closing = below(2);
+    g.allow_diagonal = below(3) > 0;
+    for (var i = 0; i < g.costs.len; i += 1) {
+        if (below(100) < closed) { raasta_nav_grid_set_walkable(&g, i % g.width, i / g.width, 0); }
+        raasta_nav_grid_set_cost(&g, i % g.width, i / g.width, some_cost(kind));
+    }
+    var size = 1 + below(9);
+    build(c, h, &g, size);
+    for (var k = 0; k < ASKS; k += 1) {
+        ask(c, h, &g, path);
+        if (k > 1) { change(&g, kind, closing); }
+        if (below(12) == 0) { build(c, h, &g, 1 + below(9)); }
+    }
+    # A copy gives the same answers.
+    var parts: RaastaGridClusters;
+    var graph: RaastaAbstractGraph;
+    var other: RaastaBuf;
+    raasta_buf_init(&other, 0);
+    starve();
+    if (again(raasta_grid_clusters_clone(&parts, c)) == 1) {
+        expect(parts.entrances.len == 0 && parts.clusters_wide == 0, "half a copy is none");
+        expect(raasta_grid_clusters_clone(&parts, c) == RAASTA_ERR_NONE, "a copy of clusters");
+    }
+    starve();
+    if (again(raasta_abstract_graph_clone(&graph, h)) == 1) {
+        expect(graph.nodes.len == 0 && graph.cells.len == 0, "half a copy is none");
+        expect(raasta_abstract_graph_clone(&graph, h) == RAASTA_ERR_NONE, "a copy of a graph");
+    }
+    var a = RaastaGridPos { below(g.width), below(g.height) };
+    var b = RaastaGridPos { below(g.width), below(g.height) };
+    var e = raasta_abstract_graph_find_path(h, &g, c, &a, &b, path, 0);
+    e = e | raasta_abstract_graph_find_path(&graph, &g, &parts, &a, &b, &other, 0);
+    expect(e == RAASTA_ERR_NONE && alike(path, &other) == 1, "a copy gives the same path");
+    raasta_buf_drop(&other);
+    raasta_abstract_graph_drop(&graph);
+    raasta_grid_clusters_drop(&parts);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var c: RaastaGridClusters;
+    var h: RaastaAbstractGraph;
+    var path: RaastaBuf;
+    raasta_grid_clusters_init(&c, 0);
+    raasta_abstract_graph_init(&h, 0);
+    raasta_buf_init(&path, 0);
+    for (var i = 0; i < ROUNDS; i += 1) {
+        one_round(&c, &h, &path);
+        if (i % 7 == 0) {
+            raasta_grid_clusters_drop(&c);
+            raasta_abstract_graph_drop(&h);
+            raasta_buf_drop(&path);
+        }
+    }
+    raasta_grid_clusters_drop(&c);
+    raasta_abstract_graph_drop(&h);
+    raasta_buf_drop(&path);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(ways > 3 * ROUNDS && none > ROUNDS && refusals > ROUNDS / 2, "every kind of answer is among them");
+    expect(inside > ROUNDS / 2, "... and enough of them inside a cluster");
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

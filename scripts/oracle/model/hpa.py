@@ -1,10 +1,13 @@
 """The port's HPA* (hpa.rs): clusters, the entrances between them, the graph over the entrances, and the walk it is refined to.
 
-A cluster is (column, row). Nodes are numbered in the order of the entrances, two to an entrance."""
+A cluster is (column, row). Nodes are numbered in the order of the entrances, two to an entrance. The clusters and the graph belong to a
+grid of their own sides: over any other neither is asked."""
 from heapq import heappop, heappush
 from math import inf, isinf
 
 from .grid import RectSearch, legal_step
+
+U32, I32 = 2 ** 32 - 1, 2 ** 31 - 1
 
 
 class GridClusters:
@@ -34,10 +37,16 @@ class GridClusters:
             self.entrances.append((run, a, b))
 
     def cluster_of(self, cell):
-        return cell[0] // self.size, cell[1] // self.size
+        """(0, 0) when there are no clusters because their size is 0. A cell off the grid counts as a u32, as in 1.1.0."""
+        return tuple((c & U32) // self.size if self.size else 0 for c in cell)
 
     def bounds(self, cluster):
         return tuple(c * self.size for c in cluster), tuple((c + 1) * self.size - 1 for c in cluster)
+
+    def cluster_bounds(self, cluster, grid):
+        """Its first and its last cell on the grid. For a cluster past the grid the first lies beyond the last."""
+        low, high = self.bounds(cluster)
+        return tuple(min(c, I32) for c in low), tuple(min(max(c, 0), I32, min(n, I32) - 1) for c, n in zip(high, (grid.width, grid.height)))
 
 
 class AbstractGraph:
@@ -73,6 +82,18 @@ class AbstractGraph:
                             self.edges[b].append((a, _cost(grid, path[::-1])))
                             self.paths[b, a] = path[::-1]
 
+    def node_count(self):
+        return len(self.at)
+
+    def edge_count(self):
+        return sum(map(len, self.edges))
+
+    def node_position(self, i):
+        return self.at[i] if i < len(self.at) else (-1, -1)
+
+    def node_cluster(self, i):
+        return self.home[i] if i < len(self.home) else (U32, U32)
+
     @staticmethod
     def _crossing(grid, pairs):
         """The pair that costs least to cross both ways; of equals the one nearest the middle, then the lower."""
@@ -82,8 +103,9 @@ class AbstractGraph:
         return min(range(len(pairs)), key=lambda k: (sum(grid.cost(*c) for c in pairs[k]), abs(k - middle), k))
 
     def find_path(self, grid, clusters, start, goal):
-        """None when no path exists. The route is good, not least; within one cluster it is the least that stays inside. The graph
-        can miss a way that exists: past a border's infinite cell by a diagonal, or where a cell chosen at the build has closed."""
+        """None when no path exists. The route is good, not least; within one cluster it is the least that stays inside. The graph can miss
+        a way that exists: past a border's infinite cell by a diagonal, or where a cell chosen at the build has closed, or one was opened since.
+        The grid's A* is asked then, so that the answer never does."""
         if not clusters.wide:
             return None
         ends = grid._ends(start, goal)
@@ -130,18 +152,18 @@ class AbstractGraph:
         return None
 
     def _refine(self, grid, clusters, route, start, goal, first, last):
-        """Every cached piece is checked against the grid as it is now, and searched again when it no longer holds."""
+        """Every cached piece is checked against the grid as it is now, and searched again when it no longer holds. The cell it starts at
+        is open, unlike in 1.1.0 unasked: the step there was checked. A crossing is a straight step. It fails only when its far cell cannot be
+        entered, so 1.1.0's search for another way to that cell finds none, and is left out."""
         path = first.path_to(self.at[route[0]])
         for a, b in zip(route, route[1:]):
             piece = self.paths.get((a, b))
             if piece is not None:
-                if not all(legal_step(grid, p, q) for p, q in zip(piece, piece[1:])) or not grid.walkable(*piece[0]):
+                if not all(legal_step(grid, p, q) for p, q in zip(piece, piece[1:])):
                     inside = RectSearch(grid, self.at[a], self.at[b], *clusters.bounds(self.home[a]))
                     piece = inside.path_to(self.at[b]) if inside.reached else grid.find_path(self.at[a], self.at[b])
-            elif grid.walkable(*self.at[a]) and legal_step(grid, self.at[a], self.at[b]):
+            elif legal_step(grid, self.at[a], self.at[b]):
                 piece = [self.at[a], self.at[b]]
-            else:
-                piece = grid.find_path(self.at[a], self.at[b])
             if piece is None:
                 return grid.find_path(start, goal)
             path += piece[1:]

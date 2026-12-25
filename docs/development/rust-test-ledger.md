@@ -5,13 +5,13 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**217 of 744 tests, 24 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**247 of 744 tests, 26 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
 | M1 | 14 of 14 |  |  |
 | M2 | 156 of 156 | 22 of 22 |  |
-| M3 | 47 of 77 | 2 of 4 |  |
+| M3 | 77 of 77 | 4 of 4 |  |
 | M4 | 0 of 160 | 0 of 15 |  |
 | M5 | 0 of 62 | 0 of 2 |  |
 | M6 | 0 of 72 | 0 of 3 |  |
@@ -336,36 +336,36 @@
 | `src/heightfield.rs` | `config_without_max_climb_uses_the_default` | M6 | — |
 | `src/heightfield.rs` | `downward_facing_triangles_are_not_walkable` | M6 | — |
 | `src/heightfield.rs` | `overhang_over_a_pit_is_not_walkable` | M6 | — |
-| `src/hpa.rs` | `cluster_of_basic` | M3 | — |
-| `src/hpa.rs` | `cluster_dimensions` | M3 | — |
-| `src/hpa.rs` | `entrances_open_grid` | M3 | — |
-| `src/hpa.rs` | `entrances_with_wall` | M3 | — |
-| `src/hpa.rs` | `entrances_fully_blocked_border` | M3 | — |
-| `src/hpa.rs` | `cluster_bounds` | M3 | — |
-| `src/hpa.rs` | `entrance_cells_are_adjacent` | M3 | — |
-| `src/hpa.rs` | `single_cluster_no_entrances` | M3 | — |
-| `src/hpa.rs` | `abstract_graph_open_grid` | M3 | — |
-| `src/hpa.rs` | `abstract_graph_nodes_are_walkable` | M3 | — |
-| `src/hpa.rs` | `abstract_graph_with_wall` | M3 | — |
-| `src/hpa.rs` | `abstract_graph_intra_cluster_edges` | M3 | — |
-| `src/hpa.rs` | `abstract_graph_empty_grid` | M3 | — |
-| `src/hpa.rs` | `hpa_cross_cluster_path` | M3 | — |
-| `src/hpa.rs` | `hpa_same_cluster_path` | M3 | — |
-| `src/hpa.rs` | `hpa_same_cell` | M3 | — |
-| `src/hpa.rs` | `hpa_blocked_start` | M3 | — |
-| `src/hpa.rs` | `hpa_with_wall` | M3 | — |
-| `src/hpa.rs` | `hpa_matches_astar_reachability` | M3 | — |
-| `src/hpa.rs` | `hpa_stale_cached_path_is_revalidated` | M3 | — |
-| `src/hpa.rs` | `hpa_stale_entrance_cell_falls_back_to_grid_search` | M3 | — |
-| `src/hpa.rs` | `hpa_stale_graph_disallowed_diagonals_revalidated` | M3 | — |
-| `src/hpa.rs` | `hpa_respects_terrain_cost` | M3 | — |
-| `src/hpa.rs` | `hpa_zero_cluster_size_does_not_panic` | M3 | — |
-| `src/hpa.rs` | `hpa_zero_sized_grid_does_not_panic` | M3 | — |
-| `src/hpa.rs` | `hpa_node_accessors_invalid_id_do_not_panic` | M3 | — |
-| `src/hpa.rs` | `hpa_cluster_bounds_huge_id_does_not_overflow` | M3 | — |
-| `src/hpa.rs` | `hpa_intra_cluster_paths_stay_in_their_cluster` | M3 | — |
-| `src/hpa.rs` | `hpa_same_cluster_route_may_leave_the_cluster` | M3 | — |
-| `src/hpa.rs` | `hpa_matches_astar_reachability_on_random_grids` | M3 | — |
+| `src/hpa.rs` | `cluster_of_basic` | M3 | `tests/hpa.tcyr:123` |
+| `src/hpa.rs` | `cluster_dimensions` | M3 | `tests/hpa.tcyr:123` |
+| `src/hpa.rs` | `entrances_open_grid` | M3 | `tests/hpa.tcyr:133` |
+| `src/hpa.rs` | `entrances_with_wall` | M3 | `tests/hpa.tcyr:146` |
+| `src/hpa.rs` | `entrances_fully_blocked_border` | M3 | `tests/hpa.tcyr:146` |
+| `src/hpa.rs` | `cluster_bounds` | M3 | `tests/hpa.tcyr:123` |
+| `src/hpa.rs` | `entrance_cells_are_adjacent` | M3 | `tests/hpa.tcyr:133` |
+| `src/hpa.rs` | `single_cluster_no_entrances` | M3 | `tests/hpa.tcyr:157` |
+| `src/hpa.rs` | `abstract_graph_open_grid` | M3 | `tests/hpa.tcyr:169` |
+| `src/hpa.rs` | `abstract_graph_nodes_are_walkable` | M3 | `tests/hpa.tcyr:169` |
+| `src/hpa.rs` | `abstract_graph_with_wall` | M3 | `tests/hpa.tcyr:155` |
+| `src/hpa.rs` | `abstract_graph_intra_cluster_edges` | M3 | `tests/hpa.tcyr:190` |
+| `src/hpa.rs` | `abstract_graph_empty_grid` | M3 | `tests/hpa.tcyr:157` |
+| `src/hpa.rs` | `hpa_cross_cluster_path` | M3 | `tests/hpa.tcyr:200` |
+| `src/hpa.rs` | `hpa_same_cluster_path` | M3 | `tests/hpa.tcyr:200` |
+| `src/hpa.rs` | `hpa_same_cell` | M3 | `tests/hpa.tcyr:181` |
+| `src/hpa.rs` | `hpa_blocked_start` | M3 | `tests/hpa.tcyr:181` |
+| `src/hpa.rs` | `hpa_with_wall` | M3 | `tests/hpa.tcyr:205` |
+| `src/hpa.rs` | `hpa_matches_astar_reachability` | M3 | `tests/hpa.tcyr:205` |
+| `src/hpa.rs` | `hpa_stale_cached_path_is_revalidated` | M3 | `tests/hpa.tcyr:194` |
+| `src/hpa.rs` | `hpa_stale_entrance_cell_falls_back_to_grid_search` | M3 | `tests/hpa.tcyr:194` |
+| `src/hpa.rs` | `hpa_stale_graph_disallowed_diagonals_revalidated` | M3 | `tests/hpa.tcyr:212` |
+| `src/hpa.rs` | `hpa_respects_terrain_cost` | M3 | `tests/hpa.tcyr:217` |
+| `src/hpa.rs` | `hpa_zero_cluster_size_does_not_panic` | M3 | `tests/hpa.tcyr:227` |
+| `src/hpa.rs` | `hpa_zero_sized_grid_does_not_panic` | M3 | `tests/hpa.tcyr:233` |
+| `src/hpa.rs` | `hpa_node_accessors_invalid_id_do_not_panic` | M3 | `tests/hpa.tcyr:186` |
+| `src/hpa.rs` | `hpa_cluster_bounds_huge_id_does_not_overflow` | M3 | `tests/hpa.tcyr:130` |
+| `src/hpa.rs` | `hpa_intra_cluster_paths_stay_in_their_cluster` | M3 | `tests/hpa.tcyr:303` |
+| `src/hpa.rs` | `hpa_same_cluster_route_may_leave_the_cluster` | M3 | `tests/hpa.tcyr:303` |
+| `src/hpa.rs` | `hpa_matches_astar_reachability_on_random_grids` | M3 | `tests/hpa.tcyr:314` |
 | `src/incremental.rs` | `incremental_finds_path` | M3 | `tests/incremental.tcyr:100` |
 | `src/incremental.rs` | `incremental_multi_step` | M3 | `tests/incremental.tcyr:134` |
 | `src/incremental.rs` | `incremental_no_path` | M3 | `tests/incremental.tcyr:119` |
@@ -784,8 +784,8 @@
 | `benches/benchmarks.rs` | `jps_50x50` | M2 | `tests/grid.bcyr:132` |
 | `benches/benchmarks.rs` | `jps_100x100` | M2 | `tests/grid.bcyr:179` |
 | `benches/benchmarks.rs` | `jps_50x50_obstacles` | M2 | `tests/grid.bcyr:168` |
-| `benches/benchmarks.rs` | `hpa_200x200_batch20` | M3 | — |
-| `benches/benchmarks.rs` | `hpa_build_200x200` | M3 | — |
+| `benches/benchmarks.rs` | `hpa_200x200_batch20` | M3 | `tests/hpa.bcyr:102` |
+| `benches/benchmarks.rs` | `hpa_build_200x200` | M3 | `tests/hpa.bcyr:99` |
 | `benches/benchmarks.rs` | `astar_200x200_batch20` | M2 | `tests/grid.bcyr:182` |
 | `benches/benchmarks.rs` | `theta_50x50` | M2 | `tests/grid.bcyr:140` |
 | `benches/benchmarks.rs` | `theta_50x50_obstacles` | M2 | `tests/grid.bcyr:171` |

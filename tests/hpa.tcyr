@@ -1,0 +1,989 @@
+# hpa.tcyr — paths over a grid by way of its clusters: the tests of 1.1.0's hpa.rs, and what the port adds: where a
+# border is crossed, what the ways inside a cluster cost, a grid that changes after the build, and memory that runs out.
+# Values are parity.tcyr's; here paths and ways are held to a solver without order (tests/walks.cyr).
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/hpa.cyr"
+include "tests/walks.cyr"
+
+const ANY = 4294967295;            # the largest u32
+const TOP = 2147483647;            # and the largest i32
+
+var g: *RaastaNavGrid = 0;         # the grid, its clusters and the graph over them: main's
+var c: *RaastaGridClusters = 0;
+var h: *RaastaAbstractGraph = 0;
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };            # the last path that was asked for
+var a: RaastaGridPos = RaastaGridPos { 0, 0 };             # and its ends
+var b: RaastaGridPos = RaastaGridPos { 0, 0 };
+
+# Makes `g` a new grid with cells of 1.
+fn grid(width, height): i64 {
+    raasta_nav_grid_drop(g);
+    assert_eq(raasta_nav_grid_try_new(g, width, height, 1.0, 0), RAASTA_ERR_NONE, "a new grid");
+    return 0;
+}
+
+# Builds the clusters of `g`, `size` cells a side, and the graph over them. Returns the code.
+fn build(size): i64 {
+    var e = raasta_grid_clusters_build(c, g, size, 0);
+    if (e == RAASTA_ERR_NONE) { e = raasta_abstract_graph_build(h, g, c, 0); }
+    return e;
+}
+
+# Asks for a path. Returns how many cells it has, or -1 when the call failed.
+fn ask(x, y, to_x, to_y): i64 {
+    if ((raasta_grid_pos_new(&a, x, y) | raasta_grid_pos_new(&b, to_x, to_y)) != RAASTA_ERR_NONE) { return 0 - 1; }
+    if (raasta_abstract_graph_find_path(h, g, c, &a, &b, &path, 0) != RAASTA_ERR_NONE) { return 0 - 1; }
+    return path.len;
+}
+
+# 1 when the last path can be walked over `g` as it is now, from the one end that was asked for to the other, and costs
+# less than infinity.
+fn good(): i64 {
+    var cost: f64 = walk_price(g, &path, &a, &b);
+    return cost >= 0.0 && f64_is_finite(cost) == 1;
+}
+
+# 1 when the last path leads through (x, y).
+fn through(x, y): i64 {
+    for (var k = 0; k < path.len; k += 1) {
+        var p: *RaastaGridPos = walk_at(&path, k);
+        if (p.x == x && p.y == y) { return 1; }
+    }
+    return 0;
+}
+
+# Entrance k of `c`, or 0.
+fn entrance(k): *RaastaEntrance {
+    var at, n = raasta_grid_clusters_entrances(c);
+    if (k >= n) { return 0; }
+    return _raasta_entrance_at(at + k * sizeof(RaastaEntrance));
+}
+
+# How many entrances `c` has.
+fn entrances(): i64 {
+    var at, n = raasta_grid_clusters_entrances(c);
+    if ((at == 0) != (n == 0)) { return 0 - 1; }
+    return n;
+}
+
+# How many entrances lead from cluster (ax, ay) to (bx, by), and how many pairs the last of them has.
+fn between(ax, ay, bx, by): (i64, i64) {
+    var n = 0;
+    var pairs = 0;
+    for (var k = 0; k < entrances(); k += 1) {
+        var e: *RaastaEntrance = entrance(k);
+        if (e.cluster_a.cx == ax && e.cluster_a.cy == ay && e.cluster_b.cx == bx && e.cluster_b.cy == by) {
+            n = n + 1;
+            pairs = e.cells.len;
+        }
+    }
+    return (n, pairs);
+}
+
+# 1 when the cell (x, y) lies in cluster (cx, cy).
+fn lies(x, y, cx, cy): i64 {
+    var p = RaastaGridPos { x, y };
+    var id = RaastaClusterId { 77, 77 };
+    return raasta_grid_clusters_cluster_of(c, &p, &id) == RAASTA_ERR_NONE && id.cx == cx && id.cy == cy;
+}
+
+# 1 when the cluster (cx, cy) reaches from (x0, y0) to (x1, y1).
+fn spans(cx, cy, x0, y0, x1, y1): i64 {
+    var id = RaastaClusterId { cx, cy };
+    var low = RaastaGridPos { 77, 77 };
+    var high = RaastaGridPos { 77, 77 };
+    var e = raasta_grid_clusters_cluster_bounds(c, &id, g, &low, &high);
+    return e == RAASTA_ERR_NONE && low.x == x0 && low.y == y0 && high.x == x1 && high.y == y1;
+}
+
+# 1 when `text` holds the text `s`.
+fn reads(text: *RaastaBuf, s: cstring): i64 {
+    return text.len == strlen(s) && memeq(text.ptr, s, text.len) == 1;
+}
+
+# 1 when `err` has the code and the message.
+fn says(err: *RaastaError, code, why: cstring): i64 {
+    if (err.code != code || err.msg.len != strlen(why)) { return 0; }
+    return memeq(err.msg.ptr, why, err.msg.len);
+}
+
+# hpa.rs: the clusters.
+fn clusters() {
+    test_group("1.1.0's tests: clusters");
+    # rust src/hpa.rs: cluster_of_basic, cluster_dimensions, cluster_bounds
+    grid(20, 20);
+    assert_eq(build(8), RAASTA_ERR_NONE, "20 by 20 in clusters of 8");
+    assert(lies(0, 0, 0, 0) && lies(7, 7, 0, 0) && lies(8, 0, 1, 0) && lies(16, 16, 2, 2), "where a cell lies");
+    assert_eq(raasta_grid_clusters_cluster_size(c), 8, "the size");
+    assert(raasta_grid_clusters_clusters_wide(c) == 3 && raasta_grid_clusters_clusters_high(c) == 3, "3 by 3");
+    assert(spans(0, 0, 0, 0, 7, 7) && spans(2, 2, 16, 16, 19, 19), "the first, and the last that is smaller");
+    # rust src/hpa.rs: hpa_cluster_bounds_huge_id_does_not_overflow
+    assert_eq(spans(ANY, ANY / 2, TOP, TOP, 19, 19), 1, "one far past the grid");
+    assert_eq(spans(1, 2, 8, 16, 15, 19), 1, "one at its edge");
+    # rust src/hpa.rs: entrances_open_grid, entrance_cells_are_adjacent
+    grid(16, 16);
+    assert_eq(build(8), RAASTA_ERR_NONE, "16 by 16");
+    assert_eq(entrances(), 4, "one entrance for each border");
+    var beside = 1;
+    for (var k = 0; k < 4; k += 1) {
+        var e: *RaastaEntrance = entrance(k);
+        for (var i = 0; i < e.cells.len; i += 1) {
+            var pair: *RaastaCrossing = _raasta_crossing_at(e.cells.ptr + i * sizeof(RaastaCrossing));
+            beside = beside && _raasta_apart(pair.a.x, pair.b.x) + _raasta_apart(pair.a.y, pair.b.y) == 1;
+        }
+    }
+    assert_eq(beside, 1, "the cells of a pair are beside each other");
+    # rust src/hpa.rs: entrances_with_wall, entrances_fully_blocked_border
+    raasta_nav_grid_block_rect(g, 7, 0, 7, 3);
+    build(8);
+    var n, pairs = between(0, 0, 1, 0);
+    assert(n == 1 && pairs == 4, "half a border");
+    raasta_nav_grid_block_rect(g, 7, 4, 7, 7);
+    build(8);
+    n, pairs = between(0, 0, 1, 0);
+    assert(n == 0 && entrances() == 3, "a border that is closed");
+    # rust src/hpa.rs: abstract_graph_with_wall
+    assert(raasta_abstract_graph_node_count(h) < 8, "... has no nodes");
+    # rust src/hpa.rs: single_cluster_no_entrances, abstract_graph_empty_grid
+    grid(5, 5);
+    build(8);
+    assert(raasta_grid_clusters_clusters_wide(c) == 1 && raasta_grid_clusters_clusters_high(c) == 1, "one cluster");
+    assert(entrances() == 0 && raasta_abstract_graph_node_count(h) == 0, "... without entrances and nodes");
+    assert_eq(raasta_abstract_graph_edge_count(h), 0, "... or edges");
+    return 0;
+}
+
+# hpa.rs: the graph and its paths.
+fn paths() {
+    test_group("1.1.0's tests: paths");
+    # rust src/hpa.rs: abstract_graph_open_grid, abstract_graph_nodes_are_walkable
+    grid(16, 16);
+    build(8);
+    assert(raasta_abstract_graph_node_count(h) == 8 && raasta_abstract_graph_edge_count(h) > 8, "8 nodes");
+    var p: RaastaGridPos;
+    var id: RaastaClusterId;
+    var open = 1;
+    for (var k = 0; k < 8; k += 1) {
+        raasta_abstract_graph_node_position(h, k, &p);
+        open = open && raasta_nav_grid_is_walkable(g, p.x, p.y);
+    }
+    assert_eq(open, 1, "a node is open");
+    # rust src/hpa.rs: hpa_same_cell, hpa_blocked_start
+    assert(ask(3, 3, 3, 3) == 1 && good() == 1, "from a cell to itself");
+    raasta_nav_grid_set_walkable(g, 0, 0, 0);
+    build(8);
+    assert(ask(0, 0, 15, 15) == 0 && ask(15, 15, 0, 0) == 0, "an end that is closed");
+    # rust src/hpa.rs: hpa_node_accessors_invalid_id_do_not_panic
+    raasta_abstract_graph_node_position(h, 9999, &p);
+    raasta_abstract_graph_node_cluster(h, 9999, &id);
+    assert(p.x == -1 && p.y == -1 && id.cx == ANY && id.cy == ANY, "a node that there is not");
+    # rust src/hpa.rs: abstract_graph_intra_cluster_edges
+    grid(24, 8);
+    build(8);
+    assert(raasta_abstract_graph_edge_count(h) > 4, "a way through the middle");
+    # rust src/hpa.rs: hpa_stale_cached_path_is_revalidated, hpa_stale_entrance_cell_falls_back_to_grid_search
+    raasta_nav_grid_set_walkable(g, 12, 4, 0);
+    assert(ask(0, 4, 23, 4) > 0 && good() == 1 && through(12, 4) == 0, "a cell closed on a way");
+    raasta_nav_grid_set_walkable(g, 12, 4, 1);
+    raasta_nav_grid_set_walkable(g, 8, 4, 0);
+    assert(ask(0, 4, 23, 4) > 0 && good() == 1 && through(8, 4) == 0, "a node that closed");
+    # rust src/hpa.rs: hpa_cross_cluster_path, hpa_same_cluster_path
+    grid(32, 32);
+    build(8);
+    assert(ask(0, 0, 31, 31) >= 32 && good() == 1, "from corner to corner");
+    assert(ask(1, 1, 5, 5) == 5 && good() == 1, "inside a cluster");
+    # rust src/hpa.rs: hpa_with_wall, hpa_matches_astar_reachability
+    raasta_nav_grid_block_rect(g, 16, 0, 16, 29);
+    build(8);
+    assert(ask(0, 0, 31, 31) > 32 && good() == 1, "round a wall");
+    raasta_nav_grid_block_rect(g, 16, 30, 16, 31);
+    build(8);
+    assert_eq(ask(0, 0, 31, 31), 0, "through none that has no gap");
+    # rust src/hpa.rs: hpa_stale_graph_disallowed_diagonals_revalidated
+    grid(16, 16);
+    build(8);
+    g.allow_diagonal = 0;
+    assert(ask(15, 0, 0, 15) == 31 && good() == 1, "no diagonal once there are none");
+    # rust src/hpa.rs: hpa_respects_terrain_cost
+    grid(16, 8);
+    raasta_nav_grid_set_walkable(g, 7, 4, 0);
+    raasta_nav_grid_set_cost(g, 7, 2, 100.0);
+    raasta_nav_grid_set_cost(g, 8, 2, 100.0);
+    build(8);
+    assert(ask(0, 2, 15, 2) > 0 && good() == 1 && through(7, 2) == 0 && through(8, 2) == 0, "round what is dear");
+    var cost: f64 = walk_price(g, &path, &a, &b);
+    var least: f64 = walk_least(g, &a, &b);
+    assert(cost < least * 1.5, "... and near the least cost");
+    # rust src/hpa.rs: hpa_zero_cluster_size_does_not_panic
+    grid(16, 16);
+    assert_eq(build(0), RAASTA_ERR_NONE, "a size of 0");
+    assert(raasta_grid_clusters_clusters_wide(c) == 0 && raasta_grid_clusters_clusters_high(c) == 0, "no clusters");
+    assert(entrances() == 0 && lies(3, 3, 0, 0) == 1, "... and no entrances");
+    assert(raasta_abstract_graph_node_count(h) == 0 && ask(0, 0, 15, 15) == 0 && ask(0, 0, 1, 1) == 0, "no path");
+    # rust src/hpa.rs: hpa_zero_sized_grid_does_not_panic
+    for (var k = 0; k < 3; k += 1) {
+        grid(16 * (k == 1), 16 * (k == 0));
+        assert_eq(build(8), RAASTA_ERR_NONE, "a grid without cells");
+        assert_eq(raasta_grid_clusters_clusters_wide(c) + raasta_grid_clusters_clusters_high(c), 0, "no clusters");
+        assert_eq(ask(0, 0, 1, 1), 0, "no path");
+    }
+    return 0;
+}
+
+# 1 when every way of `h` keeps to its cluster, leads from its node to the other by steps that may be made, and costs
+# what the least there does.
+fn ways_hold(): i64 {
+    var held = 1;
+    var count = raasta_abstract_graph_node_count(h);
+    var way_cells: RaastaBuf;
+    raasta_buf_init(&way_cells, 0);
+    for (var i = 0; i < h.nodes.len; i += 1) {
+        var node: *RaastaHpaNode = _raasta_hpa_node(h, i);
+        var from: *RaastaGridPos = _raasta_hpa_cell(h, i);
+        var other: *RaastaGridPos = _raasta_hpa_cell(h, i ^ 1);
+        var step: f64 = node.step;
+        var price: f64 = walk_step(g, from.x, from.y, other.x, other.y);
+        held = held && step == price && walk_may_step(g, from.x, from.y, other.x, other.y);
+        var low: RaastaGridPos;
+        var high: RaastaGridPos;
+        var id = RaastaClusterId { node.home.cx, node.home.cy };
+        held = held && lies(from.x, from.y, id.cx, id.cy);
+        held = held && raasta_grid_clusters_cluster_bounds(c, &id, g, &low, &high) == RAASTA_ERR_NONE;
+        walk_costs(g, from.x, from.y, low.x, low.y, high.x, high.y);
+        for (var j = 0; j < h.nodes.len; j += 1) {
+            var to: *RaastaHpaNode = _raasta_hpa_node(h, j);
+            if (j == i || to.home.cx != id.cx || to.home.cy != id.cy) { continue; }
+            var goal: *RaastaGridPos = _raasta_hpa_cell(h, j);
+            var way: *RaastaHpaWay = _raasta_hpa_way(h, node.row + to.slot);
+            var cost: f64 = way.cost;
+            var least: f64 = walk_cost[goal.y * g.width + goal.x];
+            if (f64_is_finite(least) == 0) {
+                held = held && f64_is_finite(cost) == 0 && way.len == 0;
+                continue;
+            }
+            count = count + 1;
+            way_cells.len = 0;
+            var e = _raasta_buf_append(&way_cells, from, 1, sizeof(RaastaGridPos));
+            var code, whole = _raasta_hpa_follow(h, g, node.row + to.slot, &way_cells);
+            var walked: f64 = walk_price(g, &way_cells, from, goal);
+            held = held && e == RAASTA_ERR_NONE && code == RAASTA_ERR_NONE && whole == 1;
+            held = held && walk_same(cost, least) && walk_same(walked, least);
+            for (var k = 0; k < way_cells.len; k += 1) {
+                var p: *RaastaGridPos = walk_at(&way_cells, k);
+                held = held && p.x >= low.x && p.x <= high.x && p.y >= low.y && p.y <= high.y;
+            }
+        }
+    }
+    raasta_buf_drop(&way_cells);
+    return held && count == raasta_abstract_graph_edge_count(h);
+}
+
+# A grid of 16 by 16 with a wall across the first cluster of 8 from corner to corner, so that its two entrances are
+# joined through the other three alone.
+fn slanted(): i64 {
+    grid(16, 16);
+    for (var i = 0; i < 8; i += 1) { raasta_nav_grid_set_walkable(g, i, i, 0); }
+    assert_eq(build(8), RAASTA_ERR_NONE, "a slanted wall");
+    return 0;
+}
+
+# hpa.rs: searches that keep to a cluster, and paths beside those of A*.
+fn bounded() {
+    test_group("1.1.0's tests: searches in a cluster");
+    # rust src/hpa.rs: hpa_intra_cluster_paths_stay_in_their_cluster, hpa_same_cluster_route_may_leave_the_cluster
+    slanted();
+    assert(h.cells.len > 0 && ways_hold() == 1, "a way keeps to its cluster");
+    assert(ask(7, 0, 0, 7) > 0 && good() == 1, "round through the others");
+    assert(ask(6, 1, 1, 6) > 0 && good() == 1, "between two cells of one cluster");
+    var out = 0;
+    for (var k = 0; k < path.len; k += 1) {
+        var p: *RaastaGridPos = walk_at(&path, k);
+        out = out | (p.x >= 8) | (p.y >= 8);
+    }
+    assert_eq(out, 1, "... by way of another");
+    # rust src/hpa.rs: hpa_matches_astar_reachability_on_random_grids
+    var same = 1;
+    var found = 0;
+    var best: RaastaBuf;
+    raasta_buf_init(&best, 0);
+    for (var trial = 0; trial < 12; trial += 1) {
+        grid(40, 40);
+        g.allow_diagonal = trial % 3 != 0;
+        for (var i = 0; i < 1600; i += 1) {
+            if (rolled(100) < 28) { raasta_nav_grid_set_walkable(g, i % 40, i / 40, 0); }
+        }
+        same = same && build(8) == RAASTA_ERR_NONE;
+        for (var k = 0; k < 30; k += 1) {
+            var n = ask(rolled(40), rolled(40), rolled(40), rolled(40));
+            same = same && raasta_nav_grid_find_path(g, &a, &b, &best, 0) == RAASTA_ERR_NONE;
+            same = same && (n > 0) == (best.len > 0);
+            if (n > 0) {
+                found = found + 1;
+                var cost: f64 = walk_price(g, &path, &a, &b);
+                var least: f64 = walk_price(g, &best, &a, &b);
+                same = same && good() == 1 && cost >= least - 0.000000001;
+            }
+        }
+    }
+    raasta_buf_drop(&best);
+    assert_eq(same, 1, "a path where A* has one, and none cheaper");
+    assert(found > 60 && found < 330, "... of both kinds");
+    return 0;
+}
+
+# 1 when the first entrance is crossed from (x, y).
+fn crossed(x, y): i64 {
+    var p: RaastaGridPos;
+    raasta_abstract_graph_node_position(h, 0, &p);
+    return p.x == x && p.y == y;
+}
+
+# Where a border is crossed (G2, G3, G18).
+fn borders() {
+    test_group("where a border is crossed");
+    grid(8, 5);
+    build(4);
+    var e: *RaastaEntrance = entrance(0);
+    assert(e.cells.len == 4 && crossed(3, 2) == 1, "in the middle, when all cells cost the same");
+    raasta_nav_grid_set_cost(g, 4, 2, 2.0);
+    build(4);
+    assert_eq(crossed(3, 1), 1, "of two as cheap and as near the middle, at the first");
+    raasta_nav_grid_set_cost(g, 3, 1, 1.5);
+    build(4);
+    assert_eq(crossed(3, 3), 1, "where both cells together cost least");
+    raasta_nav_grid_set_cost(g, 3, 3, F32_INFINITY);
+    build(4);
+    e = entrance(0);
+    assert(e.cells.len == 3 && entrances() == 4 && crossed(3, 0) == 1, "an infinite cost ends an entrance");
+    raasta_nav_grid_set_cost(g, 4, 1, F32_INFINITY);
+    build(4);
+    assert(entrances() == 5 && crossed(3, 0) == 1, "... on either side");
+    e = entrance(1);
+    var first: *RaastaCrossing = _raasta_crossing_at(e.cells.ptr);
+    assert(e.cells.len == 1 && first.a.y == 2 && first.b.y == 2 && first.b.x == 4, "... and the next starts behind it");
+    # What the clusters did not know when they were built: every pair costs infinity now, and none is left out.
+    for (var y = 0; y < 5; y += 1) { raasta_nav_grid_set_cost(g, 3, y, F32_INFINITY); }
+    assert_eq(raasta_abstract_graph_build(h, g, c, 0), RAASTA_ERR_NONE, "a graph over clusters from before");
+    assert(ask(0, 0, 7, 0) == 0 && ask(0, 0, 2, 4) > 0 && good() == 1, "no way over a wall of cost");
+    # A crossing that costs infinity one way alone is taken the other way.
+    grid(4, 1);
+    build(2);
+    raasta_nav_grid_set_cost(g, 1, 0, F32_INFINITY);
+    assert_eq(raasta_abstract_graph_build(h, g, c, 0), RAASTA_ERR_NONE, "one that cannot be entered");
+    assert(ask(1, 0, 3, 0) == 3 && good() == 1 && ask(3, 0, 1, 0) == 0 && ask(3, 0, 0, 0) == 0, "... can be left");
+    # Cheap ground: a route is as cheap as the graph allows, so the estimate must know of it.
+    grid(12, 12);
+    raasta_nav_grid_block_rect(g, 2, 7, 9, 7);
+    for (var i = 0; i < 144; i += 1) {
+        var y = i / 12;
+        if (y > 7 || (i % 12 < 2) || (i % 12 > 9)) { raasta_nav_grid_set_cost(g, i % 12, y, 0.125); }
+    }
+    build(4);
+    assert(ask(0, 0, 11, 0) > 12 && good() == 1 && through(5, 0) == 0, "a long way over cheap ground");
+    return 0;
+}
+
+# What is refused, and what is no node, no cell and no cluster.
+fn refused() {
+    test_group("what is refused");
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    var why = "a cluster size that is no 32-bit count";
+    grid(9, 6);
+    build(4);
+    var nodes = raasta_abstract_graph_node_count(h);
+    assert_eq(raasta_grid_clusters_build(c, g, 0 - 1, &err), RAASTA_ERR_INVALID_PARAMETER, "a size below 0");
+    assert_eq(says(&err, RAASTA_ERR_INVALID_PARAMETER, why), 1, "... and it says so");
+    assert_eq(raasta_grid_clusters_build(c, g, ANY + 1, 0), RAASTA_ERR_INVALID_PARAMETER, "a size that is no u32");
+    assert(raasta_grid_clusters_cluster_size(c) == 4 && entrances() > 0, "the clusters stay as they were");
+    assert(raasta_grid_clusters_build(c, g, ANY, 0) == RAASTA_ERR_NONE && entrances() == 0, "the largest size");
+    assert(raasta_grid_clusters_clusters_wide(c) == 1 && spans(0, 0, 0, 0, 8, 5) == 1, "... is one cluster");
+    # Clusters of another size, or of a grid of other sides, and a grid of other sides.
+    assert_eq(ask(0, 0, 8, 5), 0 - 1, "clusters of another size than the graph's");
+    why = "a grid or clusters that the graph was not made for";
+    assert(raasta_grid_clusters_build(c, g, 4, 0) == RAASTA_ERR_NONE && ask(0, 0, 8, 5) > 0, "the graph's own");
+    var n = path.len;
+    var e = RAASTA_ERR_NONE;
+    var other: RaastaNavGrid;
+    var parts: RaastaGridClusters;
+    raasta_nav_grid_init(&other, 0);
+    raasta_grid_clusters_init(&parts, 0);
+    for (var k = 0; k < 3; k += 1) {
+        e = raasta_nav_grid_try_new(&other, 9 - (k == 0) - 3 * (k == 2), 6 - (k == 1) + 3 * (k == 2), 1.0, 0);
+        assert_eq(e, RAASTA_ERR_NONE, "a grid of other sides");
+        e = raasta_abstract_graph_find_path(h, &other, c, &a, &b, &path, &err);
+        assert(e == RAASTA_ERR_INVALID_PARAMETER && says(&err, e, why) == 1 && path.len == n, "is refused");
+        e = raasta_abstract_graph_build(h, &other, c, &err);
+        assert(e == RAASTA_ERR_INVALID_PARAMETER && h.nodes.len == nodes, "... for a graph too");
+        assert_eq(says(&err, e, "a grid of other sides than the clusters were made for"), 1, "... and it says so");
+        assert_eq(raasta_grid_clusters_build(&parts, &other, 4, 0), RAASTA_ERR_NONE, "its clusters");
+        e = raasta_abstract_graph_find_path(h, g, &parts, &a, &b, &path, 0);
+        assert(e == RAASTA_ERR_INVALID_PARAMETER && path.len == n, "are refused as well");
+        raasta_nav_grid_drop(&other);
+    }
+    raasta_grid_clusters_drop(&parts);
+    # Nodes, cells and clusters that there are not.
+    var p: RaastaGridPos;
+    var id: RaastaClusterId;
+    var at = 0 - 1;
+    for (var k = 0; k < 3; k += 1) {
+        raasta_abstract_graph_node_position(h, at, &p);
+        raasta_abstract_graph_node_cluster(h, at, &id);
+        assert(p.x == -1 && p.y == -1 && id.cx == ANY && id.cy == ANY, "no node");
+        if (k == 0) { at = nodes; } else { at = ANY; }
+    }
+    raasta_abstract_graph_node_position(h, nodes - 1, &p);
+    raasta_abstract_graph_node_cluster(h, nodes - 1, &id);
+    assert(raasta_nav_grid_is_walkable(g, p.x, p.y) == 1 && lies(p.x, p.y, id.cx, id.cy) == 1, "the last node");
+    assert(lies(0 - 1, 0, ANY / 4, 0) == 1 && lies(5, 0 - 4, 1, (ANY - 3) / 4) == 1, "a cell off the grid");
+    assert(ask(0 - 1, 0, 3, 3) == 0 && ask(3, 3, 3, 6) == 0 && ask(9, 0, 3, 3) == 0, "no path leads there");
+    p.x = 5;
+    for (var k = 0; k < 4; k += 1) {
+        id.cx = 1;
+        id.cy = 1;
+        if (k == 0) { id.cx = 0 - 1; }
+        if (k == 1) { id.cy = 0 - 1; }
+        if (k == 2) { id.cx = ANY + 1; }
+        if (k == 3) { id.cy = ANY + 1; }
+        e = raasta_grid_clusters_cluster_bounds(c, &id, g, &p, &b);
+        assert(e == RAASTA_ERR_INVALID_PARAMETER && p.x == 5, "an id that is none of 1.1.0's");
+    }
+    # Records that were only initialized are those of a grid without cells.
+    raasta_grid_clusters_drop(c);
+    raasta_abstract_graph_drop(h);
+    assert(entrances() == 0 && lies(5, 5, 0, 0) == 1 && ask(0, 0, 1, 1) == 0 - 1, "a graph of no grid");
+    grid(0, 0);
+    assert(ask(0, 0, 0, 0) == 0 && build(0) == RAASTA_ERR_NONE, "... over no grid");
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# Ways and paths over random grids, held to the solver without order.
+fn random() {
+    test_group("over random grids");
+    var held = 1;
+    var kept = 1;
+    var found = 0;
+    var none = 0;
+    for (var k = 0; k < 60; k += 1) {
+        raasta_nav_grid_drop(g);
+        held = held && rolled_grid(g, k & 1) == RAASTA_ERR_NONE;
+        if (k % 5 == 0) { g.allow_diagonal = 0; }
+        if (k % 4 == 3) { raasta_nav_grid_set_cost(g, rolled(g.width), rolled(g.height), F32_INFINITY); }
+        held = held && build(1 + rolled(6)) == RAASTA_ERR_NONE && ways_hold() == 1;
+        # One direction serves both where every cell costs 1: one search in two is saved, and half of the cells.
+        var turned = 0;
+        for (var i = 0; i < h.ways.len; i += 1) {
+            var way: *RaastaHpaWay = _raasta_hpa_way(h, i);
+            turned = turned + (way.len < 0);
+        }
+        kept = kept && turned == (g.non_unit_costs == 0) * (h.edges - h.nodes.len) / 2;
+        for (var i = 0; i < 6; i += 1) {
+            var n = ask(rolled(g.width), rolled(g.height), rolled(g.width), rolled(g.height));
+            var least: f64 = walk_least(g, &a, &b);
+            if (n > 0) {
+                found = found + 1;
+                held = held && good() == 1;
+            } else {
+                none = none + 1;
+                held = held && n == 0 && least < 0.0;
+            }
+        }
+    }
+    assert_eq(held, 1, "every way is the least in its cluster, and a path is found where there is one");
+    assert_eq(kept, 1, "a way serves both directions where every cell costs 1");
+    assert(found > 100 && none > 40, "... of both kinds");
+    return 0;
+}
+
+# A grid that changes after the build: no path over what is closed, and none missed, whatever has opened.
+fn stale() {
+    test_group("a grid that has changed");
+    var held = 1;
+    var found = 0;
+    var none = 0;
+    for (var k = 0; k < 60; k += 1) {
+        raasta_nav_grid_drop(g);
+        held = held && rolled_grid(g, k % 3 == 0) == RAASTA_ERR_NONE && build(2 + rolled(4)) == RAASTA_ERR_NONE;
+        for (var i = 0; i < 9; i += 1) {
+            var x = rolled(g.width);
+            var y = rolled(g.height);
+            if (i % 3 < 2) { raasta_nav_grid_set_walkable(g, x, y, 0); }
+            if (i % 3 == 2) { raasta_nav_grid_set_cost(g, x, y, F32_INFINITY); }
+            if (i == 6 && k % 4 == 0) { g.allow_diagonal = 0; }
+            if (k % 2 == 1) { raasta_nav_grid_set_walkable(g, rolled(g.width), rolled(g.height), 1); }
+            var n = ask(rolled(g.width), rolled(g.height), rolled(g.width), rolled(g.height));
+            var least: f64 = walk_least(g, &a, &b);
+            if (n > 0) {
+                found = found + 1;
+                held = held && good() == 1;
+            } else {
+                none = none + 1;
+                held = held && n == 0 && least < 0.0;
+            }
+        }
+    }
+    assert_eq(held, 1, "a path can be walked now, and there is one where there is a way");
+    assert(found > 100 && none > 40, "... of both kinds");
+    # A piece is mended inside its cluster when it can be, though over the grid there is a cheaper way.
+    grid(12, 4);
+    build(4);
+    raasta_nav_grid_block_rect(g, 5, 1, 5, 3);
+    assert(ask(0, 2, 11, 2) > 0 && good() == 1 && through(5, 0) == 1, "in its cluster");
+    # What was opened since is not known to the graph, but A* has the last word where the graph has no route.
+    grid(9, 3);
+    raasta_nav_grid_block_rect(g, 4, 0, 4, 2);
+    build(3);
+    raasta_nav_grid_set_walkable(g, 4, 0, 1);
+    assert(ask(0, 1, 8, 1) > 0 && good() == 1 && through(4, 0) == 1, "a wall that was opened");
+    return 0;
+}
+
+# The two types that have documents.
+fn documents() {
+    test_group("documents");
+    var out: RaastaBuf;
+    var err: RaastaError;
+    var id = RaastaClusterId { 3, ANY };
+    var back = RaastaClusterId { 7, 8 };
+    raasta_buf_init(&out, 0);
+    raasta_error_init(&err, 0);
+    var e = raasta_cluster_id_to_json(&id, &out);
+    assert(e == RAASTA_ERR_NONE && reads(&out, "{\"cx\":3,\"cy\":4294967295}") == 1, "a cluster is written");
+    e = raasta_cluster_id_from_json(&back, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && raasta_cluster_id_eq(&id, &back) == 1, "... and read");
+    for (var k = 0; k < 4; k += 1) {
+        id.cx = 3;
+        id.cy = 4;
+        assert_eq(raasta_cluster_id_eq(&id, &back), 0, "another row");
+        if (k == 0) { id.cx = 0 - 1; }
+        if (k == 1) { id.cy = 0 - 1; }
+        if (k == 2) { id.cx = ANY + 1; }
+        if (k == 3) { id.cy = ANY + 1; }
+        var n = out.len;
+        assert(raasta_cluster_id_to_json(&id, &out) == RAASTA_ERR_INVALID_PARAMETER && out.len == n, "no u32");
+    }
+    id.cx = 4;
+    id.cy = ANY;
+    assert_eq(raasta_cluster_id_eq(&id, &back), 0, "another column");
+    var text = "{\"cx\":1,\"cy\":-1}";
+    e = raasta_cluster_id_from_json(&back, text, strlen(text), &err);
+    assert(e == RAASTA_ERR_DESERIALIZE && says(&err, e, "cy: expected a 32-bit count") == 1 && back.cx == 3, "refused");
+    # An entrance of two pairs.
+    var way: RaastaEntrance;
+    var read: RaastaEntrance;
+    raasta_entrance_init(&way, 0);
+    raasta_entrance_init(&read, 0);
+    assert_eq(raasta_entrance_eq(&way, &read), 1, "two that are new");
+    text = "{\"cells\":[[{\"x\":3,\"y\":0},{\"x\":4,\"y\":0}],[{\"x\":3,\"y\":1},{\"x\":4,\"y\":1}]]," +
+        "\"cluster_a\":{\"cx\":0,\"cy\":2},\"cluster_b\":{\"cx\":1,\"cy\":2}}";
+    e = raasta_entrance_from_json(&way, text, strlen(text), 0);
+    assert(e == RAASTA_ERR_NONE && way.cells.len == 2 && way.cluster_a.cy == 2 && way.cluster_b.cx == 1, "is read");
+    var live = fl_live_count();
+    e = raasta_entrance_from_json(&way, text, strlen(text), 0);
+    assert(e == RAASTA_ERR_NONE && way.cells.len == 2 && fl_live_count() == live, "... in place of the first");
+    out.len = 0;
+    assert(raasta_entrance_to_json(&way, &out) == RAASTA_ERR_NONE && reads(&out, text) == 1, "... and written");
+    var own = allocator_new(&once_alloc, &once_realloc, &once_free, &once_reset, 0);
+    var whole = 1;
+    var tries = 0;
+    while (tries < 40) {
+        var part: RaastaBuf;
+        raasta_buf_init(&part, own);
+        tries = tries + 1;
+        calls = 0;
+        refused_call = tries;
+        e = raasta_entrance_to_json(&way, &part);
+        refused_call = 0;
+        if (e == RAASTA_ERR_NONE) { whole = whole && reads(&part, text) == 1; } else { whole = whole && part.len == 0; }
+        raasta_buf_drop(&part);
+        if (e == RAASTA_ERR_NONE) { break; }
+    }
+    assert(whole == 1 && tries > 3 && tries < 40, "... all of it or nothing");
+    assert(raasta_entrance_eq(&way, &read) == 0 && raasta_entrance_eq(&read, &way) == 0, "it is not the new one");
+    # Each number of it counts, and so does how many pairs there are.
+    var differ = 1;
+    for (var k = 0; k < 13; k += 1) {
+        differ = differ && raasta_entrance_clone(&read, &way) == RAASTA_ERR_NONE;
+        differ = differ && raasta_entrance_eq(&way, &read) == 1;
+        if (k < 8) { store32(read.cells.ptr + 4 * k, 9); }
+        if (k == 8) { read.cluster_a.cx = 9; }
+        if (k == 9) { read.cluster_a.cy = 9; }
+        if (k == 10) { read.cluster_b.cx = 9; }
+        if (k == 11) { read.cluster_b.cy = 9; }
+        if (k == 12) { read.cells.len = 1; }
+        differ = differ && raasta_entrance_eq(&way, &read) == 0 && raasta_entrance_eq(&read, &way) == 0;
+        raasta_entrance_drop(&read);
+    }
+    assert_eq(differ, 1, "two are equal when all of it is");
+    var n = out.len;
+    way.cluster_b.cy = ANY + 1;
+    assert(raasta_entrance_to_json(&way, &out) == RAASTA_ERR_INVALID_PARAMETER && out.len == n, "no cluster's number");
+    way.cluster_b.cy = 2;
+    way.cluster_a.cx = 0 - 1;
+    assert(raasta_entrance_to_json(&way, &out) == RAASTA_ERR_INVALID_PARAMETER && out.len == n, "... on either side");
+    text = "{\"cells\":[[{\"x\":3,\"y\":0}]],\"cluster_a\":{\"cx\":0,\"cy\":2},\"cluster_b\":{\"cx\":1,\"cy\":2}}";
+    e = raasta_entrance_from_json(&way, text, strlen(text), &err);
+    assert(e == RAASTA_ERR_DESERIALIZE && way.cells.len == 2, "half a pair is refused");
+    assert_eq(says(&err, e, "cells: expected an array of two cells"), 1, "... and it says so");
+    raasta_entrance_drop(&way);
+    assert(way.cells.len == 0 && way.cluster_a.cy == 0 && way.cluster_b.cx == 0, "a new one after a drop");
+    raasta_error_drop(&err);
+    raasta_buf_drop(&out);
+    return 0;
+}
+
+var calls = 0;                     # of the Allocator below
+var refused_call = 0;              # the one of them that gets nothing
+
+# An Allocator over the freelist that refuses one call and serves the next, as no hook of the freelist does. Its blocks
+# are full of ones, so that what nobody wrote is no 0.
+fn once_alloc(state, size): i64 {
+    calls = calls + 1;
+    if (calls == refused_call) { return 0; }
+    var p = fl_alloc(size);
+    if (p != 0) { memset(p, 1, size); }
+    return p;
+}
+
+# Gives a block back.
+fn once_free(state, p): i64 { return fl_free(p); }
+
+# Refuses to let a block grow in place: a buffer never asks for that.
+fn once_realloc(state, p, old_size, new_size): i64 { return 0; }
+
+# Gives nothing back at once: a buffer never asks for that either.
+fn once_reset(state): i64 { return 0; }
+
+# The act k of those that need memory, with the records of its caller. Returns its code.
+fn act(k, parts: *RaastaGridClusters, graph: *RaastaAbstractGraph, way: *RaastaBuf, err: *RaastaError): i64 {
+    if (k == 0) { return raasta_grid_clusters_build(parts, g, 3, err); }
+    if (k == 1) { return raasta_abstract_graph_build(graph, g, parts, err); }
+    return raasta_abstract_graph_find_path(graph, g, parts, &a, &b, way, err);
+}
+
+# 1 when `x` and `y` hold the same cells.
+fn alike(x: *RaastaBuf, y: *RaastaBuf): i64 {
+    return x.len == y.len && memeq(x.ptr, y.ptr, x.len * sizeof(RaastaGridPos)) == 1;
+}
+
+# The grid for a path of kind `way`, and its ends: over the graph, inside a cluster, or with a piece that has to be
+# mended in its cluster, or over the grid, or cannot be; and one that the graph does not know of.
+fn lay(way): i64 {
+    raasta_nav_grid_drop(g);
+    var e = raasta_nav_grid_try_new(g, 11, 7, 1.0, 0);
+    raasta_nav_grid_set_cost(g, 10, 6, 2.0);
+    if (way == 5) { raasta_nav_grid_block_rect(g, 4, 0, 4, 6); }
+    a.x = 0;
+    a.y = 1;
+    b.x = 10 - 8 * (way == 1);
+    b.y = 1;
+    return e;
+}
+
+# What happens to that grid once the graph is built.
+fn alter(way): i64 {
+    if (way == 2) { raasta_nav_grid_set_walkable(g, 4, 1, 0); }
+    if (way == 3) { raasta_nav_grid_block_rect(g, 4, 0, 4, 2); }
+    if (way == 4) { raasta_nav_grid_block_rect(g, 6, 0, 6, 5); }
+    if (way == 5) { raasta_nav_grid_set_walkable(g, 4, 3, 1); }
+    return 0;
+}
+
+# Every block is refused once, to each of the calls that need some: the call says so, changes nothing, and does it all
+# when it is made again.
+fn once() {
+    test_group("one block that is refused");
+    var own = allocator_new(&once_alloc, &once_realloc, &once_free, &once_reset, 0);
+    var err: RaastaError;
+    raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
+    var same = 1;
+    var parts: RaastaGridClusters;
+    var graph: RaastaAbstractGraph;
+    var found: RaastaBuf;
+    for (var way = 0; way < 6; way += 1) {
+        var refusals = 0;
+        for (var k = 1; k < 60; k += 1) {
+            same = same && lay(way) == RAASTA_ERR_NONE;
+            var before = fl_live_count();
+            raasta_grid_clusters_init(&parts, own);
+            raasta_abstract_graph_init(&graph, own);
+            raasta_buf_init(&found, own);
+            for (var step = 0; step < 3; step += 1) {
+                if (step == 2) { alter(way); }
+                calls = 0;
+                refused_call = k;
+                var live = fl_live_count();
+                var e = act(step, &parts, &graph, &found, &err);
+                if (calls >= k) {
+                    refusals = refusals + 1;
+                    same = same && e == RAASTA_ERR_OUT_OF_MEMORY && fl_live_count() == live;
+                    same = same && parts.clusters_wide == 4 * (step > 0) && (graph.nodes.len > 0) == (step > 1);
+                    same = same && found.len == 0;
+                    var why = "a search over a grid";
+                    if (step == 0) { why = "the clusters of a grid"; }
+                    if (step == 1) { why = "the graph over a grid's entrances"; }
+                    same = same && says(&err, e, why) == 1;
+                    refused_call = 0;
+                    e = act(step, &parts, &graph, &found, &err);
+                }
+                same = same && e == RAASTA_ERR_NONE;
+                refused_call = 0;
+            }
+            var cost: f64 = walk_price(g, &found, &a, &b);
+            same = same && cost >= 0.0;
+            raasta_buf_drop(&found);
+            raasta_abstract_graph_drop(&graph);
+            raasta_grid_clusters_drop(&parts);
+            same = same && fl_live_count() == before;
+        }
+        assert(refusals > 20 && refusals < 170, "each block is refused");
+    }
+    assert_eq(same, 1, "... and nothing is lost by it");
+    return 0;
+}
+
+# Whose the memory is, copies, and records that are used again.
+fn memory() {
+    test_group("memory and copies");
+    grid(20, 13);
+    raasta_nav_grid_block_rect(g, 9, 2, 9, 12);
+    raasta_nav_grid_set_cost(g, 12, 3, 3.0);
+    build(5);
+    assert(ask(0, 12, 19, 12) > 20 && good() == 1, "a path");
+    var parts: RaastaGridClusters;
+    var graph: RaastaAbstractGraph;
+    var e = raasta_grid_clusters_clone(&parts, c) | raasta_abstract_graph_clone(&graph, h);
+    assert_eq(e, RAASTA_ERR_NONE, "a copy of both");
+    var same = parts.entrances.len == c.entrances.len;
+    for (var k = 0; k < c.entrances.len && same == 1; k += 1) {
+        same = raasta_entrance_eq(entrance(k), _raasta_entrance_at(parts.entrances.ptr + k * sizeof(RaastaEntrance)));
+    }
+    assert_eq(same, 1, "with the same entrances");
+    assert(parts.clusters_wide == 4 && graph.edges == h.edges && h.edges > 8, "... and counts");
+    # The copies live on when the first ones go, and give the same path.
+    var first: RaastaBuf;
+    first = path;
+    raasta_buf_init(&path, 0);
+    raasta_grid_clusters_drop(c);
+    raasta_abstract_graph_drop(h);
+    assert(c.clusters_wide == 0 && c.cluster_size == 0 && c.width == 0 && h.width == 0 && h.edges == 0, "are gone");
+    *c = parts;
+    *h = graph;
+    assert(ask(0, 12, 19, 12) == first.len && alike(&path, &first) == 1, "the copies give the same path");
+    assert(raasta_grid_clusters_clusters_high(c) == 3 && raasta_grid_clusters_cluster_size(c) == 5, "... of all sides");
+    # A copy that finds no memory is empty.
+    var live = fl_live_count();
+    same = 1;
+    var most = 0;
+    for (var k = 0; k < 60; k += 1) {
+        fl_fail_after(k);
+        e = raasta_grid_clusters_clone(&parts, c);
+        fl_fail_after(0 - 1);
+        if (e == RAASTA_ERR_NONE) {
+            raasta_grid_clusters_drop(&parts);
+            break;
+        }
+        most = k;
+        same = same && e == RAASTA_ERR_OUT_OF_MEMORY && parts.entrances.len == 0 && parts.clusters_wide == 0;
+        same = same && parts.width == 0 && fl_live_count() == live;
+    }
+    assert(same == 1 && most == c.entrances.len, "clusters without memory");
+    for (var k = 0; k < 5; k += 1) {
+        fl_fail_after(k);
+        e = raasta_abstract_graph_clone(&graph, h);
+        fl_fail_after(0 - 1);
+        same = same && e == RAASTA_ERR_OUT_OF_MEMORY && graph.nodes.len == 0 && graph.width == 0 && graph.edges == 0;
+        same = same && fl_live_count() == live;
+    }
+    assert_eq(same, 1, "a graph without memory");
+    var way: RaastaEntrance;
+    for (var i = 0; i < sizeof(RaastaEntrance); i += 8) { store64(&way + i, 0x7FFFFFFFFFFFFFFF); }
+    fl_fail_after(0);
+    e = raasta_entrance_clone(&way, entrance(0));
+    fl_fail_after(0 - 1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && way.cells.len == 0 && way.cells.ptr == 0, "an entrance without memory");
+    assert((way.cluster_a.cx | way.cluster_a.cy | way.cluster_b.cx | way.cluster_b.cy) == 0, "... a new one");
+    fl_fail_after(1);
+    e = raasta_grid_clusters_build(c, g, 5, 0);
+    fl_fail_after(0 - 1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && entrances() > 5 && fl_live_count() == live, "a build without memory");
+    # The ends may lie in the path that is written, whichever way it is found.
+    for (var k = 0; k < 4; k += 1) {
+        if (k == 3) { raasta_nav_grid_block_rect(g, 9, 0, 9, 1); }
+        var n = ask(0, 12, 19 - 16 * (k == 1) - 19 * (k == 2), 12);
+        path.len = 0;
+        e = _raasta_buf_append(&path, &b, 1, sizeof(RaastaGridPos));
+        e = e | _raasta_buf_append(&path, &a, 1, sizeof(RaastaGridPos));
+        e = e | raasta_abstract_graph_find_path(h, g, c, walk_at(&path, 1), walk_at(&path, 0), &path, 0);
+        assert(e == RAASTA_ERR_NONE && path.len == n && (n == 0) == (k == 3), "the same path");
+        assert(n == 0 || good() == 1, "... between the same ends");
+    }
+    raasta_buf_drop(&first);
+    # The path keeps its own memory's owner.
+    raasta_nav_grid_unblock_rect(g, 9, 0, 9, 1);
+    var own = allocator_new(&once_alloc, &once_realloc, &once_free, &once_reset, 0);
+    refused_call = 0;
+    calls = 0;
+    raasta_buf_init(&first, own);
+    a.x = 0;
+    b.x = 19;
+    e = raasta_abstract_graph_find_path(h, g, c, &a, &b, &first, 0);
+    assert(e == RAASTA_ERR_NONE && first.len > 20 && first.owner == own && calls > 0, "a path of another owner");
+    raasta_buf_drop(&first);
+    # A record can be built again and again, and a new one can lie where something was.
+    for (var i = 0; i < sizeof(RaastaAbstractGraph); i += 8) { store64(&graph + i, 0x7FFFFFFFFFFFFFFF); }
+    for (var i = 0; i < sizeof(RaastaGridClusters); i += 8) { store64(&parts + i, 0x7FFFFFFFFFFFFFFF); }
+    raasta_grid_clusters_init(&parts, 0);
+    raasta_abstract_graph_init(&graph, 0);
+    assert(graph.width == 0 && graph.height == 0 && graph.wide == 0 && graph.cluster_size == 0, "a new graph");
+    assert(parts.width == 0 && parts.height == 0 && parts.cluster_size == 0, "new clusters");
+    assert(parts.clusters_wide == 0 && parts.clusters_high == 0, "... none of them");
+    assert(raasta_abstract_graph_edge_count(&graph) == 0 && raasta_abstract_graph_node_count(&graph) == 0, "... empty");
+    live = fl_live_count();
+    for (var k = 1; k < 5; k += 1) { assert_eq(build(k), RAASTA_ERR_NONE, "built again"); }
+    build(5);
+    assert_eq(fl_live_count(), live, "what was there before is given back");
+    return 0;
+}
+
+# Two pieces of one path have to be mended, the second by a longer way than the first: memory that is refused to the
+# second is not covered up by what the first has left. The way back starts in a cluster of two columns, so that the
+# search which mends needs more memory than the one before it.
+fn mended() {
+    test_group("two pieces that are mended");
+    grid(22, 5);
+    var own = allocator_new(&once_alloc, &once_realloc, &once_free, &once_reset, 0);
+    var graph: RaastaAbstractGraph;
+    var found: RaastaBuf;
+    raasta_abstract_graph_init(&graph, own);
+    raasta_buf_init(&found, own);
+    refused_call = 0;
+    var e = raasta_grid_clusters_build(c, g, 5, 0) | raasta_abstract_graph_build(&graph, g, c, 0);
+    raasta_nav_grid_set_walkable(g, 7, 2, 0);
+    raasta_nav_grid_block_rect(g, 12, 1, 12, 4);
+    var same = e == RAASTA_ERR_NONE;
+    a.y = 2;
+    b.y = 2;
+    for (var back = 0; back < 2; back += 1) {
+        a.x = 21 * back;
+        b.x = 21 - 21 * back;
+        found.len = 0;
+        var tries = 0;
+        while (tries < 80) {
+            tries = tries + 1;
+            calls = 0;
+            refused_call = tries;
+            e = raasta_abstract_graph_find_path(&graph, g, c, &a, &b, &found, 0);
+            if (calls < tries) { break; }
+            same = same && e == RAASTA_ERR_OUT_OF_MEMORY && found.len == 0;
+        }
+        refused_call = 0;
+        assert(same == 1 && tries > 10 && tries < 80, "each block is refused");
+        var cost: f64 = walk_price(g, &found, &a, &b);
+        assert(e == RAASTA_ERR_NONE && found.len == 24 && cost > 23.0 && cost < 27.0, "... and then there is a path");
+    }
+    raasta_buf_drop(&found);
+    raasta_abstract_graph_drop(&graph);
+    return 0;
+}
+
+# Every record takes all its memory from its own allocator, after a drop and as a copy too: the freelist has none to
+# give here.
+fn owned() {
+    test_group("memory from an allocator of one's own");
+    var own = bump_allocator();
+    var parts: RaastaGridClusters;
+    var graph: RaastaAbstractGraph;
+    var parts_copy: RaastaGridClusters;
+    var graph_copy: RaastaAbstractGraph;
+    var found: RaastaBuf;
+    raasta_grid_clusters_init(&parts, own);
+    raasta_abstract_graph_init(&graph, own);
+    raasta_buf_init(&found, own);
+    var same = 1;
+    for (var way = 0; way < 6; way += 1) {
+        same = same && lay(way) == RAASTA_ERR_NONE;
+        fl_fail_after(0);
+        var e = act(0, &parts, &graph, &found, 0) | act(1, &parts, &graph, &found, 0);
+        fl_fail_after(0 - 1);
+        alter(way);
+        fl_fail_after(0);
+        e = e | act(2, &parts, &graph, &found, 0);
+        e = e | raasta_grid_clusters_clone(&parts_copy, &parts) | raasta_abstract_graph_clone(&graph_copy, &graph);
+        raasta_grid_clusters_drop(&parts);
+        raasta_abstract_graph_drop(&graph);
+        var n = found.len;
+        e = e | act(2, &parts_copy, &graph_copy, &found, 0);
+        fl_fail_after(0 - 1);
+        var cost: f64 = walk_price(g, &found, &a, &b);
+        same = same && e == RAASTA_ERR_NONE && cost >= 0.0 && found.len == n;
+        same = same && parts.entrances.owner == own && graph.nodes.owner == own && found.owner == own;
+    }
+    assert_eq(same, 1, "clusters, a graph and its paths");
+    var way: RaastaEntrance;
+    var again: RaastaEntrance;
+    raasta_entrance_init(&way, allocator_new(&once_alloc, &once_realloc, &once_free, &once_reset, 0));
+    var text = "{\"cells\":[[{\"x\":3,\"y\":0},{\"x\":4,\"y\":0}]],\"cluster_a\":{\"cx\":0,\"cy\":2}," +
+        "\"cluster_b\":{\"cx\":1,\"cy\":2}}";
+    # What is read is laid out in memory of the reader's; the block that the entrance keeps is its own.
+    calls = 0;
+    refused_call = 0;
+    var e = raasta_entrance_from_json(&way, text, strlen(text), 0) | raasta_entrance_clone(&again, &way);
+    assert(e == RAASTA_ERR_NONE && raasta_entrance_eq(&way, &again) == 1 && calls == 2, "an entrance and its copy");
+    raasta_entrance_drop(&way);
+    e = raasta_entrance_from_json(&way, text, strlen(text), 0);
+    assert(e == RAASTA_ERR_NONE && raasta_entrance_eq(&way, &again) == 1 && calls == 3, "... and one after a drop");
+    raasta_entrance_drop(&way);
+    raasta_entrance_drop(&again);
+    return 0;
+}
+
+# Runs the groups with poisoned memory, which is what counts live blocks and finds stray writes.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var ground: RaastaNavGrid;
+    var parts: RaastaGridClusters;
+    var graph: RaastaAbstractGraph;
+    g = &ground;
+    c = &parts;
+    h = &graph;
+    raasta_nav_grid_init(g, 0);
+    raasta_grid_clusters_init(c, 0);
+    raasta_abstract_graph_init(h, 0);
+    clusters();
+    paths();
+    bounded();
+    borders();
+    refused();
+    random();
+    stale();
+    documents();
+    once();
+    memory();
+    mended();
+    owned();
+    raasta_buf_drop(&path);
+    raasta_abstract_graph_drop(h);
+    raasta_grid_clusters_drop(c);
+    raasta_nav_grid_drop(g);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

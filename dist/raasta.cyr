@@ -2173,13 +2173,20 @@ fn _raasta_nav_grid_steps(g: *RaastaNavGrid, c: *RaastaCells, x, y): i64 {
     return steps;
 }
 
-# 1 when a walk may go now from the cell with index i to the one with index j, which is one step from it: the way in
-# is open, no corner is cut, and the cell does not cost infinity. Whether the first is open is not looked at.
+# 1 when a walk may enter the cell with index i: it is open, and does not cost infinity.
+#must_use
+#inline
+fn _raasta_nav_grid_may_enter(g: *RaastaNavGrid, i): i64 {
+    var held: f32 = load32(g.costs.ptr + 4 * i);
+    var price: f64 = held;
+    return _raasta_nav_grid_open(g, i) & f64_is_finite(price);
+}
+
+# 1 when a walk may go now from the cell with index i to the one with index j, which is one step from it: that one may
+# be entered, and no corner is cut. Whether the first is open is not looked at.
 #must_use
 fn _raasta_nav_grid_may_step(g: *RaastaNavGrid, i, j): i64 {
-    var held: f32 = load32(g.costs.ptr + 4 * j);
-    var price: f64 = held;
-    if (_raasta_nav_grid_open(g, j) == 0 || f64_is_finite(price) == 0) { return 0; }
+    if (_raasta_nav_grid_may_enter(g, j) == 0) { return 0; }
     var w = g.width;
     var x = i % w;
     var to_x = j % w;
@@ -2263,6 +2270,12 @@ fn _raasta_search_reset(q: *RaastaSearch, g: *RaastaNavGrid, c: *RaastaCells): i
         q.width = q.cells.x1 - q.cells.x0 + 1;
         n = q.width * (q.cells.y1 - q.cells.y0 + 1);
     }
+    return _raasta_search_blank(q, n);
+}
+
+# Makes `q` ready for a search over `n` places, of which none is reached yet, without a goal and an estimate.
+#must_use
+fn _raasta_search_blank(q: *RaastaSearch, n): i64 {
     q.goal_x = 0;
     q.goal_y = 0;
     q.goal = 0 - 1;
@@ -5120,4 +5133,1098 @@ fn raasta_path_batcher_process(b: *RaastaPathBatcher, g: *RaastaNavGrid, max_ite
         _raasta_batch_finish(b, k);
     }
     return _raasta_batch_end(_raasta_batch_promote(b, g, done), err);
+}
+
+# --- hpa.cyr ---
+
+# hpa.cyr — HPA*: paths over a large grid by way of a small graph. The grid is cut into square clusters, the ways across
+# the borders between them are found once, and a path is then looked for among those and filled in cell by cell.
+# spec: hpa.rs
+#
+# Every search over cells stays inside one cluster, so it costs the same however large the grid is. A path is legal and
+# good, not always a cheapest one: within a cluster it is the cheapest that stays there, and between clusters it leads
+# over the one pair of cells by which each border's opening is crossed.
+#
+# RaastaGridClusters and RaastaAbstractGraph describe a grid as it was when they were made. After a change of the grid
+# make both again. Until then a path is still legal, since each piece is looked at before it is used, and there is one
+# where there is a way, since the grid's own A* is asked when the graph has none; but it can be dearer than it need be,
+# for a way that was opened since is not known to the graph. Over a grid of other sides neither is of use.
+
+# ── clusters and entrances ──────────────────────────────────────────────────────────────────────────────────────────
+
+# A cluster, by its column and its row among the clusters.
+struct RaastaClusterId { cx; cy; }
+
+# 1 when both are the same cluster.
+#must_use
+fn raasta_cluster_id_eq(a: *RaastaClusterId, b: *RaastaClusterId): i64 { return a.cx == b.cx && a.cy == b.cy; }
+
+# Appends the id as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a number that is no u32.
+#must_use
+fn raasta_cluster_id_to_json(id: *RaastaClusterId, out: *RaastaBuf): i64 {
+    if (_raasta_is_u32(id.cx) == 0 || _raasta_is_u32(id.cy) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "cx") | _raasta_buf_int(out, id.cx);
+    e = e | _raasta_json_put_key(out, "cy") | _raasta_buf_int(out, id.cy) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# The node `v` as a cluster's id, at `out`. What is there after a read that failed is of no use.
+fn _raasta_json_cluster(r: *RaastaJson, v, out: *RaastaClusterId): i64 {
+    var at = _raasta_json_struct(r, v, 2);
+    out.cx = _raasta_json_u32(r, _raasta_json_field(r, at, 0, "cx"));
+    out.cy = _raasta_json_u32(r, _raasta_json_field(r, at, 1, "cy"));
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `ClusterId`.
+#must_use
+fn raasta_cluster_id_from_json(out: *RaastaClusterId, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var id: RaastaClusterId;
+    _raasta_json_cluster(&r, _raasta_json_open(&r, p, n, err), &id);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = id; }
+    return e;
+}
+
+# Two cells beside each other on the two sides of a border.
+struct RaastaCrossing { a: RaastaGridPos; b: RaastaGridPos; }
+
+# An opening in the border between two clusters: `cells` has a RaastaCrossing for each pair of it, `a` in `cluster_a`
+# and `b` in `cluster_b`. Call raasta_entrance_init on a new record before anything else, and raasta_entrance_drop when
+# done with it.
+struct RaastaEntrance { cells: RaastaBuf; cluster_a: RaastaClusterId; cluster_b: RaastaClusterId; }
+
+# The entrance at address p.
+#must_use
+#inline
+fn _raasta_entrance_at(p): *RaastaEntrance { return p; }
+
+# The pair at address p.
+#must_use
+#inline
+fn _raasta_crossing_at(p): *RaastaCrossing { return p; }
+
+# The pairs' buffer inside `n`.
+#must_use
+#inline
+fn _raasta_entrance_cells(n: *RaastaEntrance): *RaastaBuf {
+    var p = n;
+    return p + offsetof(RaastaEntrance, cells);
+}
+
+# The cluster inside `n` at its field's offset.
+#must_use
+#inline
+fn _raasta_entrance_cluster(n: *RaastaEntrance, offset): *RaastaClusterId {
+    var p = n;
+    return p + offset;
+}
+
+# Makes `n` an entrance without cells, between cluster (0, 0) and itself, its memory to come from the Allocator `owner`
+# (0: the freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_entrance_init(n: *RaastaEntrance, owner): i64 {
+    n.cluster_a.cx = 0;
+    n.cluster_a.cy = 0;
+    n.cluster_b.cx = 0;
+    n.cluster_b.cy = 0;
+    return raasta_buf_init(_raasta_entrance_cells(n), owner);
+}
+
+# Frees what `n` holds and leaves it as raasta_entrance_init does, with the same owner.
+fn raasta_entrance_drop(n: *RaastaEntrance): i64 {
+    raasta_buf_drop(_raasta_entrance_cells(n));
+    return raasta_entrance_init(n, n.cells.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_entrance_init does.
+#must_use
+fn raasta_entrance_clone(dst: *RaastaEntrance, src: *RaastaEntrance): i64 {
+    raasta_entrance_init(dst, src.cells.owner);
+    var e = _raasta_buf_clone(_raasta_entrance_cells(dst), _raasta_entrance_cells(src), sizeof(RaastaCrossing));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    dst.cluster_a = src.cluster_a;
+    dst.cluster_b = src.cluster_b;
+    return e;
+}
+
+# 1 when both have the same pairs in the same order, between the same clusters.
+#must_use
+fn raasta_entrance_eq(a: *RaastaEntrance, b: *RaastaEntrance): i64 {
+    var side = offsetof(RaastaEntrance, cluster_a);
+    if (raasta_cluster_id_eq(_raasta_entrance_cluster(a, side), _raasta_entrance_cluster(b, side)) == 0) { return 0; }
+    side = offsetof(RaastaEntrance, cluster_b);
+    if (raasta_cluster_id_eq(_raasta_entrance_cluster(a, side), _raasta_entrance_cluster(b, side)) == 0) { return 0; }
+    if (a.cells.len != b.cells.len) { return 0; }
+    for (var k = 0; k < 2 * a.cells.len; k += 1) {
+        var at = k * sizeof(RaastaGridPos);
+        if (raasta_grid_pos_eq(_raasta_grid_pos_at(a.cells.ptr + at), _raasta_grid_pos_at(b.cells.ptr + at)) == 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+# Appends the entrance as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a cluster whose
+# number is no u32.
+#must_use
+fn raasta_entrance_to_json(n: *RaastaEntrance, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "cells") | _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < n.cells.len && e == RAASTA_ERR_NONE; k += 1) {
+        var at = n.cells.ptr + k * sizeof(RaastaCrossing);
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | _raasta_buf_cstr(out, "[");
+        e = e | raasta_grid_pos_to_json(_raasta_grid_pos_at(at + offsetof(RaastaCrossing, a)), out);
+        e = e | _raasta_buf_cstr(out, ",");
+        e = e | raasta_grid_pos_to_json(_raasta_grid_pos_at(at + offsetof(RaastaCrossing, b)), out);
+        e = e | _raasta_buf_cstr(out, "]");
+    }
+    if (e == RAASTA_ERR_NONE) {
+        e = _raasta_buf_cstr(out, "]") | _raasta_json_put_key(out, "cluster_a");
+        e = e | raasta_cluster_id_to_json(_raasta_entrance_cluster(n, offsetof(RaastaEntrance, cluster_a)), out);
+        e = e | _raasta_json_put_key(out, "cluster_b");
+        e = e | raasta_cluster_id_to_json(_raasta_entrance_cluster(n, offsetof(RaastaEntrance, cluster_b)), out);
+        e = e | _raasta_buf_cstr(out, "}");
+    }
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Appends the pairs of the array node `v` to `b`, whose elements they are: each an array of exactly two cells.
+fn _raasta_json_crossings(r: *RaastaJson, v, b: *RaastaBuf): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    if (_raasta_buf_reserve(b, n, sizeof(RaastaCrossing)) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
+        var pair = bayan_json_v_arr_get(v, k);
+        if (bayan_json_v_arr_len(pair) != 2) {                          # 0 for what is no array
+            return _raasta_json_not(r, pair, "expected an array of two cells");
+        }
+        var at = b.ptr + k * sizeof(RaastaCrossing);
+        _raasta_json_cell(r, bayan_json_v_arr_get(pair, 0), _raasta_grid_pos_at(at + offsetof(RaastaCrossing, a)));
+        _raasta_json_cell(r, bayan_json_v_arr_get(pair, 1), _raasta_grid_pos_at(at + offsetof(RaastaCrossing, b)));
+        b.len = k + 1;
+    }
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads an `Entrance`, into the record at `out`.
+#must_use
+fn raasta_entrance_from_json(out: *RaastaEntrance, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaEntrance;
+    raasta_entrance_init(&read, out.cells.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    _raasta_json_crossings(&r, _raasta_json_field(&r, v, 0, "cells"), _raasta_entrance_cells(&read));
+    _raasta_json_cluster(&r, _raasta_json_field(&r, v, 1, "cluster_a"),
+      _raasta_entrance_cluster(&read, offsetof(RaastaEntrance, cluster_a)));
+    _raasta_json_cluster(&r, _raasta_json_field(&r, v, 2, "cluster_b"),
+      _raasta_entrance_cluster(&read, offsetof(RaastaEntrance, cluster_b)));
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_entrance_drop(&read);
+        return e;
+    }
+    raasta_entrance_drop(out);
+    *out = read;
+    return e;
+}
+
+# The clusters of a grid of `width` by `height` cells, squares of `cluster_size` cells a side that are cut off at the
+# right and at the lower edge. `entrances` has a RaastaEntrance for each opening between two of them: first those
+# between a cluster and the one on its right, row by row, and then those between a cluster and the one below, column by
+# column. Call raasta_grid_clusters_init on a new record before anything else, and raasta_grid_clusters_drop when done
+# with it.
+struct RaastaGridClusters { width; height; cluster_size; clusters_wide; clusters_high; entrances: RaastaBuf; }
+
+# The entrances' buffer inside `c`.
+#must_use
+#inline
+fn _raasta_grid_clusters_buf(c: *RaastaGridClusters): *RaastaBuf {
+    var p = c;
+    return p + offsetof(RaastaGridClusters, entrances);
+}
+
+# Makes `c` the clusters of no grid, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_grid_clusters_init(c: *RaastaGridClusters, owner): i64 {
+    c.width = 0;
+    c.height = 0;
+    c.cluster_size = 0;
+    c.clusters_wide = 0;
+    c.clusters_high = 0;
+    return raasta_buf_init(_raasta_grid_clusters_buf(c), owner);
+}
+
+# Frees what `c` holds, its entrances with it, and leaves it as raasta_grid_clusters_init does, with the same owner.
+fn raasta_grid_clusters_drop(c: *RaastaGridClusters): i64 {
+    for (var k = 0; k < c.entrances.len; k += 1) {
+        raasta_entrance_drop(_raasta_entrance_at(c.entrances.ptr + k * sizeof(RaastaEntrance)));
+    }
+    raasta_buf_drop(_raasta_grid_clusters_buf(c));
+    return raasta_grid_clusters_init(c, c.entrances.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_grid_clusters_init does.
+#must_use
+fn raasta_grid_clusters_clone(dst: *RaastaGridClusters, src: *RaastaGridClusters): i64 {
+    raasta_grid_clusters_init(dst, src.entrances.owner);
+    var n = src.entrances.len;
+    var e = _raasta_buf_reserve(_raasta_grid_clusters_buf(dst), n, sizeof(RaastaEntrance));
+    for (var k = 0; k < n && e == RAASTA_ERR_NONE; k += 1) {
+        var at = k * sizeof(RaastaEntrance);
+        e = raasta_entrance_clone(_raasta_entrance_at(dst.entrances.ptr + at),
+          _raasta_entrance_at(src.entrances.ptr + at));
+        dst.entrances.len = k + 1;
+    }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_grid_clusters_drop(dst);
+        return e;
+    }
+    dst.width = src.width;
+    dst.height = src.height;
+    dst.cluster_size = src.cluster_size;
+    dst.clusters_wide = src.clusters_wide;
+    dst.clusters_high = src.clusters_high;
+    return e;
+}
+
+# Adds the entrance of `n` pairs from cluster (cx, cy) to the one on its right, or with `down` 1 to the one below. The
+# first pair starts at (x, y).
+#must_use
+fn _raasta_grid_clusters_add(c: *RaastaGridClusters, cx, cy, down, x, y, n): i64 {
+    var own: RaastaEntrance;
+    raasta_entrance_init(&own, c.entrances.owner);
+    var e = _raasta_buf_reserve(_raasta_entrance_cells(&own), n, sizeof(RaastaCrossing));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var right = 1 - down;
+    for (var k = 0; k < n; k += 1) {
+        var pair: *RaastaCrossing = _raasta_crossing_at(own.cells.ptr + k * sizeof(RaastaCrossing));
+        pair.a.x = x + down * k;
+        pair.a.y = y + right * k;
+        pair.b.x = pair.a.x + right;
+        pair.b.y = pair.a.y + down;
+    }
+    own.cells.len = n;
+    own.cluster_a.cx = cx;
+    own.cluster_a.cy = cy;
+    own.cluster_b.cx = cx + right;
+    own.cluster_b.cy = cy + down;
+    e = _raasta_buf_append(_raasta_grid_clusters_buf(c), &own, 1, sizeof(RaastaEntrance));
+    if (e != RAASTA_ERR_NONE) { raasta_entrance_drop(&own); }
+    return e;
+}
+
+# Looks along the border between cluster (cx, cy) and the one on its right, or with `down` 1 the one below, and adds an
+# entrance for each longest run of pairs that a walk can cross in both directions.
+#must_use
+fn _raasta_grid_clusters_scan(c: *RaastaGridClusters, g: *RaastaNavGrid, cx, cy, down): i64 {
+    var size = c.cluster_size;
+    var x = cx * size;
+    var y = cy * size;
+    var n = g.height - y;                      # the pairs along the border, cut off where the grid ends
+    var along = g.width;                       # from a pair's index to the next one's
+    var across = 1;                            # and to that of the cell on the other side
+    if (down == 1) {
+        n = g.width - x;
+        y = y + size - 1;
+        along = 1;
+        across = g.width;
+    } else {
+        x = x + size - 1;
+    }
+    if (n > size) { n = size; }
+    var i = y * g.width + x;
+    var began = 0;
+    for (var k = 0; k <= n; k += 1) {
+        if (k < n) {
+            var at = i + k * along;
+            if (_raasta_nav_grid_may_enter(g, at) == 1 && _raasta_nav_grid_may_enter(g, at + across) == 1) { continue; }
+        }
+        if (k > began) {
+            var e = _raasta_grid_clusters_add(c, cx, cy, down, x + down * began, y + (1 - down) * began, k - began);
+            if (e != RAASTA_ERR_NONE) { return e; }
+        }
+        began = k + 1;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Finds every entrance of `c`, whose sides and size are set.
+#must_use
+fn _raasta_grid_clusters_find(c: *RaastaGridClusters, g: *RaastaNavGrid): i64 {
+    var e = RAASTA_ERR_NONE;
+    for (var cy = 0; cy < c.clusters_high; cy += 1) {
+        for (var cx = 0; cx + 1 < c.clusters_wide && e == RAASTA_ERR_NONE; cx += 1) {
+            e = _raasta_grid_clusters_scan(c, g, cx, cy, 0);
+        }
+    }
+    for (var cx = 0; cx < c.clusters_wide; cx += 1) {
+        for (var cy = 0; cy + 1 < c.clusters_high && e == RAASTA_ERR_NONE; cy += 1) {
+            e = _raasta_grid_clusters_scan(c, g, cx, cy, 1);
+        }
+    }
+    return e;
+}
+
+# Makes `c` the clusters of `g` as it is now, `cluster_size` cells a side, 8 or 16 for example, in place of what it was.
+# With a size of 0, or a grid without cells, there are no clusters and no entrances, and no path is found with them.
+# RAASTA_ERR_INVALID_PARAMETER for a size that is no u32, and RAASTA_ERR_OUT_OF_MEMORY, leave `c` as it was.
+#must_use
+fn raasta_grid_clusters_build(c: *RaastaGridClusters, g: *RaastaNavGrid, cluster_size, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::hpa::build");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (_raasta_is_u32(cluster_size) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a cluster size that is no 32-bit count");
+    }
+    var made: RaastaGridClusters;
+    raasta_grid_clusters_init(&made, c.entrances.owner);
+    made.width = g.width;
+    made.height = g.height;
+    made.cluster_size = cluster_size;
+    if (cluster_size > 0 && g.width > 0 && g.height > 0) {
+        made.clusters_wide = (g.width + cluster_size - 1) / cluster_size;
+        made.clusters_high = (g.height + cluster_size - 1) / cluster_size;
+    }
+    var e = _raasta_grid_clusters_find(&made, g);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_grid_clusters_drop(&made);
+        return _raasta_fail(err, e, "the clusters of a grid");
+    }
+    raasta_grid_clusters_drop(c);
+    *c = made;
+    return e;
+}
+
+# Writes the cluster of the cell `p` to `out`: (0, 0) when the size is 0. A coordinate below 0 counts as the u32 with
+# its bits, as in 1.1.0. Returns RAASTA_ERR_NONE.
+fn raasta_grid_clusters_cluster_of(c: *RaastaGridClusters, p: *RaastaGridPos, out: *RaastaClusterId): i64 {
+    var x = p.x & _RAASTA_U32_MAX;
+    var y = p.y & _RAASTA_U32_MAX;
+    out.cx = 0;
+    out.cy = 0;
+    if (c.cluster_size > 0) {
+        out.cx = x / c.cluster_size;
+        out.cy = y / c.cluster_size;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# How many cells a cluster has a side.
+#must_use
+fn raasta_grid_clusters_cluster_size(c: *RaastaGridClusters): i64 { return c.cluster_size; }
+
+# How many clusters lie beside each other.
+#must_use
+fn raasta_grid_clusters_clusters_wide(c: *RaastaGridClusters): i64 { return c.clusters_wide; }
+
+# How many clusters lie below each other.
+#must_use
+fn raasta_grid_clusters_clusters_high(c: *RaastaGridClusters): i64 { return c.clusters_high; }
+
+# The address of the entrances, a RaastaEntrance each, and how many there are; (0, 0) when there is none. They are the
+# clusters' own, and hold until those are built again or dropped.
+#must_use
+fn raasta_grid_clusters_entrances(c: *RaastaGridClusters): (i64, i64) {
+    return (c.entrances.ptr, c.entrances.len);
+}
+
+# The lower of a and b.
+#must_use
+#inline
+fn _raasta_lower(a, b): i64 {
+    if (a < b) { return a; }
+    return b;
+}
+
+# Writes the first and the last cell of the cluster `id` to `low` and `high`, as far as it lies on `g`. For a cluster
+# that lies past the grid they are no two corners: `low` is beyond `high`. No coordinate exceeds the largest i32.
+# RAASTA_ERR_INVALID_PARAMETER, with nothing written, for an id that is no two u32s.
+#must_use
+fn raasta_grid_clusters_cluster_bounds(c: *RaastaGridClusters, id: *RaastaClusterId, g: *RaastaNavGrid,
+  low: *RaastaGridPos, high: *RaastaGridPos): i64 {
+    if (_raasta_is_u32(id.cx) == 0 || _raasta_is_u32(id.cy) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var size = c.cluster_size;
+    var x = _raasta_u32_product(id.cx, size);
+    var y = _raasta_u32_product(id.cy, size);
+    low.x = x;
+    low.y = y;
+    high.x = _raasta_lower(_raasta_cluster_end(x, size), _raasta_lower(g.width, _RAASTA_I32_MAX) - 1);
+    high.y = _raasta_lower(_raasta_cluster_end(y, size), _raasta_lower(g.height, _RAASTA_I32_MAX) - 1);
+    return RAASTA_ERR_NONE;
+}
+
+# The product of two u32s, or the largest i32 when it is more. It may pass the i64s, so it is looked at first.
+#must_use
+fn _raasta_u32_product(a, b): i64 {
+    if (b > 0 && a > _RAASTA_I32_MAX / b) { return _RAASTA_I32_MAX; }
+    return a * b;
+}
+
+# The last coordinate of a cluster of `size` cells that starts at `first`: 0 for one without cells, as in 1.1.0.
+#must_use
+fn _raasta_cluster_end(first, size): i64 {
+    if (size == 0) { return 0; }
+    return first + size - 1;
+}
+
+# ── the graph ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A node of the graph: one of the two cells by which an entrance is crossed. The nodes of entrance k are 2k, in its
+# first cluster, and 2k + 1, so that the other one of node i is i ^ 1. `step` is what the step there costs. The node is
+# number `slot` in its cluster, and its ways to the others there start at `row`.
+struct RaastaHpaNode { cell: RaastaGridPos; home: RaastaClusterId; step: f64; slot; row; }
+
+# The cheapest way inside a cluster from one of its nodes to another: what it costs, infinity where there is none, and
+# its cells, `len` of them from `at` on. When `len` is below 0 there are −len, and the way starts at the last.
+struct RaastaHpaWay { cost: f64; at; len; }
+
+# The graph over the entrances of a grid of `width` by `height` cells in clusters of `cluster_size`, `wide` of them in a
+# row. `edges` counts the steps between clusters and the ways inside them.
+#
+# A cluster is known by its index, row by row: its nodes are those in `members` from its number in `starts` to the
+# next one's, in order. `ways` has a square table for each cluster, a row for each of its nodes and in it a
+# RaastaHpaWay to each; and `cells` the cells of all ways.
+#
+# Call raasta_abstract_graph_init on a new record before anything else, and raasta_abstract_graph_drop when done with
+# it. A node's id is a bare number, Rust's u32 in a type of its own.
+struct RaastaAbstractGraph {
+    width;
+    height;
+    cluster_size;
+    wide;
+    edges;
+    nodes: RaastaBuf;
+    starts: RaastaBuf;
+    members: RaastaBuf;
+    ways: RaastaBuf;
+    cells: RaastaBuf;
+}
+
+# The buffer inside `h` at its field's offset.
+#must_use
+#inline
+fn _raasta_hpa_buf(h: *RaastaAbstractGraph, offset): *RaastaBuf {
+    var p = h;
+    return p + offset;
+}
+
+# The node with index i.
+#must_use
+#inline
+fn _raasta_hpa_node(h: *RaastaAbstractGraph, i): *RaastaHpaNode { return h.nodes.ptr + i * sizeof(RaastaHpaNode); }
+
+# The cell of the node with index i.
+#must_use
+#inline
+fn _raasta_hpa_cell(h: *RaastaAbstractGraph, i): *RaastaGridPos {
+    return h.nodes.ptr + i * sizeof(RaastaHpaNode) + offsetof(RaastaHpaNode, cell);
+}
+
+# The way with index i.
+#must_use
+#inline
+fn _raasta_hpa_way(h: *RaastaAbstractGraph, i): *RaastaHpaWay { return h.ways.ptr + i * sizeof(RaastaHpaWay); }
+
+# The index of the cluster that holds the cell (x, y) of the grid.
+#must_use
+#inline
+fn _raasta_hpa_cluster(h: *RaastaAbstractGraph, x, y): i64 {
+    return y / h.cluster_size * h.wide + x / h.cluster_size;
+}
+
+# The index of the cluster that the node `n` lies in.
+#must_use
+#inline
+fn _raasta_hpa_home(h: *RaastaAbstractGraph, n: *RaastaHpaNode): i64 { return n.home.cy * h.wide + n.home.cx; }
+
+# Makes `out` the cells of the cluster with index c, which may reach past the grid.
+fn _raasta_hpa_cells(h: *RaastaAbstractGraph, c, out: *RaastaCells): i64 {
+    out.x0 = c % h.wide * h.cluster_size;
+    out.y0 = c / h.wide * h.cluster_size;
+    out.x1 = out.x0 + h.cluster_size - 1;
+    out.y1 = out.y0 + h.cluster_size - 1;
+    return 0;
+}
+
+# The number in `starts` of the cluster with index c.
+#must_use
+#inline
+fn _raasta_hpa_start(h: *RaastaAbstractGraph, c): i64 { return load64(h.starts.ptr + 8 * c); }
+
+# The node with number k in `members`.
+#must_use
+#inline
+fn _raasta_hpa_member(h: *RaastaAbstractGraph, k): i64 { return load64(h.members.ptr + 8 * k); }
+
+# Makes `h` the graph of no grid, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_abstract_graph_init(h: *RaastaAbstractGraph, owner): i64 {
+    h.width = 0;
+    h.height = 0;
+    h.cluster_size = 0;
+    h.wide = 0;
+    h.edges = 0;
+    raasta_buf_init(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, nodes)), owner);
+    raasta_buf_init(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, starts)), owner);
+    raasta_buf_init(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, members)), owner);
+    raasta_buf_init(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, ways)), owner);
+    return raasta_buf_init(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, cells)), owner);
+}
+
+# Frees what `h` holds and leaves it as raasta_abstract_graph_init does, with the same owner.
+fn raasta_abstract_graph_drop(h: *RaastaAbstractGraph): i64 {
+    raasta_buf_drop(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, nodes)));
+    raasta_buf_drop(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, starts)));
+    raasta_buf_drop(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, members)));
+    raasta_buf_drop(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, ways)));
+    raasta_buf_drop(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, cells)));
+    return raasta_abstract_graph_init(h, h.nodes.owner);
+}
+
+# Makes the buffer of `dst` at `offset` a copy of that of `src`.
+#must_use
+fn _raasta_hpa_copy(dst: *RaastaAbstractGraph, src: *RaastaAbstractGraph, offset, esize): i64 {
+    return _raasta_buf_clone(_raasta_hpa_buf(dst, offset), _raasta_hpa_buf(src, offset), esize);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_abstract_graph_init does.
+#must_use
+fn raasta_abstract_graph_clone(dst: *RaastaAbstractGraph, src: *RaastaAbstractGraph): i64 {
+    raasta_abstract_graph_init(dst, src.nodes.owner);
+    var e = _raasta_hpa_copy(dst, src, offsetof(RaastaAbstractGraph, nodes), sizeof(RaastaHpaNode));
+    e = e | _raasta_hpa_copy(dst, src, offsetof(RaastaAbstractGraph, starts), 8);
+    e = e | _raasta_hpa_copy(dst, src, offsetof(RaastaAbstractGraph, members), 8);
+    e = e | _raasta_hpa_copy(dst, src, offsetof(RaastaAbstractGraph, ways), sizeof(RaastaHpaWay));
+    e = e | _raasta_hpa_copy(dst, src, offsetof(RaastaAbstractGraph, cells), sizeof(RaastaGridPos));
+    if (e != RAASTA_ERR_NONE) {
+        raasta_abstract_graph_drop(dst);
+        return e;
+    }
+    dst.width = src.width;
+    dst.height = src.height;
+    dst.cluster_size = src.cluster_size;
+    dst.wide = src.wide;
+    dst.edges = src.edges;
+    return e;
+}
+
+# What it costs to enter the cell `p`, which is on the grid.
+#must_use
+#inline
+fn _raasta_hpa_price(g: *RaastaNavGrid, p: *RaastaGridPos): f64 {
+    var held: f32 = load32(g.costs.ptr + 4 * (p.y * g.width + p.x));
+    var price: f64 = held;
+    return price;
+}
+
+# The pair by which the entrance `n` is crossed: the one that costs least there and back, of equals the one nearest to
+# the middle, and of those the first (G3).
+#must_use
+fn _raasta_hpa_choose(g: *RaastaNavGrid, n: *RaastaEntrance): *RaastaCrossing {
+    var middle = n.cells.len / 2;
+    var best = 0;
+    var least: f64 = F64_INFINITY;
+    for (var k = 0; k < n.cells.len; k += 1) {
+        var at = n.cells.ptr + k * sizeof(RaastaCrossing);
+        var there: f64 = _raasta_hpa_price(g, _raasta_grid_pos_at(at + offsetof(RaastaCrossing, b)));
+        var back: f64 = _raasta_hpa_price(g, _raasta_grid_pos_at(at + offsetof(RaastaCrossing, a)));
+        var both: f64 = there + back;
+        if (both < least || (both == least && _raasta_apart(k, middle) < _raasta_apart(best, middle))) {
+            least = both;
+            best = k;
+        }
+    }
+    return _raasta_crossing_at(n.cells.ptr + best * sizeof(RaastaCrossing));
+}
+
+# Makes the two nodes of the entrance `n`, the first with index i, and counts them in `starts`, where each cluster's
+# count is at the index after its own.
+fn _raasta_hpa_add(h: *RaastaAbstractGraph, g: *RaastaNavGrid, n: *RaastaEntrance, i): i64 {
+    var pair: *RaastaCrossing = _raasta_hpa_choose(g, n);
+    var a: *RaastaHpaNode = _raasta_hpa_node(h, i);
+    var b: *RaastaHpaNode = _raasta_hpa_node(h, i + 1);
+    a.cell = pair.a;
+    b.cell = pair.b;
+    a.home = n.cluster_a;
+    b.home = n.cluster_b;
+    var into: f64 = _raasta_hpa_price(g, _raasta_hpa_cell(h, i + 1));
+    a.step = into;
+    into = _raasta_hpa_price(g, _raasta_hpa_cell(h, i));
+    b.step = into;
+    var count = h.starts.ptr + 8 * (_raasta_hpa_home(h, a) + 1);
+    a.slot = load64(count);
+    store64(count, a.slot + 1);
+    count = h.starts.ptr + 8 * (_raasta_hpa_home(h, b) + 1);
+    b.slot = load64(count);
+    store64(count, b.slot + 1);
+    return 0;
+}
+
+# Makes the nodes of all entrances of `c`, and gives each cluster its members and an empty table of ways.
+#must_use
+fn _raasta_hpa_nodes(h: *RaastaAbstractGraph, g: *RaastaNavGrid, c: *RaastaGridClusters): i64 {
+    var n = 2 * c.entrances.len;
+    var clusters = c.clusters_wide * c.clusters_high;
+    var e = _raasta_buf_reserve(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, nodes)), n, sizeof(RaastaHpaNode));
+    e = e | _raasta_buf_reserve(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, starts)), clusters + 1, 8);
+    e = e | _raasta_buf_reserve(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, members)), n, 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    h.nodes.len = n;
+    h.starts.len = clusters + 1;
+    h.members.len = n;
+    h.edges = n;
+    _raasta_fill_words(h.starts.ptr, 0, clusters + 1);
+    for (var k = 0; k < c.entrances.len; k += 1) {
+        _raasta_hpa_add(h, g, _raasta_entrance_at(c.entrances.ptr + k * sizeof(RaastaEntrance)), 2 * k);
+    }
+    # A cluster's nodes start after those of all before it, and so does its table.
+    var ways = 0;
+    for (var k = 0; k < clusters; k += 1) {
+        var count = _raasta_hpa_start(h, k + 1);
+        store64(h.starts.ptr + 8 * (k + 1), _raasta_hpa_start(h, k) + count);
+        ways = ways + count * count;
+    }
+    e = _raasta_buf_reserve(_raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, ways)), ways, sizeof(RaastaHpaWay));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    h.ways.len = ways;
+    for (var i = 0; i < n; i += 1) {
+        var node: *RaastaHpaNode = _raasta_hpa_node(h, i);
+        store64(h.members.ptr + 8 * (_raasta_hpa_start(h, _raasta_hpa_home(h, node)) + node.slot), i);
+    }
+    var row = 0;
+    for (var k = 0; k < clusters; k += 1) {
+        var last = _raasta_hpa_start(h, k + 1);
+        var count = last - _raasta_hpa_start(h, k);
+        for (var m = last - count; m < last; m += 1) {
+            var node: *RaastaHpaNode = _raasta_hpa_node(h, _raasta_hpa_member(h, m));
+            node.row = row;
+            row = row + count;
+        }
+    }
+    var none: f64 = F64_INFINITY;
+    for (var i = 0; i < ways; i += 1) {
+        var way: *RaastaHpaWay = _raasta_hpa_way(h, i);
+        way.cost = none;
+        way.at = 0;
+        way.len = 0;
+    }
+    return e;
+}
+
+# What the way of `n` cells from `at` on costs when it is walked from its last cell to its first, where each cell costs
+# 1.
+#must_use
+fn _raasta_hpa_back(h: *RaastaAbstractGraph, at, n): f64 {
+    var total: f64 = 0.0;
+    var p: *RaastaGridPos = _raasta_grid_pos_at(h.cells.ptr + (at + n - 1) * sizeof(RaastaGridPos));
+    for (var k = at + n - 2; k >= at; k -= 1) {
+        var to: *RaastaGridPos = _raasta_grid_pos_at(h.cells.ptr + k * sizeof(RaastaGridPos));
+        var step: f64 = _raasta_octile(_raasta_apart(p.x, to.x), _raasta_apart(p.y, to.y));
+        total = total + step;
+        p = to;
+    }
+    return total;
+}
+
+# Adds the way that `q` has found from the node with index a to the one with index b, if there is one. With `both` it is
+# the way back as well.
+#must_use
+fn _raasta_hpa_join(h: *RaastaAbstractGraph, q: *RaastaSearch, a, b, both): i64 {
+    var cell: *RaastaGridPos = _raasta_hpa_cell(h, b);
+    var cost: f64 = _raasta_search_cost_to(q, cell);
+    if (f64_is_finite(cost) == 0) { return RAASTA_ERR_NONE; }
+    var i = _raasta_search_index(q, cell.x, cell.y);
+    var n = _raasta_search_steps(q, i);
+    var at = h.cells.len;
+    var cells: *RaastaBuf = _raasta_hpa_buf(h, offsetof(RaastaAbstractGraph, cells));
+    var e = _raasta_buf_reserve(cells, at + n, sizeof(RaastaGridPos));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    _raasta_search_write(q, i, h.cells.ptr + (at + n - 1) * sizeof(RaastaGridPos), 0 - sizeof(RaastaGridPos));
+    h.cells.len = at + n;
+    var from: *RaastaHpaNode = _raasta_hpa_node(h, a);
+    var to: *RaastaHpaNode = _raasta_hpa_node(h, b);
+    var way: *RaastaHpaWay = _raasta_hpa_way(h, from.row + to.slot);
+    way.cost = cost;
+    way.at = at;
+    way.len = n;
+    h.edges = h.edges + 1;
+    if (both == 1) {
+        cost = _raasta_hpa_back(h, at, n);
+        way = _raasta_hpa_way(h, to.row + from.slot);
+        way.cost = cost;
+        way.at = at;
+        way.len = 0 - n;
+        h.edges = h.edges + 1;
+    }
+    return e;
+}
+
+# Finds the ways between the nodes of the cluster with index c, by a search from each. Where every cell costs 1 a way
+# serves in both directions, and is looked for from the lower node alone; elsewhere each direction has its own (G18).
+#must_use
+fn _raasta_hpa_ways(h: *RaastaAbstractGraph, g: *RaastaNavGrid, q: *RaastaSearch, c): i64 {
+    var first = _raasta_hpa_start(h, c);
+    var last = _raasta_hpa_start(h, c + 1);
+    var both = g.non_unit_costs == 0;
+    var cells: RaastaCells;
+    _raasta_hpa_cells(h, c, &cells);
+    if (last - first < 2) { return RAASTA_ERR_NONE; }
+    for (var k = first; k < last - both; k += 1) {
+        var to = first;
+        if (both == 1) { to = k + 1; }
+        var a = _raasta_hpa_member(h, k);
+        var e = _raasta_search_rect(q, g, _raasta_hpa_cell(h, a), 0, &cells, 0);
+        while (to < last && e == RAASTA_ERR_NONE) {
+            if (to != k) { e = _raasta_hpa_join(h, q, a, _raasta_hpa_member(h, to), both); }
+            to = to + 1;
+        }
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `h` the graph over the entrances of `c`, by the costs that `g` has now, in place of what it was: two nodes for
+# each entrance and a step between them in each direction, and for the nodes of each cluster the cheapest ways between
+# them that stay inside. RAASTA_ERR_INVALID_PARAMETER when `c` was made for a grid of other sides, and
+# RAASTA_ERR_OUT_OF_MEMORY, leave `h` as it was.
+#must_use
+fn raasta_abstract_graph_build(h: *RaastaAbstractGraph, g: *RaastaNavGrid, c: *RaastaGridClusters,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::hpa::build");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (g.width != c.width || g.height != c.height) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a grid of other sides than the clusters were made for");
+    }
+    var made: RaastaAbstractGraph;
+    var q: RaastaSearch;
+    raasta_abstract_graph_init(&made, h.nodes.owner);
+    _raasta_search_init(&q, h.nodes.owner);
+    made.width = c.width;
+    made.height = c.height;
+    made.cluster_size = c.cluster_size;
+    made.wide = c.clusters_wide;
+    var e = _raasta_hpa_nodes(&made, g, c);
+    for (var k = 0; k + 1 < made.starts.len && e == RAASTA_ERR_NONE; k += 1) { e = _raasta_hpa_ways(&made, g, &q, k); }
+    _raasta_search_drop(&q);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_abstract_graph_drop(&made);
+        return _raasta_fail(err, e, "the graph over a grid's entrances");
+    }
+    raasta_abstract_graph_drop(h);
+    *h = made;
+    return e;
+}
+
+# How many nodes there are.
+#must_use
+fn raasta_abstract_graph_node_count(h: *RaastaAbstractGraph): i64 { return h.nodes.len; }
+
+# How many edges there are, each direction counted.
+#must_use
+fn raasta_abstract_graph_edge_count(h: *RaastaAbstractGraph): i64 { return h.edges; }
+
+# Writes the cell of the node `id` to `out`: (-1, -1) for an id that the graph has not. Returns RAASTA_ERR_NONE.
+fn raasta_abstract_graph_node_position(h: *RaastaAbstractGraph, id, out: *RaastaGridPos): i64 {
+    out.x = 0 - 1;
+    out.y = 0 - 1;
+    if (id >= 0 && id < h.nodes.len) { *out = *_raasta_hpa_cell(h, id); }
+    return RAASTA_ERR_NONE;
+}
+
+# Writes the cluster of the node `id` to `out`: two times the largest u32 for an id that the graph has not. Returns
+# RAASTA_ERR_NONE.
+fn raasta_abstract_graph_node_cluster(h: *RaastaAbstractGraph, id, out: *RaastaClusterId): i64 {
+    out.cx = _RAASTA_U32_MAX;
+    out.cy = _RAASTA_U32_MAX;
+    if (id >= 0 && id < h.nodes.len) {
+        var node: *RaastaHpaNode = _raasta_hpa_node(h, id);
+        *out = node.home;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# ── a path ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# What looking for one path needs: the search from the start in its cluster, whose memory then serves every search that
+# mends a piece; the one to the goal in the goal's; the search over the graph, where the start is the index after the
+# nodes' and the goal the one after that; the path as far as it is made, and a piece of it.
+struct RaastaHpaWork { near: RaastaSearch; far: RaastaSearch; route: RaastaSearch; path: RaastaBuf; piece: RaastaBuf; }
+
+# The search inside `w` at its field's offset.
+#must_use
+#inline
+fn _raasta_hpa_search(w: *RaastaHpaWork, offset): *RaastaSearch {
+    var p = w;
+    return p + offset;
+}
+
+# The buffer inside `w` at its field's offset.
+#must_use
+#inline
+fn _raasta_hpa_list(w: *RaastaHpaWork, offset): *RaastaBuf {
+    var p = w;
+    return p + offset;
+}
+
+# Reaches the place j of the graph's search, at (x, y), from the place i at the cost `there`, unless it is closed or was
+# reached for as much. A cost of infinity never is less, so what cannot be walked needs no asking.
+#must_use
+fn _raasta_hpa_reach(q: *RaastaSearch, g: *RaastaNavGrid, i, j, x, y, there: f64): i64 {
+    var old: f64 = _raasta_search_cost(q, j);
+    if (load8(q.closed.ptr + j) == 1 || !(there < old)) { return RAASTA_ERR_NONE; }
+    store64(q.cost.ptr + 8 * j, load64(&there));
+    store64(q.from.ptr + 8 * j, i + 1);
+    return _raasta_search_open(q, g, j, x, y, there);
+}
+
+# Walks on from the start to the nodes of its cluster, `home`.
+#must_use
+fn _raasta_hpa_leave(h: *RaastaAbstractGraph, g: *RaastaNavGrid, w: *RaastaHpaWork, home): i64 {
+    var last = _raasta_hpa_start(h, home + 1);
+    for (var k = _raasta_hpa_start(h, home); k < last; k += 1) {
+        var i = _raasta_hpa_member(h, k);
+        var cell: *RaastaGridPos = _raasta_hpa_cell(h, i);
+        var there: f64 = _raasta_search_cost_to(_raasta_hpa_search(w, offsetof(RaastaHpaWork, near)), cell);
+        var e = _raasta_hpa_reach(_raasta_hpa_search(w, offsetof(RaastaHpaWork, route)), g, h.nodes.len, i,
+          cell.x, cell.y, there);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Walks on from the node with index i: over the border, to the other nodes of its cluster, and to the goal when that
+# lies in this cluster, `away` being the goal's.
+#must_use
+fn _raasta_hpa_expand(h: *RaastaAbstractGraph, g: *RaastaNavGrid, w: *RaastaHpaWork, i, away): i64 {
+    var q: *RaastaSearch = _raasta_hpa_search(w, offsetof(RaastaHpaWork, route));
+    var node: *RaastaHpaNode = _raasta_hpa_node(h, i);
+    var here: f64 = _raasta_search_cost(q, i);
+    var step: f64 = node.step;
+    var cell: *RaastaGridPos = _raasta_hpa_cell(h, i ^ 1);
+    var e = _raasta_hpa_reach(q, g, i, i ^ 1, cell.x, cell.y, here + step);
+    var home = _raasta_hpa_home(h, node);
+    var first = _raasta_hpa_start(h, home);
+    var count = _raasta_hpa_start(h, home + 1) - first;
+    for (var k = 0; k < count && e == RAASTA_ERR_NONE; k += 1) {
+        var way: *RaastaHpaWay = _raasta_hpa_way(h, node.row + k);
+        step = way.cost;
+        var j = _raasta_hpa_member(h, first + k);
+        cell = _raasta_hpa_cell(h, j);
+        e = _raasta_hpa_reach(q, g, i, j, cell.x, cell.y, here + step);
+    }
+    if (e != RAASTA_ERR_NONE || home != away) { return e; }
+    step = _raasta_search_cost_to(_raasta_hpa_search(w, offsetof(RaastaHpaWork, far)), _raasta_hpa_cell(h, i));
+    return _raasta_hpa_reach(q, g, i, q.goal, q.goal_x, q.goal_y, here + step);
+}
+
+# Looks for the cheapest route over the graph from `start` in the cluster `home` to `goal` in `away`, by A* with the
+# grid's own estimate (G2), and says in the search's `found` whether there is one.
+#must_use
+fn _raasta_hpa_route(h: *RaastaAbstractGraph, g: *RaastaNavGrid, w: *RaastaHpaWork, start: *RaastaGridPos,
+  goal: *RaastaGridPos, home, away): i64 {
+    var q: *RaastaSearch = _raasta_hpa_search(w, offsetof(RaastaHpaWork, route));
+    var n = h.nodes.len;
+    var nothing: f64 = 0.0;
+    var e = _raasta_search_blank(q, n + 2);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    q.goal_x = goal.x;
+    q.goal_y = goal.y;
+    q.weight = 1.0;                                                     # lit: the estimate as it is
+    q.goal = n + 1;
+    store64(q.from.ptr + 8 * n, 0);
+    e = _raasta_search_open(q, g, n, start.x, start.y, nothing);
+    while (e == RAASTA_ERR_NONE) {
+        var i = _raasta_search_next(q);
+        if (i < 0) { break; }
+        if (i == q.goal) {
+            q.found = 1;
+            break;
+        }
+        if (i == n) { e = _raasta_hpa_leave(h, g, w, home); } else { e = _raasta_hpa_expand(h, g, w, i, away); }
+    }
+    return e;
+}
+
+# Turns the route that `q` has found round: `from` then has the index after each on it, plus 1.
+fn _raasta_hpa_turn(q: *RaastaSearch): i64 {
+    var i = q.goal;
+    var after = 0;
+    while (i >= 0) {
+        var at = q.from.ptr + 8 * i;
+        var before = load64(at) - 1;
+        store64(at, after);
+        after = i + 1;
+        i = before;
+    }
+    return 0;
+}
+
+# Appends to `path` the way with index `i`, all but its first cell, where the path has got to. Returns a code, and 1; or
+# 0, with `path` as it was, when a step of it is no longer to be made.
+fn _raasta_hpa_follow(h: *RaastaAbstractGraph, g: *RaastaNavGrid, i, path: *RaastaBuf): (i64, i64) {
+    var way: *RaastaHpaWay = _raasta_hpa_way(h, i);
+    var n = way.len;
+    var p = h.cells.ptr + way.at * sizeof(RaastaGridPos);
+    var stride = sizeof(RaastaGridPos);
+    if (n < 0) {
+        n = 0 - n;
+        p = p + (n - 1) * stride;
+        stride = 0 - stride;
+    }
+    var before = path.len;
+    var e = _raasta_buf_reserve(path, before + n - 1, sizeof(RaastaGridPos));
+    if (e != RAASTA_ERR_NONE) { return (e, 0); }
+    var to = path.ptr + before * sizeof(RaastaGridPos);
+    var cell: *RaastaGridPos = _raasta_grid_pos_at(p);
+    var at = cell.y * g.width + cell.x;
+    for (var k = 1; k < n; k += 1) {
+        p = p + stride;
+        cell = _raasta_grid_pos_at(p);
+        var next = cell.y * g.width + cell.x;
+        if (_raasta_nav_grid_may_step(g, at, next) == 0) { return (e, 0); }
+        *_raasta_grid_pos_at(to) = *cell;
+        to = to + sizeof(RaastaGridPos);
+        at = next;
+    }
+    path.len = before + n - 1;
+    return (e, 1);
+}
+
+# Appends to the path in `w` the way from the node with index a, where it has got to, to the one with index b. What the
+# graph has is taken when it can still be walked; else a way inside the cluster is looked for, and then one over the
+# grid. A crossing is a straight step, which fails only when its far cell cannot be entered: no other way leads there.
+# Returns a code, and whether there is a way.
+fn _raasta_hpa_advance(h: *RaastaAbstractGraph, g: *RaastaNavGrid, w: *RaastaHpaWork, a, b): (i64, i64) {
+    var path: *RaastaBuf = _raasta_hpa_list(w, offsetof(RaastaHpaWork, path));
+    var piece: *RaastaBuf = _raasta_hpa_list(w, offsetof(RaastaHpaWork, piece));
+    var q: *RaastaSearch = _raasta_hpa_search(w, offsetof(RaastaHpaWork, near));
+    var from: *RaastaGridPos = _raasta_hpa_cell(h, a);
+    var to: *RaastaGridPos = _raasta_hpa_cell(h, b);
+    if (b == (a ^ 1)) {
+        if (_raasta_nav_grid_may_enter(g, to.y * g.width + to.x) == 0) { return (RAASTA_ERR_NONE, 0); }
+        return (_raasta_buf_append(path, to, 1, sizeof(RaastaGridPos)), 1);
+    }
+    var own: *RaastaHpaNode = _raasta_hpa_node(h, a);
+    var other: *RaastaHpaNode = _raasta_hpa_node(h, b);
+    var code, held = _raasta_hpa_follow(h, g, own.row + other.slot, path);
+    if (code != RAASTA_ERR_NONE || held == 1) { return (code, held); }
+    var cells: RaastaCells;
+    _raasta_hpa_cells(h, _raasta_hpa_home(h, own), &cells);
+    var e = _raasta_search_rect(q, g, from, to, &cells, 0);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_search_answer(q, piece); }
+    if (e == RAASTA_ERR_NONE && q.found == 0) {
+        e = _raasta_search_astar(q, g, from, to, 1.0, piece, 0);        # lit: the weight of plain A*
+    }
+    if (e != RAASTA_ERR_NONE || piece.len == 0) { return (e, 0); }
+    return (_raasta_buf_append(path, piece.ptr + sizeof(RaastaGridPos), piece.len - 1, sizeof(RaastaGridPos)), 1);
+}
+
+# Makes the path in `w` the walk along the route that was found. Returns a code, and 0 when a piece of it has no way
+# left. The start's and the goal's own pieces were just looked for, and hold.
+fn _raasta_hpa_refine(h: *RaastaAbstractGraph, g: *RaastaNavGrid, w: *RaastaHpaWork): (i64, i64) {
+    var q: *RaastaSearch = _raasta_hpa_search(w, offsetof(RaastaHpaWork, route));
+    var path: *RaastaBuf = _raasta_hpa_list(w, offsetof(RaastaHpaWork, path));
+    var piece: *RaastaBuf = _raasta_hpa_list(w, offsetof(RaastaHpaWork, piece));
+    _raasta_hpa_turn(q);
+    var a = load64(q.from.ptr + 8 * h.nodes.len) - 1;
+    var e = _raasta_search_path_to(_raasta_hpa_search(w, offsetof(RaastaHpaWork, near)), _raasta_hpa_cell(h, a), path);
+    if (e != RAASTA_ERR_NONE) { return (e, 0); }
+    while (1) {
+        var b = load64(q.from.ptr + 8 * a) - 1;
+        if (b == q.goal) { break; }
+        var code, held = _raasta_hpa_advance(h, g, w, a, b);
+        if (code != RAASTA_ERR_NONE || held == 0) { return (code, 0); }
+        a = b;
+    }
+    e = _raasta_search_path_to(_raasta_hpa_search(w, offsetof(RaastaHpaWork, far)), _raasta_hpa_cell(h, a), piece);
+    if (e != RAASTA_ERR_NONE) { return (e, 0); }
+    return (_raasta_buf_append(path, piece.ptr + sizeof(RaastaGridPos), piece.len - 1, sizeof(RaastaGridPos)), 1);
+}
+
+# Looks for a path from `start` to another open cell `goal`, with the memory of `w`, which holds nothing yet.
+#must_use
+fn _raasta_hpa_find(h: *RaastaAbstractGraph, g: *RaastaNavGrid, w: *RaastaHpaWork, start: *RaastaGridPos,
+  goal: *RaastaGridPos, path: *RaastaBuf): i64 {
+    var near: *RaastaSearch = _raasta_hpa_search(w, offsetof(RaastaHpaWork, near));
+    var home = _raasta_hpa_cluster(h, start.x, start.y);
+    var away = _raasta_hpa_cluster(h, goal.x, goal.y);
+    var cells: RaastaCells;
+    _raasta_hpa_cells(h, home, &cells);
+    var e = RAASTA_ERR_NONE;
+    if (home == away) {
+        e = _raasta_search_rect(near, g, start, goal, &cells, 0);
+        if (e != RAASTA_ERR_NONE) { return e; }
+        if (near.found == 1) { return _raasta_search_answer(near, path); }
+    }
+    e = _raasta_search_rect(near, g, start, 0, &cells, 0);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    _raasta_hpa_cells(h, away, &cells);
+    e = _raasta_search_rect(_raasta_hpa_search(w, offsetof(RaastaHpaWork, far)), g, goal, 0, &cells, 1);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    e = _raasta_hpa_route(h, g, w, start, goal, home, away);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    if (w.route.found == 1) {
+        var code, whole = _raasta_hpa_refine(h, g, w);
+        if (code != RAASTA_ERR_NONE) { return code; }
+        if (whole == 1) {
+            raasta_buf_drop(path);
+            *path = w.path;
+            raasta_buf_init(_raasta_hpa_list(w, offsetof(RaastaHpaWork, path)), path.owner);
+            return RAASTA_ERR_NONE;
+        }
+    }
+    # The graph knows no way, or not one that is left: the grid itself has the last word (E12).
+    return _raasta_search_astar(near, g, start, goal, 1.0, path, 0);    # lit: the weight of plain A*
+}
+
+# Makes `path`, a buffer of RaastaGridPos, a path from `start` to `goal`, both among its cells. Within one cluster it is
+# the cheapest that stays there; else it follows the cheapest route over the graph. It has no cell when there is no
+# path, when an end is closed or off the grid, or when `c` has no clusters. `c` are the clusters that `h` was built
+# from, and `g` may have changed since: the path is legal over `g` as it is now, and when the graph has no route the
+# grid's own A* is asked.
+#
+# RAASTA_ERR_INVALID_PARAMETER when `g`, `h` and `c` are not of the same sides, or `h` and `c` of the same cluster size;
+# it and RAASTA_ERR_OUT_OF_MEMORY leave `path` as it was. The two ends may lie in `path`.
+#must_use
+fn raasta_abstract_graph_find_path(h: *RaastaAbstractGraph, g: *RaastaNavGrid, c: *RaastaGridClusters,
+  start: *RaastaGridPos, goal: *RaastaGridPos, path: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::hpa::find_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (g.width != h.width || g.height != h.height || c.width != h.width || c.height != h.height ||
+      c.cluster_size != h.cluster_size) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a grid or clusters that the graph was not made for");
+    }
+    if (h.wide == 0) {
+        path.len = 0;
+        return RAASTA_ERR_NONE;
+    }
+    var settled, e = _raasta_search_settled(g, start.x, start.y, goal.x, goal.y, path);
+    if (settled == 0) {
+        var w: RaastaHpaWork;
+        _raasta_search_init(_raasta_hpa_search(&w, offsetof(RaastaHpaWork, near)), h.nodes.owner);
+        _raasta_search_init(_raasta_hpa_search(&w, offsetof(RaastaHpaWork, far)), h.nodes.owner);
+        _raasta_search_init(_raasta_hpa_search(&w, offsetof(RaastaHpaWork, route)), h.nodes.owner);
+        raasta_buf_init(_raasta_hpa_list(&w, offsetof(RaastaHpaWork, path)), path.owner);
+        raasta_buf_init(_raasta_hpa_list(&w, offsetof(RaastaHpaWork, piece)), h.nodes.owner);
+        e = _raasta_hpa_find(h, g, &w, start, goal, path);
+        _raasta_search_drop(_raasta_hpa_search(&w, offsetof(RaastaHpaWork, near)));
+        _raasta_search_drop(_raasta_hpa_search(&w, offsetof(RaastaHpaWork, far)));
+        _raasta_search_drop(_raasta_hpa_search(&w, offsetof(RaastaHpaWork, route)));
+        raasta_buf_drop(_raasta_hpa_list(&w, offsetof(RaastaHpaWork, path)));
+        raasta_buf_drop(_raasta_hpa_list(&w, offsetof(RaastaHpaWork, piece)));
+    }
+    return _raasta_search_end(e, err);
 }

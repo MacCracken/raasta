@@ -36,7 +36,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M2 part 5: `grid_flow` and `influence`, and the close of M2 | done 2026-12-24 |
 | M3 part 1: `dstar` | done 2026-12-25 |
 | M3 part 2: `incremental` and `batch` | done 2026-12-25 |
-| M3 part 3: `hpa`, and the close of M3 | — |
+| M3 part 3: `hpa`, and the close of M3 | done 2026-12-25 |
 | M4–M9 | — |
 
 The split of M0 to M3 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
@@ -345,6 +345,29 @@ written** (plan §5).
 - **Planted faults**: 179 of 180 in the modules; the other changes no answer. The first round caught 168, which showed eleven gaps in the suites.
   In the gate 46 of 46, one of them once `gates_faults.py` counted the suites by itself. The whole gate passed. See [`port-parity.md`](port-parity.md).
 
+### M3 part 3, 2026-12-25
+
+- **`hpa`**: HPA\*. A grid is cut into square clusters, and a small graph is made of the places where one cluster leads into the next and of the ways
+  between those inside each cluster. A path is looked for over the graph and then filled in cell by cell, so every search over cells stays inside one
+  cluster, however large the grid is.
+- **The four repairs** of plan §3 are in: the estimate minds cheap cells (row 33), an entrance is crossed where that costs least and ends at an infinite
+  cost (row 34), each direction over weighted ground has a way of its own (row 35), and the grid's A\* is asked before the answer is "no path" (row 40).
+  1.1.0 documents that a way opened after the build may be missed; the port misses none.
+- **Two small differences** are new (ADR 005 rows 120 and 121): codes, with grids and clusters that do not belong to the graph refused, and no span for
+  the A\* inside. No new choice came up.
+- **The model** was read against 1.1.0 again before it was transcribed. Two checks and a search in it could change nothing, and are gone from it and from the port.
+- **The sweeps** judge the clusters, the nodes and each edge of the graph now, beside the paths, and maps that change between clusters and graph:
+  5,147 cases, 0 wrong. 45 faults planted in the model: 39 are found, golden rows pin four more, and two change no answer.
+- **Golden rows**: `hpa` with 986; 19,806 in sixteen modules.
+- **All 30 of `hpa.rs`'s tests** are ported, and its 2 bench twins. The suite `hpa.tcyr`, and a tenth fuzzer, which changes maps under graphs that are
+  not made again.
+- **Speed**: not in the record yet, for other work keeps the host busy (load 44 to 64): two twins wait for a quiet one. Within one run twenty paths over
+  the graph take a thirty-seventh of what A\* takes for the same twenty, where Rust's record has a thirty-eighth.
+- **Planted faults**: 245 of 252 in the module and in what `grid_search` gained; the other seven change no answer. The first round showed nineteen gaps in the suite,
+  thirteen of them one: nothing asked whether a record's memory comes from its own allocator.
+  In the gate 46 of 46. The whole gate passed. See [`port-parity.md`](port-parity.md).
+- **M3 is complete**: 110 of 110 items of its surface, 77 of 77 of its tests, and 4 of 4 of its benches.
+
 ## Open questions
 
 - **For M8**: sakshi keeps one stack of spans for the whole process, so `parallel`'s workers must open none.
@@ -367,18 +390,18 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch`, `hpa` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Fifteen suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (18,270 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+Sixteen suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (19,256 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523), `hpa.tcyr` (211) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
 runs out, `json.fcyr` damages 105,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition. `grid_theta.fcyr` does the same for sight, legs and the paths at any angle over 4,000 more. `grid_flow.fcyr` holds the fields over 6,000 grids to least costs found by trying every step, and `influence.fcyr` keeps 3,000 maps
 beside a plain list of their values. `dstar.fcyr` changes 3,000 grids under an agent that moves, and holds each path and step to a plain solver. `batch.fcyr` runs 900 rounds of searches and batches over maps that change,
-with memory that runs out, and holds each answer to a plain solver.
-`raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr` and `dstar.bcyr` hold the bench twins.
+with memory that runs out, and holds each answer to a plain solver. `hpa.fcyr` asks for paths over 1,300 graphs while their maps change, and holds each to what can be walked now.
+`raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr` and `hpa.bcyr` hold the bench twins.
 
-The Rust test ledger stands at 217 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 24 have their twins.
+The Rust test ledger stands at 247 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 26 have their twins.
 
 ## Dependencies
 
@@ -395,4 +418,4 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M3 part 3, `hpa` and the close of M3, on the maintainer's word. M4 needs their answers to E20 to E23.
+M4, the navmesh, on the maintainer's word. It needs their answers to E20 to E23.

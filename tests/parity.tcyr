@@ -4,9 +4,9 @@
 # the reference's (ADR 006). The reader and the comparison are tests/parity_core.cyr; tests/parity_const.cyr, generated,
 # reads the constants back; tests/parity_json.cyr has the dispatchers of `json` and `path`, tests/parity_grid.cyr that
 # of `grid`, tests/parity_search.cyr those of `grid_search` and `query`, tests/parity_influence.cyr that of
-# `influence`, tests/parity_dstar.cyr that of `dstar`, tests/parity_batch.cyr those of `incremental` and `batch`, and
-# this file the others. It replays every module that modules.txt lists but `logging`, which needs a build of its own:
-# tests/logging.tcyr.
+# `influence`, tests/parity_dstar.cyr that of `dstar`, tests/parity_batch.cyr those of `incremental` and `batch`,
+# tests/parity_hpa.cyr that of `hpa`, and this file the others. It replays every module that modules.txt lists but
+# `logging`, which needs a build of its own: tests/logging.tcyr.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -26,6 +26,7 @@ include "src/influence.cyr"
 include "src/dstar.cyr"
 include "src/incremental.cyr"
 include "src/batch.cyr"
+include "src/hpa.cyr"
 include "tests/parity_const.cyr"
 include "tests/parity_core.cyr"
 include "tests/parity_json.cyr"
@@ -34,6 +35,7 @@ include "tests/parity_search.cyr"
 include "tests/parity_influence.cyr"
 include "tests/parity_dstar.cyr"
 include "tests/parity_batch.cyr"
+include "tests/parity_hpa.cyr"
 
 # Records an f64 output.
 fn _par_got_f(x: f64): i64 {
@@ -154,6 +156,7 @@ fn _par_dispatch(fp, n): i64 {
     if (_par_json(fp, n) == 1 || _par_path(fp, n) == 1 || _par_grid(fp, n) == 1) { return 1; }
     if (_par_search(fp, n) == 1 || _par_query(fp, n) == 1 || _par_influence(fp, n) == 1) { return 1; }
     if (_par_dstar(fp, n) == 1 || _par_incremental(fp, n) == 1 || _par_batch(fp, n) == 1) { return 1; }
+    if (_par_hpa(fp, n) == 1) { return 1; }
     return _par_text(fp, n);
 }
 
@@ -182,7 +185,7 @@ fn main(): i64 {
         modules = modules + 1;
         at = end + 1;
     }
-    assert(modules >= 15, "modules.txt lists the golden modules");
+    assert(modules >= 16, "modules.txt lists the golden modules");
     _par_summary();
     assert_eq(_par_failed, 0, "every golden row is bit-identical");
     assert_eq(_par_ok, _par_rows, "every golden row was judged");

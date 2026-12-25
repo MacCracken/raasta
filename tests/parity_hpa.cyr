@@ -1,0 +1,172 @@
+# parity_hpa.cyr — the replay of the golden module `hpa`, for tests/parity.tcyr: clusters, their entrances, the graph
+# over them, and its paths. scripts/oracle/emit/hpa.py says how a row is written.
+
+# Appends `x,y`.
+#must_use
+fn _par_put_cell(text: *RaastaBuf, p: *RaastaGridPos): i64 {
+    return _raasta_buf_int(text, p.x) | _raasta_buf_cstr(text, ",") | _raasta_buf_int(text, p.y);
+}
+
+# Appends `cx,cy`.
+#must_use
+fn _par_put_cluster(text: *RaastaBuf, id: *RaastaClusterId): i64 {
+    return _raasta_buf_int(text, id.cx) | _raasta_buf_cstr(text, ",") | _raasta_buf_int(text, id.cy);
+}
+
+# Records how many clusters there are each way, and the entrances as text.
+fn _par_hpa_entrances(c: *RaastaGridClusters): i64 {
+    var text: RaastaBuf;
+    raasta_buf_init(&text, bump_allocator());
+    var e = RAASTA_ERR_NONE;
+    var at, n = raasta_grid_clusters_entrances(c);
+    for (var k = 0; k < n; k += 1) {
+        var own: *RaastaEntrance = _raasta_entrance_at(at + k * sizeof(RaastaEntrance));
+        if (k > 0) { e = e | _raasta_buf_cstr(&text, "|"); }
+        e = e | _par_put_cluster(&text, _raasta_entrance_cluster(own, offsetof(RaastaEntrance, cluster_a)));
+        e = e | _raasta_buf_cstr(&text, ">");
+        e = e | _par_put_cluster(&text, _raasta_entrance_cluster(own, offsetof(RaastaEntrance, cluster_b)));
+        for (var i = 0; i < own.cells.len; i += 1) {
+            var pair = own.cells.ptr + i * sizeof(RaastaCrossing);
+            if (i == 0) { e = e | _raasta_buf_cstr(&text, ":"); } else { e = e | _raasta_buf_cstr(&text, ";"); }
+            e = e | _par_put_cell(&text, _raasta_grid_pos_at(pair + offsetof(RaastaCrossing, a)));
+            e = e | _raasta_buf_cstr(&text, "/");
+            e = e | _par_put_cell(&text, _raasta_grid_pos_at(pair + offsetof(RaastaCrossing, b)));
+        }
+    }
+    if (e != RAASTA_ERR_NONE) { return 0; }
+    _par_got(105, raasta_grid_clusters_clusters_wide(c));
+    _par_got(105, raasta_grid_clusters_clusters_high(c));
+    return _par_got_bytes(115, text.ptr, text.len);
+}
+
+# Appends ` b=<cost>=x,y;x,y…` for the way `way` to the node b.
+#must_use
+fn _par_put_way(text: *RaastaBuf, h: *RaastaAbstractGraph, b, way: *RaastaHpaWay): i64 {
+    var cost: f64 = way.cost;
+    var e = _raasta_buf_cstr(text, " ") | _raasta_buf_int(text, b) | _raasta_buf_cstr(text, "=");
+    e = e | _raasta_buf_int(text, load64(&cost));
+    var n = way.len;
+    var at = way.at;
+    var by = 1;
+    if (n < 0) {
+        n = 0 - n;
+        at = at + n - 1;
+        by = 0 - 1;
+    }
+    for (var k = 0; k < n; k += 1) {
+        if (k == 0) { e = e | _raasta_buf_cstr(text, "="); } else { e = e | _raasta_buf_cstr(text, ";"); }
+        e = e | _par_put_cell(text, _raasta_grid_pos_at(h.cells.ptr + (at + k * by) * sizeof(RaastaGridPos)));
+    }
+    return e;
+}
+
+# Records how many nodes and edges there are, and the nodes with their steps and ways as text.
+fn _par_hpa_graph(h: *RaastaAbstractGraph): i64 {
+    var text: RaastaBuf;
+    raasta_buf_init(&text, bump_allocator());
+    var e = RAASTA_ERR_NONE;
+    var n = raasta_abstract_graph_node_count(h);
+    for (var i = 0; i < n; i += 1) {
+        var cell: RaastaGridPos;
+        var home: RaastaClusterId;
+        raasta_abstract_graph_node_position(h, i, &cell);
+        raasta_abstract_graph_node_cluster(h, i, &home);
+        var node: *RaastaHpaNode = _raasta_hpa_node(h, i);
+        var step: f64 = node.step;
+        if (i > 0) { e = e | _raasta_buf_cstr(&text, "|"); }
+        e = e | _par_put_cell(&text, &cell) | _raasta_buf_cstr(&text, "@") | _par_put_cluster(&text, &home);
+        e = e | _raasta_buf_cstr(&text, "=") | _raasta_buf_int(&text, load64(&step));
+        var first = _raasta_hpa_start(h, home.cy * h.wide + home.cx);
+        var last = _raasta_hpa_start(h, home.cy * h.wide + home.cx + 1);
+        for (var k = first; k < last; k += 1) {
+            var way: *RaastaHpaWay = _raasta_hpa_way(h, node.row + k - first);
+            if (way.len != 0) { e = e | _par_put_way(&text, h, _raasta_hpa_member(h, k), way); }
+        }
+    }
+    if (e != RAASTA_ERR_NONE) { return 0; }
+    _par_got(118, n);
+    _par_got(118, raasta_abstract_graph_edge_count(h));
+    return _par_got_bytes(115, text.ptr, text.len);
+}
+
+# Records where the cell or the cluster at inputs k and k + 1 lies. Returns the code.
+fn _par_hpa_place(c: *RaastaGridClusters, g: *RaastaNavGrid, k, bounds): i64 {
+    var p: RaastaGridPos;
+    var id: RaastaClusterId;
+    if (bounds == 0) {
+        var e = _par_cell(&p, k);
+        raasta_grid_clusters_cluster_of(c, &p, &id);
+        _par_got(105, id.cx);
+        _par_got(105, id.cy);
+        return e;
+    }
+    var high: RaastaGridPos;
+    id.cx = _par_i(k);
+    id.cy = _par_i(k + 1);
+    var e = raasta_grid_clusters_cluster_bounds(c, &id, g, &p, &high);
+    _par_got(105, p.x);
+    _par_got(105, p.y);
+    _par_got(105, high.x);
+    _par_got(105, high.y);
+    return e;
+}
+
+# One act on the clusters and the graph of `g`. Returns the input after it, or a number past them all for one that is
+# not known or has failed.
+fn _par_hpa_act(h: *RaastaAbstractGraph, c: *RaastaGridClusters, g: *RaastaNavGrid, k): i64 {
+    var p = _par_i(k);
+    var n = load64(&_par_in_len + 8 * k);
+    var e = RAASTA_ERR_NONE;
+    var next = _par_change(g, k);
+    if (next > 0) { return next; }
+    next = PAR_MAX + 1;
+    if (_par_eq(p, n, "clusters") == 1) {
+        e = raasta_grid_clusters_build(c, g, _par_i(k + 1), 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_abstract_graph_build(h, g, c, 0); }
+        next = k + 2;
+    } elif (_par_eq(p, n, "graph") == 1) {
+        e = raasta_abstract_graph_build(h, g, c, 0);
+        _par_hpa_graph(h);
+        next = k + 1;
+    } elif (_par_eq(p, n, "entrances") == 1) {
+        _par_hpa_entrances(c);
+        next = k + 1;
+    } elif (_par_eq(p, n, "of") == 1 || _par_eq(p, n, "bounds") == 1) {
+        e = _par_hpa_place(c, g, k + 1, _par_eq(p, n, "bounds"));
+        next = k + 3;
+    } elif (_par_eq(p, n, "path") == 1) {
+        var from: RaastaGridPos;
+        var to: RaastaGridPos;
+        var path: RaastaBuf;
+        raasta_buf_init(&path, 0);
+        e = _par_cell(&from, k + 1) | _par_cell(&to, k + 3);
+        if (e == RAASTA_ERR_NONE) { e = raasta_abstract_graph_find_path(h, g, c, &from, &to, &path, 0); }
+        _par_got_path(&path);
+        raasta_buf_drop(&path);
+        next = k + 5;
+    }
+    if (e != RAASTA_ERR_NONE) { return PAR_MAX + 1; }
+    return next;
+}
+
+# hpa: the clusters and the graph of a map, and what is done with them.
+fn _par_hpa(fp, n): i64 {
+    if (_par_eq(fp, n, "AbstractGraph") == 0) { return 0; }
+    var g: RaastaNavGrid;
+    var c: RaastaGridClusters;
+    var h: RaastaAbstractGraph;
+    raasta_grid_clusters_init(&c, 0);
+    raasta_abstract_graph_init(&h, 0);
+    var k = _par_ground(&g, 0);
+    if (k >= 0) {
+        var e = raasta_grid_clusters_build(&c, &g, _par_i(k), 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_abstract_graph_build(&h, &g, &c, 0); }
+        k = k + 1;
+        while (e == RAASTA_ERR_NONE && k < _par_in_n) { k = _par_hpa_act(&h, &c, &g, k); }
+        if (e != RAASTA_ERR_NONE || k != _par_in_n) { _par_got_n = 0; }
+    }
+    raasta_abstract_graph_drop(&h);
+    raasta_grid_clusters_drop(&c);
+    raasta_nav_grid_drop(&g);
+    return 1;
+}

@@ -55,6 +55,7 @@ modules = [
     "src/dstar.cyr",
     "src/incremental.cyr",
     "src/batch.cyr",
+    "src/hpa.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

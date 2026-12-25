@@ -70,6 +70,7 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 | `dstar` | 454 | S | D\* Lite through scripts of cells that open, close and change their cost, of moves of the start, and of both ways to compute, with the step and the path after each; some of them with costs so far apart that the grid's A\* answers |
 | `incremental` | 488 | A, T | a search through scripts of steps with their budgets and of changes to the map, with the status, the number of cells expanded and the path after each; and the JSON of its status |
 | `batch` | 580 | A, T | a batcher through scripts of requests, cancellations, changes to the map and frames with their budgets, with the ids, the counts and each frame's answers in order; and the JSON of a request |
+| `hpa` | 986 | A, S | HPA\* through scripts of changes to the map, of new clusters and of new graphs, with the entrances, the counts, the clusters of places and their bounds, and paths over graphs that are up to date or not; and the JSON of a cluster's id and of an entrance |
 
 `tests/parity.tcyr` replays every module that `modules.txt` lists but `logging`, which is `tests/logging.tcyr`'s, and fails on a row it does not know. `gen.py` also writes two files that are
 committed: `src/constants.cyr` and `tests/parity_const.cyr`.

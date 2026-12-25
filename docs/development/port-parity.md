@@ -580,6 +580,46 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## HPA\*, M3 part 3
+
+**The model lost two checks and a search**, none of which changes a path. Each was work that could decide nothing:
+
+- whether a piece's first cell is open was asked twice, where the step onto it had been checked just before (two checks);
+- a crossing that no longer holds was put to the grid's A\*. It is a straight step, which fails only when the cell at its far end cannot be entered, so no other
+  way leads there either. 1.1.0 asks only when that cell is closed, and is refused at once. In the port an infinite cost closes a cell too, and there the search
+  would have looked at every cell that can be reached before it gave up. A planted fault that changed nothing showed this one.
+
+It gained what the paths did not need: where a place's cluster is and what its bounds are, and the nodes and edges that a caller can count and look at. The
+planted faults then showed three small things in the module that did nothing either, and they are gone.
+
+**A way that was opened after the build is not missed.** 1.1.0 documents that it may be. In the port the grid's A\* has the last word whenever the graph has no
+route, or a piece of one cannot be mended (E12), so there is a path exactly where there is one on the map as it is. What a graph out of date still costs is
+length: over changed maps 115 of 1,200 paths were dearer than the best, by 3.9 % over all of them and 4.3 times as dear at worst. The sweep, the suite and the fuzzer hold the answer to that now.
+
+**Do the sweeps see a search that is wrong?** 45 faults, one at a time, in the model: 39 are found. Six give paths that can still be walked, which is all that the
+documentation asks for. Golden rows pin four of them: a start that is not kept inside its cluster, no estimate, and mending in the cluster alone or over the grid alone. The other
+two change nothing. The sweep `clusters` was made sharper for this: it judges where the clusters lie, the graph's nodes and the cost of each of its edges by themselves.
+
+**Planted faults: 245 of 252 are caught** in `hpa` and in what `grid_search` gained for it, by the golden rows, the suite and the fuzzer. An untouched copy passes. The seven
+that are left change no answer: a slot too many in the search's memory; an owner that the copy of a buffer sets again (two); a search that is made and whose
+result is not used, or a pair that is looked at and skipped (three); and a guard for a closed node that is reached more cheaply, which only rounding could bring about.
+
+The first round caught 219 of the 248 that could be planted. **Nineteen were gaps in the suite**, and are caught now:
+
+- where memory comes from (thirteen): a record that forgets its allocator, after a drop, in a copy, or for a search's own memory, takes it from the
+  freelist, and nothing asked. The suite runs everything now while the freelist refuses every block;
+- a copy that forgets two of the counts, and one that found no memory and keeps what lay there before (three);
+- an entrance that is read twice into the same record, and one that is written while a block is refused (two);
+- a second piece that is mended when there is no memory for it, which was covered up by what the first had left.
+
+A twentieth showed in the second round: the same for a search that mends in a larger cluster than the start's. The path back from a narrow cluster at the edge
+asks for that. Three faults of the first round changed nothing because the code that they changed did nothing. It is gone.
+
+**The gate** passed whole at the first run, and its 46 planted faults are caught as they should be.
+
+**Not timed for the record yet**: the host is busy, with a load of 44 to 64, and the two twins wait. Within the same runs `hpa_200x200_batch20` takes a thirty-seventh
+of what `astar_200x200_batch20` does, where Rust's record has a thirty-eighth, and building takes 3.1 times as long as the twenty paths, where Rust's has 3.4.
+
 ## Searches spread over frames, M3 part 2
 
 **The model changed in three places before it was transcribed**, none of which changes a path:

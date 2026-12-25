@@ -91,13 +91,20 @@ fn _raasta_nav_grid_steps(g: *RaastaNavGrid, c: *RaastaCells, x, y): i64 {
     return steps;
 }
 
-# 1 when a walk may go now from the cell with index i to the one with index j, which is one step from it: the way in
-# is open, no corner is cut, and the cell does not cost infinity. Whether the first is open is not looked at.
+# 1 when a walk may enter the cell with index i: it is open, and does not cost infinity.
+#must_use
+#inline
+fn _raasta_nav_grid_may_enter(g: *RaastaNavGrid, i): i64 {
+    var held: f32 = load32(g.costs.ptr + 4 * i);
+    var price: f64 = held;
+    return _raasta_nav_grid_open(g, i) & f64_is_finite(price);
+}
+
+# 1 when a walk may go now from the cell with index i to the one with index j, which is one step from it: that one may
+# be entered, and no corner is cut. Whether the first is open is not looked at.
 #must_use
 fn _raasta_nav_grid_may_step(g: *RaastaNavGrid, i, j): i64 {
-    var held: f32 = load32(g.costs.ptr + 4 * j);
-    var price: f64 = held;
-    if (_raasta_nav_grid_open(g, j) == 0 || f64_is_finite(price) == 0) { return 0; }
+    if (_raasta_nav_grid_may_enter(g, j) == 0) { return 0; }
     var w = g.width;
     var x = i % w;
     var to_x = j % w;
@@ -181,6 +188,12 @@ fn _raasta_search_reset(q: *RaastaSearch, g: *RaastaNavGrid, c: *RaastaCells): i
         q.width = q.cells.x1 - q.cells.x0 + 1;
         n = q.width * (q.cells.y1 - q.cells.y0 + 1);
     }
+    return _raasta_search_blank(q, n);
+}
+
+# Makes `q` ready for a search over `n` places, of which none is reached yet, without a goal and an estimate.
+#must_use
+fn _raasta_search_blank(q: *RaastaSearch, n): i64 {
     q.goal_x = 0;
     q.goal_y = 0;
     q.goal = 0 - 1;

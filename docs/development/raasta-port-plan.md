@@ -583,6 +583,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-25**: M3 is done: its surface is carried whole, 110 items, its 77 tests are ported and its 4 benches have their twins. The third part, HPA\*,
+  brought up no choice. M4 needs the maintainer's answers to E20 to E23.
 - **2026-12-25**: M3's second part is done: the incremental search and the batcher. It brought up no choice. The nine bench twins that waited for a quiet
   host are timed.
 - **2026-12-25**: M3 is taken in three parts: D\* Lite; the incremental search and the batcher; HPA\*, with the milestone's close. The first is done, and

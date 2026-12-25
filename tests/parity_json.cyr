@@ -79,6 +79,20 @@ fn _par_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
         if (e10 != RAASTA_ERR_NONE) { return e10; }
         return raasta_queued_request_to_json(&asked, out);
     }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<ClusterId>") == 1) {
+        var id: RaastaClusterId;
+        var e11 = raasta_cluster_id_from_json(&id, p, n, 0);
+        if (e11 != RAASTA_ERR_NONE) { return e11; }
+        return raasta_cluster_id_to_json(&id, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<Entrance>") == 1) {
+        var way: RaastaEntrance;
+        raasta_entrance_init(&way, 0);
+        var e12 = raasta_entrance_from_json(&way, p, n, 0);
+        if (e12 == RAASTA_ERR_NONE) { e12 = raasta_entrance_to_json(&way, out); }
+        raasta_entrance_drop(&way);
+        return e12;
+    }
     if (_par_eq(fp, fn_len, "serde_json::from_str<Vec<Vec2>>") == 1) {
         var j: RaastaJson;
         var b: RaastaBuf;
