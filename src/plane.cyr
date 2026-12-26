@@ -179,6 +179,23 @@ fn _raasta_f32_beside(x: f32, step): f32 {
     return beside;
 }
 
+# 2^-46: a part of the largest coordinate that is more than f64 is off by after a few operations, and far less than f32.
+const _RAASTA_ROOM = 0.00000000000001421085471520200371742248535156250;                # lit: 2⁻⁴⁶
+
+# _raasta_f32_beside for looking around x, a coordinate that f64 worked out of numbers up to `reach`: it is at least so
+# far from x as f64 may be off. Near zero the next f32s are nearer, and a point that rounding took over a side there
+# would not come back with them.
+#must_use
+fn _raasta_f32_about(x: f32, step, reach: f64): f32 {
+    var beside: f32 = _raasta_f32_beside(x, step);
+    var from: f64 = x;
+    var to: f64 = beside;
+    var room: f64 = _RAASTA_ROOM * reach;
+    if (step == 0 || f64_abs(to - from) >= room) { return beside; }
+    var out: f32 = from + f64_from(step) * room;
+    return out;
+}
+
 # ── borders ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 # 1 for a simple polygon of the `n` corners at `points` that runs counter-clockwise, -1 for one that runs clockwise, and

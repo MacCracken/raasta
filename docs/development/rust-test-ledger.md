@@ -5,7 +5,7 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**407 of 744 tests, 41 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**436 of 744 tests, 41 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
@@ -13,7 +13,7 @@
 | M2 | 156 of 156 | 22 of 22 |  |
 | M3 | 77 of 77 | 4 of 4 |  |
 | M4 | 160 of 160 | 15 of 15 |  |
-| M5 | 0 of 62 | 0 of 2 |  |
+| M5 | 29 of 62 | 0 of 2 |  |
 | M6 | 0 of 72 | 0 of 3 |  |
 | M7 | 0 of 145 | 0 of 9 |  |
 | M8 | 0 of 32 |  |  |
@@ -507,35 +507,35 @@
 | `src/mesh.rs` | `set_poly_cost_raises_min_cost_back` | M4 | `tests/mesh_search.tcyr:356` |
 | `src/mesh.rs` | `astar_optimal_with_cheap_offmesh_link` | M4 | `tests/mesh_search.tcyr:369` |
 | `src/mesh.rs` | `to_bytes_capacity_is_exact` | M4 | `tests/mesh.tcyr:486` |
-| `src/mesh3d.rs` | `centroid_3d` | M5 | — |
-| `src/mesh3d.rs` | `normal_3d` | M5 | — |
-| `src/mesh3d.rs` | `contains_point_3d` | M5 | — |
-| `src/mesh3d.rs` | `find_poly_at_3d` | M5 | — |
-| `src/mesh3d.rs` | `path_across_ramp` | M5 | — |
-| `src/mesh3d.rs` | `path_same_poly_3d` | M5 | — |
-| `src/mesh3d.rs` | `empty_mesh_3d` | M5 | — |
-| `src/mesh3d.rs` | `mesh3d_serde_roundtrip` | M5 | — |
-| `src/mesh3d.rs` | `sample_height_flat` | M5 | — |
-| `src/mesh3d.rs` | `sample_height_sloped` | M5 | — |
-| `src/mesh3d.rs` | `sample_height_off_mesh` | M5 | — |
-| `src/mesh3d.rs` | `snap_to_surface_flat` | M5 | — |
-| `src/mesh3d.rs` | `snap_to_surface_off_mesh` | M5 | — |
-| `src/mesh3d.rs` | `random_point_3d` | M5 | — |
-| `src/mesh3d.rs` | `random_point_3d_empty` | M5 | — |
-| `src/mesh3d.rs` | `random_point_3d_multiple_samples` | M5 | — |
-| `src/mesh3d.rs` | `navmesh3d_bytes_roundtrip` | M5 | — |
-| `src/mesh3d.rs` | `navmesh3d_bytes_empty` | M5 | — |
-| `src/mesh3d.rs` | `navmesh3d_bytes_invalid` | M5 | — |
-| `src/mesh3d.rs` | `navmesh3d_bytes_single_triangle` | M5 | — |
-| `src/mesh3d.rs` | `navmesh3d_bytes_wrong_magic` | M5 | — |
-| `src/mesh3d.rs` | `find_path_with_mismatched_ids_does_not_panic` | M5 | — |
-| `src/mesh3d.rs` | `from_bytes_rejects_hostile_counts` | M5 | — |
-| `src/mesh3d.rs` | `normal_ignores_collinear_leading_vertices` | M5 | — |
-| `src/mesh3d.rs` | `points_on_shared_edge_are_found` | M5 | — |
-| `src/mesh3d.rs` | `overlapping_surfaces_pick_nearest_height` | M5 | — |
-| `src/mesh3d.rs` | `random_point_uniform_in_quad` | M5 | — |
-| `src/mesh3d.rs` | `find_path_optimal_with_cheap_polygons` | M5 | — |
-| `src/mesh3d.rs` | `to_bytes_capacity_is_exact` | M5 | — |
+| `src/mesh3d.rs` | `centroid_3d` | M5 | `tests/mesh3d.tcyr:178` |
+| `src/mesh3d.rs` | `normal_3d` | M5 | `tests/mesh3d.tcyr:185` |
+| `src/mesh3d.rs` | `contains_point_3d` | M5 | `tests/mesh3d.tcyr:191` |
+| `src/mesh3d.rs` | `find_poly_at_3d` | M5 | `tests/mesh3d.tcyr:232` |
+| `src/mesh3d.rs` | `path_across_ramp` | M5 | `tests/mesh3d.tcyr:235` |
+| `src/mesh3d.rs` | `path_same_poly_3d` | M5 | `tests/mesh3d.tcyr:238` |
+| `src/mesh3d.rs` | `empty_mesh_3d` | M5 | `tests/mesh3d.tcyr:245` |
+| `src/mesh3d.rs` | `mesh3d_serde_roundtrip` | M5 | `tests/mesh3d.tcyr:240` |
+| `src/mesh3d.rs` | `sample_height_flat` | M5 | `tests/mesh3d.tcyr:264` |
+| `src/mesh3d.rs` | `sample_height_sloped` | M5 | `tests/mesh3d.tcyr:269` |
+| `src/mesh3d.rs` | `sample_height_off_mesh` | M5 | `tests/mesh3d.tcyr:314` |
+| `src/mesh3d.rs` | `snap_to_surface_flat` | M5 | `tests/mesh3d.tcyr:274` |
+| `src/mesh3d.rs` | `snap_to_surface_off_mesh` | M5 | `tests/mesh3d.tcyr:318` |
+| `src/mesh3d.rs` | `random_point_3d` | M5 | `tests/mesh3d.tcyr:327` |
+| `src/mesh3d.rs` | `random_point_3d_empty` | M5 | `tests/mesh3d.tcyr:368` |
+| `src/mesh3d.rs` | `random_point_3d_multiple_samples` | M5 | `tests/mesh3d.tcyr:334` |
+| `src/mesh3d.rs` | `navmesh3d_bytes_roundtrip` | M5 | `tests/mesh3d.tcyr:451` |
+| `src/mesh3d.rs` | `navmesh3d_bytes_empty` | M5 | `tests/mesh3d.tcyr:464` |
+| `src/mesh3d.rs` | `navmesh3d_bytes_invalid` | M5 | `tests/mesh3d.tcyr:467` |
+| `src/mesh3d.rs` | `navmesh3d_bytes_single_triangle` | M5 | `tests/mesh3d.tcyr:454` |
+| `src/mesh3d.rs` | `navmesh3d_bytes_wrong_magic` | M5 | `tests/mesh3d.tcyr:472` |
+| `src/mesh3d.rs` | `find_path_with_mismatched_ids_does_not_panic` | M5 | `tests/mesh3d.tcyr:249` |
+| `src/mesh3d.rs` | `from_bytes_rejects_hostile_counts` | M5 | `tests/mesh3d.tcyr:475` |
+| `src/mesh3d.rs` | `normal_ignores_collinear_leading_vertices` | M5 | `tests/mesh3d.tcyr:278` |
+| `src/mesh3d.rs` | `points_on_shared_edge_are_found` | M5 | `tests/mesh3d.tcyr:289` |
+| `src/mesh3d.rs` | `overlapping_surfaces_pick_nearest_height` | M5 | `tests/mesh3d.tcyr:304` |
+| `src/mesh3d.rs` | `random_point_uniform_in_quad` | M5 | `tests/mesh3d.tcyr:341` |
+| `src/mesh3d.rs` | `find_path_optimal_with_cheap_polygons` | M5 | `tests/mesh3d.tcyr:392` |
+| `src/mesh3d.rs` | `to_bytes_capacity_is_exact` | M5 | `tests/mesh3d.tcyr:300` |
 | `src/multilayer.rs` | `same_layer_path` | M5 | — |
 | `src/multilayer.rs` | `cross_layer_path_via_connection` | M5 | — |
 | `src/multilayer.rs` | `no_path_without_connection` | M5 | — |

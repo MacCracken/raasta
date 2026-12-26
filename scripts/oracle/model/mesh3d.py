@@ -4,10 +4,10 @@ Everything of a polygon is taken from its first vertex, in f64. Two tests say wh
 by exact signs on the ground plan; and `foot`, with the point's foot on its plane, which no exact sign of hisab's decides. There a number
 that f64 cannot tell from 0 counts as 0, so that a foot on a side is never lost to both its polygons."""
 from itertools import product
-from math import inf, sqrt
+from math import inf, nan, sqrt
 
-from .mesh import NavMesh, _pick
-from .plane import finite, holds, next32
+from .mesh import NavMesh, _pick, chance
+from .plane import about, finite, holds
 from .rules import EPSILON, M, PORT
 
 NOISE = 2.0 ** -49                                              # what f64 may be off by, over the products a sign is made from
@@ -90,7 +90,10 @@ def between(a, b, e):
 # ── where a point is to it ──────────────────────────────────────────────────────────────────────────────────────────
 
 def over(verts, x, z, rules=PORT):
-    """Where a point lies to the polygon as seen from above: 2 inside, 1 on its border, 0 outside."""
+    """Where a point lies to the polygon as seen from above: 2 inside, 1 on its border, 0 outside. One with a corner that is not finite, if
+    only its height, is nowhere."""
+    if rules.finite_only and not finite(*verts):
+        return 0
     return holds([(v[0], v[2]) for v in verts], (x, z), rules)
 
 
@@ -103,6 +106,8 @@ def foot(verts, p, rules=PORT):
         return False
     if not rules.foot_on_plane:
         return _dropped_1_1_0(verts, p, rules)
+    if beyond(verts, p, n, sizes):
+        return False
     for c, d in zip(verts, verts[1:] + verts[:1]):              # inside is to the left of every side, as the normal has their turn
         s, noise = beside(c, d, p, n, sizes)
         if s < -noise:
@@ -110,11 +115,24 @@ def foot(verts, p, rules=PORT):
     return True
 
 
+def beyond(verts, p, n, sizes):
+    """Whether the foot of p is so far from the first vertex that it is on nothing: more than √2 times as far as the farthest one, with room
+    for what rounding may have done to the normal. It costs a tenth of asking every side."""
+    w = minus(p, verts[0], float)
+    far = 0.0
+    for v in verts[1:]:
+        a = minus(v, verts[0], float)
+        far = max(far, dot(a, a, float))
+    long, off, size = dot(n, n, float), dot(w, n, float), sizes[0] + sizes[1] + sizes[2]
+    return dot(w, w, float) * (long - 2.0 * NOISE * (size * size)) - off * off > 2.0 * far * long
+
+
 def beside(c, d, p, n, sizes):
     """(how far p is to the left of a side as seen along the normal, times the lengths of both; what rounding may have done to it)."""
     s, parts = cross(minus(d, c, float), minus(p, c, float), float)
+    x, y, z = (a * abs(m) + abs(k) * b for a, b, k, m in zip(parts, sizes, s, n))
     # The error of s times n, and of n times s. Of a needle both are far smaller than the products they are made from.
-    return dot(s, n, float), NOISE * sum(a * abs(y) + abs(x) * b for a, b, x, y in zip(parts, sizes, s, n))
+    return dot(s, n, float), NOISE * (x + y + z)
 
 
 def _dropped_1_1_0(verts, p, rules):
@@ -158,7 +176,11 @@ def placed(p, verts, rules=PORT, others=()):
         return over(v, c[0], c[2], rules) or foot(v, c, rules)
     if not rules.on_the_mesh or has(verts, r):
         return r
-    near = sorted(product(*((next32(c, False), c, next32(c, True)) for c in r)), key=lambda c: (sum((a - b) ** 2 for a, b in zip(p, c)), c))
+    def gap(c):
+        x, y, z = minus(p, c, float)
+        return x * x + y * y + z * z
+    reach = max(abs(c) for v in (*verts, r) for c in v)
+    near = sorted(product(*(about(c, reach, rules) for c in r)), key=lambda c: (gap(c), c))
     return next((c for some in ([verts], others) for c in near if any(has(v, c) for v in some)), r)
 
 
@@ -198,7 +220,9 @@ class NavMesh3D(NavMesh):
         return [i for i in out if self._weight(i, factor) < inf] or out
 
     def _middle(self, i):
-        return middle(self.polys[i].vertices, self.rules)
+        """None without corners, or with one that is not finite, so that no path leads there."""
+        verts = self.polys[i].vertices
+        return middle(verts, self.rules) if verts and finite(*verts) or not self.rules.finite_only else (nan,) * 6
 
     def _between(self, a, b):
         return between(a, b, self.rules.e)
@@ -224,8 +248,11 @@ class NavMesh3D(NavMesh):
         return (p[0], M.f32(min(found, key=lambda h: self.rules.e(abs(h - p[1])))), p[2]) if found else None
 
     def random_point(self, pick, u, v):
-        """A point of the mesh for three numbers of [0, 1): evenly spread over its area when they are."""
-        rules = self.rules
+        """A point of the mesh for three numbers of [0, 1): evenly spread over its area when they are. A polygon with a corner that is not
+        finite has none."""
+        rules, whole = self.rules, self._whole()
+        if rules.chances_held:
+            pick, u, v = (chance(r) for r in (pick, u, v))
         e, least = rules.e, 0.0 if rules.zero_tests else EPSILON
 
         def fan(verts):
@@ -236,7 +263,7 @@ class NavMesh3D(NavMesh):
             for s in sizes:
                 total = e(total + s)
             return total
-        areas = [added(fan(p.vertices)) for p in self.polys]
+        areas = [added(fan(p.vertices)) if p in whole else 0.0 for p in self.polys]
         total = added(areas)
         if not total > least:
             return None

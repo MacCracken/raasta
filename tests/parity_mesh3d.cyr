@@ -1,0 +1,207 @@
+# parity_mesh3d.cyr — the replay of the golden module `mesh3d`, for tests/parity.tcyr. scripts/oracle/emit/mesh3d.py
+# says how a row is written. It needs tests/parity_mesh_search.cyr for paths.
+#
+# As in `mesh`, what is asked of a mesh is asked of three: the one that is read from the bytes, a copy of that, and one
+# to which its polygons were added one by one.
+
+# The point at place k of the f32s at `p`.
+#must_use
+fn _par_point3(p, k): *HVec3f { return _raasta_vec3_at(p + 12 * k); }
+
+# Appends the answer to one of several questions, `n` f32s at `p`, behind a comma unless it is the first; `-` when
+# `found` is 0.
+fn _par_put_f32s(out: *RaastaBuf, first, found, p, n): i64 {
+    var e = RAASTA_ERR_NONE;
+    if (first == 0) { e = _raasta_buf_cstr(out, ","); }
+    if (found == 0) { return e | _raasta_buf_cstr(out, "-"); }
+    for (var k = 0; k < n; k += 1) {
+        var x: f32 = load32(p + 4 * k);
+        _par_put_h(out, x);
+    }
+    return e;
+}
+
+# Appends the answers of `m` to the questions of the row, whose numbers are the `n` f32s at `p`.
+fn _par_ask3(fp, fn_len, m: *RaastaNavMesh3D, p, n, text: *RaastaBuf): i64 {
+    var out: HVec3f;
+    var e = RAASTA_ERR_NONE;
+    if (_par_eq(fp, fn_len, "NavMesh3D::find_path") == 1) {
+        var path: RaastaBuf;
+        raasta_buf_init(&path, 0);
+        for (var w = 0; w < n / 6; w += 1) {
+            if (w > 0) { e = e | _raasta_buf_cstr(text, ";"); }
+            e = e | raasta_nav_mesh_3d_find_path(m, _par_point3(p, 2 * w), _par_point3(p, 2 * w + 1), &path, 0);
+            e = e | _par_put_path(text, &path);
+        }
+        raasta_buf_drop(&path);
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "NavMesh3D::sample_height") == 1) {
+        for (var h = 0; h < n / 2; h += 1) {
+            var x: f32 = load32(p + 8 * h);
+            var z: f32 = load32(p + 8 * h + 4);
+            var y: f32 = 7.0;
+            var there = raasta_nav_mesh_3d_sample_height(m, x, z, &y);
+            e = e | _par_put_f32s(text, h == 0, there, &y, 1);
+        }
+        return e;
+    }
+    for (var k = 0; k < n / 3; k += 1) {
+        var at: *HVec3f = _par_point3(p, k);
+        if (_par_eq(fp, fn_len, "NavMesh3D::find_poly_at") == 1) {
+            var id = raasta_nav_mesh_3d_find_poly_at(m, at);
+            if (k > 0) { e = e | _raasta_buf_cstr(text, ","); }
+            if (id < 0) { e = e | _raasta_buf_cstr(text, "-"); } else { e = e | _raasta_buf_int(text, id); }
+        } elif (_par_eq(fp, fn_len, "NavMesh3D::snap_to_surface") == 1) {
+            var on = raasta_nav_mesh_3d_snap_to_surface(m, at, &out);
+            e = e | _par_put_f32s(text, k == 0, on, &out, 3);
+        } else {
+            var some = raasta_nav_mesh_3d_random_point(m, at.x, at.y, at.z, &out);
+            e = e | _par_put_f32s(text, k == 0, some, &out, 3);
+        }
+    }
+    return e;
+}
+
+# Adds the polygons of `m` to `one`, each from the mesh's own record, and every second one from a copy.
+#must_use
+fn _par_added3(one: *RaastaNavMesh3D, m: *RaastaNavMesh3D): i64 {
+    var at, n = raasta_nav_mesh_3d_polys(m);
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < n && e == RAASTA_ERR_NONE; k += 1) {
+        var p: *RaastaNavPoly3D = _raasta_nav_poly_3d_at(at + k * sizeof(RaastaNavPoly3D));
+        if (k % 2 == 0) {
+            e = raasta_nav_mesh_3d_add_poly(one, p, 0);
+        } else {
+            var own: RaastaNavPoly3D;
+            e = raasta_nav_poly_3d_clone(&own, p);
+            if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_3d_add_poly(one, &own, 0); }
+            raasta_nav_poly_3d_drop(&own);
+        }
+    }
+    return e;
+}
+
+# What `m`, a copy of it and one made of its polygons answer to the row's questions, once when they agree.
+fn _par_asked3(fp, n, m: *RaastaNavMesh3D): i64 {
+    var asked: RaastaBuf;
+    var first: RaastaBuf;
+    var text: RaastaBuf;
+    var other: RaastaNavMesh3D;
+    raasta_buf_init(&asked, 0);
+    raasta_buf_init(&first, bump_allocator());
+    raasta_buf_init(&text, bump_allocator());
+    var many = _par_f32s(1, &asked);
+    var e = _par_ask3(fp, n, m, asked.ptr, many, &first);
+    e = e | raasta_nav_mesh_3d_clone(&other, m) | _par_ask3(fp, n, &other, asked.ptr, many, &text);
+    raasta_nav_mesh_3d_drop(&other);
+    if (_par_got_refusal(e) == 1) { return 0; }
+    _par_got_bytes(115, first.ptr, first.len);
+    var same = text.len == first.len;
+    if (same == 1 && text.len > 0) { same = memeq(text.ptr, first.ptr, text.len) == 1; }
+    if (same == 0) { _par_got_bytes(115, text.ptr, text.len); }                # one output too many fails the row
+    text.len = 0;
+    raasta_nav_mesh_3d_init(&other, 0);
+    e = _par_added3(&other, m) | _par_ask3(fp, n, &other, asked.ptr, many, &text);
+    raasta_nav_mesh_3d_drop(&other);
+    same = e == RAASTA_ERR_NONE && text.len == first.len;
+    if (same == 1 && text.len > 0) { same = memeq(text.ptr, first.ptr, text.len) == 1; }
+    if (same == 0) { _par_got_bytes(115, text.ptr, text.len); }
+    raasta_buf_drop(&asked);
+    return 0;
+}
+
+# Records a mesh as its bytes, two hexadecimal digits for each.
+fn _par_got_mesh3(m: *RaastaNavMesh3D): i64 {
+    var bytes: RaastaBuf;
+    var text: RaastaBuf;
+    raasta_buf_init(&bytes, 0);
+    raasta_buf_init(&text, bump_allocator());
+    var e = raasta_nav_mesh_3d_to_bytes(m, &bytes);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(&text, 2 * bytes.len + 1, 1); }
+    if (e == RAASTA_ERR_NONE) {
+        for (var i = 0; i < bytes.len; i += 1) { _par_put_hex(&text, load8(bytes.ptr + i), 2); }
+        _par_got_bytes(115, text.ptr, text.len);
+    }
+    raasta_buf_drop(&bytes);
+    return 0;
+}
+
+# NavMesh3D::*: a mesh from its bytes, and what it is asked; or the mesh as a document.
+fn _par_mesh3_rows(fp, n, written): i64 {
+    var bytes: RaastaBuf;
+    var out: RaastaBuf;
+    var m: RaastaNavMesh3D;
+    raasta_buf_init(&bytes, 0);
+    raasta_buf_init(&out, bump_allocator());
+    raasta_nav_mesh_3d_init(&m, 0);
+    var len = _par_hex(0, &bytes);
+    var e = raasta_nav_mesh_3d_from_bytes(&m, bytes.ptr, len, 0);
+    if (written == 1) {
+        if (e == RAASTA_ERR_NONE) { e = _raasta_buf_cstr(&out, ":"); }
+        if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_3d_to_json(&m, &out); }
+        _par_document(e, &out);
+    } elif (_par_got_refusal(e) == 0) {
+        if (_par_eq(fp, n, "NavMesh3D::from_bytes") == 1) { _par_got_mesh3(&m); } else { _par_asked3(fp, n, &m); }
+    }
+    raasta_buf_drop(&bytes);
+    raasta_nav_mesh_3d_drop(&m);
+    return 1;
+}
+
+# NavPoly3D::*: a polygon from its corners.
+fn _par_polygon3(fp, n): i64 {
+    var points: RaastaBuf;
+    var asked: RaastaBuf;
+    var text: RaastaBuf;
+    var p: RaastaNavPoly3D;
+    var out: HVec3f;
+    raasta_buf_init(&points, 0);
+    raasta_buf_init(&asked, 0);
+    raasta_buf_init(&text, bump_allocator());
+    raasta_nav_poly_3d_init(&p, 0);
+    var many = _par_f32s(0, &points) / 3;
+    var e = raasta_nav_poly_3d_set(&p, points.ptr, many, 0, 0);
+    if (_par_eq(fp, n, "NavPoly3D::contains_point_projected") == 1) {
+        var questions = _par_f32s(1, &asked) / 3;
+        for (var k = 0; k < questions; k += 1) {
+            var held = raasta_nav_poly_3d_contains_point_projected(&p, _par_point3(asked.ptr, k));
+            e = e | _raasta_buf_int(&text, held);
+        }
+        if (_par_got_refusal(e) == 0) { _par_got_bytes(115, text.ptr, text.len); }
+    } elif (_par_got_refusal(e) == 0) {
+        if (_par_eq(fp, n, "NavPoly3D::centroid") == 1) { raasta_nav_poly_3d_centroid(&p, &out); }
+        else { raasta_nav_poly_3d_normal(&p, &out); }
+        for (var i = 0; i < 3; i += 1) { _par_got(104, load32(&out + 4 * i)); }
+    }
+    raasta_buf_drop(&points);
+    raasta_buf_drop(&asked);
+    raasta_nav_poly_3d_drop(&p);
+    return 1;
+}
+
+# A document of a polygon in space, for `poly` 1, or of a mesh, for _par_through.
+fn _par_solid_through(poly, p, n, out: *RaastaBuf): i64 {
+    if (poly == 1) {
+        var one: RaastaNavPoly3D;
+        raasta_nav_poly_3d_init(&one, 0);
+        var e = raasta_nav_poly_3d_from_json(&one, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_nav_poly_3d_to_json(&one, out); }
+        raasta_nav_poly_3d_drop(&one);
+        return e;
+    }
+    var m: RaastaNavMesh3D;
+    raasta_nav_mesh_3d_init(&m, 0);
+    var e2 = raasta_nav_mesh_3d_from_json(&m, p, n, 0);
+    if (e2 == RAASTA_ERR_NONE) { e2 = raasta_nav_mesh_3d_to_json(&m, out); }
+    raasta_nav_mesh_3d_drop(&m);
+    return e2;
+}
+
+# mesh3d: polygons and meshes in space.
+fn _par_mesh3d(fp, n): i64 {
+    if (n > 11 && memeq(fp, "NavMesh3D::", 11) == 1) { return _par_mesh3_rows(fp, n, 0); }
+    if (n > 11 && memeq(fp, "NavPoly3D::", 11) == 1) { return _par_polygon3(fp, n); }
+    if (_par_eq(fp, n, "serde_json::to_string<NavMesh3D>") == 1) { return _par_mesh3_rows(fp, n, 1); }
+    return 0;
+}

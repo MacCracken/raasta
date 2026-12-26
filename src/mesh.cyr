@@ -846,6 +846,14 @@ fn raasta_nav_mesh_find_poly_at(m: *RaastaNavMesh, point: *HVec2f): i64 {
     return p.id;
 }
 
+# The larger of the sizes of x and y.
+#must_use
+fn _raasta_size2(x: f32, y: f32): f64 {
+    var a: f64 = x;
+    var b: f64 = y;
+    return _raasta_max(f64_abs(a), f64_abs(b));
+}
+
 # Writes (x, y), a point of the polygon at place k, to `out` as an f32 point that the mesh holds: the nearest one, or of
 # the eight around it the nearest that this polygon holds, or else that another does. At the tip of a needle none may be
 # held; then it is the nearest one.
@@ -857,11 +865,13 @@ fn _raasta_mesh_place(m: *RaastaNavMesh, k, x: f64, y: f64, out: *HVec2f): i64 {
     var qx: f64 = at_x;
     var qy: f64 = at_y;
     if (_raasta_mesh_where(m, k, qx, qy) > 0) { return 0; }
+    var s: *RaastaPolyShape = _raasta_mesh_shape(m, k);
+    var reach: f64 = _raasta_max(_raasta_size2(s.lo.x, s.lo.y), _raasta_size2(s.hi.x, s.hi.y));
     for (var others = 0; others < 2; others += 1) {
         var best: f64 = F64_INFINITY;
         for (var j = 0; j < 9; j += 1) {
-            var side_x: f32 = _raasta_f32_beside(at_x, j % 3 - 1);
-            var side_y: f32 = _raasta_f32_beside(at_y, j / 3 - 1);
+            var side_x: f32 = _raasta_f32_about(at_x, j % 3 - 1, reach);
+            var side_y: f32 = _raasta_f32_about(at_y, j / 3 - 1, reach);
             qx = side_x;
             qy = side_y;
             var gap: f64 = (x - qx) * (x - qx) + (y - qy) * (y - qy);

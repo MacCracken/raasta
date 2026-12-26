@@ -188,6 +188,11 @@ def path_to(back, i):
     return path[::-1]
 
 
+def chance(r):
+    """A number for a random point as one from 0 to 1. What is not above 0, a NaN and -0 among it, is 0."""
+    return min(r, 1.0) if r > 0.0 else 0.0
+
+
 # ── the mesh ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 class NavPoly:
@@ -355,7 +360,7 @@ class NavMesh:
         """A point of the mesh for three numbers of [0, 1): evenly spread over its area when they are."""
         rules, whole = self.rules, self._whole()
         if rules.chances_held:
-            pick, u, v = (0.0 if isnan(r) else min(max(r, 0.0), 1.0) for r in (pick, u, v))
+            pick, u, v = (chance(r) for r in (pick, u, v))
         e, least = rules.e, 0.0 if rules.zero_tests else EPSILON
         areas = [e(abs(area2(p.vertices, rules)) * 0.5) if len(p.vertices) > 2 and p in whole else 0.0 for p in self.polys]
         total = 0.0

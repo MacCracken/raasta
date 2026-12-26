@@ -13,7 +13,7 @@ from truth import mesh as truth, plane, space
 from truth.exact import Wrong, distance, point, q
 
 from . import HAIR, INF, NAN, needs, sweep
-from .mesh import COSTS, baked, exact_polys, plan, priced, radical, shown, spot, ulp
+from .mesh import COSTS, at_zero, baked, beside, exact_polys, on_a_side, plan, priced, radical, shown, spot, ulp
 
 PLACES = ((0, 1), (0, 1), (0, 1), (100, 1), (1e4, 1), (1e6, 1), (0, 1e-2), (0, 1e-5), (0, 1e4))
 SIZES = (1.0, 10.0, 10.0, 0.1, 3.3, 10.1, 64.0, 1e-3, 1e4)
@@ -201,16 +201,16 @@ def rounded(rng, rules, rings, t):
 
     def gap(c):
         return sum((q(a) - q(b)) ** 2 for a, b in zip(c, p))
-    about = sorted(steps_about(r), key=gap)
+    about = sorted(steps_about(r, [ring]), key=gap)
     want = next((c for some in ([ring], rings) for c in ([r] if some == [ring] and has(some, r) else about) if has(some, c)), r)
     fine = got == want or abs(float(gap(got) - gap(want))) <= float(gap(want)) * 1e-9 and has(rings, got) or any(
         beyond([point(v) for v in s], point(got)) <= wide(s, got) * HAIR for s in rings)
     t.add("the f32 point for one of the ground", wrong="" if fine else f"{got}, not {want}", says=f"{p} {ring} {rings}")
 
 
-def steps_about(p):
+def steps_about(p, polys):
     """An f32 point and the 26 a step from it."""
-    return product(*((flat.next32(c, False), c, flat.next32(c, True)) for c in p))
+    return product(*beside(p, polys))
 
 
 def slack(poly, p):
@@ -331,11 +331,19 @@ def space_chances(rng, rules, t):
             got = mesh.random_point(*r)
             def on(c):
                 return any(space.over(v, point(c)) or space.holds(v, point(c)) for v in polys)
-            fine = got is not None and (on(got) or not any(map(on, steps_about(got))))      # or else a needle's tip
+            fine = got is not None and (on(got) or not any(map(on, steps_about(got, polys))))       # or else a needle's tip
             if fine:
                 away = min(math.sqrt(float(space.dot(d, d))) for v in polys for d in [space.minus(point(got), space.nearest(v, point(got)))])
                 fine = away <= 3 * max(map(ulp, (*got, *(c for p in mesh.polys for v in p.vertices for c in v))))
             t.add("random_point in space, on the mesh", wrong="" if fine else f"{got} for {r}", says=says)
+        rise, axis = rng.choice((0.0, .5, -1.0, 2.0)), rng.randrange(2)
+        ring = [(x, M.f32(rise * (x, z)[axis]), z) for x, z in at_zero(rng)]
+        ramp = solid.NavMesh3D(rules)
+        ramp.add_poly(NavPoly(0, ring))
+        for r in on_a_side(rng, 64):
+            got = ramp.random_point(*r)
+            fine = space.over([point(v) for v in ring], point(got)) or space.holds([point(v) for v in ring], point(got))
+            t.add("random_point in space, on a side at zero", wrong="" if fine else f"{got} for {r}", says=f"{ring}")
         n = 2048
         points = [mesh.random_point(M.f32((k + .5) / n), radical(k, 2), radical(k, 3)) for k in range(n)]
         sizes = [math.sqrt(float(space.dot(m, m))) for m in map(space.normal, polys)]
@@ -650,6 +658,14 @@ def odd_families(rng, rules, t):
     for wide_, up in ((1e6, 0.0), (1.0, 1e6)):                  # level to the last place of the largest number: of the ground, or of the point
         step = solid_of(slab(0.0, 0.0, 1.0, 1.0, 0.0), slab(1.0, 0.0, 1.0 + wide_, 1.0, .2, k=1))
         says("as near but for rounding", step._ends((1.0, up, .5)), space.level_with(corners(step), point((1.0, up, .5))))
+    for name, ring in (("no corners", []), ("a corner that is nowhere", [(2.0, 0.0, 0.0), (2.0, NAN, 2.0), (4.0, 0.0, 2.0)]), ("a corner without end", [(2.0, 0.0, 0.0), (2.0, 0.0, 2.0), (INF, 0.0, 2.0)])):
+        torn = solid_of(slab(0.0, 0.0, 2.0, 2.0, 0.0, [1]), NavPoly(1, ring, [0, 2]), slab(4.0, 0.0, 6.0, 2.0, 0.0, [1], k=2))
+        says(f"no way in space by a polygon with {name}", torn.find_path(here, (5.0, 0.0, 1.0)), None)
+        says(f"nothing on a polygon with {name}", [torn.find_poly_at((2.5, 0.0, 1.0)), torn.sample_height(2.5, 1.0), torn.snap_to_surface((2.5, 0.0, 1.0))], [None] * 3)
+        says(f"random points in space beside a polygon with {name}", [torn.random_point(r, .5, .5) for r in (0.0, .5, .75, 1.0)], [(1.0, 0.0, 1.0)] * 2 + [(5.0, 0.0, 1.0)] * 2)
+    square = solid_of(slab(2.0, 0.0, 3.0, 1.0, 5.0))
+    says("numbers for a random point in space that are none", [square.random_point(*r) for r in ((NAN, .5, .25), (5.0, .5, .25), (-1.0, .5, .25), (.5, .5, 5.0), (.5, .5, -5.0), (.5, 7.0, .25), (.5, NAN, .25))],
+         [square.random_point(*r) for r in ((0.0, .5, .25), (1.0, .5, .25), (0.0, .5, .25), (.5, .5, 1.0), (.5, .5, 0.0), (.5, 1.0, .25), (.5, 0.0, .25))])
     says("closed ground in space", solid_of(slab(0.0, 0.0, 2.0, 2.0, 0.0, [1]), slab(2.0, 0.0, 4.0, 2.0, 0.0, [0], NAN, 1)).find_path(here, (3.0, 0.0, 1.0)), None)
 
     def tile_of(*rooms):
@@ -750,7 +766,7 @@ def odd_families(rng, rules, t):
 for rule, names in {
     "f64": "in_space tile_paths layer_paths", "whole_cells": "tile_places", "exact_signs": "odd_families", "own_origin": "space_middles in_space",
     "area_centroid": "space_paths", "zero_tests": "in_space space_chances layer_paths", "every_border": "space_paths", "cost_checked": "odd_families",
-    "finite_only": "odd_families", "on_the_mesh": "space_chances", "exact_border": "tile_paths",
+    "finite_only": "odd_families", "chances_held": "odd_families", "on_the_mesh": "space_chances", "noise_room": "space_chances", "exact_border": "tile_paths",
     "foot_on_plane": "in_space", "stands_over": "in_space odd_families", "tile_frames": "tile_places tile_paths tile_ties",
     "tile_borders": "tile_paths odd_families", "joins_in_order": "tile_paths", "closed_landing": "layer_paths odd_families",
 }.items():

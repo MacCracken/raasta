@@ -189,13 +189,29 @@ def next32(x, up):
     return M.from_bits32(b + 1 if (x > 0) == up else b - 1)
 
 
+ROOM = 2.0 ** -46
+
+
+def about(x, reach, rules=PORT):
+    """An f32 number between the two beside it. Those are no nearer than what f64 may be off by for numbers up to `reach`: near zero the
+    next f32 numbers are, and a point that rounding took across a side at zero would not come back with them."""
+    out = []
+    for up in (False, True):
+        c = next32(x, up)
+        if rules.noise_room and abs(c - x) < ROOM * reach:
+            c = M.f32(x + (1.0 if up else -1.0) * (ROOM * reach))
+        out.append(c)
+    return out[0], x, out[1]
+
+
 def placed(p, verts, rules=PORT, others=()):
     """An f64 point of a polygon as an f32 one: the nearest of the nine about it that the polygon holds, or else that one of the
     others does; the nearest of all when none is held, as at the tip of a needle."""
     r = M.f32(p[0]), M.f32(p[1])
     if not rules.on_the_mesh or holds(verts, r, rules):
         return r
-    near = [(x, y) for y in (next32(r[1], False), r[1], next32(r[1], True)) for x in (next32(r[0], False), r[0], next32(r[0], True))]
+    reach = max(abs(c) for v in verts for c in v)
+    near = [(x, y) for y in about(r[1], reach, rules) for x in about(r[0], reach, rules)]
     near = sorted(near, key=lambda q: gap2(p, q, float))
     return next((q for some in ([verts], others) for q in near if any(holds(v, q, rules) for v in some)), r)
 

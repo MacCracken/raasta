@@ -1,0 +1,1354 @@
+# mesh3d.cyr — a navigation mesh in space: convex polygons at any height and slope, what stands on them, the ground's
+# height, paths over them, and the mesh's bytes and documents.
+# spec: mesh3d.rs
+#
+# y points up. As in the flat mesh, the corners of all polygons lie in one block and their neighbours in another, and
+# the RaastaNavPoly3D records are views into these. No polygon changes after it has joined, so what a query needs of its
+# corners is worked out once.
+#
+# Everything of a polygon is computed in f64 from its first corner. Two tests say whether a point is on it (ADR 005 row
+# 74): it is straight above or below it, by exact signs on the plan of x and z; or its foot at right angles on the
+# polygon's plane is in it. No exact sign decides the second, so there a number that f64 cannot tell from 0 counts as 0:
+# a foot on a side between two polygons is then never lost to both.
+
+# ── polygons ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A convex polygon in space. `vertices` has an HVec3f for each corner, in order and of either winding, and `neighbors` a
+# word for each polygon beside this one, its id, a u32. `cost` is what a unit of distance on it costs: 1 is normal, more
+# is dearer, and infinity closes it. The corners should lie in one plane; where they do not quite, the plane is the one
+# through the first that has the direction of the whole.
+#
+# Call raasta_nav_poly_3d_init on a new record before anything else, and raasta_nav_poly_3d_drop when done with it.
+struct RaastaNavPoly3D { id; vertices: RaastaBuf; neighbors: RaastaBuf; cost: f32; }
+
+# The address p as a point in space.
+#must_use
+#inline
+fn _raasta_vec3_at(p): *HVec3f { return p; }
+
+# The address p as a polygon.
+#must_use
+#inline
+fn _raasta_nav_poly_3d_at(p): *RaastaNavPoly3D { return p; }
+
+# The corners of `p`.
+#must_use
+#inline
+fn _raasta_nav_poly_3d_corners(p: *RaastaNavPoly3D): *RaastaBuf {
+    var at = p;
+    return at + offsetof(RaastaNavPoly3D, vertices);
+}
+
+# The neighbours of `p`.
+#must_use
+#inline
+fn _raasta_nav_poly_3d_beside(p: *RaastaNavPoly3D): *RaastaBuf {
+    var at = p;
+    return at + offsetof(RaastaNavPoly3D, neighbors);
+}
+
+# Makes `p` the polygon 0 without corners and neighbours, of cost 1, its memory to come from the Allocator `owner` (0:
+# the freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_nav_poly_3d_init(p: *RaastaNavPoly3D, owner): i64 {
+    p.id = 0;
+    p.cost = 1.0;                              # lit: a normal cost
+    raasta_buf_init(_raasta_nav_poly_3d_corners(p), owner);
+    return raasta_buf_init(_raasta_nav_poly_3d_beside(p), owner);
+}
+
+# Frees what `p` holds and leaves it as raasta_nav_poly_3d_init does, with the same owner. It is not for a mesh's own.
+fn raasta_nav_poly_3d_drop(p: *RaastaNavPoly3D): i64 {
+    raasta_buf_drop(_raasta_nav_poly_3d_corners(p));
+    raasta_buf_drop(_raasta_nav_poly_3d_beside(p));
+    return raasta_nav_poly_3d_init(p, p.vertices.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_nav_poly_3d_init does.
+#must_use
+fn raasta_nav_poly_3d_clone(dst: *RaastaNavPoly3D, src: *RaastaNavPoly3D): i64 {
+    raasta_nav_poly_3d_init(dst, src.vertices.owner);
+    var e = raasta_nav_poly_3d_set(dst, src.vertices.ptr, src.vertices.len, src.neighbors.ptr, src.neighbors.len);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    dst.id = src.id;
+    dst.cost = src.cost;
+    return e;
+}
+
+# Gives `p` the `n` corners at `vertices`, HVec3f records, and the `m` neighbours at `neighbors`, a word for each, in
+# place of its own; its id and cost stay. RAASTA_ERR_INVALID_PARAMETER for a count below 0, and
+# RAASTA_ERR_OUT_OF_MEMORY, leave `p` as it was.
+#must_use
+fn raasta_nav_poly_3d_set(p: *RaastaNavPoly3D, vertices, n, neighbors, m): i64 {
+    var corners: RaastaBuf;
+    var beside: RaastaBuf;
+    raasta_buf_init(&corners, p.vertices.owner);
+    raasta_buf_init(&beside, p.neighbors.owner);
+    var e = _raasta_buf_append(&corners, vertices, n, sizeof(HVec3f));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_append(&beside, neighbors, m, 8); }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&corners);
+        return e;
+    }
+    raasta_buf_drop(_raasta_nav_poly_3d_corners(p));
+    raasta_buf_drop(_raasta_nav_poly_3d_beside(p));
+    p.vertices = corners;
+    p.neighbors = beside;
+    return e;
+}
+
+# ── the plane of a polygon ──────────────────────────────────────────────────────────────────────────────────────────
+
+# A vector in f64.
+struct RaastaVec3 { x: f64; y: f64; z: f64; }
+
+# The direction (x, y, z) of a polygon's plane, twice its area long, and the size of the products that each of the three
+# is the sum of: what rounding may have done to it is a part of that. `firm` is the square of its length without what
+# rounding may have done to that, and `wide` twice the square of the distance from the first corner to the farthest,
+# times the square of the length: _raasta_solid_foot asks for both.
+struct RaastaTilt { x: f64; y: f64; z: f64; of_x: f64; of_y: f64; of_z: f64; firm: f64; wide: f64; }
+
+# 2^-49: what f64 may be off by, over the products that a sign is made from.
+const _RAASTA_NOISE = 0.0000000000000017763568394002504646778106689453125;                              # lit: 2⁻⁴⁹
+
+# 2^-21, four steps from 1 to the next f32: of the largest coordinate, how much farther than the nearest polygon another
+# may be from a point and still count as near, since corners are rounded to f32.
+const _RAASTA_LEVEL = 0.000000476837158203125;                         # lit: 2⁻²¹
+
+# The length of (x, y, z).
+#must_use
+#inline
+fn _raasta_long3(x: f64, y: f64, z: f64): f64 { return f64_sqrt(x * x + y * y + z * z); }
+
+# 1 when every coordinate of the `n` HVec3f records at `points` is finite.
+#must_use
+fn _raasta_all_finite3(points, n): i64 {
+    for (var k = 0; k < 3 * n; k += 1) {
+        # An exponent of nothing but ones is that of an infinity or a NaN.
+        if ((load32(points + 4 * k) & _RAASTA_F32_EXPONENT) == _RAASTA_F32_EXPONENT) { return 0; }
+    }
+    return 1;
+}
+
+# Makes `v` what lies between the point `from` and the point `to`.
+fn _raasta_vec3_between(v: *RaastaVec3, from: *HVec3f, to: *HVec3f): i64 {
+    var ox: f64 = from.x;
+    var oy: f64 = from.y;
+    var oz: f64 = from.z;
+    var x: f64 = to.x;
+    var y: f64 = to.y;
+    var z: f64 = to.z;
+    v.x = x - ox;
+    v.y = y - oy;
+    v.z = z - oz;
+    return 0;
+}
+
+# Makes `t` the direction of the polygon of the `n` corners at `points`, by Newell's method from the first of them: 0
+# for one without area.
+fn _raasta_tilt(t: *RaastaTilt, points, n): i64 {
+    t.x = 0.0;
+    t.y = 0.0;
+    t.z = 0.0;
+    t.of_x = 0.0;
+    t.of_y = 0.0;
+    t.of_z = 0.0;
+    t.firm = 0.0;
+    t.wide = 0.0;
+    if (n < 3) { return 0; }
+    var o: *HVec3f = _raasta_vec3_at(points);
+    var a: RaastaVec3;
+    var b: RaastaVec3;
+    _raasta_vec3_between(&a, o, _raasta_vec3_at(points + sizeof(HVec3f)));
+    var far: f64 = a.x * a.x + a.y * a.y + a.z * a.z;
+    for (var k = 2; k < n; k += 1) {
+        _raasta_vec3_between(&b, o, _raasta_vec3_at(points + k * sizeof(HVec3f)));
+        far = _raasta_max(far, b.x * b.x + b.y * b.y + b.z * b.z);
+        var one: f64 = a.y * b.z;
+        var two: f64 = a.z * b.y;
+        t.x = t.x + (one - two);
+        t.of_x = t.of_x + (f64_abs(one) + f64_abs(two));
+        one = a.z * b.x;
+        two = a.x * b.z;
+        t.y = t.y + (one - two);
+        t.of_y = t.of_y + (f64_abs(one) + f64_abs(two));
+        one = a.x * b.y;
+        two = a.y * b.x;
+        t.z = t.z + (one - two);
+        t.of_z = t.of_z + (f64_abs(one) + f64_abs(two));
+        a = b;
+    }
+    var long: f64 = t.x * t.x + t.y * t.y + t.z * t.z;
+    var of: f64 = t.of_x + t.of_y + t.of_z;
+    t.firm = long - 2.0 * _RAASTA_NOISE * (of * of);           # lit: in a square an error counts twice
+    t.wide = 2.0 * far * long;                 # lit: that is the square of √2 times the distance
+    return 0;
+}
+
+# Makes `u` the direction `t`, of length 1; 0 when that has no length, or one past any number.
+fn _raasta_tilt_unit(u: *RaastaVec3, t: *RaastaTilt): i64 {
+    var size: f64 = _raasta_long3(t.x, t.y, t.z);
+    u.x = 0.0;
+    u.y = 0.0;
+    u.z = 0.0;
+    if ((size > 0.0 && size < F64_INFINITY) == 0) { return 0; }
+    u.x = t.x / size;
+    u.y = t.y / size;
+    u.z = t.z / size;
+    return 0;
+}
+
+# Makes `out` the middle of the polygon of the `n` corners at `points`, one at least, whose direction is `t`, as what
+# lies between the first corner and it: the centroid of its area, of the triangles from the first corner, each by its
+# area as seen along the direction; or the mean of the corners when there is no area.
+fn _raasta_solid_middle(out: *RaastaVec3, points, n, t: *RaastaTilt): i64 {
+    var o: *HVec3f = _raasta_vec3_at(points);
+    var a: RaastaVec3;
+    var b: RaastaVec3;
+    var total: f64 = 0.0;
+    var x: f64 = 0.0;
+    var y: f64 = 0.0;
+    var z: f64 = 0.0;
+    if (n > 2) { _raasta_vec3_between(&a, o, _raasta_vec3_at(points + sizeof(HVec3f))); }
+    for (var k = 2; k < n; k += 1) {
+        _raasta_vec3_between(&b, o, _raasta_vec3_at(points + k * sizeof(HVec3f)));
+        var cx: f64 = a.y * b.z - a.z * b.y;
+        var cy: f64 = a.z * b.x - a.x * b.z;
+        var cz: f64 = a.x * b.y - a.y * b.x;
+        var w: f64 = cx * t.x + cy * t.y + cz * t.z;
+        total = total + w;
+        x = x + w * (a.x + b.x);
+        y = y + w * (a.y + b.y);
+        z = z + w * (a.z + b.z);
+        a = b;
+    }
+    if (total > 0.0) {
+        total = 3.0 * total;                   # lit: a triangle's centroid is a third of the sum of its corners
+        out.x = x / total;
+        out.y = y / total;
+        out.z = z / total;
+        return 0;
+    }
+    x = 0.0;
+    y = 0.0;
+    z = 0.0;
+    for (var i = 0; i < n; i += 1) {
+        _raasta_vec3_between(&a, o, _raasta_vec3_at(points + i * sizeof(HVec3f)));
+        x = x + a.x;
+        y = y + a.y;
+        z = z + a.z;
+    }
+    var many: f64 = f64_from(n);
+    out.x = x / many;
+    out.y = y / many;
+    out.z = z / many;
+    return 0;
+}
+
+# Writes the middle of the polygon to `out`: the centroid of its area, or the mean of its corners when it has none, and
+# (0, 0, 0) without corners. Returns RAASTA_ERR_NONE.
+fn raasta_nav_poly_3d_centroid(p: *RaastaNavPoly3D, out: *HVec3f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::centroid");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    out.x = 0.0;
+    out.y = 0.0;
+    out.z = 0.0;
+    if (p.vertices.len < 1) { return RAASTA_ERR_NONE; }
+    var t: RaastaTilt;
+    var d: RaastaVec3;
+    _raasta_tilt(&t, p.vertices.ptr, p.vertices.len);
+    _raasta_solid_middle(&d, p.vertices.ptr, p.vertices.len, &t);
+    var o: *HVec3f = _raasta_vec3_at(p.vertices.ptr);
+    var x: f64 = o.x;
+    var y: f64 = o.y;
+    var z: f64 = o.z;
+    out.x = x + d.x;
+    out.y = y + d.y;
+    out.z = z + d.z;
+    return RAASTA_ERR_NONE;
+}
+
+# Writes the direction of the polygon's plane to `out`, of length 1, on the side from which its corners run
+# counter-clockwise. It is (0, 1, 0) for fewer than three corners, and (0, 0, 0) for a polygon without area or with a
+# corner that is not finite. Returns RAASTA_ERR_NONE.
+fn raasta_nav_poly_3d_normal(p: *RaastaNavPoly3D, out: *HVec3f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::normal");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var t: RaastaTilt;
+    var u: RaastaVec3;
+    _raasta_tilt(&t, p.vertices.ptr, p.vertices.len);
+    _raasta_tilt_unit(&u, &t);
+    if (p.vertices.len < 3) { u.y = 1.0; }     # lit: glam's Vec3::Y, which is up
+    out.x = u.x;
+    out.y = u.y;
+    out.z = u.z;
+    return RAASTA_ERR_NONE;
+}
+
+# ── where a point is to it ──────────────────────────────────────────────────────────────────────────────────────────
+
+# Whether (x, z) lies in the polygon of the `n` finite corners at `points`, one at least, as seen from above, or on its
+# border. Nothing is above one that stands upright.
+#must_use
+fn _raasta_solid_over(points, n, x: f64, z: f64): i64 {
+    var last: *HVec3f = _raasta_vec3_at(points + (n - 1) * sizeof(HVec3f));
+    var ax: f64 = last.x;
+    var az: f64 = last.z;
+    var left = 0;
+    var right = 0;
+    for (var k = 0; k < n; k += 1) {
+        var at: *HVec3f = _raasta_vec3_at(points + k * sizeof(HVec3f));
+        var bx: f64 = at.x;
+        var bz: f64 = at.z;
+        var s = _raasta_side(ax, az, bx, bz, x, z);
+        if (s > 0) {
+            if (right == 1) { return 0; }
+            left = 1;
+        } elif (s < 0) {
+            if (left == 1) { return 0; }
+            right = 1;
+        }
+        ax = bx;
+        az = bz;
+    }
+    return left != right;                      # when neither, every corner is on one line with the point
+}
+
+# Whether the foot of the point `p` on the plane of the polygon of the `n` corners at `points`, whose direction is `t`,
+# is in the polygon or on its border. All of them are finite. The polygon has no area where `t` is 0, and holds nothing.
+#
+# Most polygons of a mesh are done with at the first look: the foot is more than √2 times as far from the first corner
+# as the farthest corner is.
+#
+# Inside is to the left of every side, as seen along the direction. How far to the left the foot is comes from two
+# factors, and rounding may have changed it by a part of the products that either is made of: of a needle both are far
+# smaller than these.
+#must_use
+fn _raasta_solid_foot(points, n, t: *RaastaTilt, p: *HVec3f): i64 {
+    if (t.x == 0.0 && t.y == 0.0 && t.z == 0.0) { return 0; }                  # there may be no corner
+    var px: f64 = p.x;
+    var py: f64 = p.y;
+    var pz: f64 = p.z;
+    var c: *HVec3f = _raasta_vec3_at(points);
+    var cx: f64 = c.x;
+    var cy: f64 = c.y;
+    var cz: f64 = c.z;
+    var fx: f64 = px - cx;
+    var fy: f64 = py - cy;
+    var fz: f64 = pz - cz;
+    var high: f64 = fx * t.x + fy * t.y + fz * t.z;
+    if ((fx * fx + fy * fy + fz * fz) * t.firm - high * high > t.wide) { return 0; }
+    for (var k = 1; k <= n; k += 1) {
+        c = _raasta_vec3_at(points);
+        if (k < n) { c = _raasta_vec3_at(points + k * sizeof(HVec3f)); }
+        var dx: f64 = c.x;
+        var dy: f64 = c.y;
+        var dz: f64 = c.z;
+        var ux: f64 = dx - cx;
+        var uy: f64 = dy - cy;
+        var uz: f64 = dz - cz;
+        var wx: f64 = px - cx;
+        var wy: f64 = py - cy;
+        var wz: f64 = pz - cz;
+        cx = dx;
+        cy = dy;
+        cz = dz;
+        var x: f64 = uy * wz - uz * wy;
+        var y: f64 = uz * wx - ux * wz;
+        var z: f64 = ux * wy - uy * wx;
+        var off: f64 = x * t.x + y * t.y + z * t.z;
+        if ((off < 0.0) == 0) { continue; }
+        x = (f64_abs(uy * wz) + f64_abs(uz * wy)) * f64_abs(t.x) + f64_abs(x) * t.of_x;
+        y = (f64_abs(uz * wx) + f64_abs(ux * wz)) * f64_abs(t.y) + f64_abs(y) * t.of_y;
+        z = (f64_abs(ux * wy) + f64_abs(uy * wx)) * f64_abs(t.z) + f64_abs(z) * t.of_z;
+        if (off < -(_RAASTA_NOISE * (x + y + z))) { return 0; }
+    }
+    return 1;
+}
+
+# The place after k in a ring of n.
+#must_use
+#inline
+fn _raasta_after3(k, n): i64 {
+    if (k + 1 < n) { return k + 1; }
+    return 0;
+}
+
+# 1 when the foot of `point`, at right angles on the polygon's plane, is in the polygon or on its border, however far
+# off the plane the point is. A polygon without area, or with a corner that is not finite, holds nothing, and a point
+# that is not finite is in none.
+#must_use
+fn raasta_nav_poly_3d_contains_point_projected(p: *RaastaNavPoly3D, point: *HVec3f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::contains_point_projected");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (_raasta_all_finite3(point, 1) == 0) { return 0; }
+    if (_raasta_all_finite3(p.vertices.ptr, p.vertices.len) == 0) { return 0; }
+    var t: RaastaTilt;
+    _raasta_tilt(&t, p.vertices.ptr, p.vertices.len);
+    return _raasta_solid_foot(p.vertices.ptr, p.vertices.len, &t, point);
+}
+
+# How far `p` is from the nearest side of the polygon of the `n` corners at `points`, one at least.
+#must_use
+fn _raasta_solid_side_gap(points, n, p: *HVec3f): f64 {
+    var least: f64 = F64_INFINITY;
+    for (var k = 0; k < n; k += 1) {
+        var a: *HVec3f = _raasta_vec3_at(points + k * sizeof(HVec3f));
+        var u: RaastaVec3;
+        var w: RaastaVec3;
+        _raasta_vec3_between(&u, a, _raasta_vec3_at(points + _raasta_after3(k, n) * sizeof(HVec3f)));
+        _raasta_vec3_between(&w, a, p);
+        var full: f64 = u.x * u.x + u.y * u.y + u.z * u.z;
+        var along: f64 = 0.0;
+        if (full > 0.0) {
+            along = _raasta_clamp((u.x * w.x + u.y * w.y + u.z * w.z) / full, 0.0, 1.0);                # lit: its ends
+        }
+        least = _raasta_min(least, _raasta_long3(w.x - along * u.x, w.y - along * u.y, w.z - along * u.z));
+    }
+    return least;
+}
+
+# ── the mesh ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# What a query needs of a polygon's corners: the rectangle around them on the plan of x and z, which is `lo` beyond `hi`
+# when there is no corner or one is not finite; the direction of its plane; twice the areas of the polygons up to this
+# one, added in their order; and the middle, as the first corner and what lies between that and it, which is no number
+# where the rectangle is empty, so that nothing is any distance from it.
+struct RaastaSolidShape {
+    lo_x: f32;
+    lo_z: f32;
+    hi_x: f32;
+    hi_z: f32;
+    tilt: RaastaTilt;
+    upto: f64;
+    from: HVec3f;
+    d: RaastaVec3;
+}
+
+# A mesh of convex polygons in space. The id of each should be its place among them, as for RaastaNavMesh: one with
+# another id cannot be found by it, and no path leads through it, or begins or ends there.
+#
+# `polys` has a RaastaNavPoly3D for each, whose lists lie in `points`, an HVec3f for each corner, and `links`, a word
+# for each neighbour, one polygon's behind the other's. `shapes` has a RaastaSolidShape for each. `min_cost` is the
+# least of their costs, infinity when there is none.
+#
+# Call raasta_nav_mesh_3d_init on a new record before anything else, and raasta_nav_mesh_3d_drop when done with it.
+struct RaastaNavMesh3D { polys: RaastaBuf; shapes: RaastaBuf; points: RaastaBuf; links: RaastaBuf; min_cost: f32; }
+
+# The address p as a polygon's shape.
+#must_use
+#inline
+fn _raasta_solid_shape_at(p): *RaastaSolidShape { return p; }
+
+# The address p as a mesh.
+#must_use
+#inline
+fn _raasta_solid_at(p): *RaastaNavMesh3D { return p; }
+
+# The buffer of `m` at `offset`.
+#must_use
+#inline
+fn _raasta_solid_buf(m: *RaastaNavMesh3D, offset): *RaastaBuf {
+    var p = m;
+    return p + offset;
+}
+
+# The polygon at place k.
+#must_use
+#inline
+fn _raasta_solid_poly(m: *RaastaNavMesh3D, k): *RaastaNavPoly3D {
+    return _raasta_nav_poly_3d_at(m.polys.ptr + k * sizeof(RaastaNavPoly3D));
+}
+
+# The shape of the polygon at place k.
+#must_use
+#inline
+fn _raasta_solid_shape(m: *RaastaNavMesh3D, k): *RaastaSolidShape {
+    return _raasta_solid_shape_at(m.shapes.ptr + k * sizeof(RaastaSolidShape));
+}
+
+# The direction inside `s`.
+#must_use
+#inline
+fn _raasta_solid_tilt(s: *RaastaSolidShape): *RaastaTilt {
+    var p = s;
+    return p + offsetof(RaastaSolidShape, tilt);
+}
+
+# Makes `m` a mesh without polygons, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_nav_mesh_3d_init(m: *RaastaNavMesh3D, owner): i64 {
+    m.min_cost = F32_INFINITY;
+    raasta_buf_init(_raasta_solid_buf(m, offsetof(RaastaNavMesh3D, polys)), owner);
+    raasta_buf_init(_raasta_solid_buf(m, offsetof(RaastaNavMesh3D, shapes)), owner);
+    raasta_buf_init(_raasta_solid_buf(m, offsetof(RaastaNavMesh3D, points)), owner);
+    return raasta_buf_init(_raasta_solid_buf(m, offsetof(RaastaNavMesh3D, links)), owner);
+}
+
+# Frees what `m` holds and leaves it as raasta_nav_mesh_3d_init does, with the same owner.
+fn raasta_nav_mesh_3d_drop(m: *RaastaNavMesh3D): i64 {
+    raasta_buf_drop(_raasta_solid_buf(m, offsetof(RaastaNavMesh3D, polys)));
+    raasta_buf_drop(_raasta_solid_buf(m, offsetof(RaastaNavMesh3D, shapes)));
+    raasta_buf_drop(_raasta_solid_buf(m, offsetof(RaastaNavMesh3D, points)));
+    raasta_buf_drop(_raasta_solid_buf(m, offsetof(RaastaNavMesh3D, links)));
+    return raasta_nav_mesh_3d_init(m, m.polys.owner);
+}
+
+# Copies the buffer of `src` at `offset`, whose elements have `esize` bytes, to that of `dst`.
+#must_use
+fn _raasta_solid_copy(dst: *RaastaNavMesh3D, src: *RaastaNavMesh3D, offset, esize): i64 {
+    return _raasta_buf_clone(_raasta_solid_buf(dst, offset), _raasta_solid_buf(src, offset), esize);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_nav_mesh_3d_init does.
+#must_use
+fn raasta_nav_mesh_3d_clone(dst: *RaastaNavMesh3D, src: *RaastaNavMesh3D): i64 {
+    var e = _raasta_solid_copy(dst, src, offsetof(RaastaNavMesh3D, polys), sizeof(RaastaNavPoly3D));
+    e = e | _raasta_solid_copy(dst, src, offsetof(RaastaNavMesh3D, shapes), sizeof(RaastaSolidShape));
+    e = e | _raasta_solid_copy(dst, src, offsetof(RaastaNavMesh3D, points), sizeof(HVec3f));
+    e = e | _raasta_solid_copy(dst, src, offsetof(RaastaNavMesh3D, links), 8);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_mesh_3d_drop(dst);
+        return e;
+    }
+    dst.min_cost = src.min_cost;
+    _raasta_solid_views(dst);
+    return e;
+}
+
+# Points the lists of every polygon at where they now are.
+fn _raasta_solid_views(m: *RaastaNavMesh3D): i64 {
+    var corners = m.points.ptr;
+    var beside = m.links.ptr;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var p: *RaastaNavPoly3D = _raasta_solid_poly(m, k);
+        p.vertices.ptr = corners;
+        p.neighbors.ptr = beside;
+        corners = corners + p.vertices.len * sizeof(HVec3f);
+        beside = beside + 8 * p.neighbors.len;
+    }
+    return 0;
+}
+
+# Makes room for so many polygons, corners and neighbours more. RAASTA_ERR_OUT_OF_MEMORY leaves the mesh as it was.
+#must_use
+fn _raasta_solid_room(m: *RaastaNavMesh3D, polys, corners, beside): i64 {
+    var most = _RAASTA_MESH_MAX;
+    if (polys > most - m.polys.len || corners > most - m.points.len || beside > most - m.links.len) {
+        return RAASTA_ERR_OUT_OF_MEMORY;
+    }
+    var points = m.points.ptr;
+    var links = m.links.ptr;
+    var many = m.polys.len + polys;
+    var e = _raasta_buf_reserve(_raasta_solid_buf(m, offsetof(RaastaNavMesh3D, polys)), many, sizeof(RaastaNavPoly3D));
+    var shapes: *RaastaBuf = _raasta_solid_buf(m, offsetof(RaastaNavMesh3D, shapes));
+    e = e | _raasta_buf_reserve(shapes, many, sizeof(RaastaSolidShape));
+    many = m.points.len + corners;
+    e = e | _raasta_buf_reserve(_raasta_solid_buf(m, offsetof(RaastaNavMesh3D, points)), many, sizeof(HVec3f));
+    e = e | _raasta_buf_reserve(_raasta_solid_buf(m, offsetof(RaastaNavMesh3D, links)), m.links.len + beside, 8);
+    if (m.points.ptr != points || m.links.ptr != links) { _raasta_solid_views(m); }
+    return e;
+}
+
+# Adds a polygon, for which there is room, whose corners are the last of `points` from the place `corner` on, and whose
+# neighbours the last of `links` from the place `link` on.
+fn _raasta_solid_join(m: *RaastaNavMesh3D, corner, link, id, cost: f32): i64 {
+    var k = m.polys.len;
+    var p: *RaastaNavPoly3D = _raasta_solid_poly(m, k);
+    raasta_nav_poly_3d_init(p, m.polys.owner);
+    p.id = id;
+    p.cost = cost;
+    p.vertices.ptr = m.points.ptr + corner * sizeof(HVec3f);
+    p.vertices.len = m.points.len - corner;
+    p.neighbors.ptr = m.links.ptr + 8 * link;
+    p.neighbors.len = m.links.len - link;
+    var upto: f64 = 0.0;
+    if (k > 0) {
+        var before: *RaastaSolidShape = _raasta_solid_shape(m, k - 1);
+        upto = before.upto;
+    }
+    _raasta_solid_shape_of(_raasta_solid_shape(m, k), p.vertices.ptr, p.vertices.len, upto);
+    m.polys.len = k + 1;
+    m.shapes.len = k + 1;
+    var new: f64 = cost;
+    var least: f64 = m.min_cost;
+    if (new < least) { m.min_cost = cost; }                    # which a NaN is not
+    return 0;
+}
+
+# Makes `s` the shape of the `n` corners at `points`, behind polygons whose areas, twice each, add up to `upto`.
+fn _raasta_solid_shape_of(s: *RaastaSolidShape, points, n, upto: f64): i64 {
+    var t: *RaastaTilt = _raasta_solid_tilt(s);
+    var p = s;
+    var lo_x: f64 = F64_INFINITY;
+    var lo_z: f64 = F64_INFINITY;
+    var hi_x: f64 = -F64_INFINITY;
+    var hi_z: f64 = -F64_INFINITY;
+    s.upto = upto;
+    s.d.x = F64_NAN;
+    s.d.y = F64_NAN;
+    s.d.z = F64_NAN;
+    _raasta_tilt(t, points, 0);
+    if (n > 0 && _raasta_all_finite3(points, n) == 1) {
+        for (var k = 0; k < n; k += 1) {
+            var at: *HVec3f = _raasta_vec3_at(points + k * sizeof(HVec3f));
+            var x: f64 = at.x;
+            var z: f64 = at.z;
+            lo_x = _raasta_min(lo_x, x);
+            lo_z = _raasta_min(lo_z, z);
+            hi_x = _raasta_max(hi_x, x);
+            hi_z = _raasta_max(hi_z, z);
+        }
+        s.from = *_raasta_vec3_at(points);
+        _raasta_tilt(t, points, n);
+        _raasta_solid_middle(p + offsetof(RaastaSolidShape, d), points, n, t);
+        s.upto = upto + _raasta_fan3_area(points, n);
+    }
+    s.lo_x = lo_x;
+    s.lo_z = lo_z;
+    s.hi_x = hi_x;
+    s.hi_z = hi_z;
+    return 0;
+}
+
+# Twice the area of the triangle of the first corner at `points` and those at the places k and k + 1.
+#must_use
+fn _raasta_fan3(points, k): f64 {
+    var a: RaastaVec3;
+    var b: RaastaVec3;
+    var o: *HVec3f = _raasta_vec3_at(points);
+    _raasta_vec3_between(&a, o, _raasta_vec3_at(points + k * sizeof(HVec3f)));
+    _raasta_vec3_between(&b, o, _raasta_vec3_at(points + (k + 1) * sizeof(HVec3f)));
+    return _raasta_long3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+
+# Twice the area of the polygon of the `n` corners at `points`: that of the triangles from the first of them.
+#must_use
+fn _raasta_fan3_area(points, n): f64 {
+    var total: f64 = 0.0;
+    for (var k = 1; k < n - 1; k += 1) { total = total + _raasta_fan3(points, k); }
+    return total;
+}
+
+# Makes `m` a mesh without polygons, in place of what it was. Returns RAASTA_ERR_NONE.
+fn raasta_nav_mesh_3d_new(m: *RaastaNavMesh3D): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return raasta_nav_mesh_3d_drop(m);
+}
+
+# raasta_nav_mesh_3d_new: Rust's `Default`.
+fn raasta_nav_mesh_3d_default(m: *RaastaNavMesh3D): i64 { return raasta_nav_mesh_3d_new(m); }
+
+# Appends the `n` elements of `esize` bytes at `src` to `b`, which has room for them; or, for a `within` that is not -1,
+# those so many bytes into `b`.
+fn _raasta_solid_append(b: *RaastaBuf, src, within, n, esize): i64 {
+    if (within >= 0) { src = b.ptr + within; }
+    if (n > 0) { memcpy(b.ptr + esize * b.len, src, esize * n); }
+    b.len = b.len + n;
+    return 0;
+}
+
+# Where the address `at` lies in what `b` holds, elements of `esize` bytes, or -1 when it does not.
+#must_use
+fn _raasta_solid_within(b: *RaastaBuf, at, esize): i64 {
+    if (at >= b.ptr && at < b.ptr + esize * b.len) { return at - b.ptr; }
+    return -1;
+}
+
+# Whether the id and the neighbours of `p` are u32s.
+#must_use
+fn _raasta_nav_poly_3d_fits(p: *RaastaNavPoly3D): i64 {
+    if (_raasta_is_u32(p.id) == 0) { return 0; }
+    return _raasta_all_ids(p.neighbors.ptr, p.neighbors.len);
+}
+
+# Adds a copy of `poly`, which stays the caller's, as the last polygon; it may be one of the mesh's own. Its corners
+# should be convex and lie in a plane. RAASTA_ERR_INVALID_PARAMETER for an id or a neighbour that is no u32, and
+# RAASTA_ERR_OUT_OF_MEMORY, leave the mesh as it was.
+#must_use
+fn raasta_nav_mesh_3d_add_poly(m: *RaastaNavMesh3D, poly: *RaastaNavPoly3D, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::add_poly");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (_raasta_nav_poly_3d_fits(poly) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "an id or a neighbour that is no 32-bit count");
+    }
+    var p: RaastaNavPoly3D = *poly;            # it may move with the mesh
+    var points: *RaastaBuf = _raasta_solid_buf(m, offsetof(RaastaNavMesh3D, points));
+    var links: *RaastaBuf = _raasta_solid_buf(m, offsetof(RaastaNavMesh3D, links));
+    var own = _raasta_solid_within(points, p.vertices.ptr, sizeof(HVec3f));
+    var own_links = _raasta_solid_within(links, p.neighbors.ptr, 8);
+    var e = _raasta_solid_room(m, 1, p.vertices.len, p.neighbors.len);
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a polygon of a mesh"); }
+    var corner = points.len;
+    var link = links.len;
+    _raasta_solid_append(points, p.vertices.ptr, own, p.vertices.len, sizeof(HVec3f));
+    _raasta_solid_append(links, p.neighbors.ptr, own_links, p.neighbors.len, 8);
+    _raasta_solid_join(m, corner, link, p.id, p.cost);
+    return e;
+}
+
+# The address of the polygons, a RaastaNavPoly3D each, and how many there are; (0, 0) when there is none. They are the
+# mesh's own, to be read and not changed, and hold until one is added or the mesh is dropped.
+#must_use
+fn raasta_nav_mesh_3d_polys(m: *RaastaNavMesh3D): (i64, i64) {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::polys");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (m.polys.len == 0) { return (0, 0); }
+    return (m.polys.ptr, m.polys.len);
+}
+
+# How many polygons there are.
+#must_use
+fn raasta_nav_mesh_3d_poly_count(m: *RaastaNavMesh3D): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::poly_count");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return m.polys.len;
+}
+
+# The polygon `id`, or 0 when there is none or its id is not its place. It is the mesh's own, as those of
+# raasta_nav_mesh_3d_polys are.
+#must_use
+fn raasta_nav_mesh_3d_get_poly(m: *RaastaNavMesh3D, id): *RaastaNavPoly3D {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::get_poly");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_solid_get(m, id);
+}
+
+# raasta_nav_mesh_3d_get_poly for the library itself.
+#must_use
+fn _raasta_solid_get(m: *RaastaNavMesh3D, id): *RaastaNavPoly3D {
+    if (id < 0 || id >= m.polys.len) { return 0; }
+    var p: *RaastaNavPoly3D = _raasta_solid_poly(m, id);
+    if (p.id != id) { return 0; }
+    return p;
+}
+
+# ── points ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Whether (x, z) is straight above or below the polygon at place k, or on it. Nothing is above one with a corner that is
+# not finite, nor is a place that is not.
+#must_use
+fn _raasta_solid_under(m: *RaastaNavMesh3D, k, x: f64, z: f64): i64 {
+    var s: *RaastaSolidShape = _raasta_solid_shape(m, k);
+    var lo: f64 = s.lo_x;
+    var hi: f64 = s.hi_x;
+    if ((x >= lo && x <= hi) == 0) { return 0; }
+    lo = s.lo_z;
+    hi = s.hi_z;
+    if ((z >= lo && z <= hi) == 0) { return 0; }
+    var p: *RaastaNavPoly3D = _raasta_solid_poly(m, k);
+    return _raasta_solid_over(p.vertices.ptr, p.vertices.len, x, z);
+}
+
+# How far the finite point `p` is from the polygon at place k, when it has its foot on it or is straight above or below
+# it, and -1 when neither: from the plane for a foot, and else from the nearest side.
+#must_use
+fn _raasta_solid_near(m: *RaastaNavMesh3D, k, p: *HVec3f): f64 {
+    var s: *RaastaSolidShape = _raasta_solid_shape(m, k);
+    var t: *RaastaTilt = _raasta_solid_tilt(s);
+    var poly: *RaastaNavPoly3D = _raasta_solid_poly(m, k);
+    if (_raasta_solid_foot(poly.vertices.ptr, poly.vertices.len, t, p) == 1) {
+        var u: RaastaVec3;
+        var w: RaastaVec3;
+        _raasta_tilt_unit(&u, t);
+        _raasta_vec3_between(&w, _raasta_vec3_at(poly.vertices.ptr), p);
+        return f64_abs(u.x * w.x + u.y * w.y + u.z * w.z);
+    }
+    var x: f64 = p.x;
+    var z: f64 = p.z;
+    if (_raasta_solid_under(m, k, x, z) == 0) { return -1.0; }                # lit: no distance
+    return _raasta_solid_side_gap(poly.vertices.ptr, poly.vertices.len, p);
+}
+
+# The id of the polygon that `point` is on, or -1 when there is none: the nearest of those that it is straight above or
+# below, or that have its foot at right angles to their planes; of equals the first. So the floor of a bridge and the
+# ground under it are told apart by the point's height.
+#must_use
+fn raasta_nav_mesh_3d_find_poly_at(m: *RaastaNavMesh3D, point: *HVec3f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::find_poly_at");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (_raasta_all_finite3(point, 1) == 0) { return -1; }
+    var found = -1;
+    var least: f64 = F64_INFINITY;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var far: f64 = _raasta_solid_near(m, k, point);
+        if (far >= 0.0 && far < least) {
+            least = far;
+            found = k;
+        }
+    }
+    if (found < 0) { return found; }
+    var p: *RaastaNavPoly3D = _raasta_solid_poly(m, found);
+    return p.id;
+}
+
+# The height of the plane of the polygon at place k over (x, z). It does not stand upright.
+#must_use
+fn _raasta_solid_height(m: *RaastaNavMesh3D, k, x: f64, z: f64): f64 {
+    var s: *RaastaSolidShape = _raasta_solid_shape(m, k);
+    var ox: f64 = s.from.x;
+    var oy: f64 = s.from.y;
+    var oz: f64 = s.from.z;
+    return oy - (s.tilt.x * (x - ox) + s.tilt.z * (z - oz)) / s.tilt.y;
+}
+
+# Whether the polygon at place k has a height over (x, z).
+#must_use
+fn _raasta_solid_ground(m: *RaastaNavMesh3D, k, x: f64, z: f64): i64 {
+    var s: *RaastaSolidShape = _raasta_solid_shape(m, k);
+    return s.tilt.y != 0.0 && _raasta_solid_under(m, k, x, z) == 1;
+}
+
+# Writes the height of the ground at (x, z) to the f32 at `out`: that of the first polygon there that does not stand
+# upright. Where several lie over each other, raasta_nav_mesh_3d_snap_to_surface takes the nearest to a height. Returns
+# 1, or 0 with `out` as it was when there is no ground.
+#must_use
+fn raasta_nav_mesh_3d_sample_height(m: *RaastaNavMesh3D, x: f32, z: f32, out): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::sample_height");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var at_x: f64 = x;
+    var at_z: f64 = z;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        if (_raasta_solid_ground(m, k, at_x, at_z) == 0) { continue; }
+        var y: f32 = _raasta_solid_height(m, k, at_x, at_z);
+        store32(out, load32(&y));
+        return 1;
+    }
+    return 0;
+}
+
+# Writes `position` at the height of the ground there to `out`: of several heights the nearest to its own, and of equals
+# that of the first polygon. Returns 1, or 0 with `out` as it was when there is no ground, or `position` is not finite.
+#must_use
+fn raasta_nav_mesh_3d_snap_to_surface(m: *RaastaNavMesh3D, position: *HVec3f, out: *HVec3f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::snap_to_surface");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (_raasta_all_finite3(position, 1) == 0) { return 0; }
+    var x: f64 = position.x;
+    var y: f64 = position.y;
+    var z: f64 = position.z;
+    var some = 0;
+    var best: f64 = 0.0;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        if (_raasta_solid_ground(m, k, x, z) == 0) { continue; }
+        var h: f64 = _raasta_solid_height(m, k, x, z);
+        if (some == 0 || f64_abs(h - y) < f64_abs(best - y)) { best = h; }
+        some = 1;
+    }
+    if (some == 0) { return 0; }
+    *out = *position;
+    out.y = best;
+    return 1;
+}
+
+# Whether the polygon at place k has the finite point `p` under or over it, or its foot; with `others` whether any has.
+#must_use
+fn _raasta_solid_has(m: *RaastaNavMesh3D, k, others, p: *HVec3f): i64 {
+    var end = k + 1;
+    if (others == 1) {
+        k = 0;
+        end = m.polys.len;
+    }
+    var x: f64 = p.x;
+    var z: f64 = p.z;
+    while (k < end) {
+        if (_raasta_solid_under(m, k, x, z) == 1) { return 1; }
+        var poly: *RaastaNavPoly3D = _raasta_solid_poly(m, k);
+        var t: *RaastaTilt = _raasta_solid_tilt(_raasta_solid_shape(m, k));
+        if (_raasta_solid_foot(poly.vertices.ptr, poly.vertices.len, t, p) == 1) { return 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Writes `v`, a point of the polygon at place k, to `out` as an f32 point that is on the mesh: the nearest one, or of
+# the twenty-six around it the nearest that is on this polygon, or else on another. At the tip of a needle none may be;
+# then it is the nearest one.
+fn _raasta_solid_place(m: *RaastaNavMesh3D, k, v: *RaastaVec3, out: *HVec3f): i64 {
+    var near: HVec3f;
+    near.x = v.x;
+    near.y = v.y;
+    near.z = v.z;
+    *out = near;
+    if (_raasta_solid_has(m, k, 0, &near) == 1) { return 0; }
+    var reach: f64 = _raasta_solid_reach(m, k, &near);
+    for (var others = 0; others < 2; others += 1) {
+        var best: f64 = F64_INFINITY;
+        for (var j = 0; j < 27; j += 1) {
+            var q: HVec3f;
+            q.x = _raasta_f32_about(near.x, j / 9 - 1, reach);
+            q.y = _raasta_f32_about(near.y, j / 3 % 3 - 1, reach);
+            q.z = _raasta_f32_about(near.z, j % 3 - 1, reach);
+            var x: f64 = q.x;
+            var y: f64 = q.y;
+            var z: f64 = q.z;
+            var gap: f64 = (v.x - x) * (v.x - x) + (v.y - y) * (v.y - y) + (v.z - z) * (v.z - z);
+            if (gap < best && _raasta_solid_has(m, k, others, &q) == 1) {
+                best = gap;
+                *out = q;
+            }
+        }
+        if (best < F64_INFINITY) { return 0; }
+    }
+    return 0;
+}
+
+# Writes a point of the mesh for three random numbers from 0 to 1 to `out`: spread evenly over the area of its polygons
+# when the numbers are. `pick` chooses the polygon, `u` and `v` the point in it. One that is less than 0, or a NaN,
+# counts as 0, and more than 1 as 1. The point is on the mesh as raasta_nav_mesh_3d_find_poly_at has it, but for the tip
+# of a needle, where it may be on none by an f32 step. Returns 1, or 0 with `out` as it was when no polygon has an area.
+#must_use
+fn raasta_nav_mesh_3d_random_point(m: *RaastaNavMesh3D, pick: f32, u: f32, v: f32, out: *HVec3f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::random_point");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var n = m.polys.len;
+    if (n == 0) { return 0; }
+    var last: *RaastaSolidShape = _raasta_solid_shape(m, n - 1);
+    if (last.upto == 0.0) { return 0; }
+    var target: f64 = _raasta_chance(pick) * last.upto;
+    # The first polygon up to which there is as much area as that, and some.
+    var low = 0;
+    var high = n - 1;
+    while (low < high) {
+        var k = (low + high) / 2;
+        var s: *RaastaSolidShape = _raasta_solid_shape(m, k);
+        if (s.upto >= target && s.upto > 0.0) { high = k; } else { low = k + 1; }
+    }
+    var p: *RaastaNavPoly3D = _raasta_solid_poly(m, low);
+    var at: RaastaVec3;
+    _raasta_solid_random(&at, p.vertices.ptr, p.vertices.len, _raasta_chance(u), _raasta_chance(v));
+    _raasta_solid_place(m, low, &at, out);
+    return 1;
+}
+
+# Makes `at` the point for `u` and `v`, from 0 to 1, of the polygon of the `n` corners at `points`, which has an area:
+# of the fan of triangles from the first corner `u` chooses one, and how far it is into that one's share takes its
+# place.
+fn _raasta_solid_random(at: *RaastaVec3, points, n, u: f64, v: f64): i64 {
+    var one = 1;
+    if (n > 3) {
+        var target: f64 = u * _raasta_fan3_area(points, n);
+        var upto: f64 = 0.0;
+        for (var j = 1; j < n - 1; j += 1) {
+            var area: f64 = _raasta_fan3(points, j);
+            if (area > 0.0) {
+                one = j;
+                u = _raasta_clamp((target - upto) / area, 0.0, 1.0);
+                upto = upto + area;
+                if (upto >= target) { break; }
+            }
+        }
+    }
+    if (u + v > 1.0) {
+        u = 1.0 - u;
+        v = 1.0 - v;
+    }
+    var o: *HVec3f = _raasta_vec3_at(points);
+    var a: RaastaVec3;
+    var b: RaastaVec3;
+    _raasta_vec3_between(&a, o, _raasta_vec3_at(points + one * sizeof(HVec3f)));
+    _raasta_vec3_between(&b, o, _raasta_vec3_at(points + (one + 1) * sizeof(HVec3f)));
+    var x: f64 = o.x;
+    var y: f64 = o.y;
+    var z: f64 = o.z;
+    at.x = x + a.x * u + b.x * v;
+    at.y = y + a.y * u + b.y * v;
+    at.z = z + a.z * u + b.z * v;
+    return 0;
+}
+
+# ── paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The distance between the middles of two polygons of the mesh at `of`.
+#must_use
+fn _raasta_solid_apart(of: *RaastaNavMesh3D, i, j): f64 {
+    var a: *RaastaSolidShape = _raasta_solid_shape(of, i);
+    var b: *RaastaSolidShape = _raasta_solid_shape(of, j);
+    var v: RaastaVec3;
+    var p = a;
+    var q = b;
+    _raasta_vec3_between(&v, q + offsetof(RaastaSolidShape, from), p + offsetof(RaastaSolidShape, from));
+    return _raasta_long3(v.x + (a.d.x - b.d.x), v.y + (a.d.y - b.d.y), v.z + (a.d.z - b.d.z));
+}
+
+# The distance between the point `p` and the middle of a polygon.
+#must_use
+fn _raasta_solid_from(m: *RaastaNavMesh3D, i, p: *HVec3f): f64 {
+    var a: *RaastaSolidShape = _raasta_solid_shape(m, i);
+    var v: RaastaVec3;
+    var at = a;
+    _raasta_vec3_between(&v, p, at + offsetof(RaastaSolidShape, from));
+    return _raasta_long3(v.x + a.d.x, v.y + a.d.y, v.z + a.d.z);
+}
+
+# What a unit of distance in a polygon costs: infinity where it is not to be entered.
+#must_use
+fn _raasta_solid_unit(m: *RaastaNavMesh3D, i): f64 {
+    var p: *RaastaNavPoly3D = _raasta_solid_poly(m, i);
+    var cost: f64 = p.cost;
+    return _raasta_mesh_cost(cost);
+}
+
+# The largest size of a coordinate of `p` and of the polygon at place k.
+#must_use
+fn _raasta_solid_reach(m: *RaastaNavMesh3D, k, p: *HVec3f): f64 {
+    var poly: *RaastaNavPoly3D = _raasta_solid_poly(m, k);
+    var x: f64 = p.x;
+    var y: f64 = p.y;
+    var z: f64 = p.z;
+    var far: f64 = _raasta_max(_raasta_max(f64_abs(x), f64_abs(y)), f64_abs(z));              # UPSTREAM(L4)
+    for (var i = 0; i < 3 * poly.vertices.len; i += 1) {
+        var held: f32 = load32(poly.vertices.ptr + 4 * i);
+        var c: f64 = held;
+        far = _raasta_max(far, f64_abs(c));
+    }
+    return far;
+}
+
+# Appends to the ends of `s` the polygons that a path may begin or end on for the point `p`: the nearest that it is on,
+# as raasta_nav_mesh_3d_find_poly_at has it, and all that are as near but for the rounding of corners to f32, so that a
+# point on a crease is on both its slopes. Of these the ones of infinite cost only when there are no others. `walk` is
+# what a unit of distance costs there.
+#must_use
+fn _raasta_solid_ends(s: *RaastaMeshSearch, m: *RaastaNavMesh3D, p: *HVec3f): i64 {
+    if (_raasta_all_finite3(p, 1) == 0) { return RAASTA_ERR_NONE; }
+    var ends: *RaastaBuf = _raasta_mesh_search_buf(s, offsetof(RaastaMeshSearch, ends));
+    var first = ends.len;
+    var nearest = 0;
+    var least: f64 = F64_INFINITY;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var end: RaastaMeshEnd;
+        end.at = k;
+        end.walk = _raasta_solid_near(m, k, p);
+        if (end.walk < 0.0) { continue; }
+        var e = _raasta_buf_append(ends, &end, 1, sizeof(RaastaMeshEnd));
+        if (e != RAASTA_ERR_NONE) { return e; }
+        if (end.walk < least) {
+            least = end.walk;
+            nearest = k;
+        }
+    }
+    if (ends.len == first) { return RAASTA_ERR_NONE; }
+    var reach: f64 = _raasta_solid_reach(m, nearest, p);
+    var left = first;
+    for (var i = first; i < ends.len; i += 1) {
+        var held: *RaastaMeshEnd = _raasta_mesh_end(s, i);
+        if (_raasta_solid_get(m, held.at) == 0) { continue; }
+        var room: f64 = _RAASTA_LEVEL * _raasta_max(_raasta_solid_reach(m, held.at, p), reach);
+        if (held.walk > least + room) { continue; }
+        held.walk = _raasta_solid_unit(m, held.at);
+        *_raasta_mesh_end(s, left) = *held;
+        left = left + 1;
+    }
+    ends.len = left;
+    _raasta_mesh_search_open(s, first);
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `walk` of the ends from place `first` to before `last`, which hold the point `p`, what the walk costs.
+fn _raasta_solid_walks(s: *RaastaMeshSearch, m: *RaastaNavMesh3D, first, last, p: *HVec3f): i64 {
+    for (var k = first; k < last; k += 1) {
+        var end: *RaastaMeshEnd = _raasta_mesh_end(s, k);
+        var far: f64 = 0.0;
+        if (last - first > 1 && end.walk < F64_INFINITY) { far = _raasta_solid_from(m, end.at, p) * end.walk; }
+        end.walk = far;
+    }
+    return 0;
+}
+
+# Looks at the ways that lead on from the polygon i: to its neighbours, in their order.
+#must_use
+fn _raasta_solid_ways(s: *RaastaMeshSearch, i): i64 {
+    var m: *RaastaNavMesh3D = _raasta_solid_at(s.of);
+    var p: *RaastaNavPoly3D = _raasta_solid_poly(m, i);
+    var here: f64 = load64(s.q.cost.ptr + 8 * i);
+    for (var k = 0; k < p.neighbors.len; k += 1) {
+        var j = load64(p.neighbors.ptr + 8 * k);
+        if (_raasta_solid_get(m, j) == 0) { continue; }
+        if (_raasta_ways_closed(s, j) == 1) { continue; }
+        var e = _raasta_ways_reach(s, j, i, here + _raasta_solid_apart(m, i, j) * _raasta_solid_unit(m, j));
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Looks for the cheapest path from `start` to `goal`.
+#must_use
+fn _raasta_solid_run(s: *RaastaMeshSearch, m: *RaastaNavMesh3D, start: *HVec3f, goal: *HVec3f): i64 {
+    s.found = -1;
+    s.alone = 0;
+    s.of = m;
+    s.far = &_raasta_solid_apart;
+    s.ways = &_raasta_solid_ways;
+    var e = _raasta_solid_ends(s, m, start);
+    s.starts = s.ends.len;
+    if (e == RAASTA_ERR_NONE) { e = _raasta_solid_ends(s, m, goal); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var both = _raasta_mesh_search_both(s);
+    if (both >= 0) {
+        s.found = both;
+        s.alone = 1;
+        return e;
+    }
+    _raasta_solid_walks(s, m, 0, s.starts, start);
+    _raasta_solid_walks(s, m, s.starts, s.ends.len, goal);
+    var least: f64 = m.min_cost;
+    s.scale = _raasta_clamp(least, 0.0, 1.0);  # lit: no unit of distance is taken to cost more than normal
+    return _raasta_ways_run(s, m.polys.len);
+}
+
+# Makes `path`, a buffer of words, the ids of the polygons on a cheapest path from `start` to `goal`. It costs the
+# distances between the middles of its polygons, each times the cost of the polygon entered. It begins on the polygon
+# that `start` is on, as raasta_nav_mesh_3d_find_poly_at has it, and ends on that of `goal`; of several that are as near
+# but for rounding, as on a crease, on the one for which it is cheapest. It has no id when there is no path, or no
+# polygon that one of the two is on. RAASTA_ERR_OUT_OF_MEMORY leaves `path` as it was.
+#must_use
+fn raasta_nav_mesh_3d_find_path(m: *RaastaNavMesh3D, start: *HVec3f, goal: *HVec3f, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::find_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var s: RaastaMeshSearch;
+    _raasta_mesh_search_init(&s);
+    return _raasta_mesh_search_end(&s, _raasta_solid_run(&s, m, start, goal), path, err);
+}
+
+# ── bytes ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+# `RNV3`, the version, the number of polygons, and for each its id, the number of its corners, their coordinates, the
+# number of its neighbours, their ids, and its cost. Each is 32 bits, the lowest first.
+
+# `RNV3` as those 32 bits, and the version.
+const _RAASTA_RNV3 = 861294162;
+const _RAASTA_RNV3_VERSION = 1;
+
+# Appends the mesh in its binary form to `out`. raasta_nav_mesh_3d_from_bytes reads it. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `out` as it was.
+#must_use
+fn raasta_nav_mesh_3d_to_bytes(m: *RaastaNavMesh3D, out: *RaastaBuf): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::to_bytes");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var size = 12 + 16 * m.polys.len + sizeof(HVec3f) * m.points.len + 4 * m.links.len;
+    var e = _raasta_buf_reserve(out, out.len + size, 1);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var at = out.ptr + out.len;
+    store32(at, _RAASTA_RNV3);
+    store32(at + 4, _RAASTA_RNV3_VERSION);
+    store32(at + 8, m.polys.len);
+    at = at + 12;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var p: *RaastaNavPoly3D = _raasta_solid_poly(m, k);
+        store32(at, p.id);
+        store32(at + 4, p.vertices.len);
+        at = at + 8;
+        for (var i = 0; i < 3 * p.vertices.len; i += 1) { store32(at + 4 * i, load32(p.vertices.ptr + 4 * i)); }
+        at = at + sizeof(HVec3f) * p.vertices.len;
+        store32(at, p.neighbors.len);
+        at = at + 4;
+        for (var j = 0; j < p.neighbors.len; j += 1) { store32(at + 4 * j, load64(p.neighbors.ptr + 8 * j)); }
+        at = at + 4 * p.neighbors.len;
+        var cost: f32 = p.cost;
+        store32(at, load32(&cost));
+        at = at + 4;
+    }
+    out.len = out.len + size;
+    return e;
+}
+
+# Reads the `n` bytes at `p`, a mesh in space in its binary form, into the mesh `m`, in place of what it was. What comes
+# behind the last polygon is ignored. No number in the bytes is believed before it is known that they are long enough
+# for it.
+#
+# RAASTA_ERR_DESERIALIZE when they are no such mesh, and RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
+#must_use
+fn raasta_nav_mesh_3d_from_bytes(m: *RaastaNavMesh3D, p, n, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh3d::from_bytes");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var r: RaastaBytes;
+    r.at = p;
+    r.end = p + n;
+    if (p == 0 || _raasta_bytes_word(&r) != _RAASTA_RNV3) {
+        return _raasta_fail(err, RAASTA_ERR_DESERIALIZE, "no bytes of a mesh in space");
+    }
+    if (_raasta_bytes_word(&r) != _RAASTA_RNV3_VERSION) {
+        return _raasta_fail(err, RAASTA_ERR_DESERIALIZE, "a version that is not known");
+    }
+    var many = _raasta_bytes_word(&r);
+    var from = r.at;
+    var corners, beside = _raasta_bytes_solid(&r, many, 0);
+    if (corners < 0) { return _raasta_fail(err, RAASTA_ERR_DESERIALIZE, "the bytes of a mesh end too early"); }
+    var made: RaastaNavMesh3D;
+    raasta_nav_mesh_3d_init(&made, m.polys.owner);
+    var e = _raasta_solid_room(&made, many, corners, beside);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_mesh_3d_drop(&made);
+        return _raasta_fail(err, e, "a mesh");
+    }
+    r.at = from;
+    _raasta_bytes_solid(&r, many, &made);
+    raasta_nav_mesh_3d_drop(m);
+    *m = made;
+    return e;
+}
+
+# Goes through `many` polygons and adds each to `m`, which has room for it, unless `m` is 0. Returns how many corners
+# and how many neighbours they have, or (-1, -1) when the bytes end before, as _raasta_bytes_mesh does.
+fn _raasta_bytes_solid(r: *RaastaBytes, many, m: *RaastaNavMesh3D): (i64, i64) {
+    var corners = 0;
+    var beside = 0;
+    if (many < 0) { return (-1, -1); }
+    for (var k = 0; k < many; k += 1) {
+        var id = _raasta_bytes_word(r);
+        var n = _raasta_bytes_word(r);
+        if (n < 0) { return (-1, -1); }
+        var points = r.at;
+        r.at = r.at + n * sizeof(HVec3f);
+        var links = _raasta_bytes_word(r);
+        if (links < 0) { return (-1, -1); }
+        var ids = r.at;
+        r.at = r.at + 4 * links;
+        if (r.end - r.at < 4) { return (-1, -1); }
+        var cost: f32 = load32(r.at);
+        r.at = r.at + 4;
+        if (m != 0) {
+            for (var i = 0; i < 3 * n; i += 1) { store32(m.points.ptr + 12 * corners + 4 * i, load32(points + 4 * i)); }
+            for (var j = 0; j < links; j += 1) { store64(m.links.ptr + 8 * (beside + j), load32(ids + 4 * j)); }
+            m.points.len = corners + n;
+            m.links.len = beside + links;
+            _raasta_solid_join(m, corners, beside, id, cost);
+        }
+        corners = corners + n;
+        beside = beside + links;
+    }
+    return (corners, beside);
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the polygon as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for an id or a neighbour
+# that is no u32. A number that is not finite is `null`: as a cost that is read again as infinity, and as a coordinate
+# not at all, as in 1.1.0.
+#must_use
+fn raasta_nav_poly_3d_to_json(p: *RaastaNavPoly3D, out: *RaastaBuf): i64 {
+    if (_raasta_nav_poly_3d_fits(p) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "id") | _raasta_buf_int(out, p.id);
+    e = e | _raasta_json_put_key(out, "vertices");
+    e = e | _raasta_json_put_vectors(out, p.vertices.ptr, p.vertices.len, 3);
+    e = e | _raasta_json_put_key(out, "neighbors");
+    e = e | _raasta_json_put_u64s(out, p.neighbors.ptr, p.neighbors.len);
+    e = e | _raasta_json_put_key(out, "cost") | _raasta_json_put_f32(out, p.cost) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# The node `v` as a polygon: its corners and its neighbours go behind those in `corners` and `beside`, and the rest to
+# `out`. What is there after a read that failed is of no use.
+fn _raasta_json_nav_poly_3d(r: *RaastaJson, v, corners: *RaastaBuf, beside: *RaastaBuf, out: *RaastaNavPoly3D): i64 {
+    var at = _raasta_json_struct(r, v, 4);
+    out.id = _raasta_json_u32(r, _raasta_json_field(r, at, 0, "id"));
+    _raasta_json_vectors(r, _raasta_json_field(r, at, 1, "vertices"), 3, corners);
+    _raasta_json_ids(r, _raasta_json_field(r, at, 2, "neighbors"), beside);
+    out.cost = _raasta_json_cost(r, _raasta_json_field(r, at, 3, "cost"));
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `NavPoly3D`, into the record at `out`, in place of what it was. A cost
+# that is `null` is infinity.
+#must_use
+fn raasta_nav_poly_3d_from_json(out: *RaastaNavPoly3D, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaNavPoly3D;
+    raasta_nav_poly_3d_init(&read, out.vertices.owner);
+    var v = _raasta_json_open(&r, p, n, err);
+    _raasta_json_nav_poly_3d(&r, v, _raasta_nav_poly_3d_corners(&read), _raasta_nav_poly_3d_beside(&read), &read);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_poly_3d_drop(&read);
+        return e;
+    }
+    raasta_nav_poly_3d_drop(out);
+    *out = read;
+    return e;
+}
+
+# Appends the mesh as serde writes it, each polygon as raasta_nav_poly_3d_to_json does.
+#must_use
+fn raasta_nav_mesh_3d_to_json(m: *RaastaNavMesh3D, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "polys") | _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < m.polys.len && e == RAASTA_ERR_NONE; k += 1) {
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | raasta_nav_poly_3d_to_json(_raasta_solid_poly(m, k), out);
+    }
+    e = e | _raasta_buf_cstr(out, "]}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `NavMesh3D`, into the mesh at `out`, in place of what it was. A cost that
+# is `null` is infinity.
+#must_use
+fn raasta_nav_mesh_3d_from_json(out: *RaastaNavMesh3D, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var made: RaastaNavMesh3D;
+    raasta_nav_mesh_3d_init(&made, out.polys.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 1);
+    _raasta_json_solids(&r, _raasta_json_field(&r, v, 0, "polys"), &made);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_mesh_3d_drop(&made);
+        return e;
+    }
+    raasta_nav_mesh_3d_drop(out);
+    *out = made;
+    return e;
+}
+
+# Gives `m`, which is empty, the polygons of the array node `v`.
+fn _raasta_json_solids(r: *RaastaJson, v, m: *RaastaNavMesh3D): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    if (_raasta_solid_room(m, n, 0, 0) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    var points: *RaastaBuf = _raasta_solid_buf(m, offsetof(RaastaNavMesh3D, points));
+    var links: *RaastaBuf = _raasta_solid_buf(m, offsetof(RaastaNavMesh3D, links));
+    var p: RaastaNavPoly3D;
+    for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
+        var corner = points.len;
+        var link = links.len;
+        _raasta_json_nav_poly_3d(r, bayan_json_v_arr_get(v, k), points, links, &p);
+        _raasta_solid_join(m, corner, link, p.id, p.cost);
+    }
+    _raasta_solid_views(m);                    # the two blocks may have moved since the first of them joined
+    return 0;
+}

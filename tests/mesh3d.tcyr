@@ -1,0 +1,954 @@
+# mesh3d.tcyr — the navigation mesh in space: 1.1.0's tests of mesh3d.rs, and what the port adds, which is refusals,
+# ways past polygons that are nowhere, and memory that is owned, can run out, and is given back. Values are
+# parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh3d.cyr"
+
+const MOST = 64;
+const TOO_MUCH = 4294967296;                               # the least number that is no u32
+
+var outline: i64[MOST];                                    # HVec3f records
+var corners = 0;                                           # how many of them count
+var words: i64[MOST];                                      # neighbours, or numbers of a file
+var mesh: *RaastaNavMesh3D = 0;
+var out: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };             # bytes or a document
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };            # the last path
+var spot: *HVec3f = 0;                                     # the last point that was asked for
+
+# Makes `p` the point (x, y, z).
+fn put(p: *HVec3f, x: f64, y: f64, z: f64): i64 {
+    p.x = x;
+    p.y = y;
+    p.z = z;
+    return 0;
+}
+
+# Adds the corner (x, y, z) to the outline.
+fn at(x: f64, y: f64, z: f64): i64 {
+    put(_raasta_vec3_at(&outline + 12 * corners), x, y, z);
+    corners = corners + 1;
+    return 0;
+}
+
+# Makes the outline the rectangle from (x, z) to (u, v) on the plan, `y` high where x is, and `top` where u is.
+fn slope(x: f64, z: f64, u: f64, v: f64, y: f64, top: f64): i64 {
+    corners = 0;
+    at(x, y, z);
+    at(x, y, v);
+    at(u, top, v);
+    return at(u, top, z);
+}
+
+# Makes the outline a level one.
+fn slab(x: f64, z: f64, u: f64, v: f64, y: f64): i64 { return slope(x, z, u, v, y, y); }
+
+# The point (x, y, z), one at a time.
+fn point(x: f64, y: f64, z: f64): *HVec3f {
+    put(spot, x, y, z);
+    return spot;
+}
+
+# 1 when `spot` is (x, y, z).
+fn there(x: f64, y: f64, z: f64): i64 {
+    var a: f64 = spot.x;
+    var b: f64 = spot.y;
+    var c: f64 = spot.z;
+    return a == x && b == y && c == z;
+}
+
+# Adds the outline to the mesh as the polygon `id` of that cost, with the first n of `words` as neighbours. Returns the
+# code.
+fn add(id, n, cost: f64): i64 {
+    var p: RaastaNavPoly3D;
+    raasta_nav_poly_3d_init(&p, 0);
+    p.id = id;
+    p.cost = cost;
+    var e = raasta_nav_poly_3d_set(&p, &outline, corners, &words, n);
+    if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_3d_add_poly(mesh, &p, 0); }
+    raasta_nav_poly_3d_drop(&p);
+    return e;
+}
+
+# Makes the mesh nothing but the outline.
+fn only(): i64 {
+    raasta_nav_mesh_3d_new(mesh);
+    return assert_eq(add(0, 0, 1.0), RAASTA_ERR_NONE, "a polygon");
+}
+
+# Makes the mesh 1.1.0's level square and the ramp that goes on from it.
+fn ramp(): i64 {
+    raasta_nav_mesh_3d_new(mesh);
+    words[0] = 1;
+    slab(0.0, 0.0, 2.0, 2.0, 0.0);
+    var e = add(0, 1, 1.0);
+    words[0] = 0;
+    slope(2.0, 0.0, 4.0, 2.0, 0.0, 2.0);
+    return assert_eq(e | add(1, 1, 1.0), RAASTA_ERR_NONE, "a square and a ramp");
+}
+
+# The polygon that (x, y, z) is on.
+fn holder(x: f64, y: f64, z: f64): i64 { return raasta_nav_mesh_3d_find_poly_at(mesh, point(x, y, z)); }
+
+# The height of the ground at (x, z), a NaN when there is none.
+fn height(x: f64, z: f64): f64 {
+    var a: f32 = x;
+    var b: f32 = z;
+    var y: f32 = F32_NAN;
+    var some = raasta_nav_mesh_3d_sample_height(mesh, a, b, &y);
+    var h: f64 = y;
+    assert_eq(some, h == h, "a height when it says so");
+    return h;
+}
+
+# Puts (x, y, z) on the ground, at `spot`: 1, or 0 when there is none.
+fn snap(x: f64, y: f64, z: f64): i64 {
+    var p: HVec3f;
+    put(&p, x, y, z);
+    return raasta_nav_mesh_3d_snap_to_surface(mesh, &p, spot);
+}
+
+# The random point for three numbers, at `spot`: 1, or 0 when there is none.
+fn chance(pick: f64, u: f64, v: f64): i64 {
+    var a: f32 = pick;
+    var b: f32 = u;
+    var c: f32 = v;
+    return raasta_nav_mesh_3d_random_point(mesh, a, b, c, spot);
+}
+
+# Looks for a path from (x, y, z) to (u, v, w), which has to go well, and returns how many polygons it has.
+fn way(x: f64, y: f64, z: f64, u: f64, v: f64, w: f64): i64 {
+    var a: HVec3f;
+    var b: HVec3f;
+    put(&a, x, y, z);
+    put(&b, u, v, w);
+    assert_eq(raasta_nav_mesh_3d_find_path(mesh, &a, &b, &path, 0), RAASTA_ERR_NONE, "a search");
+    return path.len;
+}
+
+# The id at place k of the path.
+fn id_at(k): i64 { return load64(path.ptr + 8 * k); }
+
+# The polygon at place k.
+fn poly(k): *RaastaNavPoly3D {
+    var p, n = raasta_nav_mesh_3d_polys(mesh);
+    if (k >= n) { return 0; }
+    return _raasta_nav_poly_3d_at(p + k * sizeof(RaastaNavPoly3D));
+}
+
+# 1 when the outline as a polygon has the foot of (x, y, z).
+fn inside(x: f64, y: f64, z: f64): i64 {
+    var p: RaastaNavPoly3D;
+    raasta_nav_poly_3d_init(&p, 0);
+    var e = raasta_nav_poly_3d_set(&p, &outline, corners, &words, 0);
+    var held = raasta_nav_poly_3d_contains_point_projected(&p, point(x, y, z));
+    raasta_nav_poly_3d_drop(&p);
+    if (e != RAASTA_ERR_NONE) { return -1; }
+    return held;
+}
+
+# Puts the middle of the outline as a polygon at `spot`, or its direction for `way` 1.
+fn about(way): i64 {
+    var p: RaastaNavPoly3D;
+    raasta_nav_poly_3d_init(&p, 0);
+    var e = raasta_nav_poly_3d_set(&p, &outline, corners, &words, 0);
+    if (way == 1) { e = e | raasta_nav_poly_3d_normal(&p, spot); }
+    else { e = e | raasta_nav_poly_3d_centroid(&p, spot); }
+    raasta_nav_poly_3d_drop(&p);
+    return e;
+}
+
+# mesh3d.rs, polygons.
+fn ported_polygons() {
+    test_group("1.1.0's tests of polygons in space");
+    # rust src/mesh3d.rs: centroid_3d
+    corners = 0;
+    at(0.0, 0.0, 0.0);
+    at(2.0, 0.0, 0.0);
+    at(2.0, 2.0, 0.0);
+    at(0.0, 2.0, 0.0);
+    assert(about(0) == RAASTA_ERR_NONE && there(1.0, 1.0, 0.0) == 1, "the middle of an upright square");
+    # rust src/mesh3d.rs: normal_3d
+    corners = 0;
+    at(0.0, 0.0, 0.0);
+    at(1.0, 0.0, 0.0);
+    at(0.0, 0.0, 1.0);
+    assert(about(1) == RAASTA_ERR_NONE && there(0.0, -1.0, 0.0) == 1, "a level triangle, seen from below");
+    # rust src/mesh3d.rs: contains_point_3d
+    slab(0.0, 0.0, 4.0, 4.0, 0.0);
+    assert(inside(2.0, 0.0, 2.0) == 1 && inside(5.0, 0.0, 5.0) == 0, "in a square and beside it");
+    # What 1.1.0 documents and does not test.
+    corners = 0;
+    point(7.0, 8.0, 9.0);
+    assert(about(0) == RAASTA_ERR_NONE && there(0.0, 0.0, 0.0) == 1, "the middle of nothing");
+    assert(about(1) == RAASTA_ERR_NONE && there(0.0, 1.0, 0.0) == 1, "nothing faces up");
+    at(1.0, 2.0, 3.0);
+    at(3.0, 2.0, 5.0);
+    assert(about(1) == RAASTA_ERR_NONE && there(0.0, 1.0, 0.0) == 1, "nor does a line");
+    assert(about(0) == RAASTA_ERR_NONE && there(2.0, 2.0, 4.0) == 1, "... whose middle is half its way");
+    at(5.0, 2.0, 7.0);
+    assert(about(1) == RAASTA_ERR_NONE && there(0.0, 0.0, 0.0) == 1, "three points on it face nowhere");
+    var line: RaastaNavPoly3D;
+    var tilted: RaastaNavPoly3D;
+    raasta_nav_poly_3d_init(&line, 0);
+    raasta_nav_poly_3d_init(&tilted, 0);
+    var e = raasta_nav_poly_3d_set(&line, &outline, corners, &words, 0);
+    corners = 0;
+    at(1.0, 2.0, 3.0);
+    at(3.0, 7.0, 4.0);
+    at(4.0, 3.0, 9.0);
+    e = e | raasta_nav_poly_3d_set(&tilted, &outline, corners, &words, 0);
+    raasta_nav_poly_3d_normal(&tilted, spot);
+    raasta_nav_poly_3d_normal(&line, spot);
+    assert(e == RAASTA_ERR_NONE && there(0.0, 0.0, 0.0) == 1, "... also right after one that does not");
+    raasta_nav_poly_3d_drop(&line);
+    raasta_nav_poly_3d_drop(&tilted);
+    var fresh: RaastaNavPoly3D;
+    fresh.cost = 9.0;
+    raasta_nav_poly_3d_init(&fresh, 0);
+    assert(fresh.cost == 1.0 && fresh.id == 0 && fresh.vertices.len == 0, "a new polygon costs 1");
+    slope(0.0, 0.0, 4.0, 4.0, 0.0, 3.0);
+    assert(inside(2.0, 90.0, 2.0) == 0 && inside(-1.0, 4.0, 2.0) == 1, "at right angles to a slope, not above it");
+    return 0;
+}
+
+# mesh3d.rs, meshes and paths.
+fn ported_meshes() {
+    test_group("1.1.0's tests of meshes in space");
+    # rust src/mesh3d.rs: find_poly_at_3d
+    ramp();
+    assert(holder(1.0, 0.0, 1.0) == 0 && holder(10.0, 0.0, 10.0) == -1, "on the square, and nowhere");
+    # rust src/mesh3d.rs: path_across_ramp
+    assert_eq(way(1.0, 0.0, 1.0, 3.0, 1.0, 1.0), 2, "up the ramp");
+    assert(id_at(0) == 0 && id_at(1) == 1, "... from the square");
+    # rust src/mesh3d.rs: path_same_poly_3d
+    assert(way(0.5, 0.0, 0.5, 1.5, 0.0, 1.5) == 1 && id_at(0) == 0, "on the square alone");
+    # rust src/mesh3d.rs: mesh3d_serde_roundtrip
+    out.len = 0;
+    var e = raasta_nav_mesh_3d_to_json(mesh, &out) | raasta_nav_mesh_3d_from_json(mesh, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && raasta_nav_mesh_3d_poly_count(mesh) == 2, "through a document");
+    assert_eq(way(1.0, 0.0, 1.0, 3.0, 1.0, 1.0), 2, "... it has the same path");
+    # rust src/mesh3d.rs: empty_mesh_3d
+    raasta_nav_mesh_3d_new(mesh);
+    assert_eq(raasta_nav_mesh_3d_poly_count(mesh), 0, "a new mesh has no polygon");
+    assert_eq(way(0.0, 0.0, 0.0, 1.0, 1.0, 1.0), 0, "... and no path");
+    # rust src/mesh3d.rs: find_path_with_mismatched_ids_does_not_panic
+    words[0] = 11;
+    slab(0.0, 0.0, 2.0, 2.0, 0.0);
+    e = add(10, 1, 1.0);
+    words[0] = 10;
+    slab(2.0, 0.0, 4.0, 2.0, 0.0);
+    e = e | add(11, 1, 1.0);
+    assert_eq(e, RAASTA_ERR_NONE, "ids that are no places");
+    assert_eq(way(1.0, 0.0, 1.0, 3.0, 0.0, 1.0), 0, "... lead nowhere");
+    return 0;
+}
+
+# mesh3d.rs, heights.
+fn ported_heights() {
+    test_group("1.1.0's tests of heights");
+    # rust src/mesh3d.rs: sample_height_flat
+    slab(0.0, 0.0, 10.0, 10.0, 5.0);
+    only();
+    var h: f64 = height(5.0, 5.0);
+    assert(h == 5.0, "a level floor");
+    # rust src/mesh3d.rs: sample_height_sloped
+    slope(0.0, 0.0, 10.0, 10.0, 0.0, 10.0);
+    only();
+    h = height(5.0, 5.0);
+    assert(h == 5.0, "half up a slope");
+    # rust src/mesh3d.rs: snap_to_surface_flat
+    slab(0.0, 0.0, 10.0, 10.0, 3.0);
+    only();
+    assert(snap(5.0, 100.0, 5.0) == 1 && there(5.0, 3.0, 5.0) == 1, "from far above");
+    # rust src/mesh3d.rs: normal_ignores_collinear_leading_vertices
+    corners = 0;
+    at(0.0, 0.0, 0.0);
+    at(1.0, 0.0, 0.0);
+    at(2.0, 0.0, 0.0);
+    at(2.0, 0.0, 2.0);
+    at(0.0, 0.0, 2.0);
+    only();
+    assert(raasta_nav_poly_3d_normal(poly(0), spot) == RAASTA_ERR_NONE && there(0.0, -1.0, 0.0) == 1, "its direction");
+    h = height(1.0, 1.0);
+    assert(h == 0.0 && holder(100.0, 0.0, 100.0) == -1, "it has a height, and an end");
+    # rust src/mesh3d.rs: points_on_shared_edge_are_found
+    raasta_nav_mesh_3d_new(mesh);
+    words[0] = 1;
+    slab(0.0, 0.0, 2.0, 2.0, 0.0);
+    var e = add(0, 1, 1.0);
+    words[0] = 0;
+    slab(2.0, 0.0, 4.0, 2.0, 0.0);
+    e = e | add(1, 1, 1.0);
+    h = height(2.0, 1.0);
+    assert(e == RAASTA_ERR_NONE && h == 0.0 && holder(2.0, 0.0, 1.0) == 0, "a point on the side of two");
+    assert(way(2.0, 0.0, 1.0, 3.0, 0.0, 1.0) == 1 && id_at(0) == 1, "... and a path from it");
+    # rust src/mesh3d.rs: to_bytes_capacity_is_exact
+    raasta_buf_drop(&out);
+    e = raasta_nav_mesh_3d_to_bytes(mesh, &out);
+    assert(e == RAASTA_ERR_NONE && out.len == 12 + 2 * (16 + 48 + 4) && out.cap == out.len, "bytes fill a new buffer");
+    # rust src/mesh3d.rs: overlapping_surfaces_pick_nearest_height
+    raasta_nav_mesh_3d_new(mesh);
+    slab(0.0, 0.0, 10.0, 10.0, 5.0);
+    e = add(0, 0, 1.0);
+    slab(0.0, 0.0, 10.0, 10.0, 0.0);
+    e = e | add(1, 0, 1.0);
+    assert(e == RAASTA_ERR_NONE && snap(5.0, 0.1, 5.0) == 1 && spot.y == 0.0, "the floor under a bridge");
+    assert(holder(5.0, 0.0, 5.0) == 1 && holder(5.0, 4.8, 5.0) == 0, "the floor, and the bridge");
+    h = height(5.0, 5.0);
+    assert(h == 5.0, "the height is the first one's");
+    # rust src/mesh3d.rs: sample_height_off_mesh
+    raasta_nav_mesh_3d_new(mesh);
+    h = height(5.0, 5.0);
+    assert(h != h, "no height without polygons");
+    # rust src/mesh3d.rs: snap_to_surface_off_mesh
+    point(7.0, 8.0, 9.0);
+    assert(snap(5.0, 0.0, 5.0) == 0 && there(7.0, 8.0, 9.0) == 1, "... and no ground");
+    return 0;
+}
+
+# mesh3d.rs, random points.
+fn ported_chances() {
+    test_group("1.1.0's tests of random points in space");
+    # rust src/mesh3d.rs: random_point_3d
+    corners = 0;
+    at(0.0, 0.0, 0.0);
+    at(10.0, 0.0, 0.0);
+    at(5.0, 0.0, 10.0);
+    only();
+    assert(chance(0.5, 0.3, 0.3) == 1 && holder(4.5, 0.0, 3.0) == 0, "in a triangle");
+    # rust src/mesh3d.rs: random_point_3d_multiple_samples
+    slab(0.0, 0.0, 10.0, 10.0, 0.0);
+    only();
+    for (var i = 0; i < 10; i += 1) {
+        var some: f64 = f64_from(i) / 10.0;
+        assert(chance(some, 0.4, 0.2) == 1 && spot.y == 0.0, "on a level square");
+    }
+    # rust src/mesh3d.rs: random_point_uniform_in_quad
+    corners = 0;
+    at(0.0, 0.0, 0.0);
+    at(1.0, 0.0, 0.0);
+    at(1.0, 0.0, 1.0);
+    at(0.0, 0.0, 10.0);
+    only();
+    var hits = 0;
+    for (var i = 0; i < 100; i += 1) {
+        for (var j = 0; j < 100; j += 1) {
+            var u: f64 = (f64_from(i) + 0.5) / 100.0;
+            var v: f64 = (f64_from(j) + 0.5) / 100.0;
+            chance(0.5, u, v);
+            var x: f64 = spot.x;
+            var z: f64 = spot.z;
+            hits = hits + (x >= 0.3 && x <= 0.7 && z <= 0.2);
+        }
+    }
+    assert(hits > 85 && hits < 205, "0.08 of 5.5 of them are in 0.08 of the area of 5.5");
+    # On a side at zero, which rounding in f64 took to -1e-17.
+    corners = 0;
+    at(0.1, 0.05, 0.0);
+    at(0.1, 0.05, 0.1);
+    at(0.0, 0.0, 0.1);
+    at(0.0, 0.0, 0.0);
+    only();
+    assert(chance(0.5, 0.875, 0.25) == 1 && raasta_nav_mesh_3d_find_poly_at(mesh, spot) == 0, "it is on the mesh");
+    # rust src/mesh3d.rs: random_point_3d_empty
+    raasta_nav_mesh_3d_new(mesh);
+    assert_eq(chance(0.5, 0.5, 0.5), 0, "none without polygons");
+    return 0;
+}
+
+# Adds the triangle of 1.1.0's chain round (x, 0, z) as the polygon `id`.
+fn tile(id, x: f64, z: f64, a, b, c, cost: f64): i64 {
+    words[0] = a;
+    words[1] = b;
+    words[2] = c;
+    corners = 0;
+    at(x - 0.1, 0.0, z - 0.1);
+    at(x, 0.0, z + 0.1);
+    at(x + 0.1, 0.0, z - 0.1);
+    var n = 3;
+    if (c < 0) { n = 2; }
+    if (b < 0) { n = 1; }
+    return add(id, n, cost);
+}
+
+# mesh3d.rs, a path through cheap polygons.
+fn ported_costs() {
+    test_group("1.1.0's test of costs");
+    # rust src/mesh3d.rs: find_path_optimal_with_cheap_polygons
+    raasta_nav_mesh_3d_new(mesh);
+    var e = tile(0, 0.0, 0.0, 1, 2, -1, 1.0) | tile(1, 10.0, 0.0, 0, 3, 4, 1.0) | tile(2, 0.0, 10.0, 0, 3, -1, 0.01);
+    e = e | tile(3, 9.0, 2.0, 2, 1, -1, 0.01) | tile(4, 20.0, 0.0, 1, -1, -1, 1.0);
+    assert(e == RAASTA_ERR_NONE && way(0.0, 0.0, 0.0, 20.0, 0.0, 0.0) == 5, "the longer way costs less");
+    assert(id_at(0) == 0 && id_at(1) == 2 && id_at(2) == 3 && id_at(3) == 1 && id_at(4) == 4, "... by its polygons");
+    return 0;
+}
+
+# Puts the `n` words of 32 bits that `words` has at the end of the bytes `RNV3` in `out`, and reads them as a mesh.
+fn read_words(n): i64 {
+    out.len = 0;
+    var e = _raasta_buf_cstr(&out, "RNV3");
+    for (var k = 0; k < n; k += 1) { e = e | _raasta_buf_append(&out, &words + 8 * k, 4, 1); }
+    assert_eq(e, RAASTA_ERR_NONE, "bytes");
+    return raasta_nav_mesh_3d_from_bytes(mesh, out.ptr, out.len, 0);
+}
+
+# 1 when the two meshes have the same polygons and shapes, and lists of their own.
+fn same_mesh(a: *RaastaNavMesh3D, b: *RaastaNavMesh3D): i64 {
+    if (a.polys.len != b.polys.len || a.points.len != b.points.len || a.links.len != b.links.len) { return 0; }
+    if (a.shapes.len != b.shapes.len || a.shapes.len != a.polys.len) { return 0; }
+    if (memeq(a.points.ptr, b.points.ptr, 12 * a.points.len) == 0) { return 0; }
+    if (memeq(a.links.ptr, b.links.ptr, 8 * a.links.len) == 0) { return 0; }
+    var corner = b.points.ptr;
+    var link = b.links.ptr;
+    for (var k = 0; k < a.polys.len; k += 1) {
+        var p: *RaastaNavPoly3D = _raasta_solid_poly(a, k);
+        var q: *RaastaNavPoly3D = _raasta_solid_poly(b, k);
+        var c: f64 = p.cost;
+        var d: f64 = q.cost;
+        if (p.id != q.id || c != d) { return 0; }
+        if (p.vertices.len != q.vertices.len || p.neighbors.len != q.neighbors.len) { return 0; }
+        if (q.vertices.ptr != corner || q.neighbors.ptr != link) { return 0; }
+        corner = corner + 12 * q.vertices.len;
+        link = link + 8 * q.neighbors.len;
+        var s: *RaastaSolidShape = _raasta_solid_shape(a, k);
+        var t: *RaastaSolidShape = _raasta_solid_shape(b, k);
+        if (s.upto != t.upto || s.tilt.y != t.tilt.y || s.d.x != t.d.x || s.d.z != t.d.z) { return 0; }
+    }
+    var least: f64 = a.min_cost;
+    var other: f64 = b.min_cost;
+    return least == other;
+}
+
+# Writes the mesh and reads it into another; 1 when that has the same polygons.
+fn through(): i64 {
+    var m: RaastaNavMesh3D;
+    raasta_nav_mesh_3d_init(&m, 0);
+    out.len = 0;
+    var e = raasta_nav_mesh_3d_to_bytes(mesh, &out) | raasta_nav_mesh_3d_from_bytes(&m, out.ptr, out.len, 0);
+    var same = same_mesh(mesh, &m);
+    raasta_nav_mesh_3d_drop(&m);
+    return e == RAASTA_ERR_NONE && same == 1;
+}
+
+# mesh3d.rs, `to_bytes` and `from_bytes`.
+fn ported_bytes() {
+    test_group("1.1.0's tests of the bytes of a mesh in space");
+    # rust src/mesh3d.rs: navmesh3d_bytes_roundtrip
+    ramp();
+    assert_eq(through(), 1, "a square and a ramp");
+    # rust src/mesh3d.rs: navmesh3d_bytes_single_triangle
+    corners = 0;
+    at(0.0, 0.0, 0.0);
+    at(10.0, 0.0, 0.0);
+    at(5.0, 0.0, 10.0);
+    only();
+    assert_eq(through(), 1, "a triangle");
+    assert_eq(raasta_nav_mesh_3d_from_bytes(mesh, out.ptr, out.len, 0), RAASTA_ERR_NONE, "... that is read");
+    var p: *RaastaNavPoly3D = raasta_nav_mesh_3d_get_poly(mesh, 0);
+    assert(p != 0 && p.vertices.len == 3 && p.neighbors.len == 0, "... has three corners and no neighbour");
+    # rust src/mesh3d.rs: navmesh3d_bytes_empty
+    raasta_nav_mesh_3d_new(mesh);
+    assert_eq(through(), 1, "no polygons");
+    # rust src/mesh3d.rs: navmesh3d_bytes_invalid
+    var no = RAASTA_ERR_DESERIALIZE;
+    assert_eq(raasta_nav_mesh_3d_from_bytes(mesh, "BAAD", 4, 0), no, "other bytes");
+    assert_eq(raasta_nav_mesh_3d_from_bytes(mesh, "RNV3", 0, 0), no, "nothing at all");
+    assert_eq(raasta_nav_mesh_3d_from_bytes(mesh, "RNV3", 4, 0), no, "nothing behind the name");
+    # rust src/mesh3d.rs: navmesh3d_bytes_wrong_magic
+    assert_eq(raasta_nav_mesh_3d_from_bytes(mesh, "RNAV\x01\0\0\0\0\0\0\0", 12, 0), no, "a flat mesh");
+    assert_eq(raasta_nav_mesh_3d_from_bytes(mesh, "RNV3\x01\0\0\0\0\0\0\0", 12, 0), RAASTA_ERR_NONE, "one in space");
+    # rust src/mesh3d.rs: from_bytes_rejects_hostile_counts
+    var many = 4294967295;
+    words[0] = 1;
+    words[1] = 1;
+    words[2] = 0;
+    words[3] = many;
+    assert_eq(_raasta_buf_reserve(&out, 100, 1), RAASTA_ERR_NONE, "room for the bytes");
+    fl_fail_after(0);                          # so any allocation would be a refusal of another kind
+    assert_eq(read_words(4), no, "more corners than bytes");
+    words[3] = 0;
+    words[4] = many;
+    assert_eq(read_words(5), no, "more neighbours than bytes");
+    words[1] = many;
+    assert_eq(read_words(2), no, "more polygons than bytes");
+    fl_fail_after(0 - 1);
+    return 0;
+}
+
+# 1 when `err` has the code `e` and that text. It is forgotten then.
+fn refused(err: *RaastaError, e, code, why: cstring): i64 {
+    var good = e == code && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    if (good == 0) {
+        str_print(str_new(err.msg.ptr, err.msg.len));
+        println("");
+    }
+    raasta_error_drop(err);
+    return good;
+}
+
+# What is refused, with the record as it was.
+fn refusals() {
+    test_group("what is refused");
+    var err: RaastaError;
+    var p: RaastaNavPoly3D;
+    var kept: RaastaNavMesh3D;
+    raasta_error_init(&err, 0);
+    raasta_nav_poly_3d_init(&p, 0);
+    ramp();
+    assert_eq(raasta_nav_mesh_3d_clone(&kept, mesh), RAASTA_ERR_NONE, "a copy");
+    var why = "an id or a neighbour that is no 32-bit count";
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    slab(5.0, 5.0, 6.0, 6.0, 0.0);
+    words[0] = 0;
+    for (var way = 0; way < 4; way += 1) {
+        p.id = 2 - 3 * (way == 0) + TOO_MUCH * (way == 1);
+        words[1] = 0 - (way == 2) + TOO_MUCH * (way == 3);
+        assert_eq(raasta_nav_poly_3d_set(&p, &outline, corners, &words, 2), RAASTA_ERR_NONE, "a polygon");
+        assert_eq(refused(&err, raasta_nav_mesh_3d_add_poly(mesh, &p, &err), bad, why), 1, "a number that is no u32");
+        out.len = 3;
+        assert(raasta_nav_poly_3d_to_json(&p, &out) == bad && out.len == 3, "... has no document");
+    }
+    p.id = 4294967295;
+    words[1] = 4294967295;
+    assert_eq(raasta_nav_poly_3d_set(&p, &outline, corners, &words, 2), RAASTA_ERR_NONE, "the largest there are");
+    p.vertices.len = 4294967296 - 8;           # with those of the mesh one too many: it is asked before one is read
+    var e = raasta_nav_mesh_3d_add_poly(mesh, &p, &err);
+    assert_eq(refused(&err, e, RAASTA_ERR_OUT_OF_MEMORY, "a polygon of a mesh"), 1, "more corners than 32 bits count");
+    p.vertices.len = 4;
+    assert_eq(same_mesh(mesh, &kept), 1, "the mesh is as it was");
+    assert_eq(raasta_nav_mesh_3d_add_poly(mesh, &p, 0), RAASTA_ERR_NONE, "... and the largest are none too many");
+    assert(raasta_nav_poly_3d_set(&p, &outline, -1, &words, 0) == bad && p.vertices.len == 4, "fewer than no corners");
+    assert(raasta_nav_poly_3d_set(&p, &outline, 1, &words, -1) == bad && p.vertices.len == 4, "... than no neighbours");
+    raasta_nav_poly_3d_drop(&p);
+    raasta_nav_mesh_3d_drop(&kept);
+    assert_eq(raasta_nav_mesh_3d_clone(&kept, mesh), RAASTA_ERR_NONE, "a copy");
+
+    # Bytes that are none.
+    var no = RAASTA_ERR_DESERIALIZE;
+    var short = "the bytes of a mesh end too early";
+    e = raasta_nav_mesh_3d_from_bytes(mesh, 0, 12, &err);
+    assert_eq(refused(&err, e, no, "no bytes of a mesh in space"), 1, "no bytes");
+    e = raasta_nav_mesh_3d_from_bytes(mesh, "RNV3", -1, &err);
+    assert_eq(refused(&err, e, no, "no bytes of a mesh in space"), 1, "fewer than no bytes");
+    e = raasta_nav_mesh_3d_from_bytes(mesh, "RNV3\x02\0\0\0\0\0\0\0", 12, &err);
+    assert_eq(refused(&err, e, no, "a version that is not known"), 1, "version 2");
+    e = raasta_nav_mesh_3d_from_bytes(mesh, "RNV3", 4, &err);
+    assert_eq(refused(&err, e, no, "a version that is not known"), 1, "no version");
+    e = raasta_nav_mesh_3d_from_bytes(mesh, "RNV3\x01\0\0\0", 8, &err);
+    assert_eq(refused(&err, e, no, short), 1, "no number of polygons");
+    e = raasta_nav_mesh_3d_from_bytes(mesh, "RNV3\x01\0\0\0\x01\0\0\0", 12, &err);
+    assert_eq(refused(&err, e, no, short), 1, "no polygon");
+    assert_eq(same_mesh(mesh, &kept), 1, "the mesh is as it was");
+    raasta_nav_mesh_3d_drop(&kept);
+    return 0;
+}
+
+# 1 when the document `doc` is refused as a mesh, or for `one` as a polygon, for that reason.
+fn unread(one, doc: cstring, why: cstring): i64 {
+    var err: RaastaError;
+    var p: RaastaNavPoly3D;
+    raasta_error_init(&err, 0);
+    raasta_nav_poly_3d_init(&p, 0);
+    var had = mesh.polys.len;
+    var e = RAASTA_ERR_NONE;
+    if (one == 1) { e = raasta_nav_poly_3d_from_json(&p, doc, strlen(doc), &err); }
+    else { e = raasta_nav_mesh_3d_from_json(mesh, doc, strlen(doc), &err); }
+    var kept = p.vertices.len == 0 && p.neighbors.len == 0 && mesh.polys.len == had;
+    return refused(&err, e, RAASTA_ERR_DESERIALIZE, why) & kept;
+}
+
+# Documents that are none, and what is said of them.
+fn documents() {
+    test_group("documents");
+    ramp();
+    assert_eq(unread(0, "{}", "polys: missing"), 1, "a mesh without polygons");
+    assert_eq(unread(0, "{\"polys\":{}}", "polys: expected an array"), 1, "... with something else");
+    var two = "{\"polys\":[[0,[],[],1],[1,[],[-1],1]]}";
+    assert_eq(unread(0, two, "neighbors: expected a 32-bit count"), 1, "... whose second has no good neighbour");
+    assert_eq(unread(1, "[0,[[1,2,3],[3,4]],[],1]", "vertices: expected an array of its length"), 1, "a corner's z");
+    assert_eq(unread(1, "[0,[],7,1]", "neighbors: expected an array"), 1, "a neighbour alone");
+    assert_eq(unread(1, "[0,[],[],\"1\"]", "cost: expected a number"), 1, "a cost");
+    assert_eq(unread(1, "[0,[],[]]", "cost: missing"), 1, "no cost");
+    assert_eq(raasta_nav_mesh_3d_poly_count(mesh), 2, "the mesh is as it was");
+
+    # Row 24: a cost that is infinite is written as `null`, and read again.
+    raasta_nav_mesh_3d_new(mesh);
+    slab(0.0, 0.0, 1.0, 1.0, 0.0);
+    var e = add(0, 0, F64_INFINITY);
+    out.len = 0;
+    e = e | raasta_nav_mesh_3d_to_json(mesh, &out) | raasta_nav_mesh_3d_from_json(mesh, out.ptr, out.len, 0);
+    var p: *RaastaNavPoly3D = poly(0);
+    var c: f64 = p.cost;
+    assert(e == RAASTA_ERR_NONE && c == F64_INFINITY, "a closed polygon stays closed");
+    # What is written goes behind what is there.
+    out.len = 0;
+    e = _raasta_buf_cstr(&out, "[") | raasta_nav_mesh_3d_to_json(mesh, &out);
+    var first = out.len;
+    e = e | raasta_nav_mesh_3d_to_bytes(mesh, &out);
+    assert(e == RAASTA_ERR_NONE && load8(out.ptr) == 91 && load8(out.ptr + 1) == 123, "a document behind a byte");
+    assert(load32(out.ptr + first) == _RAASTA_RNV3 && out.len == first + 12 + 64, "... and bytes behind that");
+    return 0;
+}
+
+# Polygons that a file may have and no ground has.
+fn torn() {
+    test_group("corners that are not finite, and polygons without any");
+    for (var k = 0; k < 24; k += 1) {
+        raasta_nav_mesh_3d_new(mesh);
+        slab(0.0, 0.0, 1.0, 1.0, 0.0);
+        store32(&outline + 4 * (k / 2), 2139095040 + 4194304 * (k % 2));               # an infinity or a NaN
+        assert_eq(add(0, 0, 1.0), RAASTA_ERR_NONE, "a square with one bad number");
+        var h: f64 = height(0.5, 0.5);
+        assert(inside(0.5, 0.0, 0.5) == 0 && holder(0.5, 0.0, 0.5) == -1 && h != h, "... holds nothing");
+        point(7.0, 8.0, 9.0);
+        assert(snap(0.5, 0.0, 0.5) + chance(0.5, 0.5, 0.5) == 0 && there(7.0, 8.0, 9.0) == 1, "... and gives no point");
+        slab(2.0, 0.0, 3.0, 1.0, 0.0);
+        assert_eq(add(1, 0, 1.0), RAASTA_ERR_NONE, "a good one behind it");
+        assert(holder(2.5, 0.0, 0.5) == 1 && way(2.1, 0.0, 0.5, 2.9, 0.0, 0.5) == 1, "... holds what is on it");
+        assert(chance(0.0, 0.0, 0.0) == 1 && there(2.0, 0.0, 0.0) == 1, "... and has the random point");
+    }
+    # A way leads past what has no middle, and never over it.
+    for (var bare = 0; bare < 2; bare += 1) {
+        raasta_nav_mesh_3d_new(mesh);
+        words[0] = 1;
+        words[1] = 2;
+        slab(0.0, 0.0, 1.0, 1.0, 0.0);
+        var e = add(0, 2, 1.0);
+        words[0] = 0;
+        words[1] = 3;
+        slab(1.0, 0.0, 2.0, 1.0, 0.0);
+        store32(&outline + 4, 2143289344);
+        if (bare == 1) { corners = 0; }
+        e = e | add(1, 2, 1.0);
+        slab(0.0, 1.0, 2.0, 9.0, 0.0);
+        e = e | add(2, 2, 1.0);
+        words[0] = 1;
+        words[1] = 2;
+        slab(2.0, 0.0, 3.0, 1.0, 0.0);
+        e = e | add(3, 2, 1.0);
+        assert(e == RAASTA_ERR_NONE && way(0.5, 0.0, 0.5, 2.5, 0.0, 0.5) == 3 && id_at(1) == 2, "the way round it");
+    }
+    # Points that are nowhere.
+    ramp();
+    for (var k = 0; k < 9; k += 1) {
+        var p: HVec3f;
+        put(&p, 1.0, 0.0, 1.0);
+        var bits = 2139095040;
+        if (k / 3 == 1) { bits = 4286578688; }
+        if (k / 3 == 2) { bits = 2143289344; }
+        store32(&p + 4 * (k % 3), bits);
+        point(7.0, 8.0, 9.0);
+        var none = raasta_nav_mesh_3d_snap_to_surface(mesh, &p, spot) + (raasta_nav_mesh_3d_find_poly_at(mesh, &p) + 1);
+        assert(none == 0 && there(7.0, 8.0, 9.0) == 1, "a point that is not finite is on nothing");
+        var e = raasta_nav_mesh_3d_find_path(mesh, &p, point(1.0, 0.0, 1.0), &path, 0);
+        assert(e == RAASTA_ERR_NONE && path.len == 0, "... no path begins there");
+        e = raasta_nav_mesh_3d_find_path(mesh, spot, &p, &path, 0);
+        assert(e == RAASTA_ERR_NONE && path.len == 0, "... or ends");
+        assert_eq(raasta_nav_poly_3d_contains_point_projected(poly(0), &p), 0, "... and no polygon has its foot");
+    }
+    chance(0.0, 0.0, 0.25);
+    var want = load64(spot);
+    assert(chance(F64_NAN, -7.0, 0.25) == 1 && load64(spot) == want, "less than 0, or a NaN, is 0");
+    chance(1.0, 0.25, 1.0);
+    want = load64(spot);
+    assert(chance(F64_INFINITY, 0.25, 1.5) == 1 && load64(spot) == want, "more than 1 is 1");
+    return 0;
+}
+
+# Ids that are not a polygon's place, and polygons of the mesh that are added to it again.
+fn places() {
+    test_group("polygons and their places");
+    raasta_nav_mesh_3d_default(mesh);
+    var p, n = raasta_nav_mesh_3d_polys(mesh);
+    assert(p == 0 && n == 0 && raasta_nav_mesh_3d_get_poly(mesh, 0) == 0, "an empty mesh has no polygons");
+    var least: f64 = mesh.min_cost;
+    assert(least == F64_INFINITY, "... and no least cost");
+    slab(0.0, 0.0, 1.0, 1.0, 0.0);
+    assert_eq(add(5, 0, 1.0), RAASTA_ERR_NONE, "a polygon with an id that is not its place");
+    assert(raasta_nav_mesh_3d_get_poly(mesh, 5) == 0 && raasta_nav_mesh_3d_get_poly(mesh, 0) == 0, "no id finds it");
+    assert_eq(holder(0.5, 0.0, 0.5), 5, "... but a point does");
+    assert_eq(raasta_nav_mesh_3d_get_poly(mesh, -1), 0, "nor is there one below 0");
+
+    # One of the mesh's own, as it is and as a changed copy of its record, while the blocks move.
+    ramp();
+    var e = RAASTA_ERR_NONE;
+    for (var k = 2; k < 60; k += 1) {
+        var own: RaastaNavPoly3D = *poly(k - 2);
+        own.id = k;
+        own.cost = f64_from(k) / 100.0;
+        if (k % 3 == 0) { e = e | raasta_nav_mesh_3d_add_poly(mesh, poly(k - 2), 0); }
+        else { e = e | raasta_nav_mesh_3d_add_poly(mesh, &own, 0); }
+    }
+    assert(e == RAASTA_ERR_NONE && raasta_nav_mesh_3d_poly_count(mesh) == 60, "sixty polygons");
+    var good = 1;
+    for (var k = 0; k < 60; k += 1) {
+        var q: *RaastaNavPoly3D = poly(k);
+        good = good && q.vertices.len == 4 && q.neighbors.len == 1 && load64(q.neighbors.ptr) == 1 - k % 2;
+        var from: *HVec3f = _raasta_vec3_at(q.vertices.ptr);
+        var x: f64 = from.x;
+        good = good && x == 2.0 * f64_from(k % 2);
+        if (k > 1) { good = good && q.id == k - 2 * (k % 3 == 0); }
+    }
+    assert_eq(good, 1, "... each a copy of the first two");
+    assert_eq(through(), 1, "... and their lists lie behind each other");
+    least = mesh.min_cost;
+    var two: f32 = 0.02;
+    var want: f64 = two;
+    assert(least == want, "the least cost is the third's");
+    e = add(60, 0, F64_NAN);
+    least = mesh.min_cost;
+    assert(e == RAASTA_ERR_NONE && least == want, "... whatever a NaN is");
+
+    # A polygon that is copied out of a mesh lives on its own.
+    var copy: RaastaNavPoly3D;
+    assert_eq(raasta_nav_poly_3d_clone(&copy, poly(1)), RAASTA_ERR_NONE, "a copy of a polygon");
+    raasta_nav_mesh_3d_drop(mesh);
+    var held = raasta_nav_poly_3d_contains_point_projected(&copy, point(3.0, 1.0, 1.0));
+    assert(held == 1 && copy.id == 1 && copy.cost == 1.0, "... without its mesh");
+    raasta_nav_poly_3d_drop(&copy);
+    assert(copy.id == 0 && copy.vertices.len == 0 && copy.neighbors.len == 0, "... until it is dropped");
+    return 0;
+}
+
+var given = 0;                     # blocks that the Allocator below handed out
+
+# Hands out a block of the freelist, and counts it.
+fn count_alloc(state, n): i64 {
+    given = given + 1;
+    return fl_alloc(n);
+}
+
+# Takes a block back.
+fn count_free(state, p): i64 { return fl_free(p); }
+
+# The k-th of the calls that can run out of memory, on records that hold something. Each leaves them as they were, or
+# a new one empty: 1 when it did, or went well. The code is put at `code`.
+fn try(k, room, code): i64 {
+    var err: RaastaError;
+    var m: RaastaNavMesh3D;
+    var m2: RaastaNavMesh3D;
+    var p: RaastaNavPoly3D;
+    var p2: RaastaNavPoly3D;
+    var text: RaastaBuf;
+    var ids: i64[4];
+    var a: HVec3f;
+    var b: HVec3f;
+    raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
+    raasta_nav_poly_3d_init(&p, 0);
+    raasta_nav_poly_3d_init(&p2, 0);
+    raasta_nav_mesh_3d_init(&m, 0);
+    raasta_nav_mesh_3d_init(&m2, 0);
+    raasta_buf_init(&text, 0);
+    for (var i = 0; i < 4; i += 1) { ids[i] = i; }
+    put(&a, 0.5, 0.0, 0.5);
+    put(&b, 3.5, 1.5, 0.5);
+    ramp();
+    slab(5.0, 5.0, 6.0, 6.0, 0.0);
+    var e = raasta_nav_poly_3d_set(&p, &outline, corners, &ids, 1) | raasta_nav_mesh_3d_clone(&m, mesh);
+    p.id = 7;
+    out.len = 0;
+    if (k == 4) { e = e | raasta_nav_mesh_3d_to_bytes(mesh, &out); }
+    if (k == 5) { e = e | raasta_nav_mesh_3d_to_json(mesh, &out); }
+    if (k == 6) { e = e | raasta_nav_poly_3d_to_json(&p, &out); }
+    if (k == 10) { e = e | _raasta_buf_append(&text, &ids, 1, 8); } else { e = e | _raasta_buf_cstr(&text, "["); }
+    var had = text.len;
+    assert_eq(e, RAASTA_ERR_NONE, "what is there before");
+    fl_fail_after(room);
+    if (k == 0) { e = raasta_nav_mesh_3d_add_poly(&m, &p, &err); }
+    if (k == 1) { e = raasta_nav_mesh_3d_clone(&m2, &m); }
+    if (k == 2) { e = raasta_nav_poly_3d_clone(&p2, &p); }
+    if (k == 3) { e = raasta_nav_poly_3d_set(&p, &ids, 2, &ids, 3); }
+    if (k == 4) { e = raasta_nav_mesh_3d_from_bytes(&m, out.ptr, out.len, &err); }
+    if (k == 5) { e = raasta_nav_mesh_3d_from_json(&m, out.ptr, out.len, &err); }
+    if (k == 6) { e = raasta_nav_poly_3d_from_json(&p2, out.ptr, out.len, &err); }
+    if (k == 7) { e = raasta_nav_mesh_3d_to_bytes(&m, &text); }
+    if (k == 8) { e = raasta_nav_mesh_3d_to_json(&m, &text); }
+    if (k == 9) { e = raasta_nav_poly_3d_to_json(&p, &text); }
+    if (k == 10) { e = raasta_nav_mesh_3d_find_path(&m, &a, &b, &text, &err); }
+    fl_fail_after(0 - 1);
+    var good = 1;
+    if (e != RAASTA_ERR_NONE) {
+        good = e == RAASTA_ERR_OUT_OF_MEMORY && same_mesh(mesh, &m) == 1 && m2.polys.ptr == 0 && m2.links.ptr == 0;
+        good = good && p.vertices.len == 4 && p.neighbors.len == 1 && p.id == 7 && p2.vertices.ptr == 0 && p2.id == 0;
+        good = good && p2.neighbors.ptr == 0 && text.len == had;
+        if (k == 0 || (k > 3 && k < 7) || k == 10) { good = good && err.code == e && err.msg.len > 0; }
+        if (k == 10) { good = good && load64(text.ptr) == 0; }
+    } else {
+        if (k == 0) { good = m.polys.len == 3; }
+        if (k == 1) { good = same_mesh(&m, &m2); }
+        if (k == 2 || k == 6) { good = p2.id == 7 && p2.vertices.len == 4 && p2.neighbors.len == 1; }
+        if (k == 3) { good = p.vertices.len == 2 && p.neighbors.len == 3; }
+        if (k == 4 || k == 5) { good = same_mesh(mesh, &m); }
+        if (k > 6 && k < 10) { good = text.len > had; }
+        if (k == 10) { good = text.len == 2 && load64(text.ptr) == 0 && load64(text.ptr + 8) == 1; }
+    }
+    store64(code, e);
+    raasta_nav_mesh_3d_drop(&m);
+    raasta_nav_mesh_3d_drop(&m2);
+    raasta_nav_poly_3d_drop(&p);
+    raasta_nav_poly_3d_drop(&p2);
+    raasta_buf_drop(&text);
+    return good;
+}
+
+# A mesh whose counts are near the most that 32 bits hold has no room for more, however much memory there is.
+fn most() {
+    test_group("the most that a mesh holds");
+    var full = 4294967295;
+    var m: RaastaNavMesh3D;
+    raasta_nav_mesh_3d_init(&m, 0);
+    m.polys.cap = 1000 * full;                                 # bytes that are not there: so no block has to grow
+    m.shapes.cap = 1000 * full;
+    m.points.cap = 1000 * full;
+    m.links.cap = 1000 * full;
+    assert_eq(_raasta_solid_room(&m, full, full, full), RAASTA_ERR_NONE, "as many as there can be");
+    assert_eq(_raasta_solid_room(&m, full + 1, 0, 0), RAASTA_ERR_OUT_OF_MEMORY, "one polygon more");
+    assert_eq(_raasta_solid_room(&m, 0, full + 1, 0), RAASTA_ERR_OUT_OF_MEMORY, "one corner more");
+    assert_eq(_raasta_solid_room(&m, 0, 0, full + 1), RAASTA_ERR_OUT_OF_MEMORY, "one neighbour more");
+    m.polys.len = 1;                           # where no polygon is, but no block moves either
+    assert_eq(_raasta_solid_room(&m, full, 0, 0), RAASTA_ERR_OUT_OF_MEMORY, "one that is there counts too");
+    m.polys.len = 0;
+    m.points.len = full;
+    m.links.len = full;
+    assert_eq(_raasta_solid_room(&m, 1, 0, 0), RAASTA_ERR_NONE, "a polygon without corners has room");
+    assert_eq(_raasta_solid_room(&m, 1, 1, 0), RAASTA_ERR_OUT_OF_MEMORY, "one with a corner has none");
+    assert_eq(_raasta_solid_room(&m, 1, 0, 1), RAASTA_ERR_OUT_OF_MEMORY, "nor has one with a neighbour");
+    return 0;
+}
+
+# What records hold is their Allocator's `a`, whichever way it came to them, and what they held before is given back.
+fn owners(a) {
+    test_group("whose memory it is");
+    var p: RaastaNavPoly3D;
+    var q: RaastaNavPoly3D;
+    var m: RaastaNavMesh3D;
+    raasta_nav_poly_3d_init(&p, a);
+    raasta_nav_mesh_3d_init(&m, a);
+    slab(0.0, 0.0, 1.0, 1.0, 0.0);
+    words[0] = 0;
+    p.cost = 0.5;
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < 2; k += 1) {                           # the second time each has something already
+        e = e | raasta_nav_poly_3d_set(&p, &outline, corners, &words, 1);
+        assert(e == RAASTA_ERR_NONE && p.vertices.owner == a && p.neighbors.owner == a, "a polygon's");
+        out.len = 0;
+        e = raasta_nav_poly_3d_to_json(&p, &out) | raasta_nav_poly_3d_from_json(&p, out.ptr, out.len, 0);
+        assert(e == RAASTA_ERR_NONE && p.vertices.owner == a && p.vertices.len == 4, "a polygon's that is read");
+        e = raasta_nav_mesh_3d_add_poly(&m, &p, 0);
+        out.len = 0;
+        e = e | raasta_nav_mesh_3d_to_json(&m, &out) | raasta_nav_mesh_3d_from_json(&m, out.ptr, out.len, 0);
+        assert(e == RAASTA_ERR_NONE && m.polys.owner == a && m.links.owner == a, "a mesh's that is read");
+        out.len = 0;
+        e = raasta_nav_mesh_3d_to_bytes(&m, &out) | raasta_nav_mesh_3d_from_bytes(&m, out.ptr, out.len, 0);
+        assert(e == RAASTA_ERR_NONE && m.polys.owner == a && m.polys.len == k + 1, "... from bytes");
+    }
+    e = raasta_nav_poly_3d_clone(&q, _raasta_solid_poly(&m, 0));
+    assert(e == RAASTA_ERR_NONE && q.vertices.owner == a && q.cost == 0.5, "a copy of a mesh's polygon");
+    raasta_nav_poly_3d_drop(&p);
+    raasta_nav_poly_3d_drop(&q);
+    raasta_nav_mesh_3d_drop(&m);
+    assert(p.vertices.owner == a && p.neighbors.owner == a && m.links.owner == a, "a record that is dropped keeps it");
+    return 0;
+}
+
+# Every allocation of every call is refused in turn.
+fn memory() {
+    test_group("memory that runs out");
+    ramp();
+    out.len = 0;
+    assert_eq(_raasta_buf_reserve(&out, 4096, 1), RAASTA_ERR_NONE, "room for a document");
+    raasta_nav_mesh_3d_drop(mesh);
+    var live = fl_live_count();
+    for (var k = 0; k < 11; k += 1) {
+        var good = 1;
+        var refusals = 0;
+        for (var room = 0; room < 60; room += 1) {
+            var code = 0;
+            good = good & try(k, room, &code);
+            raasta_nav_mesh_3d_drop(mesh);
+            if (code == RAASTA_ERR_NONE) { break; }
+            refusals = refusals + 1;
+        }
+        assert(good == 1 && refusals > 0 && refusals < 60, "a call without memory changes nothing");
+    }
+    assert_eq(fl_live_count(), live, "every block is given back");
+
+    # What a mesh holds is its Allocator's, and a search has its own blocks from the freelist.
+    var a = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    var m: RaastaNavMesh3D;
+    var other: RaastaNavMesh3D;
+    raasta_nav_mesh_3d_init(&m, a);
+    ramp();
+    out.len = 0;
+    var e = raasta_nav_mesh_3d_to_bytes(mesh, &out) | raasta_nav_mesh_3d_from_bytes(&m, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && given == 4 && m.polys.owner == a, "a mesh that is read has four blocks");
+    assert(m.points.cap == 12 * m.points.len, "... no larger than it needs");
+    e = raasta_nav_mesh_3d_clone(&other, &m);
+    assert(e == RAASTA_ERR_NONE && given == 8 && other.links.owner == a, "... and so has a copy");
+    raasta_nav_mesh_3d_drop(&m);
+    raasta_nav_mesh_3d_drop(&other);
+    raasta_nav_mesh_3d_drop(mesh);
+    assert(m.polys.owner == a && fl_live_count() == live, "... which are given back");
+    owners(a);
+    assert_eq(fl_live_count(), live, "nothing of what was replaced is left");
+
+    # A first polygon that finds memory for a part of what it needs is not there.
+    slab(0.0, 0.0, 1.0, 1.0, 0.0);
+    fl_fail_after(3);
+    e = add(0, 0, 1.0);
+    fl_fail_after(0 - 1);
+    var p, n = raasta_nav_mesh_3d_polys(mesh);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && mesh.polys.ptr != 0 && p == 0 && n == 0, "memory and no polygon");
+    raasta_nav_mesh_3d_drop(mesh);
+    return 0;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh3D;
+    var p: HVec3f;
+    mesh = &m;
+    spot = &p;
+    raasta_nav_mesh_3d_init(mesh, 0);
+    ported_polygons();
+    ported_meshes();
+    ported_heights();
+    ported_chances();
+    ported_costs();
+    ported_bytes();
+    refusals();
+    documents();
+    torn();
+    places();
+    most();
+    memory();
+    raasta_nav_mesh_3d_drop(mesh);
+    raasta_buf_drop(&out);
+    raasta_buf_drop(&path);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

@@ -66,6 +66,7 @@ modules = [
     "src/smooth.cyr",
     "src/smooth_round.cyr",
     "src/corridor.cyr",
+    "src/mesh3d.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

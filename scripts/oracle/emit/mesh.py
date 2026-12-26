@@ -11,6 +11,7 @@ each; the answers to several questions about a mesh are one text, in which `-` s
 import math
 import random
 import struct
+from itertools import product
 
 import golden as G
 import mpfr_ref as M
@@ -18,6 +19,8 @@ from model import jsontext as J
 from model import mesh as model
 from model import navbytes as N
 from model.plane import centroid, gap2, holds, nearest_on_polygon, next32
+
+from sweeps import mesh as S
 
 from . import json as JSON
 from .triangulate import ELL, HUGE, INF, LEAST, NAN, REFUSED, f32s, gon, points_token, square
@@ -76,13 +79,17 @@ def points_text(points):
     return G.s(",".join("-" if p is None else hexed([p]) for p in points))
 
 
+def points_token3(some):
+    return G.s("".join(f"{M.bits32(c):08x}" for p in some for c in p))
+
+
 def asked(m, mesh, points, rays, chances, note=""):
     """All that a mesh is asked about points."""
     t = token(mesh)
     m.row("NavMesh::find_poly_at", "S", [t, points_token(points)], [G.s(",".join("-" if (k := mesh.find_poly_at(p)) is None else str(k) for p in points))], note)
     m.row("NavMesh::closest_point", "A", [t, points_token(points)], [points_text([mesh.closest_point(p) for p in points])], note)
     m.row("NavMesh::raycast", "A", [t, points_token([p for r in rays for p in r])], [points_text([mesh.raycast(*r) for r in rays])], note)
-    m.row("NavMesh::random_point", "A", [t, G.s("".join(f"{M.bits32(c):08x}" for r in chances for c in r))], [points_text([mesh.random_point(*r) for r in chances])], note)
+    m.row("NavMesh::random_point", "A", [t, points_token3(chances)], [points_text([mesh.random_point(*r) for r in chances])], note)
 
 
 EDGES = (0.0, -0.0, 1.0, 1 - 2.0 ** -24, .5, LEAST)
@@ -305,6 +312,21 @@ def documents(m, rng):
         m.row("serde_json::to_string<NavMesh>", "A", [token(mesh)], [G.s(J.text("NavMesh", [value])[0])])
 
 
+def at_zero(m, rng):
+    """Random points beside a side at zero, where the next f32 number is nearer than what f64 is off by."""
+    for _ in range(40):
+        mesh = model.NavMesh()
+        mesh.add_poly(model.NavPoly(0, S.at_zero(rng)))
+        m.row("NavMesh::random_point", "A", [token(mesh), points_token3(chances := list(S.on_a_side(rng, 1024)))], [points_text([mesh.random_point(*r) for r in chances])], "a side at zero")
+
+
+def at_minus_zero(m):
+    mesh = model.NavMesh()
+    mesh.add_poly(model.NavPoly(0, [(-0.0, -0.0), (1.0, -1.0), (2.0, 1.0)]))
+    chances = list(product((-0.0, 0.0, .5), repeat=3))
+    m.row("NavMesh::random_point", "A", [token(mesh), points_token3(chances)], [points_text([mesh.random_point(*r) for r in chances])], "a corner at -0")
+
+
 def emit():
     m = G.Module("mesh")
     polygons(m, random.Random(2201))
@@ -316,4 +338,6 @@ def emit():
     files(m, random.Random(2207))
     documents(m, random.Random(2208))
     hairs(m, random.Random(2209))
+    at_zero(m, random.Random(2210))
+    at_minus_zero(m)
     return m

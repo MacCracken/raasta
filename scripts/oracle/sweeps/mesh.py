@@ -402,16 +402,23 @@ def judge_closest(polys, p, got):
     least, _ = plane.nearest_points(polys, point(p))
     if not any(plane.contains(v, point(got)) for v in polys):
         # A corner sharper than an f32 can fill holds none of the nine points about the one wanted.
-        if all(plane.nearest_points(polys, point(c))[0] for c in nine(got)):
+        if all(plane.nearest_points(polys, point(c))[0] for c in nine(got, polys)):
             return
         raise Wrong(f"{got} is not on the mesh")
     if distance(point(p), point(got)) > root(least) + q(3 * max(map(ulp, got))):
         raise Wrong(f"{got} is {float(distance(point(p), point(got))):.9g} away, the nearest {float(root(least)):.9g}")
 
 
-def nine(p):
-    return [(x, y) for x in (flat.next32(p[0], False), p[0], flat.next32(p[0], True))
-            for y in (flat.next32(p[1], False), p[1], flat.next32(p[1], True))]
+def beside(p, polys):
+    """For each coordinate of an f32 point the ones a step to either side. A step is one of f32, but at least 2⁻⁴⁶ of the largest coordinate
+    of the polygons, which is more than f64 is off by."""
+    room = max(abs(c) for v in polys for x in v for c in x) / 2 ** 46
+    return [(min(flat.next32(c, False), M.f32(float(q(c) - room))), c, max(flat.next32(c, True), M.f32(float(q(c) + room)))) if abs(c) < 1e38 else (c,)
+            for c in p]
+
+
+def nine(p, polys):
+    return list(product(*beside(p, polys)))
 
 
 def judge_ray(polys, o, d, got):
@@ -435,9 +442,15 @@ def chances(rng, rules, t):
             r = [rng.choice((0.0, 1 - 2.0 ** -24, .5, M.f32(rng.random() * (1 - 2 ** -24)))) for _ in range(3)]
             got = mesh.random_point(*r)
             on = got is not None and any(plane.contains(v, point(got)) for v in polys)
-            if got and not on and all(plane.nearest_points(polys, point(c))[0] for c in nine(got)):
+            if got and not on and all(plane.nearest_points(polys, point(c))[0] for c in nine(got, polys)):
                 on = True                                       # a needle's tip
             t.add("random_point, on the mesh", wrong="" if on else f"{got} for {r}", says=says)
+        ring = at_zero(rng)
+        alone = model.NavMesh(rules)
+        alone.add_poly(model.NavPoly(0, ring))
+        for r in on_a_side(rng, 1024):
+            got = alone.random_point(*r)
+            t.add("random_point, on a side at zero", wrong="" if plane.contains([point(c) for c in ring], point(got)) else f"{got} for {r}", says=f"{ring}")
         n = 4096
         points = [mesh.random_point(M.f32((k + .5) / n), radical(k, 2), radical(k, 3)) for k in range(n)]
         whole = sum(abs(plane.area2(v)) for v in polys)
@@ -447,6 +460,23 @@ def chances(rng, rules, t):
             share = float(sum(below(v, axis, cut) for v in polys) / whole)
             got = sum((p[axis] < cut) + (p[axis] <= cut) for p in points if p) / (2 * n)      # one on the cut lies on both sides
             t.add("random_point, evenly spread", wrong="" if abs(got - share) < .02 else f"{got:.3f} below {float(cut)}, not {share:.3f}", says=says)
+
+
+def at_zero(rng):
+    """A rectangle with a side or two on the axes, from any corner on."""
+    w, h = (M.f32(rng.uniform(.1, 9)) for _ in range(2))
+    x, y = rng.choice(((0.0, 0.0), (-w, 0.0), (0.0, -h), (-w, -h), (0.0, 1.0), (1.0, -h)))
+    ring = [tuple(map(M.f32, c)) for c in ((x, y), (x + w, y), (x + w, y + h), (x, y + h))]
+    k = rng.randrange(4)
+    return ring[k:] + ring[:k]
+
+
+def on_a_side(rng, n):
+    """Numbers for random points of a rectangle that come to lie on the side opposite its first corner, or beside that."""
+    for _ in range(30):
+        k = rng.randint(n // 2, n - 1)
+        yield (.5, k / n, 2 - 2 * k / n)
+        yield (.5, k / n / 2, 1 - k / n)
 
 
 def radical(k, base):
@@ -1004,7 +1034,7 @@ for rule, names in {
     "every_border": "mesh_paths carved", "cost_checked": "mesh_paths odd_inputs", "walk_to_links": "mesh_paths",
     "nearest_end": "mesh_paths far_beside", "partial_charged": "mesh_paths", "overlap_blocks": "carved", "finite_only": "spots odd_inputs",
     "chances_held": "odd_inputs",
-    "on_the_mesh": "spots chances", "whole_border": "strung", "exact_border": "strung", "far_border": "crossings",
+    "on_the_mesh": "spots chances", "noise_room": "chances", "whole_border": "strung", "exact_border": "strung", "far_border": "crossings",
     "once": "strung sleeves corridors", "loops_cut": "corridors pushed_off", "goal_kept": "corridors", "tail_met": "floors", "behind_led": "pushed_back",
 }.items():
     needs(rule, names)

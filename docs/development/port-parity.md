@@ -317,6 +317,8 @@ what was loaded when (row 73). One choice was the maintainer's, E24 (plan §3.4,
   polygon's infinite cost is read as for grids (row 24).
 - A polygon whose id is not its index can be neither entered nor left, as in a flat mesh; that holds across tiles and layers too.
 
+`mesh3d` has the ones that concern it since M5 part 1, in its comments. The others are for `tiled` and `multilayer`.
+
 **Changed in the solvers**: the centroid of a polygon in space, the polygons a point is on, and paths over ground in space, over tiles and over
 layers have judges of their own, with the near tile or layer first; and nothing leads into ground of infinite cost. Each has a second method.
 `truth_check.py`: 25 checks, 81,986 cases, 93 of 93 planted faults caught.
@@ -579,6 +581,44 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
+
+## Meshes in space, M5 part 1
+
+**The model was corrected first**, as for the flat mesh in M4: no path leads through a polygon without corners or with one that is not finite, and random numbers are held to 0 to 1 (ADR 005 rows 129, 130
+and 134, which hold in space too). Two sums that Python keeps more exactly than plain additions do are now made of plain additions. The first replay agreed on 3,313 of 3,317 rows. The other four were one mesh, with a corner whose
+height alone is no number: the port held nothing on it, as it says, and the model still found it from above. The model holds nothing on it now either.
+
+**The new fuzzer found a fault that the truth had excused.** Its ground is made of level tiles, ramps and walls with corners at whole numbers, so whole numbers judge each answer. On three of 24 seeds other than its own a random
+point was on no polygon. Rounding in f64 had taken it from a side at x = 0 to -3·10⁻¹⁷. `random_point` looks at the f32 points around such a point for one that the mesh holds, but beside zero those are far closer together than what
+f64 is off by, so none of them was back on the tile. The sweeps passed over it as the tip of a needle, where no f32 point need be on the mesh. It takes numbers that lead exactly to a side, which a grid of samples has and random ones have not: of 850,000 on
+rectangles with a side at zero 1,148 were lost.
+
+- **The truth is strict now**: a step around a point is one of f32, but at least 2⁻⁴⁶ of the largest coordinate, and only where none of those is on the mesh is a point excused. Two new cases ask for points on a side at zero.
+- **The rule is corrected** in the model and in both ports, for the flat mesh had it too (row 54). Without it the truth objects to 125 of 2,160 points on a flat mesh and to 122 of 2,880 in space. Five rows of `mesh` had recorded such points.
+- After that the fuzzer passed with 30 other seeds.
+
+**A first look before the sides.** Whether a polygon has a point's foot takes 118 ns to ask, and a mesh asks every polygon. Now it is passed over when the foot is more than √2 times as far from its first corner as its farthest corner is, with
+room for what rounding may have done to the plane's direction. The model does the same. On 1,024 polygons `find_poly_at` takes 0.055 ms instead of 0.12, and `find_path` from corner to corner 0.52 instead of 0.62, on a busy host. 1.1.0 has no bench of
+its mesh in space, so nothing of this is in the record.
+
+**Other rows than the committed ones** were put to the port: ten other seeds of the same generators, 35,887 rows. One differed, by the sign of a zero: a random number of -0 is 0 for the port, and was -0 for the model, which follows the port now. Both meshes have a row for it.
+All others agreed.
+
+**Planted faults: 886 of 945 are caught** in `mesh3d` and in what `mesh_search`, `mesh` and `plane` gained, by the golden rows, the suites and the fuzzers. They are every simple change of every line, as in M4 part 5. An untouched copy passes.
+The 59 that are left change no answer that any row shows:
+
+- fifteen take away a trace span, which only the build with `RAASTA_LOGGING` shows;
+- eleven change how much room is left for rounding, in the foot's sides and in the first look; there is sixteen times as much as is needed, and half a million random points far above needles showed no difference;
+- twelve move a tie, or a test against 0 where 0 gives the same;
+- twenty-one take away a quick look before an exact one, check again what is checked elsewhere, or set a number that is not read. One of them could change a random point in a triangle by the last bit of an f64.
+
+The first round left 64 of 948. Five were gaps, and are closed: what a new polygon costs, the middle and the direction of a polygon without area right after another one, a plane that an infinite corner tilts, and the limit on polygons that are there already. The
+others changed code that did nothing, and it is gone.
+
+**Do the sweeps see a fault?** 183, made in the same way in the model: 152 are found by a fair share of each sweep, and golden rows see six more. Twenty-five change nothing: ties, looks that only save time, the room for rounding in the first look, and
+branches that only 1.1.0's own rules reach.
+
+**The gate** passed whole at the first run, on x86_64, PE (wine) and aarch64 (qemu): 594,850 sweep cases with 0 wrong, each of the 76 repairs needed, and 46 of 46 planted faults caught.
 
 ## Strings and corridors, M4 part 5
 

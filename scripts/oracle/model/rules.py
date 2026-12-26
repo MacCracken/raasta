@@ -51,6 +51,7 @@ class Rules:
     finite_only: bool = True        # M28: a point or a direction that is not finite has no answer, and a polygon with such a corner gives none
     chances_held: bool = True       # a number for a random point that is outside [0, 1] counts as the nearer end, and a NaN as 0
     on_the_mesh: bool = True        # a point given as on the mesh is rounded to one the mesh holds (P4)
+    noise_room: bool = True         # ... also near zero, where the f32 points lie closer together than what f64 is off by (M5)
     whole_border: bool = True       # M3: a portal is the whole border of two polygons
     exact_border: bool = True       # M26: edges that lie exactly along each other meet at any scale
     far_border: bool = True         # a vertex rounded onto a long edge is still on it far from the origin (P4)

@@ -37,6 +37,7 @@ from emit import batch as emit_batch, dstar as emit_dstar, grid as emit_grid, gr
 from emit import hpa as emit_hpa, influence as emit_influence, json as emit_json, logging as emit_logging, path as emit_path, query as emit_query  # noqa: E402
 from emit import corridor as emit_corridor  # noqa: E402
 from emit import mesh as emit_mesh  # noqa: E402
+from emit import mesh3d as emit_mesh3d  # noqa: E402
 from emit import mesh_carve as emit_mesh_carve  # noqa: E402
 from emit import mesh_erode as emit_mesh_erode  # noqa: E402
 from emit import mesh_search as emit_mesh_search  # noqa: E402
@@ -221,7 +222,7 @@ COMMITTED = {"src/constants.cyr": constants_file, "tests/parity_const.cyr": pari
 MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit, emit_logging.emit, emit_grid.emit,
            emit_search.emit, emit_query.emit, emit_influence.emit, emit_dstar.emit, emit_incremental.emit, emit_batch.emit, emit_hpa.emit,
            emit_triangulate.emit, emit_mesh.emit, emit_offmesh.emit, emit_mesh_search.emit, emit_mesh_carve.emit,
-           emit_mesh_erode.emit, emit_smooth.emit, emit_corridor.emit)
+           emit_mesh_erode.emit, emit_smooth.emit, emit_corridor.emit, emit_mesh3d.emit)
 
 
 def committed():

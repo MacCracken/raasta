@@ -583,6 +583,9 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-26**: M5's first part is done: the mesh in space. It brought up no choice. Its search is shared, in `mesh_search`, for the tiled and the
+  layered mesh to use. Its fuzzer found random points a hair off the ground beside a side at zero, in the flat mesh too, which the truth had excused as the tips of needles
+  (ADR 005 row 54, [`port-parity.md`](port-parity.md)). Its differences from 1.1.0 in how answers come out are row 144.
 - **2026-12-26**: M4's fifth part is done, and with it M4: waypoints, portals and strings, the string for an agent with a radius in a module of its
   own, `smooth_round`, and path corridors. It brought up no choice, but two rules of `replan_local` that 1.1.0 breaks (ADR 005 rows 141 and 142), and a gap in P4's method
   for `funnel_portals`, which the truth had not asked about: sleeves with a wall on either side ([`port-parity.md`](port-parity.md)). Its differences from 1.1.0 are rows 140 to 143.
