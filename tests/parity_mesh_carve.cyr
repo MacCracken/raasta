@@ -1,0 +1,177 @@
+# parity_mesh_carve.cyr — the replay of the golden modules `mesh_carve` and `mesh_erode`, for tests/parity.tcyr.
+# scripts/oracle/emit/mesh_carve.py and mesh_erode.py say how a row is written. It needs tests/parity_mesh_search.cyr
+# for numbers and paths.
+
+# ObstacleCarver: a carver's document, a mesh, and what is done to the carver.
+fn _par_carver(): i64 {
+    var c: RaastaObstacleCarver;
+    var m: RaastaNavMesh;
+    var bytes: RaastaBuf;
+    var gave: RaastaBuf;
+    var text: RaastaBuf;
+    var size = 0;
+    raasta_obstacle_carver_init(&c, 0);
+    raasta_nav_mesh_init(&m, 0);
+    raasta_buf_init(&bytes, 0);
+    raasta_buf_init(&gave, bump_allocator());
+    raasta_buf_init(&text, bump_allocator());
+    var doc = _par_in_text(0, &size);
+    var e = raasta_obstacle_carver_from_json(&c, doc, size, 0);
+    var len = _par_hex(1, &bytes);
+    e = e | raasta_nav_mesh_from_bytes(&m, bytes.ptr, len, 0);
+    var steps = _par_in_text(2, &size);
+    var i = 0;
+    while (i < size && e == RAASTA_ERR_NONE) {
+        var way = load8(steps + i);
+        i = i + 1;
+        if (way == 126) {                      # `~`
+            raasta_obstacle_carver_clear(&c);
+            i = i + 1;
+            continue;
+        }
+        var got = 0 - 7;
+        if (way == 45) {                       # `-`
+            var k = _par_number(steps, size, &i);
+            e = raasta_obstacle_carver_remove_obstacle(&c, &m, k, &got, 0);
+        } else {
+            var shape: RaastaCarveShape;
+            var a: HVec2f;
+            var b: HVec2f;
+            a.x = _par_digits(steps + i);
+            a.y = _par_digits(steps + i + 8);
+            b.x = _par_digits(steps + i + 16);
+            if (way == 99) {                   # `c`
+                raasta_carve_shape_circle(&shape, &a, b.x);
+                i = i + 25;
+            } else {
+                b.y = _par_digits(steps + i + 24);
+                raasta_carve_shape_rect(&shape, &a, &b);
+                i = i + 33;
+            }
+            e = raasta_obstacle_carver_add_obstacle(&c, &m, &shape, &got, 0);
+        }
+        e = e | _par_put_word(&gave, "") | _raasta_buf_int(&gave, got);
+    }
+    e = e | raasta_obstacle_carver_to_json(&c, &text);
+    if (_par_got_refusal(e) == 0) {
+        _par_got_bytes(115, text.ptr, text.len);
+        _par_got_bytes(115, gave.ptr, gave.len);
+        raasta_buf_init(&text, bump_allocator());
+        for (var id = 0; id < 10 && e == RAASTA_ERR_NONE; id += 1) {
+            e = _raasta_buf_int(&text, raasta_obstacle_carver_is_blocked(&c, id));
+        }
+        _par_got_bytes(115, text.ptr, text.len);
+        _par_got(105, raasta_obstacle_carver_obstacle_count(&c));
+    }
+    raasta_buf_drop(&bytes);
+    raasta_nav_mesh_drop(&m);
+    raasta_obstacle_carver_drop(&c);
+    return 1;
+}
+
+# NavMesh::find_path_carved: a mesh, the ends of several paths, and a carver's document.
+fn _par_carved(): i64 {
+    var c: RaastaObstacleCarver;
+    var m: RaastaNavMesh;
+    var bytes: RaastaBuf;
+    var points: RaastaBuf;
+    var path: RaastaBuf;
+    var text: RaastaBuf;
+    var size = 0;
+    raasta_obstacle_carver_init(&c, 0);
+    raasta_nav_mesh_init(&m, 0);
+    raasta_buf_init(&bytes, 0);
+    raasta_buf_init(&points, 0);
+    raasta_buf_init(&path, 0);
+    raasta_buf_init(&text, bump_allocator());
+    var len = _par_hex(0, &bytes);
+    var e = raasta_nav_mesh_from_bytes(&m, bytes.ptr, len, 0);
+    var many = _par_vectors(1, &points);
+    var doc = _par_in_text(2, &size);
+    e = e | raasta_obstacle_carver_from_json(&c, doc, size, 0);
+    for (var k = 0; k < many / 2 && e == RAASTA_ERR_NONE; k += 1) {
+        var a: *HVec2f = _raasta_vec2_at(points.ptr + 16 * k);
+        var b: *HVec2f = _raasta_vec2_at(points.ptr + 16 * k + 8);
+        e = raasta_nav_mesh_find_path_carved(&m, a, b, &c, &path, 0);
+        if (k > 0) { e = e | _raasta_buf_cstr(&text, ";"); }
+        e = e | _par_put_path(&text, &path);
+    }
+    if (_par_got_refusal(e) == 0) { _par_got_bytes(115, text.ptr, text.len); }
+    raasta_buf_drop(&bytes);
+    raasta_buf_drop(&points);
+    raasta_buf_drop(&path);
+    raasta_nav_mesh_drop(&m);
+    raasta_obstacle_carver_drop(&c);
+    return 1;
+}
+
+# Whether two meshes have the same bytes.
+#must_use
+fn _par_same_mesh(a: *RaastaNavMesh, b: *RaastaNavMesh): i64 {
+    var one: RaastaBuf;
+    var two: RaastaBuf;
+    raasta_buf_init(&one, 0);
+    raasta_buf_init(&two, 0);
+    var e = raasta_nav_mesh_to_bytes(a, &one) | raasta_nav_mesh_to_bytes(b, &two);
+    var same = e == RAASTA_ERR_NONE && one.len == two.len;
+    if (same == 1) { same = memeq(one.ptr, two.ptr, one.len) == 1; }
+    raasta_buf_drop(&one);
+    raasta_buf_drop(&two);
+    return same;
+}
+
+# erode_navmesh: a mesh and a radius. A mesh eroded in its own place must be the same.
+fn _par_erode(): i64 {
+    var m: RaastaNavMesh;
+    var out: RaastaNavMesh;
+    var bytes: RaastaBuf;
+    raasta_nav_mesh_init(&m, 0);
+    raasta_nav_mesh_init(&out, 0);
+    raasta_buf_init(&bytes, 0);
+    var len = _par_hex(0, &bytes);
+    var radius: f32 = load32(&_par_in_val + 8);
+    var e = raasta_nav_mesh_from_bytes(&m, bytes.ptr, len, 0) | raasta_erode_navmesh(&m, radius, &out, 0);
+    e = e | raasta_erode_navmesh(&m, radius, &m, 0);
+    if (_par_got_refusal(e) == 0) {
+        _par_got_mesh(&out);
+        if (_par_same_mesh(&out, &m) == 0) { _par_got_mesh(&m); }              # one output too many fails the row
+    }
+    raasta_buf_drop(&bytes);
+    raasta_nav_mesh_drop(&m);
+    raasta_nav_mesh_drop(&out);
+    return 1;
+}
+
+# A document of one of the obstacles' types, for _par_through.
+fn _par_carve_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
+    if (_par_eq(fp, fn_len, "serde_json::from_str<CarveShape>") == 1) {
+        var s: RaastaCarveShape;
+        var e = raasta_carve_shape_from_json(&s, p, n, 0);
+        if (e != RAASTA_ERR_NONE) { return e; }
+        return raasta_carve_shape_to_json(&s, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<CarvedObstacle>") == 1) {
+        var o: RaastaCarvedObstacle;
+        var e2 = raasta_carved_obstacle_from_json(&o, p, n, 0);
+        if (e2 != RAASTA_ERR_NONE) { return e2; }
+        return raasta_carved_obstacle_to_json(&o, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<ObstacleCarver>") == 1) {
+        var c: RaastaObstacleCarver;
+        raasta_obstacle_carver_init(&c, 0);
+        var e3 = raasta_obstacle_carver_from_json(&c, p, n, 0);
+        if (e3 == RAASTA_ERR_NONE) { e3 = raasta_obstacle_carver_to_json(&c, out); }
+        raasta_obstacle_carver_drop(&c);
+        return e3;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<CarvedObstacleId>") == 1) { return _par_id_through(p, n, out); }
+    return 0 - 1;
+}
+
+# mesh_carve and mesh_erode: obstacles, paths round them, and what a radius leaves.
+fn _par_mesh_carve(fp, n): i64 {
+    if (_par_eq(fp, n, "ObstacleCarver") == 1) { return _par_carver(); }
+    if (_par_eq(fp, n, "NavMesh::find_path_carved") == 1) { return _par_carved(); }
+    if (_par_eq(fp, n, "erode_navmesh") == 1) { return _par_erode(); }
+    return 0;
+}

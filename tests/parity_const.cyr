@@ -22,5 +22,13 @@ fn _par_const(p, n): (i64, i64) {
         x = _RAASTA_SQRT_2;
         return (1, load64(&x));
     }
+    if (_par_eq(p, n, "raasta::mesh::NEAR") == 1) {
+        x = _RAASTA_BORDER_NEAR;
+        return (1, load64(&x));
+    }
+    if (_par_eq(p, n, "raasta::mesh::COS_STEP") == 1) {
+        x = _RAASTA_COS_STEP;
+        return (1, load64(&x));
+    }
     return (0, 0);
 }

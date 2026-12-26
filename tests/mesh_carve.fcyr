@@ -1,0 +1,455 @@
+# mesh_carve.fcyr — random obstacles over random meshes, under `cyrius fuzz --poison=ab --bounds`.
+#
+# A mesh is a board of squares, some of them cut to a triangle, with whole numbers for corners, scaled by a power of
+# two. Obstacles have whole numbers too, so the harness judges in whole numbers, exactly: a rectangle overlaps a polygon
+# when no side of either has them on its two sides, and a disc when its middle is inside or a side is nearer to it than
+# its radius. A path round the obstacles is the one that a filter without the blocked polygons finds, and there is one
+# when a walk from square to square gets there. Memory that runs out changes nothing. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh_carve.cyr"
+
+const ROUNDS = 3000;
+const MOST = 36;                   # polygons
+const THINGS = 40;                 # obstacles that a carver ever has
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # calls that memory was refused to
+var whole = 0;                     # paths that were found
+var none = 0;                      # that were not
+var hits = 0;                      # polygons that an obstacle blocks
+var misses = 0;                    # and that none does
+
+var wide = 0;                      # squares in a row
+var n = 0;                         # and in all
+var scale: f64 = 1.0;
+var sides: i64[MOST];              # how many corners each has
+var xs: i64[144];                  # four for each
+var ys: i64[144];
+var there = 0;                     # obstacles that count
+var ids: i64[THINGS];              # their ids
+var disc: i64[THINGS];             # 1 for a disc
+var a1: i64[THINGS];               # a disc's middle, or a rectangle's least corner
+var b1: i64[THINGS];
+var a2: i64[THINGS];               # a disc's radius, or a rectangle's other corner
+var b2: i64[THINGS];
+
+var mesh: *RaastaNavMesh = 0;
+var carver: *RaastaObstacleCarver = 0;
+var filter: *RaastaNavQueryFilter = 0;
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var same: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# The lesser of a and b.
+fn less(a, b): i64 {
+    if (b < a) { return b; }
+    return a;
+}
+
+# The greater of a and b.
+fn more(a, b): i64 {
+    if (b > a) { return b; }
+    return a;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Puts the point (x, y), whole numbers, at p.
+fn put(p: *HVec2f, x, y): i64 {
+    p.x = f64_from(x) * scale;
+    p.y = f64_from(y) * scale;
+    return 0;
+}
+
+# Makes the mesh a board of squares of eight, some of which lack a corner or are wound the other way.
+fn board(): i64 {
+    raasta_nav_mesh_new(mesh);
+    wide = 1 + below(6);
+    n = wide * (1 + below(6));
+    scale = 1.0;
+    for (var s = below(20); s > 0; s -= 1) { scale = scale * 0.5; }
+    for (var k = 0; k < n; k += 1) {
+        var p: RaastaNavPoly;
+        var corner: i64[4];
+        var list: i64[4];
+        var x = 8 * (k % wide);
+        var y = 8 * (k / wide);
+        var m = 0;
+        var c = 0;
+        var left_out = below(12);
+        for (var i = 0; i < 4; i += 1) {
+            if (i == left_out) { continue; }
+            var j = i;
+            xs[4 * k + c] = x + 8 * (j == 1 || j == 2);
+            ys[4 * k + c] = y + 8 * (j > 1);
+            c = c + 1;
+        }
+        sides[k] = c;
+        var turn = below(4) == 0;
+        for (var i = 0; i < c; i += 1) {
+            var at = i;
+            if (turn == 1) { at = c - 1 - i; }
+            put(&corner + 8 * i, xs[4 * k + at], ys[4 * k + at]);
+        }
+        if (k % wide > 0) {
+            list[m] = k - 1;
+            m = m + 1;
+        }
+        if (k % wide < wide - 1) {
+            list[m] = k + 1;
+            m = m + 1;
+        }
+        if (k >= wide) {
+            list[m] = k - wide;
+            m = m + 1;
+        }
+        if (k + wide < n) {
+            list[m] = k + wide;
+            m = m + 1;
+        }
+        raasta_nav_poly_init(&p, 0);
+        p.id = k;
+        var e = raasta_nav_poly_set(&p, &corner, c, &list, m) | raasta_nav_mesh_add_poly(mesh, &p, 0);
+        expect(e == RAASTA_ERR_NONE, "a polygon");
+        raasta_nav_poly_drop(&p);
+    }
+    return 0;
+}
+
+# On which side of the side i of the polygon k the point (x, y) is: above 0 when inside.
+fn side(k, i, x, y): i64 {
+    var a = 4 * k + i;
+    var b = 4 * k + (i + 1) % sides[k];
+    return (xs[b] - xs[a]) * (y - ys[a]) - (ys[b] - ys[a]) * (x - xs[a]);
+}
+
+# Whether the disc t overlaps the polygon k.
+fn disc_on(t, k): i64 {
+    var r = a2[t];
+    if (r <= 0) { return 0; }
+    var inside = 1;
+    for (var i = 0; i < sides[k]; i += 1) {
+        var a = 4 * k + i;
+        var b = 4 * k + (i + 1) % sides[k];
+        var dx = xs[b] - xs[a];
+        var dy = ys[b] - ys[a];
+        var px = a1[t] - xs[a];
+        var py = b1[t] - ys[a];
+        var off = side(k, i, a1[t], b1[t]);
+        if (off <= 0) { inside = 0; }
+        var long = dx * dx + dy * dy;
+        var along = px * dx + py * dy;
+        if (along <= 0) {
+            if (px * px + py * py < r * r) { return 1; }
+        } elif (along >= long) {
+            if ((px - dx) * (px - dx) + (py - dy) * (py - dy) < r * r) { return 1; }
+        } elif (off * off < r * r * long) {
+            return 1;
+        }
+    }
+    return inside;
+}
+
+# Whether the rectangle t overlaps the polygon k.
+fn box_on(t, k): i64 {
+    if (a1[t] >= a2[t] || b1[t] >= b2[t]) { return 0; }
+    var x0 = xs[4 * k];
+    var x1 = x0;
+    var y0 = ys[4 * k];
+    var y1 = y0;
+    for (var i = 1; i < sides[k]; i += 1) {
+        x0 = less(x0, xs[4 * k + i]);
+        x1 = more(x1, xs[4 * k + i]);
+        y0 = less(y0, ys[4 * k + i]);
+        y1 = more(y1, ys[4 * k + i]);
+    }
+    if (x1 <= a1[t] || a2[t] <= x0 || y1 <= b1[t] || b2[t] <= y0) { return 0; }
+    for (var i = 0; i < sides[k]; i += 1) {
+        var most = more(side(k, i, a1[t], b1[t]), side(k, i, a2[t], b1[t]));
+        most = more(most, more(side(k, i, a1[t], b2[t]), side(k, i, a2[t], b2[t])));
+        if (most <= 0) { return 0; }
+    }
+    return 1;
+}
+
+# Whether an obstacle that counts overlaps the polygon k.
+fn covered(k): i64 {
+    for (var t = 0; t < there; t += 1) {
+        if (disc[t] == 1) {
+            if (disc_on(t, k) == 1) { return 1; }
+        } elif (box_on(t, k) == 1) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+# Adds an obstacle, at times with too little memory at first.
+fn add(): i64 {
+    if (there == THINGS) { return 0; }
+    var s: RaastaCarveShape;
+    var lo: HVec2f;
+    var hi: HVec2f;
+    var id = -7;
+    var t = there;
+    disc[t] = below(2);
+    a1[t] = below(8 * wide + 9) - 4;
+    b1[t] = below(8 * (n / wide) + 9) - 4;
+    put(&lo, a1[t], b1[t]);
+    if (disc[t] == 1) {
+        a2[t] = below(12) - 1;
+        var r: f32 = f64_from(a2[t]) * scale;
+        raasta_carve_shape_circle(&s, &lo, r);
+    } else {
+        a2[t] = a1[t] + below(18) - 1;
+        b2[t] = b1[t] + below(18) - 1;
+        put(&hi, a2[t], b2[t]);
+        raasta_carve_shape_rect(&s, &lo, &hi);
+    }
+    if (below(4) == 0) { fl_fail_after(below(3)); }
+    var e = raasta_obstacle_carver_add_obstacle(carver, mesh, &s, &id, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(id == -7 && carver.obstacles.len == there, "an obstacle without memory is none");
+        for (var k = 0; k < n; k += 1) {
+            expect(raasta_obstacle_carver_is_blocked(carver, k) == covered(k), "... and blocks nothing");
+        }
+        e = raasta_obstacle_carver_add_obstacle(carver, mesh, &s, &id, 0);
+    }
+    expect(e == RAASTA_ERR_NONE, "an obstacle");
+    ids[t] = id;
+    there = there + 1;
+    return 0;
+}
+
+# Takes an obstacle out, or one that there is not.
+fn take(): i64 {
+    var removed = -7;
+    var id = 1000000 + below(9);
+    var t = below(there + 1);
+    if (t < there) { id = ids[t]; }
+    if (below(4) == 0) { fl_fail_after(below(2)); }
+    var e = raasta_obstacle_carver_remove_obstacle(carver, mesh, id, &removed, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(removed == -7 && carver.obstacles.len == there, "without memory none is taken out");
+        e = raasta_obstacle_carver_remove_obstacle(carver, mesh, id, &removed, 0);
+    }
+    expect(e == RAASTA_ERR_NONE && removed == (t < there), "taken out, when there was one");
+    if (t == there) { return 0; }
+    there = there - 1;
+    for (var k = t; k < there; k += 1) {
+        ids[k] = ids[k + 1];
+        disc[k] = disc[k + 1];
+        a1[k] = a1[k + 1];
+        b1[k] = b1[k + 1];
+        a2[k] = a2[k + 1];
+        b2[k] = b2[k + 1];
+    }
+    return 0;
+}
+
+# Judges what is blocked, and the lists.
+fn judge(c: *RaastaObstacleCarver): i64 {
+    var m = 0;
+    var p, len = raasta_obstacle_carver_blocked_polys(c);
+    for (var k = 0; k < n; k += 1) {
+        var want = covered(k);
+        expect(raasta_obstacle_carver_is_blocked(c, k) == want, "blocked when an obstacle overlaps it");
+        if (want == 1) {
+            expect(m < len, "... and listed");
+            if (m < len) { expect(load64(p + 8 * m) == k, "... in order"); }
+            m = m + 1;
+        }
+        hits = hits + want;
+        misses = misses + 1 - want;
+    }
+    expect(m == len && raasta_obstacle_carver_obstacle_count(c) == there, "... and nothing else is");
+    var q, count = raasta_obstacle_carver_obstacles(c);
+    for (var t = 0; t < count; t += 1) {
+        var o: *RaastaCarvedObstacle = _raasta_carved_at(q + t * sizeof(RaastaCarvedObstacle));
+        expect(o.id == ids[t], "the obstacles that are left, in order");
+    }
+    return 0;
+}
+
+# Whether a walk over polygons that are not covered leads from i to j.
+fn walk(i, j): i64 {
+    var seen: i64[MOST];
+    for (var k = 0; k < n; k += 1) { seen[k] = 0; }
+    if (covered(i) == 1 || covered(j) == 1) { return 0; }
+    seen[i] = 1;
+    var again = 1;
+    while (again == 1) {
+        again = 0;
+        for (var k = 0; k < n; k += 1) {
+            if (seen[k] == 1 || covered(k) == 1) { continue; }
+            var next = 0;
+            if (k % wide > 0) { next = next | seen[k - 1]; }
+            if (k % wide < wide - 1) { next = next | seen[k + 1]; }
+            if (k >= wide) { next = next | seen[k - wide]; }
+            if (k + wide < n) { next = next | seen[k + wide]; }
+            if (next == 1) {
+                seen[k] = 1;
+                again = 1;
+            }
+        }
+    }
+    return seen[j];
+}
+
+# Looks for a path from the inside of a polygon to that of another.
+fn search(): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    var i = below(n);
+    var j = below(n);
+    var x = 0;
+    var y = 0;
+    var u = 0;
+    var v = 0;
+    for (var k = 0; k < 3; k += 1) {                       # the middle of three corners is inside
+        x = x + xs[4 * i + k];
+        y = y + ys[4 * i + k];
+        u = u + xs[4 * j + k];
+        v = v + ys[4 * j + k];
+    }
+    put(&a, x / 3, y / 3);
+    put(&b, u / 3, v / 3);
+    if (below(4) == 0) { fl_fail_after(below(4)); }
+    var e = raasta_nav_mesh_find_path_carved(mesh, &a, &b, carver, &path, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        e = raasta_nav_mesh_find_path_carved(mesh, &a, &b, carver, &path, 0);
+    }
+    expect(e == RAASTA_ERR_NONE, "a search");
+    var leads = walk(i, j);
+    expect((path.len > 0) == leads, "a path when a walk gets there");
+    whole = whole + leads;
+    none = none + 1 - leads;
+    raasta_nav_query_filter_new(filter);
+    for (var k = 0; k < n; k += 1) {
+        if (covered(k) == 1) { expect(raasta_nav_query_filter_exclude(filter, k) == RAASTA_ERR_NONE, "one less"); }
+    }
+    e = raasta_nav_mesh_find_path_filtered(mesh, &a, &b, filter, &same, 0);
+    expect(e == RAASTA_ERR_NONE && same.len == path.len, "a path as a filter finds it");
+    if (same.len != path.len || path.len == 0) { return 0; }
+    return expect(memeq(same.ptr, path.ptr, 8 * path.len) == 1, "... to the last");
+}
+
+# Writes the carver and reads it again, or copies it, and goes on with that one.
+fn again(): i64 {
+    var other: RaastaObstacleCarver;
+    raasta_obstacle_carver_init(&other, 0);
+    var e = RAASTA_ERR_NONE;
+    var next = carver.next_id;
+    if (below(2) == 0) {
+        text.len = 0;
+        e = raasta_obstacle_carver_to_json(carver, &text);
+        expect(e == RAASTA_ERR_NONE, "a carver is written");
+        if (below(3) == 0) {                               # a text that breaks off is refused, wherever
+            e = raasta_obstacle_carver_from_json(carver, text.ptr, below(text.len), 0);
+            expect(e == RAASTA_ERR_DESERIALIZE, "a text that breaks off");
+            judge(carver);
+        }
+        e = raasta_obstacle_carver_from_json(&other, text.ptr, text.len, 0);
+    } else {
+        e = raasta_obstacle_carver_clone(&other, carver);
+    }
+    expect(e == RAASTA_ERR_NONE && other.next_id == next, "... and read, or copied");
+    judge(&other);
+    raasta_obstacle_carver_drop(carver);
+    e = raasta_obstacle_carver_clone(carver, &other);
+    expect(e == RAASTA_ERR_NONE, "a copy");
+    raasta_obstacle_carver_drop(&other);
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    var c: RaastaObstacleCarver;
+    var f: RaastaNavQueryFilter;
+    mesh = &m;
+    carver = &c;
+    filter = &f;
+    raasta_nav_mesh_init(mesh, 0);
+    raasta_obstacle_carver_init(carver, 0);
+    raasta_nav_query_filter_init(filter, 0);
+    for (var i = 0; i < ROUNDS; i += 1) {
+        board();
+        raasta_obstacle_carver_new(carver);
+        there = 0;
+        for (var k = 2 + below(6); k > 0; k -= 1) {
+            if (below(3) == 0) { take(); } else { add(); }
+            judge(carver);
+            search();
+        }
+        if (below(3) == 0) { again(); }
+        judge(carver);
+    }
+    raasta_nav_mesh_drop(mesh);
+    raasta_obstacle_carver_drop(carver);
+    raasta_nav_query_filter_drop(filter);
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&same);
+    raasta_buf_drop(&text);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(whole > ROUNDS && none > ROUNDS && refusals > ROUNDS / 4, "every kind of answer is among them");
+    expect(hits > 10 * ROUNDS && misses > 10 * ROUNDS, "... and polygons of both kinds");
+    if (bad > 0) {
+        print_num(whole);
+        println(" paths");
+        print_num(none);
+        println(" times none");
+        print_num(hits);
+        println(" blocked");
+        print_num(misses);
+        println(" not");
+        print_num(refusals);
+        println(" refusals");
+        return 1;
+    }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

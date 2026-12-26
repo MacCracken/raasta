@@ -1,0 +1,487 @@
+# mesh_carve.cyr — obstacles over a navigation mesh, which block the polygons that they lie over, and paths round them.
+# spec: mesh.rs
+
+# ── obstacles ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# What an obstacle is. Append-only, never renumbered.
+enum RaastaCarveShapeKind {
+    # A disc.
+    RAASTA_CARVE_SHAPE_CIRCLE = 0;
+    # A rectangle along the axes.
+    RAASTA_CARVE_SHAPE_RECT = 1;
+}
+
+const _RAASTA_CARVE_SHAPE_COUNT = 2;
+
+# The shape of an obstacle. `kind` is a RAASTA_CARVE_SHAPE_*: a circle has `center` and `radius`, and a rectangle its
+# least corner `min` and its greatest `max`. raasta_carve_shape_circle and raasta_carve_shape_rect make one.
+struct RaastaCarveShape { kind; center: HVec2f; radius: f32; min: HVec2f; max: HVec2f; }
+
+# An obstacle of a carver. Its id is a u32.
+struct RaastaCarvedObstacle { id; shape: RaastaCarveShape; }
+
+# Obstacles over a mesh, and which of its polygons they block, so that a path can lead round them while the mesh stays
+# as it is. An obstacle blocks a polygon, all of it, when a point of the polygon lies inside the obstacle, and not only
+# on its border (ADR 005 row 18).
+#
+# `blocked` has the ids of these polygons, a word for each, as of the last obstacle that was added or taken out, and the
+# mesh that it was told then. `obstacles` has a RaastaCarvedObstacle for each; `next_id` is the id of the next.
+#
+# Call raasta_obstacle_carver_init on a new record before anything else, and raasta_obstacle_carver_drop when done with
+# it.
+struct RaastaObstacleCarver { blocked: RaastaBuf; obstacles: RaastaBuf; next_id; }
+
+# The name of a shape's kind: Rust's variant name.
+#must_use
+#pure
+fn raasta_carve_shape_name(kind): cstring {
+    match kind {
+        RAASTA_CARVE_SHAPE_CIRCLE => { return "Circle"; }
+        RAASTA_CARVE_SHAPE_RECT => { return "Rect"; }
+        _ => { return "Unknown"; }
+    }
+    return "Unknown";
+}
+
+# Makes `s` a disc about `center`. One whose radius is not above 0 blocks nothing. Returns RAASTA_ERR_NONE.
+fn raasta_carve_shape_circle(s: *RaastaCarveShape, center: *HVec2f, radius: f32): i64 {
+    s.kind = RAASTA_CARVE_SHAPE_CIRCLE;
+    s.center = *center;
+    s.radius = radius;
+    s.min.x = 0.0;
+    s.min.y = 0.0;
+    s.max.x = 0.0;
+    s.max.y = 0.0;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `s` the rectangle from `min` to `max`. One that is not wider and higher than nothing blocks nothing, and a side
+# may lie at infinity. Returns RAASTA_ERR_NONE.
+fn raasta_carve_shape_rect(s: *RaastaCarveShape, min: *HVec2f, max: *HVec2f): i64 {
+    s.kind = RAASTA_CARVE_SHAPE_RECT;
+    s.center.x = 0.0;
+    s.center.y = 0.0;
+    s.radius = 0.0;
+    s.min = *min;
+    s.max = *max;
+    return RAASTA_ERR_NONE;
+}
+
+# The address p as an obstacle.
+#must_use
+#inline
+fn _raasta_carved_at(p): *RaastaCarvedObstacle { return p; }
+
+# The shape of an obstacle.
+#must_use
+#inline
+fn _raasta_carved_shape(o: *RaastaCarvedObstacle): *RaastaCarveShape {
+    var p = o;
+    return p + offsetof(RaastaCarvedObstacle, shape);
+}
+
+# The buffer of `c` at `offset`.
+#must_use
+#inline
+fn _raasta_carver_buf(c: *RaastaObstacleCarver, offset): *RaastaBuf {
+    var p = c;
+    return p + offset;
+}
+
+# The obstacle at place k.
+#must_use
+#inline
+fn _raasta_carver_obstacle(c: *RaastaObstacleCarver, k): *RaastaCarvedObstacle {
+    return _raasta_carved_at(c.obstacles.ptr + k * sizeof(RaastaCarvedObstacle));
+}
+
+# Makes `c` a carver without obstacles whose first id is 0, its memory to come from the Allocator `owner` (0: the
+# freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_obstacle_carver_init(c: *RaastaObstacleCarver, owner): i64 {
+    c.next_id = 0;
+    raasta_buf_init(_raasta_carver_buf(c, offsetof(RaastaObstacleCarver, blocked)), owner);
+    return raasta_buf_init(_raasta_carver_buf(c, offsetof(RaastaObstacleCarver, obstacles)), owner);
+}
+
+# Frees what `c` holds and leaves it as raasta_obstacle_carver_init does, with the same owner.
+fn raasta_obstacle_carver_drop(c: *RaastaObstacleCarver): i64 {
+    c.next_id = 0;
+    raasta_buf_drop(_raasta_carver_buf(c, offsetof(RaastaObstacleCarver, blocked)));
+    return raasta_buf_drop(_raasta_carver_buf(c, offsetof(RaastaObstacleCarver, obstacles)));
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_obstacle_carver_init does.
+#must_use
+fn raasta_obstacle_carver_clone(dst: *RaastaObstacleCarver, src: *RaastaObstacleCarver): i64 {
+    raasta_obstacle_carver_init(dst, src.blocked.owner);
+    var at = offsetof(RaastaObstacleCarver, blocked);
+    var e = _raasta_buf_clone(_raasta_carver_buf(dst, at), _raasta_carver_buf(src, at), 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    at = offsetof(RaastaObstacleCarver, obstacles);
+    var size = sizeof(RaastaCarvedObstacle);
+    e = _raasta_buf_clone(_raasta_carver_buf(dst, at), _raasta_carver_buf(src, at), size);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_obstacle_carver_drop(dst);
+        return e;
+    }
+    dst.next_id = src.next_id;
+    return e;
+}
+
+# Makes `c` a carver without obstacles, in place of what it was. Returns RAASTA_ERR_NONE.
+fn raasta_obstacle_carver_new(c: *RaastaObstacleCarver): i64 { return raasta_obstacle_carver_drop(c); }
+
+# raasta_obstacle_carver_new: Rust's `Default`.
+fn raasta_obstacle_carver_default(c: *RaastaObstacleCarver): i64 { return raasta_obstacle_carver_drop(c); }
+
+# Whether a point of the polygon at place k lies inside the disc `s`.
+#must_use
+fn _raasta_circle_blocks(s: *RaastaCarveShape, m: *RaastaNavMesh, k): i64 {
+    var box: *RaastaPolyShape = _raasta_mesh_shape(m, k);
+    var x: f64 = s.center.x;
+    var y: f64 = s.center.y;
+    var r: f64 = s.radius;
+    var lo_x: f64 = box.lo.x;
+    var lo_y: f64 = box.lo.y;
+    var hi_x: f64 = box.hi.x;
+    var hi_y: f64 = box.hi.y;
+    # The polygon's own bounds are near enough: never those of one that is nowhere, which are the wrong way round, nor
+    # any for a radius below 0. A NaN is not less.
+    if ((lo_x - x < r && x - hi_x < r) == 0 || (lo_y - y < r && y - hi_y < r) == 0) { return 0; }
+    if ((r > 0.0) == 0) { return 0; }
+    if (_raasta_mesh_where(m, k, x, y) > 0) { return 1; }
+    var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+    var near_x, near_y = _raasta_nearest_on_border(p.vertices.ptr, p.vertices.len, x, y);
+    var dx: f64 = x - near_x;
+    var dy: f64 = y - near_y;
+    return dx * dx + dy * dy < r * r;
+}
+
+# Whether a point of the polygon at place k lies inside the rectangle `s`. The polygon's own bounds must lie in it in
+# part, and then an upright or a level line, or a point, does. For any other the rectangle is cut to these bounds, so
+# that no coordinate is infinite, and a side of the polygon must part the two, or they overlap.
+#must_use
+fn _raasta_rect_blocks(s: *RaastaCarveShape, m: *RaastaNavMesh, k): i64 {
+    var box: *RaastaPolyShape = _raasta_mesh_shape(m, k);
+    var lo_x: f64 = s.min.x;
+    var lo_y: f64 = s.min.y;
+    var hi_x: f64 = s.max.x;
+    var hi_y: f64 = s.max.y;
+    var x0: f64 = box.lo.x;
+    var y0: f64 = box.lo.y;
+    var x1: f64 = box.hi.x;
+    var y1: f64 = box.hi.y;
+    if ((lo_x < hi_x && lo_y < hi_y) == 0) { return 0; }
+    if ((lo_x < x1 && x0 < hi_x) == 0 || (lo_y < y1 && y0 < hi_y) == 0) { return 0; }
+    if (x0 == x1 || y0 == y1) { return 1; }
+    if (x0 > lo_x) { lo_x = x0; }
+    if (y0 > lo_y) { lo_y = y0; }
+    if (x1 < hi_x) { hi_x = x1; }
+    if (y1 < hi_y) { hi_y = y1; }
+    var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+    var way = _raasta_poly_way(p.vertices.ptr, p.vertices.len);
+    for (var i = 0; i < p.vertices.len; i += 1) {
+        var a: *HVec2f = _raasta_vec2_at(p.vertices.ptr + i * sizeof(HVec2f));
+        var b: *HVec2f = _raasta_vec2_at(p.vertices.ptr + (i + 1) % p.vertices.len * sizeof(HVec2f));
+        if (_raasta_vec2_same(a, b) == 1) { continue; }
+        var ax: f64 = a.x;
+        var ay: f64 = a.y;
+        var bx: f64 = b.x;
+        var by: f64 = b.y;
+        var s0 = _raasta_side(ax, ay, bx, by, lo_x, lo_y);
+        var s1 = _raasta_side(ax, ay, bx, by, hi_x, lo_y);
+        var s2 = _raasta_side(ax, ay, bx, by, hi_x, hi_y);
+        var s3 = _raasta_side(ax, ay, bx, by, lo_x, hi_y);
+        if (way >= 0 && s0 <= 0 && s1 <= 0 && s2 <= 0 && s3 <= 0) { return 0; }
+        if (way <= 0 && s0 >= 0 && s1 >= 0 && s2 >= 0 && s3 >= 0) { return 0; }
+    }
+    return 1;
+}
+
+# Makes `blocked`, which is empty, the ids of the polygons of `m` that an obstacle of `c` blocks, those with the id
+# `without` left out.
+#must_use
+fn _raasta_carver_mark(c: *RaastaObstacleCarver, m: *RaastaNavMesh, without, blocked: *RaastaBuf): i64 {
+    for (var k = 0; k < m.polys.len; k += 1) {
+        for (var i = 0; i < c.obstacles.len; i += 1) {
+            var o: *RaastaCarvedObstacle = _raasta_carver_obstacle(c, i);
+            if (o.id == without) { continue; }
+            var s: *RaastaCarveShape = _raasta_carved_shape(o);
+            var over = 0;
+            if (s.kind == RAASTA_CARVE_SHAPE_CIRCLE) { over = _raasta_circle_blocks(s, m, k); }
+            else { over = _raasta_rect_blocks(s, m, k); }
+            if (over == 0) { continue; }
+            var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+            var id = p.id;
+            var e = _raasta_buf_append(blocked, &id, 1, 8);
+            if (e != RAASTA_ERR_NONE) { return e; }
+            break;
+        }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `blocked` of `c` what _raasta_carver_mark finds, or leaves it as it was.
+#must_use
+fn _raasta_carver_rebuild(c: *RaastaObstacleCarver, m: *RaastaNavMesh, without): i64 {
+    var blocked: RaastaBuf;
+    raasta_buf_init(&blocked, c.blocked.owner);
+    var e = _raasta_carver_mark(c, m, without, &blocked);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&blocked);
+        return e;
+    }
+    raasta_buf_drop(_raasta_carver_buf(c, offsetof(RaastaObstacleCarver, blocked)));
+    c.blocked = blocked;
+    return e;
+}
+
+# Adds an obstacle of the shape `shape`, writes its id to the word at `id`, and works out which polygons of `m` are
+# blocked now. Ids count on, and start again at 0 behind the last u32.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a kind of shape that is none, and RAASTA_ERR_OUT_OF_MEMORY, leave the carver and `id`
+# as they were.
+#must_use
+fn raasta_obstacle_carver_add_obstacle(c: *RaastaObstacleCarver, m: *RaastaNavMesh, shape: *RaastaCarveShape, id,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::add_obstacle");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (shape.kind < 0 || shape.kind >= _RAASTA_CARVE_SHAPE_COUNT) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "an obstacle of no known shape");
+    }
+    var o: RaastaCarvedObstacle;
+    o.id = c.next_id;
+    o.shape = *shape;
+    var list: *RaastaBuf = _raasta_carver_buf(c, offsetof(RaastaObstacleCarver, obstacles));
+    var e = _raasta_buf_append(list, &o, 1, sizeof(RaastaCarvedObstacle));
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "an obstacle"); }
+    e = _raasta_carver_rebuild(c, m, 0 - 1);
+    if (e != RAASTA_ERR_NONE) {
+        list.len = list.len - 1;
+        return _raasta_fail(err, e, "the polygons that an obstacle blocks");
+    }
+    c.next_id = (o.id + 1) & _RAASTA_U32_MAX;
+    store64(id, o.id);
+    return e;
+}
+
+# Takes the obstacle `id` out, writes 1 to the word at `removed`, or 0 when there is none, unless that is 0, and works
+# out which polygons of `m` are blocked still. RAASTA_ERR_OUT_OF_MEMORY leaves the carver and `removed` as they were.
+#must_use
+fn raasta_obstacle_carver_remove_obstacle(c: *RaastaObstacleCarver, m: *RaastaNavMesh, id, removed,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::remove_obstacle");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var left = 0;
+    for (var k = 0; k < c.obstacles.len; k += 1) {
+        var o: *RaastaCarvedObstacle = _raasta_carver_obstacle(c, k);
+        if (o.id != id) { left = left + 1; }
+    }
+    var some = left < c.obstacles.len;
+    if (some == 1) {
+        var e = _raasta_carver_rebuild(c, m, id);
+        if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the polygons that obstacles block"); }
+        left = 0;
+        for (var i = 0; i < c.obstacles.len; i += 1) {         # a document can hold an id more than once
+            var held: *RaastaCarvedObstacle = _raasta_carver_obstacle(c, i);
+            if (held.id != id) {
+                *_raasta_carver_obstacle(c, left) = *held;
+                left = left + 1;
+            }
+        }
+        c.obstacles.len = left;
+    }
+    if (removed != 0) { store64(removed, some); }
+    return RAASTA_ERR_NONE;
+}
+
+# 1 when an obstacle blocks the polygon `id`.
+#must_use
+fn raasta_obstacle_carver_is_blocked(c: *RaastaObstacleCarver, id): i64 {
+    return _raasta_ids_have(_raasta_carver_buf(c, offsetof(RaastaObstacleCarver, blocked)), id);
+}
+
+# The address of the ids of the blocked polygons, a word each, and how many there are; (0, 0) when there is none. They
+# are the carver's own, to be read and not changed, and hold until an obstacle is added or taken out.
+#must_use
+fn raasta_obstacle_carver_blocked_polys(c: *RaastaObstacleCarver): (i64, i64) {
+    if (c.blocked.len == 0) { return (0, 0); }
+    return (c.blocked.ptr, c.blocked.len);
+}
+
+# The address of the obstacles, a RaastaCarvedObstacle each in the order in which they came, and how many there are;
+# (0, 0) when there is none. They are the carver's own, as those of raasta_obstacle_carver_blocked_polys are.
+#must_use
+fn raasta_obstacle_carver_obstacles(c: *RaastaObstacleCarver): (i64, i64) {
+    if (c.obstacles.len == 0) { return (0, 0); }
+    return (c.obstacles.ptr, c.obstacles.len);
+}
+
+# How many obstacles there are.
+#must_use
+fn raasta_obstacle_carver_obstacle_count(c: *RaastaObstacleCarver): i64 { return c.obstacles.len; }
+
+# Takes every obstacle out, so that nothing is blocked. Ids count on. Returns RAASTA_ERR_NONE.
+fn raasta_obstacle_carver_clear(c: *RaastaObstacleCarver): i64 {
+    c.blocked.len = 0;
+    c.obstacles.len = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# raasta_nav_mesh_find_path over the polygons that no obstacle of `c` blocks, as if there were no others.
+#must_use
+fn raasta_nav_mesh_find_path_carved(m: *RaastaNavMesh, start: *HVec2f, goal: *HVec2f, c: *RaastaObstacleCarver,
+  path: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::find_path_carved");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var open: RaastaNavQueryFilter;            # a view of the carver's list, and nothing to be freed
+    raasta_nav_query_filter_init(&open, 0);
+    open.exclude = c.blocked;
+    var s: RaastaMeshSearch;
+    _raasta_mesh_search_init(&s);
+    s.filter = &open;
+    return _raasta_mesh_search_end(&s, _raasta_mesh_search_run(&s, m, start, goal), path, err);
+}
+
+# ── an obstacle's JSON ──────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the shape as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a kind that is none. A
+# number that is not finite is `null`, which does not read back, as in 1.1.0.
+#must_use
+fn raasta_carve_shape_to_json(s: *RaastaCarveShape, out: *RaastaBuf): i64 {
+    if (s.kind < 0 || s.kind >= _RAASTA_CARVE_SHAPE_COUNT) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var p = s;
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, raasta_carve_shape_name(s.kind));
+    e = e | _raasta_buf_cstr(out, "{");
+    if (s.kind == RAASTA_CARVE_SHAPE_CIRCLE) {
+        e = e | _raasta_json_put_key(out, "center");
+        e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaCarveShape, center), 2);
+        e = e | _raasta_json_put_key(out, "radius") | _raasta_json_put_f32(out, s.radius);
+    } else {
+        e = e | _raasta_json_put_key(out, "min") | _raasta_json_put_f32s(out, p + offsetof(RaastaCarveShape, min), 2);
+        e = e | _raasta_json_put_key(out, "max") | _raasta_json_put_f32s(out, p + offsetof(RaastaCarveShape, max), 2);
+    }
+    e = e | _raasta_buf_cstr(out, "}}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the node `v` as a shape.
+fn _raasta_json_carve_shape(r: *RaastaJson, v, s: *RaastaCarveShape): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    var last = _RAASTA_CARVE_SHAPE_COUNT - 1;
+    var kind, payload = _raasta_json_variant(r, v, &raasta_carve_shape_name, 0, last);
+    payload = _raasta_json_struct(r, payload, 2);
+    if (kind == RAASTA_CARVE_SHAPE_CIRCLE) {
+        _raasta_json_f32s(r, _raasta_json_field(r, payload, 0, "center"), &a, 2);
+        var radius: f32 = _raasta_json_f32(r, _raasta_json_field(r, payload, 1, "radius"));
+        return raasta_carve_shape_circle(s, &a, radius);
+    }
+    _raasta_json_f32s(r, _raasta_json_field(r, payload, 0, "min"), &a, 2);
+    _raasta_json_f32s(r, _raasta_json_field(r, payload, 1, "max"), &b, 2);
+    return raasta_carve_shape_rect(s, &a, &b);
+}
+
+# Reads the `n` bytes at `p` as serde reads a `CarveShape`, into the record at `out`.
+#must_use
+fn raasta_carve_shape_from_json(out: *RaastaCarveShape, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaCarveShape;
+    _raasta_json_carve_shape(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Appends the obstacle as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for an id that is no u32
+# and a kind of shape that is none.
+#must_use
+fn raasta_carved_obstacle_to_json(o: *RaastaCarvedObstacle, out: *RaastaBuf): i64 {
+    if (_raasta_is_u32(o.id) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "id") | _raasta_buf_int(out, o.id);
+    e = e | _raasta_json_put_key(out, "shape") | raasta_carve_shape_to_json(_raasta_carved_shape(o), out);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the node `v` as an obstacle.
+fn _raasta_json_carved(r: *RaastaJson, v, o: *RaastaCarvedObstacle): i64 {
+    v = _raasta_json_struct(r, v, 2);
+    o.id = _raasta_json_u32(r, _raasta_json_field(r, v, 0, "id"));
+    return _raasta_json_carve_shape(r, _raasta_json_field(r, v, 1, "shape"), _raasta_carved_shape(o));
+}
+
+# Reads the `n` bytes at `p` as serde reads a `CarvedObstacle`, into the record at `out`.
+#must_use
+fn raasta_carved_obstacle_from_json(out: *RaastaCarvedObstacle, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaCarvedObstacle;
+    _raasta_json_carved(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Appends the carver as serde writes it, each obstacle as raasta_carved_obstacle_to_json does.
+#must_use
+fn raasta_obstacle_carver_to_json(c: *RaastaObstacleCarver, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "blocked");
+    e = e | _raasta_json_put_u64s(out, c.blocked.ptr, c.blocked.len);
+    e = e | _raasta_json_put_key(out, "obstacles") | _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < c.obstacles.len && e == RAASTA_ERR_NONE; k += 1) {
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | raasta_carved_obstacle_to_json(_raasta_carver_obstacle(c, k), out);
+    }
+    e = e | _raasta_buf_cstr(out, "]") | _raasta_json_put_key(out, "next_id") | _raasta_buf_int(out, c.next_id);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Appends the obstacles of the array node `v` to `b`, whose elements they are.
+fn _raasta_json_obstacles(r: *RaastaJson, v, b: *RaastaBuf): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    if (_raasta_buf_reserve(b, n, sizeof(RaastaCarvedObstacle)) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
+        var o: *RaastaCarvedObstacle = _raasta_carved_at(b.ptr + k * sizeof(RaastaCarvedObstacle));
+        _raasta_json_carved(r, bayan_json_v_arr_get(v, k), o);
+        b.len = k + 1;
+    }
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads an `ObstacleCarver`, into the carver at `out`, in place of what it was.
+# Which polygons are blocked is as it is written.
+#must_use
+fn raasta_obstacle_carver_from_json(out: *RaastaObstacleCarver, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaObstacleCarver;
+    raasta_obstacle_carver_init(&read, out.blocked.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    var blocked: *RaastaBuf = _raasta_carver_buf(&read, offsetof(RaastaObstacleCarver, blocked));
+    var list: *RaastaBuf = _raasta_carver_buf(&read, offsetof(RaastaObstacleCarver, obstacles));
+    _raasta_json_ids(&r, _raasta_json_field(&r, v, 0, "blocked"), blocked);
+    _raasta_json_obstacles(&r, _raasta_json_field(&r, v, 1, "obstacles"), list);
+    read.next_id = _raasta_json_u32(&r, _raasta_json_field(&r, v, 2, "next_id"));
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_obstacle_carver_drop(&read);
+        return e;
+    }
+    raasta_obstacle_carver_drop(out);
+    *out = read;
+    return e;
+}

@@ -136,14 +136,29 @@ fn _par_link_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
         raasta_off_mesh_link_registry_drop(&r);
         return e4;
     }
-    if (_par_eq(fp, fn_len, "serde_json::from_str<OffMeshLinkId>") == 1) {
-        var j: RaastaJson;
-        var id = _raasta_json_u32(&j, _raasta_json_open(&j, p, n, 0));
-        var e5 = _raasta_json_close(&j);
-        if (e5 != RAASTA_ERR_NONE) { return e5; }
-        return _raasta_buf_int(out, id);
-    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<OffMeshLinkId>") == 1) { return _par_id_through(p, n, out); }
     return 0 - 1;
+}
+
+# A document that is an id, for _par_through.
+fn _par_id_through(p, n, out: *RaastaBuf): i64 {
+    var j: RaastaJson;
+    var id = _raasta_json_u32(&j, _raasta_json_open(&j, p, n, 0));
+    var e = _raasta_json_close(&j);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    return _raasta_buf_int(out, id);
+}
+
+# Appends the ids of `path` to `text`, commas between them; `-` when it has none.
+#must_use
+fn _par_put_path(text: *RaastaBuf, path: *RaastaBuf): i64 {
+    if (path.len == 0) { return _raasta_buf_cstr(text, "-"); }
+    var e = RAASTA_ERR_NONE;
+    for (var i = 0; i < path.len; i += 1) {
+        if (i > 0) { e = e | _raasta_buf_cstr(text, ","); }
+        e = e | _raasta_buf_int(text, load64(path.ptr + 8 * i));
+    }
+    return e;
 }
 
 # Looks for the path of the row's function between the points `a` and `b`.
@@ -211,11 +226,7 @@ fn _par_paths(fp, n): i64 {
         var b: *HVec2f = _raasta_vec2_at(points.ptr + 16 * k + 8);
         e = _par_find(fp, n, &m, a, b, &costs, &filter, &links, &layers, &path);
         if (k > 0) { e = e | _raasta_buf_cstr(&text, ";"); }
-        if (path.len == 0) { e = e | _raasta_buf_cstr(&text, "-"); }
-        for (var i = 0; i < path.len; i += 1) {
-            if (i > 0) { e = e | _raasta_buf_cstr(&text, ","); }
-            e = e | _raasta_buf_int(&text, load64(path.ptr + 8 * i));
-        }
+        e = e | _par_put_path(&text, &path);
     }
     if (_par_got_refusal(e) == 0) { _par_got_bytes(115, text.ptr, text.len); }
     raasta_buf_drop(&bytes);

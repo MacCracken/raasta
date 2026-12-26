@@ -1,0 +1,121 @@
+# mesh_erode.bcyr — the twin of 1.1.0's bench of an agent's radius: a row of twenty squares, each 2 wide, without what a
+# radius of 0.3 takes.
+#
+# A call frees the mesh it makes, as Rust's does. The time in docs/benchmarks-rust-v-cyrius.md holds the loop itself
+# too, whose own time is printed last. Another number of polygons fails the harness.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh_erode.cyr"
+
+enum What {
+    ERODE = 0;
+    NOTHING = 1;
+}
+
+var bad = 0;
+var count = 0;                     # a digest of the answers
+var row: *RaastaNavMesh = 0;
+
+# Puts the point (x, y) at p.
+fn put(p: *HVec2f, x: f64, y: f64): i64 {
+    p.x = x;
+    p.y = y;
+    return 0;
+}
+
+# Makes the row one of n squares, each 2 wide.
+fn build(n): i64 {
+    raasta_nav_mesh_new(row);
+    var e = RAASTA_ERR_NONE;
+    for (var i = 0; i < n; i += 1) {
+        var x: f64 = 2.0 * f64_from(i);
+        var corners: i64[4];
+        var beside: i64[2];
+        var m = 0;
+        put(&corners, x, 0.0);
+        put(&corners + 8, x + 2.0, 0.0);
+        put(&corners + 16, x + 2.0, 2.0);
+        put(&corners + 24, x, 2.0);
+        if (i > 0) {
+            beside[m] = i - 1;
+            m = m + 1;
+        }
+        if (i < n - 1) {
+            beside[m] = i + 1;
+            m = m + 1;
+        }
+        var p: RaastaNavPoly;
+        raasta_nav_poly_init(&p, 0);
+        p.id = i;
+        e = e | raasta_nav_poly_set(&p, &corners, 4, &beside, m) | raasta_nav_mesh_add_poly(row, &p, 0);
+        raasta_nav_poly_drop(&p);
+    }
+    if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
+    return 0;
+}
+
+# One call.
+fn call(what): i64 {
+    var small: RaastaNavMesh;
+    var e = RAASTA_ERR_NONE;
+    var radius: f32 = 0.3;
+    raasta_nav_mesh_init(&small, 0);
+    match what {
+        ERODE => { e = raasta_erode_navmesh(row, radius, &small, 0); }
+        _ => { count = count + 0; }
+    }
+    count = count + small.polys.len;
+    raasta_nav_mesh_drop(&small);
+    if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
+    return 0;
+}
+
+# Times calls that count `each`, in windows of `n`. The least window is the figure to take, for other work on the host
+# only ever adds to one.
+fn time_calls(name: cstring, what, windows, n, each): i64 {
+    count = 0;
+    var b = bench_new(name);
+    for (var w = 0; w < windows; w += 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n; i += 1) { call(what); }
+        bench_batch_stop(b, n);
+    }
+    if (count != windows * n * each) {
+        bad = bad + 1;
+        print_num(count / (windows * n));
+        println(" is what a call counts");
+    }
+    return bench_report(b);
+}
+
+# Times the twin.
+fn main(): i64 {
+    alloc_init();
+    var m: RaastaNavMesh;
+    row = &m;
+    raasta_nav_mesh_init(row, 0);
+
+    build(20);
+    # rust benches/benchmarks.rs: erode_navmesh_20
+    time_calls("erode_navmesh_20", ERODE, 200, 100, 20);
+
+    time_calls("the floor: a call that asks nothing", NOTHING, 20, 100000, 0);
+    return bad > 0;
+}
+
+var r = main();
+sys_exit_group(r);

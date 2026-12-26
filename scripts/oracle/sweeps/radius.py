@@ -580,6 +580,25 @@ def odd_radii(rng, rules, t):
     mesh.polys[4].vertices.insert(1, (1.5, 1.0))
     left = erode_navmesh(mesh, .5, rules).polys
     says("a dent of a hair", (len(left), [plane.is_convex([point(v) for v in p.vertices]) for p in left]), (9, [True] * 9))
+    # A polygon with a corner that is not finite is not there: it takes no ground, holds nobody's corners and hides no border.
+    for hair, bad, first in product((0.0, 2.0 ** -17), (INF, -INF, NAN), (True, False)):
+        some = [(0., 0., 1., 1., [1]), (1. + hair, 0., 2., 1., [0])]
+        alone, mesh = rooms(*some), NavMesh(rules)
+        torn = [(.9, 1.1), (bad, 2.0), (2.1, 1.1)]
+        for k, (ring, beside) in enumerate(([(torn, [1, 2])] if first else []) + [(p.vertices, [j + first for j in p.neighbors] + [2 * (not first)]) for p in alone.polys]
+                                           + ([] if first else [(torn, [0, 1])])):
+            mesh.add_poly(NavPoly(k, ring, beside))
+        says(f"beside a polygon with a corner at {bad}", told(erode_navmesh(mesh, .25, rules)), told(erode_navmesh(alone, .25, rules)))
+    empty = NavMesh(rules)
+    empty.add_poly(NavPoly(0, [], [0]))
+    says("polygons without corners", erode_navmesh(empty, .25, rules).polys, [])
+    twice = rooms((0., 0., 1., 1., [0, 1, 1]), (1., 0., 2., 1., [0]))
+    says("beside itself, and beside one twice", [p.neighbors for p in erode_navmesh(twice, .25, rules).polys], [[1, 1], [0]])
+    fence = NavMesh(rules)                                      # walls that turn back on themselves, in what is no convex polygon
+    for k, ring in enumerate(([(0., 0.), (4., 0.), (4., 4.), (2., 4.), (2., 2.), (2., 4.), (0., 4.)], [(1., 1.), (3., 2.), (1., 1.), (4., 3.)])):
+        fence.add_poly(NavPoly(k, ring, []))
+    left = erode_navmesh(fence, .25, rules).polys
+    says("walls that fold back", all(math.isfinite(c) for p in left for v in p.vertices for c in v) and len(left) > 0, True)
     mesh = priced(rng, plan(rng, rules, (0, 1)), "mixed")
     a, b = (0.0, 0.0), (3.0, 1.0)
     portals = [(a, a), ((1.0, 2.0), (1.0, 0.5)), (b, b)]

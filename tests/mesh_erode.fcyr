@@ -1,0 +1,386 @@
+# mesh_erode.fcyr — random floors for an agent with a radius, under `cyrius fuzz --poison=ab --bounds`.
+#
+# A floor is a board of rooms of many sizes, some of which are not there, with some doors shut; every line is a whole
+# number of sixteenths, scaled by a power of two. The harness knows each wall, and judges points by their distance to
+# the nearest one, in whole numbers: a point too near to a wall is on nothing that is left, one that is far enough is on
+# a piece of its own room, and a short step that stays clear of the walls has a path. Pieces that cut a corner may take
+# two hundredths of the radius more. Then come polygons of any shape, which must do no harm. Memory that runs out
+# changes nothing. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh_erode.cyr"
+
+const ROUNDS = 1200;
+const WIDE = 5;                    # rooms in a row, at most
+const MOST = 25;                   # rooms
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # erosions that memory was refused to
+var clear = 0;                     # points that an agent can stand on
+var near = 0;                      # that it cannot
+var steps = 0;                     # steps that have a path
+var across = 0;                    # of them into another room
+
+var columns = 0;
+var rows = 0;
+var scale: f64 = 1.0;
+var xs: i64[6];                    # the lines between the rooms, in sixteenths
+var ys: i64[6];
+var room: i64[MOST];               # a room's id, or -1 for one that is not there
+var east: i64[MOST];               # 1 when a door leads to the room on the right
+var north: i64[MOST];              # ... or to the one above
+var radius = 0;                    # in sixteenths
+
+var mesh: *RaastaNavMesh = 0;
+var small: *RaastaNavMesh = 0;
+var other: *RaastaNavMesh = 0;
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# The lesser of a and b.
+fn less(a, b): i64 {
+    if (b < a) { return b; }
+    return a;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Puts the point (x, y), in sixteenths, at p.
+fn put(p: *HVec2f, x, y): i64 {
+    p.x = f64_from(x) * scale;
+    p.y = f64_from(y) * scale;
+    return 0;
+}
+
+# The room in the column i and the row j, or -1.
+fn room_at(i, j): i64 {
+    if (i < 0 || j < 0 || i >= columns || j >= rows) { return -1; }
+    return room[WIDE * j + i];
+}
+
+# Makes the mesh a floor. A room's cost is its id and one, so that a piece tells whose it is.
+fn floor_plan(): i64 {
+    raasta_nav_mesh_new(mesh);
+    columns = 1 + below(WIDE);
+    rows = 1 + below(5);
+    scale = 0.0625;
+    for (var s = below(16); s > 0; s -= 1) { scale = scale * 0.5; }
+    var finest = 8 << below(3);
+    xs[0] = 0;
+    ys[0] = 0;
+    for (var k = 0; k < columns; k += 1) { xs[k + 1] = xs[k] + finest + below(48); }
+    for (var k = 0; k < rows; k += 1) { ys[k + 1] = ys[k] + finest + below(48); }
+    radius = 1 + below(28);
+    var pillars = below(4);
+    var shut = below(3);
+    var count = 0;
+    for (var c = 0; c < MOST; c += 1) {
+        room[c] = -1;
+        east[c] = 0;
+        north[c] = 0;
+    }
+    for (var j = 0; j < rows; j += 1) {
+        for (var i = 0; i < columns; i += 1) {
+            if (pillars > 0 && below(8) == 0) { continue; }
+            room[WIDE * j + i] = count;
+            count = count + 1;
+        }
+    }
+    for (var j = 0; j < rows; j += 1) {
+        for (var i = 0; i < columns; i += 1) {
+            if (room_at(i, j) < 0) { continue; }
+            east[WIDE * j + i] = room_at(i + 1, j) >= 0 && (shut == 0 || below(6) > 0);
+            north[WIDE * j + i] = room_at(i, j + 1) >= 0 && (shut == 0 || below(6) > 0);
+        }
+    }
+    for (var j = 0; j < rows; j += 1) {
+        for (var i = 0; i < columns; i += 1) {
+            var c = WIDE * j + i;
+            if (room[c] < 0) { continue; }
+            var p: RaastaNavPoly;
+            var corner: i64[5];
+            var list: i64[4];
+            var m = 0;
+            var v = 0;
+            put(&corner, xs[i], ys[j]);
+            v = 1;
+            if (below(4) == 0) {                           # a corner in a side, which is none
+                put(&corner + 8, xs[i] + 1 + below(xs[i + 1] - xs[i] - 1), ys[j]);
+                v = 2;
+            }
+            put(&corner + 8 * v, xs[i + 1], ys[j]);
+            put(&corner + 8 * v + 8, xs[i + 1], ys[j + 1]);
+            put(&corner + 8 * v + 16, xs[i], ys[j + 1]);
+            v = v + 3;
+            if (east[c] == 1) {
+                list[m] = room[c + 1];
+                m = m + 1;
+            }
+            if (north[c] == 1) {
+                list[m] = room[c + WIDE];
+                m = m + 1;
+            }
+            if (i > 0) {
+                if (east[c - 1] == 1) {
+                    list[m] = room[c - 1];
+                    m = m + 1;
+                }
+            }
+            if (j > 0) {
+                if (north[c - WIDE] == 1) {
+                    list[m] = room[c - WIDE];
+                    m = m + 1;
+                }
+            }
+            raasta_nav_poly_init(&p, 0);
+            p.id = room[c];
+            var cost: f64 = f64_from(room[c] + 1);
+            p.cost = cost;
+            p.layer = below(3);
+            var e = raasta_nav_poly_set(&p, &corner, v, &list, m) | raasta_nav_mesh_add_poly(mesh, &p, 0);
+            expect(e == RAASTA_ERR_NONE, "a room");
+            raasta_nav_poly_drop(&p);
+        }
+    }
+    return 0;
+}
+
+# How far x is outside of a to b.
+fn gap(x, a, b): i64 {
+    if (x < a) { return a - x; }
+    if (x > b) { return x - b; }
+    return 0;
+}
+
+# The square of the distance from (x, y) to the nearest wall.
+fn nearest(x, y): i64 {
+    var best = 1 << 60;
+    for (var j = 0; j <= rows; j += 1) {
+        for (var i = 0; i <= columns; i += 1) {
+            var here = room_at(i, j);
+            var left = room_at(i - 1, j);
+            var under = room_at(i, j - 1);
+            if (j < rows && (here >= 0 || left >= 0)) {    # the line on the left of the room (i, j)
+                var open = 0;
+                if (here >= 0 && left >= 0) { open = east[WIDE * j + i - 1]; }
+                var dx = x - xs[i];
+                var dy = gap(y, ys[j], ys[j + 1]);
+                if (open == 0) { best = less(best, dx * dx + dy * dy); }
+            }
+            if (i < columns && (here >= 0 || under >= 0)) {
+                var open = 0;
+                if (here >= 0 && under >= 0) { open = north[WIDE * j - WIDE + i]; }
+                var dx = gap(x, xs[i], xs[i + 1]);
+                var dy = y - ys[j];
+                if (open == 0) { best = less(best, dx * dx + dy * dy); }
+            }
+        }
+    }
+    return best;
+}
+
+# The room that (x, y) is inside of, or -1 when it is in none or on a line.
+fn inside(x, y): i64 {
+    for (var j = 0; j < rows; j += 1) {
+        for (var i = 0; i < columns; i += 1) {
+            if (x > xs[i] && x < xs[i + 1] && y > ys[j] && y < ys[j + 1]) { return room_at(i, j); }
+        }
+    }
+    return -1;
+}
+
+# Judges what is left at a random point, and a step from there.
+fn judge(): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    var x = below(xs[columns]);
+    var y = below(ys[rows]);
+    var here = inside(x, y);
+    if (here < 0) { return 0; }
+    put(&a, x, y);
+    var far = nearest(x, y);
+    var k = raasta_nav_mesh_find_poly_at(small, &a);
+    if (10000 * far < 9999 * radius * radius) {
+        near = near + 1;
+        return expect(k < 0, "a point too near to a wall");
+    }
+    if (10000 * far <= 10404 * radius * radius) { return 0; }
+    clear = clear + 1;
+    expect(k >= 0, "a point far enough from every wall");
+    if (k < 0) { return 0; }
+    var p: *RaastaNavPoly = _raasta_mesh_poly(small, k);
+    var cost: f64 = p.cost;
+    expect(cost == f64_from(here + 1), "... is on a piece of its room");
+
+    # A step is clear when the walls are farther away than the radius and all of it.
+    var long = 1 + below(12);
+    var reach = 102 * radius + 100 * long;
+    if (10000 * far <= reach * reach) { return 0; }
+    var u = x;
+    var v = y;
+    if (below(2) == 0) { long = -long; }
+    if (below(2) == 0) { u = u + long; } else { v = v + long; }
+    var there = inside(u, v);
+    if (there < 0) { return 0; }
+    put(&b, u, v);
+    var e = raasta_nav_mesh_find_path(small, &a, &b, &path, 0);
+    expect(e == RAASTA_ERR_NONE && path.len > 0, "a step has a path");
+    steps = steps + 1;
+    across = across + (there != here);
+    return 0;
+}
+
+# Judges the pieces themselves: ids, neighbours that are there, corners that are numbers, and three of them at least.
+fn whole(m: *RaastaNavMesh): i64 {
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        expect(p.id == k && p.vertices.len > 2, "a piece has its place, and corners");
+        for (var i = 0; i < p.neighbors.len; i += 1) {
+            var j = load64(p.neighbors.ptr + 8 * i);
+            expect(j >= 0 && j < m.polys.len, "a neighbour is there");
+        }
+        for (var i = 0; i < 2 * p.vertices.len; i += 1) {
+            var bits = load32(p.vertices.ptr + 4 * i);
+            expect((bits & 0x7F800000) != 0x7F800000, "a corner is a number");
+        }
+    }
+    return 0;
+}
+
+# Whether two meshes have the same polygons, to the bit.
+fn alike(m: *RaastaNavMesh, o: *RaastaNavMesh): i64 {
+    if (m.polys.len != o.polys.len) { return 0; }
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        var q: *RaastaNavPoly = _raasta_mesh_poly(o, k);
+        if (p.vertices.len != q.vertices.len || p.neighbors.len != q.neighbors.len) { return 0; }
+        if (memeq(p.vertices.ptr, q.vertices.ptr, 8 * p.vertices.len) == 0) { return 0; }
+        if (p.neighbors.len > 0) {
+            if (memeq(p.neighbors.ptr, q.neighbors.ptr, 8 * p.neighbors.len) == 0) { return 0; }
+        }
+    }
+    return 1;
+}
+
+# Erodes the mesh into `small`, at times with too little memory at first, and then in its own place.
+fn erode(r: f32): i64 {
+    var had = small.polys.len;
+    var points = small.points.ptr;
+    if (below(3) == 0) { fl_fail_after(below(50)); }
+    var e = raasta_erode_navmesh(mesh, r, small, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(small.polys.len == had && small.points.ptr == points, "an erosion without memory changes nothing");
+        e = raasta_erode_navmesh(mesh, r, small, 0);
+    }
+    expect(e == RAASTA_ERR_NONE, "an erosion");
+    whole(small);
+    e = raasta_nav_mesh_clone(other, mesh) | raasta_erode_navmesh(other, r, other, 0);
+    expect(e == RAASTA_ERR_NONE && alike(small, other) == 1, "... is the same in the mesh's own place");
+    raasta_nav_mesh_drop(other);
+    return 0;
+}
+
+# Polygons of any shape, beside any other: they cross themselves and each other, and are flat, or empty, or nowhere.
+fn tangle(): i64 {
+    raasta_nav_mesh_new(mesh);
+    var n = 1 + below(6);
+    for (var k = 0; k < n; k += 1) {
+        var p: RaastaNavPoly;
+        var corner: i64[8];
+        var list: i64[4];
+        var c = below(9);
+        var m = below(5);
+        for (var i = 0; i < c; i += 1) {
+            put(&corner + 8 * i, below(5) * 16, below(5) * 16);
+            if (below(80) == 0) { store32(&corner + 8 * i, 0x7F800000 + below(2)); }
+        }
+        for (var i = 0; i < m; i += 1) { list[i] = below(n + 1); }
+        raasta_nav_poly_init(&p, 0);
+        p.id = k;
+        if (below(12) == 0) { p.id = below(4); }
+        var e = raasta_nav_poly_set(&p, &corner, c, &list, m) | raasta_nav_mesh_add_poly(mesh, &p, 0);
+        expect(e == RAASTA_ERR_NONE, "a polygon");
+        raasta_nav_poly_drop(&p);
+    }
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    var s: RaastaNavMesh;
+    var o: RaastaNavMesh;
+    mesh = &m;
+    small = &s;
+    other = &o;
+    raasta_nav_mesh_init(mesh, 0);
+    raasta_nav_mesh_init(small, 0);
+    raasta_nav_mesh_init(other, 0);
+    for (var i = 0; i < ROUNDS; i += 1) {
+        floor_plan();
+        var r: f32 = f64_from(radius) * scale;
+        erode(r);
+        for (var k = 0; k < 30; k += 1) { judge(); }
+        tangle();
+        r = f64_from(1 + below(16)) * scale;
+        erode(r);
+    }
+    raasta_nav_mesh_drop(mesh);
+    raasta_nav_mesh_drop(small);
+    raasta_buf_drop(&path);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(clear > 2 * ROUNDS && near > 2 * ROUNDS && refusals > ROUNDS / 4, "every kind of answer is among them");
+    expect(steps > ROUNDS && across > ROUNDS / 10, "... and steps, some of them through a door");
+    if (bad > 0) {
+        print_num(clear);
+        println(" clear");
+        print_num(near);
+        println(" near");
+        print_num(steps);
+        println(" steps");
+        print_num(across);
+        println(" of them through a door");
+        print_num(refusals);
+        println(" refusals");
+        return 1;
+    }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

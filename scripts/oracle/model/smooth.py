@@ -39,13 +39,13 @@ def extract_portals(mesh, path, start, goal):
     return [*out, (goal, goal)]
 
 
-def shared_border(one, two, rules=PORT, near=NEAR):
+def shared_border(one, two, rules=PORT, near=NEAR, ways=None):
     """(left, right) of the border of two convex polygons, as one sees it walking from the first into the second: all of it, whatever
     vertices lie along it."""
     if len(one) < 3 or len(two) < 2:
         return None
     if rules.whole_border and rules.exact_border:
-        parts = [part[1:] for part in border_parts(one, two, rules, near)]
+        parts = [part[1:] for part in border_parts(one, two, rules, near, ways)]
     else:
         parts = [part for a0, a1 in zip(one, one[1:] + one[:1]) for b0, b1 in zip(two, two[1:] + two[:1])
                  if (part := edge_overlap(a0, a1, b0, b1, rules, near))]
@@ -57,7 +57,7 @@ def shared_border(one, two, rules=PORT, near=NEAR):
         up = 1.0 if last[axis] > first[axis] else -1.0
         first = min((p for p, _ in parts), key=lambda p: p[axis] * up)
         last = max((q for _, q in parts), key=lambda p: p[axis] * up)
-    return (last, first) if winding(one, rules) >= 0 else (first, last)
+    return (last, first) if (ways[0] if ways else winding(one, rules)) >= 0 else (first, last)
 
 
 # ── the funnel ──────────────────────────────────────────────────────────────────────────────────────────────────────

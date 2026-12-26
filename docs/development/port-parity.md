@@ -580,6 +580,38 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Obstacles and an agent's radius, M4 part 4
+
+**The first replay of erosion failed, and not always alike**: an answer depended on what had been computed before it. The port took a wall's place as a typed pointer and added bytes to it, and Cyrius steps
+whole records there, so it read far behind its list. Addresses are worked out as whole numbers now. After that 2,070 of 2,074 rows agreed.
+
+**The last four were the model's doing.** They are polygons that cross themselves. The port knows how each is wound from the ground it worked out, and the model asked again, for the piece that was left. Both are
+fair for such a polygon, and the model hands on what it knows now, as the port does. No answer for a polygon that does not cross itself changed, and the sweeps found nothing wrong before or after.
+
+**Other rows than the committed ones** were put to the port too: twelve other seeds of the same generators, some 42,000 rows, and all agreed. They showed what the committed ones lack: ten planted faults that no
+committed row saw were seen there. Each of those meshes was made smaller until the fault no longer showed, to one to six polygons, and is a row with a name.
+
+**Do the sweeps see a fault?** 96, one at a time, in the model: 60 are found. Golden rows see twenty-nine more, one of them only since a row was added for it: a disc that ends at a corner to the last bit, which
+blocks nothing. Seven change nothing: three quick looks that only save time, at a disc's own rectangle, at a mesh that is narrower than the radius, and at that width along one axis alone; the order in which borders that lie on
+each other are taken; a check for corners that are nowhere, which have no area either; a border at the radius exactly; and a turn that is none but for rounding, which is cut away as a sliver without width.
+
+**Planted faults: 297 of 343 are caught** in `mesh_carve`, `mesh_erode` and in what `plane` gained, by the golden rows, the suites and the fuzzers. An untouched copy passes. The 46 that are left change no
+answer that any row shows:
+
+- nineteen only cost time: they take away a quick look that comes before an exact one, look at each border twice, or go on after an error that is reported anyway;
+- eleven take away one of two things that cover for each other, such as the check of a piece's corners before and after they are thinned out;
+- fourteen move a limit to where nothing lies, or change an order that no answer keeps;
+- two could change an answer, and 5,255 random meshes did not show it: how two walls that both fold back within a hair are told apart, and how wide a cut's own rounding is taken for a polygon that is smaller than the radius.
+
+The first round caught 259 of 346. **38 were gaps**: the ten that other seeds saw; a shape's text that fails to be written or read, lists that are emptied, and a carver that is made over memory that held something (seven); rows for floors that lie
+over each other, doors aslant, slivers that turn over and walls that all end at one point (seventeen); a rectangle over a polygon with a corner that is there twice; two that needed a distance of
+their own, such as a door whose sides are 4 apart at 2^24; and a piece that fits another only once two are one, which a search found. **Three changed code that did nothing**, and it is gone: checks for a polygon without corners where it has no border anyway, and for a side without length among sides that have one.
+
+**Not timed for the record yet**: the host is busy, with a load of 18 to 35. Under that load the first form of erosion took 430 µs for the bench's twenty polygons. Most of it went into cuts that miss: a strip is now
+held against each piece's outline first, and a side against the other polygon's rectangle. It takes 185 µs since, with the same bits. P5 had measured 69 µs for the signs and cuts alone.
+
+**The gate** passed whole at the first run, on x86_64, PE (wine) and aarch64 (qemu), and its 46 planted faults are caught as they should be.
+
 ## The searches over a mesh, M4 part 3
 
 **The model was corrected first**, in three things that writing the twin brought up. The sweep `odd_inputs` asks for each of them now:

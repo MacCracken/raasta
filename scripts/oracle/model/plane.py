@@ -213,7 +213,7 @@ def edge_overlap(a0, a1, b0, b1, rules=PORT, near=NEAR):
 
 def border_slack(points):
     """How far apart the borders of polygons with these vertices may be and still count as one."""
-    return max(NEAR, 2.0 * EPSILON * max(abs(c) for p in points for c in p))
+    return max(NEAR, 2.0 * EPSILON * max((abs(c) for p in points for c in p), default=0.0))
 
 
 def _overlap(a0, a1, b0, b1, rules, near):
@@ -248,11 +248,11 @@ def _overlap(a0, a1, b0, b1, rules, near):
     return first, last, exact
 
 
-def border_parts(one, two, rules=PORT, near=NEAR):
+def border_parts(one, two, rules=PORT, near=NEAR, ways=None):
     """[(edge of the first, first, last)] of the border of two convex polygons that lie beside each other. Their edges run against
-    each other there, when both are wound the same way. Two needles can seem to meet on both sides: then the border is where they meet
-    exactly, or else where they meet longest."""
-    way, other = winding(one, rules), winding(two, rules)
+    each other there, when both are wound the same way; `ways` says how, where that is known. Two needles can seem to meet on both sides:
+    then the border is where they meet exactly, or else where they meet longest."""
+    way, other = ways or (winding(one, rules), winding(two, rules))
     found = []
     for k, (a0, a1) in enumerate(zip(one, one[1:] + one[:1])):
         for b0, b1 in zip(two, two[1:] + two[:1]):

@@ -61,6 +61,8 @@ modules = [
     "src/offmesh.cyr",
     "src/mesh.cyr",
     "src/mesh_search.cyr",
+    "src/mesh_carve.cyr",
+    "src/mesh_erode.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

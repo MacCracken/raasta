@@ -20,7 +20,7 @@ One bundle, `dist/raasta.cyr`, and `dist/raasta-parallel.cyr` for `parallel` alo
 | `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow` | M2 | the grid and its codecs; A\* and its variants; jump point search; any-angle search; flow fields |
 | `query`, `influence` | M2 | reusable scratch; influence maps |
 | `dstar`, `incremental`, `hpa`, `batch` | M3 | replanning, time-sliced search, hierarchical search, request batching |
-| `plane`, `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `smooth`, `corridor` | M4 | the exact sign that all of them decide by; triangulation and merging; the navmesh, its search, erosion and carving; string pulling; path corridors |
+| `plane`, `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `mesh_erode`, `smooth`, `corridor` | M4 | the exact sign that all of them decide by; triangulation and merging; the navmesh, its search, obstacles, and erosion, which works out the mesh's walls for string pulling too; string pulling; path corridors |
 | `mesh3d`, `tiled`, `multilayer` | M5 | 3D, tiled and layered navmeshes |
 | `region_mesh`, `collider_nav`, `heightfield`, `voxel` | M6 | the bakers, and voxel volumes |
 | `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo`, `crowd` | M7 | steering, agents, formations, collision avoidance and crowds |

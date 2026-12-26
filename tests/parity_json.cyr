@@ -105,6 +105,12 @@ fn _par_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
     if (_par_eq(fp, fn_len, "serde_json::from_str<LinkType>") == 1) {
         return _par_link_through(fp, fn_len, p, n, out);
     }
+    if (fn_len > 26 && memeq(fp, "serde_json::from_str<Carve", 26) == 1) {
+        return _par_carve_through(fp, fn_len, p, n, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<ObstacleCarver>") == 1) {
+        return _par_carve_through(fp, fn_len, p, n, out);
+    }
     if (_par_eq(fp, fn_len, "serde_json::from_str<Vec<Vec2>>") == 1) {
         var j: RaastaJson;
         var b: RaastaBuf;

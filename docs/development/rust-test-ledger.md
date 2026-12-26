@@ -5,14 +5,14 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**352 of 744 tests, 38 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**366 of 744 tests, 40 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
 | M1 | 14 of 14 |  |  |
 | M2 | 156 of 156 | 22 of 22 |  |
 | M3 | 77 of 77 | 4 of 4 |  |
-| M4 | 105 of 160 | 12 of 15 |  |
+| M4 | 119 of 160 | 14 of 15 |  |
 | M5 | 0 of 62 | 0 of 2 |  |
 | M6 | 0 of 72 | 0 of 3 |  |
 | M7 | 0 of 145 | 0 of 9 |  |
@@ -473,28 +473,28 @@
 | `src/mesh.rs` | `navmesh_bytes_unsupported_version` | M4 | `tests/mesh.tcyr:499` |
 | `src/mesh.rs` | `navmesh_bytes_with_costs` | M4 | `tests/mesh.tcyr:480` |
 | `src/mesh.rs` | `navmesh_bytes_manual_mesh` | M4 | `tests/mesh.tcyr:483` |
-| `src/mesh.rs` | `carver_basic` | M4 | — |
-| `src/mesh.rs` | `carver_rect` | M4 | — |
-| `src/mesh.rs` | `find_path_carved_routes_around` | M4 | — |
-| `src/mesh.rs` | `carver_clear` | M4 | — |
-| `src/mesh.rs` | `carver_serde_roundtrip` | M4 | — |
-| `src/mesh.rs` | `carve_shape_circle_miss` | M4 | — |
-| `src/mesh.rs` | `carver_remove_nonexistent` | M4 | — |
-| `src/mesh.rs` | `carver_multiple_obstacles` | M4 | — |
-| `src/mesh.rs` | `find_path_carved_blocked_start` | M4 | — |
+| `src/mesh.rs` | `carver_basic` | M4 | `tests/mesh_carve.tcyr:162` |
+| `src/mesh.rs` | `carver_rect` | M4 | `tests/mesh_carve.tcyr:174` |
+| `src/mesh.rs` | `find_path_carved_routes_around` | M4 | `tests/mesh_carve.tcyr:224` |
+| `src/mesh.rs` | `carver_clear` | M4 | `tests/mesh_carve.tcyr:178` |
+| `src/mesh.rs` | `carver_serde_roundtrip` | M4 | `tests/mesh_carve.tcyr:210` |
+| `src/mesh.rs` | `carve_shape_circle_miss` | M4 | `tests/mesh_carve.tcyr:190` |
+| `src/mesh.rs` | `carver_remove_nonexistent` | M4 | `tests/mesh_carve.tcyr:194` |
+| `src/mesh.rs` | `carver_multiple_obstacles` | M4 | `tests/mesh_carve.tcyr:197` |
+| `src/mesh.rs` | `find_path_carved_blocked_start` | M4 | `tests/mesh_carve.tcyr:233` |
 | `src/mesh.rs` | `layers_basic_path` | M4 | `tests/mesh_search.tcyr:294` |
 | `src/mesh.rs` | `layers_filtering_blocks_path` | M4 | `tests/mesh_search.tcyr:287` |
 | `src/mesh.rs` | `layers_empty_allowed_no_path` | M4 | `tests/mesh_search.tcyr:233` |
-| `src/mesh.rs` | `erode_basic` | M4 | — |
-| `src/mesh.rs` | `erode_zero_radius` | M4 | — |
-| `src/mesh.rs` | `erode_large_radius_removes_small_polys` | M4 | — |
+| `src/mesh.rs` | `erode_basic` | M4 | `tests/mesh_erode.tcyr:173` |
+| `src/mesh.rs` | `erode_zero_radius` | M4 | `tests/mesh_erode.tcyr:183` |
+| `src/mesh.rs` | `erode_large_radius_removes_small_polys` | M4 | `tests/mesh_erode.tcyr:186` |
 | `src/mesh.rs` | `navpoly_zero_area` | M4 | `tests/mesh.tcyr:191` |
 | `src/mesh.rs` | `navpoly_single_vertex` | M4 | `tests/mesh.tcyr:198` |
 | `src/mesh.rs` | `navpoly_two_vertices` | M4 | `tests/mesh.tcyr:201` |
 | `src/mesh.rs` | `navmesh_invalid_neighbor_id` | M4 | `tests/mesh_search.tcyr:262` |
-| `src/mesh.rs` | `erode_renumbers_ids_so_pathfinding_works` | M4 | — |
+| `src/mesh.rs` | `erode_renumbers_ids_so_pathfinding_works` | M4 | `tests/mesh_erode.tcyr:194` |
 | `src/mesh.rs` | `astar_with_mismatched_ids_does_not_panic` | M4 | `tests/mesh_search.tcyr:271` |
-| `src/mesh.rs` | `erode_removes_over_eroded_polygon` | M4 | — |
+| `src/mesh.rs` | `erode_removes_over_eroded_polygon` | M4 | `tests/mesh_erode.tcyr:206` |
 | `src/mesh.rs` | `erode_keeps_portal_edges_connected` | M4 | — |
 | `src/mesh.rs` | `from_bytes_rejects_hostile_counts_without_allocating` | M4 | `tests/mesh.tcyr:503` |
 | `src/mesh.rs` | `binary_roundtrip_preserves_layer` | M4 | `tests/mesh_search.tcyr:298` |
@@ -805,11 +805,11 @@
 | `benches/benchmarks.rs` | `dstar_replan_50x50` | M3 | `tests/dstar.bcyr:94` |
 | `benches/benchmarks.rs` | `navmesh_path_costs_100` | M4 | `tests/mesh_search.bcyr:134` |
 | `benches/benchmarks.rs` | `navmesh_path_filtered_100` | M4 | `tests/mesh_search.bcyr:136` |
-| `benches/benchmarks.rs` | `navmesh_path_carved_100` | M4 | — |
+| `benches/benchmarks.rs` | `navmesh_path_carved_100` | M4 | `tests/mesh_carve.bcyr:123` |
 | `benches/benchmarks.rs` | `navmesh_to_bytes_100` | M4 | `tests/mesh.bcyr:169` |
 | `benches/benchmarks.rs` | `navmesh_from_bytes_100` | M4 | `tests/mesh.bcyr:171` |
 | `benches/benchmarks.rs` | `navmesh_random_point` | M4 | `tests/mesh.bcyr:173` |
-| `benches/benchmarks.rs` | `erode_navmesh_20` | M4 | — |
+| `benches/benchmarks.rs` | `erode_navmesh_20` | M4 | `tests/mesh_erode.bcyr:113` |
 | `benches/benchmarks.rs` | `rvo_step_100_agents` | M7 | — |
 | `benches/benchmarks.rs` | `blend_weighted_8` | M7 | — |
 | `benches/benchmarks.rs` | `formation_slots_20` | M7 | — |

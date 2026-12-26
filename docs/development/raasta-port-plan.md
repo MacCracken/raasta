@@ -361,7 +361,7 @@ It is row 105 of [ADR 005](../adr/005-port-api-divergences.md), and `surface_par
 | M1 | `error`, `logging`, `path`, `lib` *(plus math, memory, heap and JSON parts)* | 187 | 14 | `constants` (generated), `mathx`, `owned`, `heap`, `error`, `json`, `logging`, `path` |
 | M2 | `grid`, `query`, `influence` | 1,858 | 156 | `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence` |
 | M3 | `dstar`, `incremental`, `hpa`, `batch` | 1,361 | 77 | one each |
-| M4 | `triangulate`, `offmesh`, `mesh`, `smooth`, `corridor` | 2,053 | 160 | `plane`, `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `smooth`, `corridor` |
+| M4 | `triangulate`, `offmesh`, `mesh`, `smooth`, `corridor` | 2,053 | 160 | `plane`, `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `mesh_erode`, `smooth`, `corridor` |
 | M5 | `mesh3d`, `tiled`, `multilayer` | 1,231 | 62 | one each |
 | M6 | `region_mesh`, `collider_nav`, `heightfield`, `voxel` | 1,405 | 72 | one each |
 | M7 | `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo`, `crowd` | 1,191 | 145 | one each |
@@ -583,6 +583,9 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-25**: M4's fourth part is done: obstacles and `find_path_carved`, and erosion, which is a module of its own, `mesh_erode`, for its
+  size. It works out a mesh's walls, and `smooth_path` will ask it for them (E22). It brought up no choice. Its differences from 1.1.0 are
+  ADR 005 rows 135 to 139. With it `mesh.rs` is whole.
 - **2026-12-25**: M4's third part is done: off-mesh links, and the six searches over a mesh. It brought up no choice. Its differences from
   1.1.0 are ADR 005 rows 131 to 134.
 - **2026-12-25**: M4's second part is done: the mesh, with its polygons, baking, queries and formats. It brought up no choice. Its

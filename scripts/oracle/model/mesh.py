@@ -569,29 +569,36 @@ def _pick(sizes, target, e):
 # ── carving ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 class ObstacleCarver:
-    """Obstacles: ("circle", centre, radius) or ("rect", lo, hi). `blocked` holds the ids of the polygons they overlap."""
+    """Obstacles, as (id, shape): ("circle", centre, radius) or ("rect", lo, hi). `blocked` holds the ids of the polygons they overlap.
+    Ids are u32s, and begin again after the last."""
 
     def __init__(self, rules=PORT):
-        self.blocked, self.obstacles, self.next_id, self.rules = [], {}, 0, rules
+        self.blocked, self.obstacles, self.next_id, self.rules = [], [], 0, rules
 
     def add(self, mesh, shape):
-        self.obstacles[self.next_id] = shape
-        self.next_id += 1
+        id = self.next_id
+        self.obstacles.append((id, shape))
+        self.next_id = (id + 1) % 2 ** 32
         self._mark(mesh)
-        return self.next_id - 1
+        return id
 
     def remove(self, mesh, id):
-        if id not in self.obstacles:
+        left = [o for o in self.obstacles if o[0] != id]        # a document can hold an id more than once
+        if len(left) == len(self.obstacles):
             return False
-        del self.obstacles[id]
+        self.obstacles = left
         self._mark(mesh)
         return True
 
+    def clear(self):
+        self.blocked, self.obstacles = [], []
+
     def _mark(self, mesh):
-        self.blocked = [p.id for p in mesh.polys if any(self.blocks(s, p.vertices) for s in self.obstacles.values())]
+        self.blocked = [p.id for p in mesh.polys if any(self.blocks(s, p.vertices) for _, s in self.obstacles)]
 
     def blocks(self, shape, verts):
-        """Whether an obstacle and a polygon share ground. Touching is not sharing."""
+        """Whether a point of the polygon lies inside the obstacle, and not only on its border: whether the two share ground, when the
+        polygon has any. One with a corner that is not finite is nowhere."""
         rules, (kind, a, b) = self.rules, shape
         e = rules.e
         if not rules.overlap_blocks:
@@ -599,22 +606,25 @@ class ObstacleCarver:
             if kind == "circle":
                 return gap2(a, (x, y), e) <= e(b * b)
             return a[0] <= x <= b[0] and a[1] <= y <= b[1]
-        if not verts:
+        if not verts or not finite(*verts):
             return False
         if kind == "circle":
-            return b > 0.0 and gap2(a, nearest_on_polygon(a, verts, rules), e) < e(b * b)
+            near = all(min(v[k] for v in verts) - a[k] < b and a[k] - max(v[k] for v in verts) < b for k in (0, 1))
+            return b > 0.0 and near and gap2(a, nearest_on_polygon(a, verts, rules), e) < e(b * b)
         return _box_blocks(a, b, verts, rules)
 
 
 def _box_blocks(lo, hi, verts, rules):
-    """The box is first cut to the polygon's own bounds, so that no coordinate is infinite; then an edge of the polygon must part
-    the two, or they overlap."""
+    """The polygon's own bounds must lie in the box in part; an upright or a level line, or a point, then does. For any other the box is
+    cut to these bounds, so that no coordinate is infinite, and an edge of the polygon must part the two, or they overlap."""
     if not (lo[0] < hi[0] and lo[1] < hi[1]):
         return False
-    lo = tuple(max(lo[k], min(v[k] for v in verts)) for k in (0, 1))
-    hi = tuple(min(hi[k], max(v[k] for v in verts)) for k in (0, 1))
-    if not (lo[0] < hi[0] and lo[1] < hi[1]):
+    least, most = (tuple(f(v[k] for v in verts) for k in (0, 1)) for f in (min, max))
+    if not all(lo[k] < most[k] and least[k] < hi[k] for k in (0, 1)):
         return False
+    if least[0] == most[0] or least[1] == most[1]:
+        return True
+    lo, hi = tuple(map(max, lo, least)), tuple(map(min, hi, most))
     way = winding(verts, rules)
     corners = [lo, (hi[0], lo[1]), hi, (lo[0], hi[1])]
     for a, b in zip(verts, verts[1:] + verts[:1]):

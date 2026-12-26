@@ -22,8 +22,10 @@ The golden modules, one tests/golden/<name>.tsv each, replayed by tests/parity.t
 """
 import hashlib
 import math
+import os
 import random
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -34,11 +36,15 @@ sys.path.insert(0, str(HERE))
 from emit import batch as emit_batch, dstar as emit_dstar, grid as emit_grid, grid_search as emit_search, incremental as emit_incremental  # noqa: E402
 from emit import hpa as emit_hpa, influence as emit_influence, json as emit_json, logging as emit_logging, path as emit_path, query as emit_query  # noqa: E402
 from emit import mesh as emit_mesh  # noqa: E402
+from emit import mesh_carve as emit_mesh_carve  # noqa: E402
+from emit import mesh_erode as emit_mesh_erode  # noqa: E402
 from emit import mesh_search as emit_mesh_search  # noqa: E402
 from emit import offmesh as emit_offmesh  # noqa: E402
 from emit import triangulate as emit_triangulate  # noqa: E402
 from model import num as N  # noqa: E402
+from model.erode import COS_STEP  # noqa: E402
 from model.grid import to_i32  # noqa: E402
+from model.plane import NEAR as BORDER_NEAR  # noqa: E402
 
 import golden as G  # noqa: E402
 import mpfr_ref as M  # noqa: E402
@@ -55,12 +61,14 @@ CONSTANTS = (
     ("std::f32::consts", "TAU", "_RAASTA_TAU", math.tau, "2π, Rust's TAU."),
     ("std::f32::consts", "FRAC_PI_4", "_RAASTA_FRAC_PI_4", math.pi / 4, "π/4, Rust's FRAC_PI_4: 45 degrees."),
     ("std::f32::consts", "SQRT_2", "_RAASTA_SQRT_2", math.sqrt(2.0), "√2, Rust's SQRT_2: the length of a diagonal step."),
+    ("raasta::mesh", "NEAR", "_RAASTA_BORDER_NEAR", BORDER_NEAR, "10⁻⁴: how far apart, in world units, the borders of two polygons may be and still count as one."),
+    ("raasta::mesh", "COS_STEP", "_RAASTA_COS_STEP", COS_STEP, "The cosine of 22.5° less 2⁻⁴⁰: the most of an arc that one segment stands for."),
 )
 
 
 def constants_file():
-    lines = [MARK, "#", "# raasta's constants. Rust's std has them in f32; here each is the exact value rounded once to binary64, because a",
-             "# formula runs in f64 (ADR 007).", ""]
+    lines = [MARK, "#", "# raasta's constants. Rust has them in f32; here each is the exact value rounded once to binary64, because a formula",
+             "# runs in f64 (ADR 007).", ""]
     for _, _, name, value, doc in CONSTANTS:
         lines += [f"# {doc}", f"const {name} = {positional(repr(value))};", ""]
     return "\n".join(lines).rstrip("\n") + "\n"
@@ -210,17 +218,25 @@ def text_rows():
 COMMITTED = {"src/constants.cyr": constants_file, "tests/parity_const.cyr": parity_const}
 MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit, emit_logging.emit, emit_grid.emit,
            emit_search.emit, emit_query.emit, emit_influence.emit, emit_dstar.emit, emit_incremental.emit, emit_batch.emit, emit_hpa.emit,
-           emit_triangulate.emit, emit_mesh.emit, emit_offmesh.emit, emit_mesh_search.emit)
+           emit_triangulate.emit, emit_mesh.emit, emit_offmesh.emit, emit_mesh_search.emit, emit_mesh_carve.emit,
+           emit_mesh_erode.emit)
 
 
 def committed():
     return {path: make() for path, make in COMMITTED.items()}
 
 
+def rows_of(k):
+    module = MODULES[k]()
+    return module.name, module.render()
+
+
 def corpus():
-    made = [make() for make in MODULES]
-    files = {f"tests/golden/{m.name}.tsv": m.render() for m in made}
-    return {**files, "tests/golden/modules.txt": "".join(f"{m.name}\n" for m in made)}
+    """Each module is made from its own seeds alone, so they can be made at the same time, the last and longest first."""
+    with ProcessPoolExecutor(max(1, min(6, (os.cpu_count() or 2) // 2))) as pool:
+        made = [*pool.map(rows_of, reversed(range(len(MODULES))))][::-1]
+    files = {f"tests/golden/{name}.tsv": text for name, text in made}
+    return {**files, "tests/golden/modules.txt": "".join(f"{name}\n" for name, _ in made)}
 
 
 def digests(files):

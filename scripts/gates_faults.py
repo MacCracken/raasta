@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE = "# spec: mesh.rs\n\n# The area of a square.\nfn raasta_square_area(side: f64): f64 {\n    return side * side;\n}\n"
+MODULE = "# spec: smooth.rs\n\n# The area of a square.\nfn raasta_square_area(side: f64): f64 {\n    return side * side;\n}\n"
 CALLS = ('# The new module\'s.\nfn test_module() {\n    test_group("module");\n    var a: f64 = raasta_square_area(3.0);\n'
          '    assert_eq(f64_eq(a, 9.0), 1, "a square of side 3");\n    return 0;\n}\n\n# Runs the suite;')
 LIB = '    "src/error.cyr",\n'

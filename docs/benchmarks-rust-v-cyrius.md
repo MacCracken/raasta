@@ -59,11 +59,11 @@ Figures are ns per call. "—" is a twin not yet landed, and "— ³" one that h
 | `dstar_replan_50x50` ¹ | 2,233,000 | 5,279,000 |
 | `navmesh_path_costs_100` | 2,682 | — ³ |
 | `navmesh_path_filtered_100` | 3,477 | — ³ |
-| `navmesh_path_carved_100` | 2,871 | — |
+| `navmesh_path_carved_100` | 2,871 | — ³ |
 | `navmesh_to_bytes_100` | 1,648 | — ³ |
 | `navmesh_from_bytes_100` | 10,930 | — ³ |
 | `navmesh_random_point` | 18.1 | — ³ |
-| `erode_navmesh_20` | 3,621 | — |
+| `erode_navmesh_20` | 3,621 | — ³ |
 | `rvo_step_100_agents` | 126,070 | — |
 | `blend_weighted_8` | 8.2 | — |
 | `formation_slots_20` | 143 | — |

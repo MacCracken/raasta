@@ -10,7 +10,7 @@ first. How loose the mesh was then says what is too thin to keep, so a mesh whos
 from math import isnan, sqrt
 
 from .mesh import NavMesh, NavPoly
-from .plane import area2, border_parts, border_slack, distance, edge_overlap, gap2, holds, nearest_on_segment, orient_sign, winding
+from .plane import area2, border_parts, border_slack, distance, edge_overlap, finite, gap2, holds, nearest_on_segment, orient_sign, winding
 from .rules import EPSILON, M, PORT
 from .smooth import shared_border
 
@@ -23,25 +23,29 @@ def erode_navmesh(mesh, radius, rules=PORT):
         for p in mesh.polys:
             out.add_poly(NavPoly(p.id, p.vertices, p.neighbors, p.cost, p.layer))
         return out
-    hair = 0.0
+    hair, ways = 0.0, [None] * len(mesh.polys)
     if not rules.wall_parts:
         kept = [_whole(_erode_1_1_0(mesh, p, radius, rules)) for p in mesh.polys]
     else:
         ground = Ground(mesh, rules)
         # Pieces that belong together can be as far apart as a sliver between them is wide that was too thin to keep.
-        hair = max(ground.hair, 4.0 * EPSILON * max((abs(c) for p in mesh.polys for v in p.vertices for c in v), default=0.0))
+        hair = max(ground.hair, 4.0 * EPSILON * max((abs(c) for p in ground.polys for v in p for c in v), default=0.0))
+        ways = ground.ways
         kept = [ground.pieces(i, radius) if radius < ground.across else [] for i in range(len(mesh.polys))]
     ids, n = [], 0
     for some in kept:
         ids.append(range(n, n + len(some)))
         n += len(some)
+
+    def meet(one, two, i, j):
+        return shared_border(one, two, rules, hair, ways[i] and (ways[i], ways[j]))
     for i, (poly, some) in enumerate(zip(mesh.polys, kept)):
         for k, verts in zip(ids[i], some):
-            beside = [j for j in ids[i] if j != k and shared_border(verts, some[j - ids[i][0]], rules, hair)]
+            beside = [j for j in ids[i] if j != k and meet(verts, some[j - ids[i][0]], i, i)]
             for q in poly.neighbors:
-                if mesh.get(q):
+                if mesh.get(q) and q != i:
                     beside += [j for j, other in zip(ids[q], kept[q])
-                               if j != k and (not rules.wall_parts or shared_border(verts, other, rules, hair))]
+                               if j != k and (not rules.wall_parts or meet(verts, other, i, q))]
             out.add_poly(NavPoly(k, verts, beside, poly.cost, poly.layer))
     return out
 
@@ -53,28 +57,27 @@ def _whole(verts):
 # ── walls ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 class Ground:
-    """The walls of a mesh, and who is joined to whom: two polygons are when either lists the other and they share a border."""
+    """The walls of a mesh, and who is joined to whom: two polygons are when either lists the other and they share a border. A polygon
+    without area, or with a corner that is not finite, has no ground, and joins none."""
 
     def __init__(self, mesh, rules):
         self.mesh, self.rules = mesh, rules
-        beside = [set() for _ in mesh.polys]
+        beside, some = [set() for _ in mesh.polys], [p.vertices if finite(*p.vertices) and winding(p.vertices, rules) else [] for p in mesh.polys]
         for i, p in enumerate(mesh.polys):
-            for j in p.neighbors if mesh.get(i) else ():
-                if mesh.get(j) and j != i:
+            for j in p.neighbors if mesh.get(i) and some[i] else ():
+                if mesh.get(j) and some[j] and j != i:
                     beside[i].add(j)
                     beside[j].add(i)
         self.beside = [sorted(s) for s in beside]
-        self.polys, loose = _welded([p.vertices for p in mesh.polys], self.beside, rules)
+        self.polys, loose = _welded(some, self.beside, rules)
         # What is nearer than this is one: twice what two corners can be apart, on either side. Nothing, where all corners meet.
         self.hair = min(4.0 * loose, border_slack([v for p in self.polys for v in p]))
-        self.rings = []
-        for p in self.polys:
-            way = winding(p, rules) if len(p) > 2 else 0
-            self.rings.append(list(p) if way > 0 else p[::-1] if way < 0 else [])
+        self.ways = [winding(p, rules) if len(p) > 2 else 0 for p in self.polys]
+        self.rings = [list(p) if way > 0 else p[::-1] if way < 0 else [] for p, way in zip(self.polys, self.ways)]
         xs, ys = ([v[c] for ring in self.rings for v in ring] or [0.0] for c in (0, 1))
         self.across = max(xs) - min(xs) + max(ys) - min(ys)     # no point of the mesh is further from a wall
         # [(other, its edge, first, last)] of the borders of each polygon
-        self.shared = [[(j, *part) for j in s for part in border_parts(self.rings[i], self.rings[j], rules)]
+        self.shared = [[(j, *part) for j in s for part in border_parts(self.rings[i], self.rings[j], rules, ways=(1, 1))]
                        for i, s in enumerate(self.beside)]
         self.border = [self._border(i) for i in range(len(mesh.polys))]
         self.walls = [self._walls(i) for i in range(len(mesh.polys))]
@@ -99,16 +102,18 @@ class Ground:
         return out
 
     def _walls(self, i):
-        """The walls of polygon i, straight ones as one."""
+        """The walls of polygon i, those that go straight on as one. One that turns back on itself is two."""
+        def on(a, b, c):
+            return orient_sign(a, b, c) == 0 and (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) > 0.0
         joined = []
         for a, b, other in self.border[i]:
             if other is not None:
                 continue
-            if joined and joined[-1][1] == a and orient_sign(joined[-1][0], a, b) == 0:
+            if joined and joined[-1][1] == a and on(joined[-1][0], a, b):
                 joined[-1] = joined[-1][0], b
             else:
                 joined.append((a, b))
-        if len(joined) > 1 and joined[-1][1] == joined[0][0] and orient_sign(joined[-1][0], *joined[0]) == 0:
+        if len(joined) > 1 and joined[-1][1] == joined[0][0] and on(joined[-1][0], *joined[0]):
             joined[0] = joined.pop()[0], joined[0][1]
         return joined
 
@@ -138,7 +143,7 @@ class Ground:
         starts = {}
         for a, b in walls:
             starts.setdefault(a, []).append(b)
-        for a, b in dict.fromkeys(walls):
+        for a, b in walls:
             shapes += _fans(here(a), here(b), _next_wall(a, b, starts.get(b, [])), o, radius)
         whole = [here(p) for p in ring]
         size = max(radius, *(abs(c) for p in whole for c in p))
@@ -160,13 +165,13 @@ class Ground:
             if piece:
                 out.append(piece)
         out = _rejoined(out)
-        return out if ring == self.polys[i] else [p[::-1] for p in out]
+        return out if self.ways[i] > 0 else [p[::-1] for p in out]
 
     def portals(self, path, start, goal):
         """`extract_portals` between these polygons."""
         out = [(start, start)]
         for i, j in zip(path, path[1:]):
-            shared = shared_border(self.rings[i], self.rings[j], self.rules)
+            shared = shared_border(self.rings[i], self.rings[j], self.rules, ways=(1, 1))
             if not shared:
                 return None
             out.append(shared)

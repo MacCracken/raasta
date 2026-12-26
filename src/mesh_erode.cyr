@@ -1,0 +1,1477 @@
+# mesh_erode.cyr — a navigation mesh for an agent with a radius: the ground of a mesh with its walls, and what is left
+# of it when a strip as wide as the radius is taken off along every wall.
+# spec: mesh.rs
+
+# ── the walls of a mesh ─────────────────────────────────────────────────────────────────────────────────────────────
+
+# A wall, with the ground on its left.
+struct RaastaWall { a: HVec2f; b: HVec2f; }
+
+# A polygon of a mesh as the ground has it: the first of its corners in `points`, and how many it has,
+# counter-clockwise; 0 for one without area, or with a corner that is not finite, which has no ground. `way` is 1 when
+# the mesh has it so too, and -1 when not; `moved` is 1 when a corner is no longer where the mesh has it. Then its parts
+# of `beside`, `borders` and `walls`, each the first place and how many there are. `short` is the square of its shortest
+# side, and `far` its largest coordinate.
+struct RaastaRing {
+    at;
+    len;
+    way;
+    moved;
+    beside;
+    beside_len;
+    borders;
+    borders_len;
+    walls;
+    walls_len;
+    short: f64;
+    far: f64;
+}
+
+# The ground of a mesh, and the walls about it. Two polygons are joined when either lists the other and they have a
+# border; walls are the parts of sides where no joined polygon lies. `rings` has a RaastaRing for each polygon,
+# `points` their corners, `beside` a word for each polygon that is listed beside another, `borders` a RaastaBorder for
+# each part of a border, and `walls` a RaastaWall for each wall.
+#
+# Borders may be a hair apart, and a hair between two corners is no wall: corners that belong together are made one
+# first. What is nearer than `hair` is one, then: 0 where all corners meet. No point is further from a wall than
+# `across`, and no coordinate larger than `far`.
+struct RaastaGround {
+    rings: RaastaBuf;
+    points: RaastaBuf;
+    beside: RaastaBuf;
+    borders: RaastaBuf;
+    walls: RaastaBuf;
+    work: RaastaBuf;
+    hair: f64;
+    across: f64;
+    far: f64;
+}
+
+const _RAASTA_GROUND_BUFS = 6;
+
+# The buffer of `g` at `offset`.
+#must_use
+#inline
+fn _raasta_ground_buf(g: *RaastaGround, offset): *RaastaBuf {
+    var p = g;
+    return p + offset;
+}
+
+# The address p as a polygon of the ground.
+#must_use
+#inline
+fn _raasta_ring_at(p): *RaastaRing { return p; }
+
+# The polygon at place i.
+#must_use
+#inline
+fn _raasta_ground_ring(g: *RaastaGround, i): *RaastaRing {
+    return _raasta_ring_at(g.rings.ptr + i * sizeof(RaastaRing));
+}
+
+# The address of the corners of `r`.
+#must_use
+#inline
+fn _raasta_ground_corners(g: *RaastaGround, r: *RaastaRing): i64 {
+    return g.points.ptr + r.at * sizeof(HVec2f);
+}
+
+# The place after k in a ring of n; a division costs more than the rest of a loop over one.
+#must_use
+#inline
+fn _raasta_after(k, n): i64 {
+    if (k + 1 < n) { return k + 1; }
+    return 0;
+}
+
+# The address p as a wall.
+#must_use
+#inline
+fn _raasta_wall_at(p): *RaastaWall { return p; }
+
+# Where the wall `w` begins.
+#must_use
+#inline
+fn _raasta_wall_a(w: *RaastaWall): *HVec2f {
+    var p = w;
+    return p + offsetof(RaastaWall, a);
+}
+
+# Where the wall `w` ends.
+#must_use
+#inline
+fn _raasta_wall_b(w: *RaastaWall): *HVec2f {
+    var p = w;
+    return p + offsetof(RaastaWall, b);
+}
+
+# Makes `g` a ground that holds nothing.
+fn _raasta_ground_init(g: *RaastaGround): i64 {
+    for (var k = 0; k < _RAASTA_GROUND_BUFS; k += 1) {
+        raasta_buf_init(_raasta_ground_buf(g, k * sizeof(RaastaBuf)), 0);
+    }
+    g.hair = 0.0;
+    g.across = 0.0;
+    g.far = 0.0;
+    return 0;
+}
+
+# Frees what `g` holds.
+fn _raasta_ground_drop(g: *RaastaGround): i64 {
+    for (var k = 0; k < _RAASTA_GROUND_BUFS; k += 1) { raasta_buf_drop(_raasta_ground_buf(g, k * sizeof(RaastaBuf))); }
+    return 0;
+}
+
+# Makes `g`, which holds nothing, the ground of `m`.
+#must_use
+fn _raasta_ground_build(g: *RaastaGround, m: *RaastaNavMesh): i64 {
+    var e = _raasta_ground_lay(g, m);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_ground_list(g, m); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_ground_weld(g); }
+    if (e == RAASTA_ERR_NONE) {
+        _raasta_ground_turn(g);
+        e = _raasta_ground_borders(g);
+    }
+    for (var i = 0; i < g.rings.len && e == RAASTA_ERR_NONE; i += 1) { e = _raasta_ground_walls(g, i); }
+    return e;
+}
+
+# Copies the corners of the polygons that have ground.
+#must_use
+fn _raasta_ground_lay(g: *RaastaGround, m: *RaastaNavMesh): i64 {
+    var rings: *RaastaBuf = _raasta_ground_buf(g, offsetof(RaastaGround, rings));
+    var points: *RaastaBuf = _raasta_ground_buf(g, offsetof(RaastaGround, points));
+    var e = _raasta_buf_reserve(rings, m.polys.len, sizeof(RaastaRing));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(points, m.points.len, sizeof(HVec2f)); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    memset(rings.ptr, 0, m.polys.len * sizeof(RaastaRing));
+    rings.len = m.polys.len;
+    for (var i = 0; i < rings.len; i += 1) {
+        var r: *RaastaRing = _raasta_ground_ring(g, i);
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, i);
+        r.at = points.len;
+        if (_raasta_all_finite(p.vertices.ptr, p.vertices.len) == 0) { continue; }
+        r.way = _raasta_poly_way(p.vertices.ptr, p.vertices.len);
+        if (r.way == 0) { continue; }
+        r.len = p.vertices.len;
+        memcpy(_raasta_ground_corners(g, r), p.vertices.ptr, r.len * sizeof(HVec2f));
+        points.len = points.len + r.len;
+        r.short = _raasta_shortest(p.vertices.ptr, r.len);
+        r.far = _raasta_farthest(p.vertices.ptr, r.len, 0.0);
+    }
+    return e;
+}
+
+# The square of the shortest side that has a length of the polygon of the `n` corners at `points`; infinity when none
+# has.
+#must_use
+fn _raasta_shortest(points, n): f64 {
+    var least: f64 = F64_INFINITY;
+    for (var k = 0; k < n; k += 1) {
+        var a: *HVec2f = _raasta_vec2_at(points + k * sizeof(HVec2f));
+        var b: *HVec2f = _raasta_vec2_at(points + _raasta_after(k, n) * sizeof(HVec2f));
+        var long: f64 = _raasta_vec2_gap2(a, b);
+        if (long < least && _raasta_vec2_same(a, b) == 0) { least = long; }
+    }
+    return least;
+}
+
+# Lists for each polygon that is where its id says those beside it that are so too, in their order and once each: whom
+# it lists, and who lists it. One without ground has no corners here, and so no border with any.
+#must_use
+fn _raasta_ground_list(g: *RaastaGround, m: *RaastaNavMesh): i64 {
+    var beside: *RaastaBuf = _raasta_ground_buf(g, offsetof(RaastaGround, beside));
+    var work: *RaastaBuf = _raasta_ground_buf(g, offsetof(RaastaGround, work));
+    var many = 2 * m.links.len;
+    var e = _raasta_buf_reserve(beside, many, 8);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(work, many, 8); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var i = 0; i < g.rings.len; i += 1) { _raasta_ground_pairs(g, m, i, 0); }
+    var sum = 0;
+    for (var k = 0; k < g.rings.len; k += 1) {
+        var r: *RaastaRing = _raasta_ground_ring(g, k);
+        r.beside = sum;
+        sum = sum + r.beside_len;
+        r.beside_len = 0;
+    }
+    for (var i2 = 0; i2 < g.rings.len; i2 += 1) { _raasta_ground_pairs(g, m, i2, work.ptr); }
+    # Each pair is there both ways, so handing them on in the order of the first gives each list the order of the
+    # second.
+    for (var k2 = 0; k2 < g.rings.len; k2 += 1) {
+        var held: *RaastaRing = _raasta_ground_ring(g, k2);
+        held.walls_len = held.beside_len;
+        held.beside_len = 0;
+    }
+    for (var i3 = 0; i3 < g.rings.len; i3 += 1) {
+        var from: *RaastaRing = _raasta_ground_ring(g, i3);
+        for (var j = 0; j < from.walls_len; j += 1) {
+            var to: *RaastaRing = _raasta_ground_ring(g, load64(work.ptr + 8 * (from.beside + j)));
+            var last = beside.ptr + 8 * (to.beside + to.beside_len);
+            if (to.beside_len > 0 && load64(last - 8) == i3) { continue; }
+            store64(last, i3);
+            to.beside_len = to.beside_len + 1;
+        }
+        from.walls_len = 0;
+    }
+    return e;
+}
+
+# Counts each polygon that the polygon i lists, and i, one more beside each other; and writes them behind each other's
+# words at `to`, unless that is 0.
+fn _raasta_ground_pairs(g: *RaastaGround, m: *RaastaNavMesh, i, to): i64 {
+    var p: *RaastaNavPoly = _raasta_mesh_get(m, i);
+    var r: *RaastaRing = _raasta_ground_ring(g, i);
+    if (p == 0) { return 0; }
+    for (var k = 0; k < p.neighbors.len; k += 1) {
+        var j = load64(p.neighbors.ptr + 8 * k);
+        if (j == i || _raasta_mesh_get(m, j) == 0) { continue; }
+        var other: *RaastaRing = _raasta_ground_ring(g, j);
+        if (to != 0) {
+            store64(to + 8 * (r.beside + r.beside_len), j);
+            store64(to + 8 * (other.beside + other.beside_len), i);
+        }
+        r.beside_len = r.beside_len + 1;
+        other.beside_len = other.beside_len + 1;
+    }
+    return 0;
+}
+
+# Makes corners of joined polygons one that are a hair apart: no further than two borders may be, nor than a quarter of
+# the shortest side of the two polygons or of their border. Of corners that are one the first counts, in the order of
+# the polygons. A mesh whose corners meet stays as it is.
+#must_use
+fn _raasta_ground_weld(g: *RaastaGround): i64 {
+    var work: *RaastaBuf = _raasta_ground_buf(g, offsetof(RaastaGround, work));
+    work.len = 0;                              # a word for each corner, once two are found that belong together
+    for (var i = 0; i < g.rings.len; i += 1) {
+        var r: *RaastaRing = _raasta_ground_ring(g, i);
+        for (var k = 0; k < r.beside_len; k += 1) {
+            var j = load64(g.beside.ptr + 8 * (r.beside + k));
+            if (j < i) { continue; }
+            var e = _raasta_ground_weld_two(g, r, _raasta_ground_ring(g, j));
+            if (e != RAASTA_ERR_NONE) { return e; }
+        }
+    }
+    var loose: f64 = 0.0;
+    var far: f64 = 0.0;
+    for (var t = 0; t < g.rings.len; t += 1) {
+        var ring: *RaastaRing = _raasta_ground_ring(g, t);
+        for (var c = ring.at; c < ring.at + ring.len && work.len > 0; c += 1) {
+            var at: *HVec2f = _raasta_vec2_at(g.points.ptr + c * sizeof(HVec2f));
+            var one: *HVec2f = _raasta_vec2_at(g.points.ptr + _raasta_ground_first(g, c) * sizeof(HVec2f));
+            if (_raasta_vec2_same(at, one) == 1) { continue; }
+            var off: f64 = _raasta_vec2_gap2(at, one);
+            loose = _raasta_max(loose, f64_sqrt(off));
+            *at = *one;
+            ring.moved = 1;
+        }
+        far = _raasta_farthest(_raasta_ground_corners(g, ring), ring.len, far);
+    }
+    g.far = far;
+    # Twice what two corners can be apart, on either side.
+    g.hair = _raasta_min(4.0 * loose, _raasta_border_slack(far));      # lit: twice, and on two sides
+    return RAASTA_ERR_NONE;
+}
+
+# The first of the corners that are one with the corner c.
+#must_use
+fn _raasta_ground_first(g: *RaastaGround, c): i64 {
+    while (load64(g.work.ptr + 8 * c) != c) { c = load64(g.work.ptr + 8 * c); }
+    return c;
+}
+
+# Makes those corners of `r` and `o`, two polygons beside each other, one that belong together.
+#must_use
+fn _raasta_ground_weld_two(g: *RaastaGround, r: *RaastaRing, o: *RaastaRing): i64 {
+    var slack: f64 = _raasta_border_slack(_raasta_max(r.far, o.far));
+    var short: f64 = _raasta_min(r.short, o.short);
+    # The border can only bring them nearer to each other, so it is asked for when a corner is this near.
+    var least: f64 = _raasta_min(slack, f64_sqrt(short) * 0.25);              # lit: a quarter
+    if (_raasta_ground_close(g, r, o, least, 0) == 0) { return RAASTA_ERR_NONE; }
+    var parts: *RaastaBuf = _raasta_ground_buf(g, offsetof(RaastaGround, borders));
+    var one = _raasta_ground_corners(g, r);
+    parts.len = 0;
+    var e = _raasta_border_parts(one, r.len, _raasta_ground_corners(g, o), o.len, r.way != o.way, 0, parts);
+    for (var k = 0; k < parts.len; k += 1) {
+        var p: *RaastaBorder = _raasta_border_at(parts.ptr + k * sizeof(RaastaBorder));
+        var a: *HVec2f = _raasta_border_a(p);
+        short = _raasta_min(short, _raasta_vec2_gap2(a, _raasta_border_b(p)));
+    }
+    parts.len = 0;
+    if (e == RAASTA_ERR_NONE && g.work.len == 0) { e = _raasta_ground_same(g); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    least = _raasta_min(slack, f64_sqrt(short) * 0.25);                       # lit: as above
+    _raasta_ground_close(g, r, o, least, 1);
+    return e;
+}
+
+# Where the part `p` of a border begins.
+#must_use
+#inline
+fn _raasta_border_a(p: *RaastaBorder): *HVec2f {
+    var at = p;
+    return at + offsetof(RaastaBorder, a);
+}
+
+# Where the part `p` of a border ends.
+#must_use
+#inline
+fn _raasta_border_b(p: *RaastaBorder): *HVec2f {
+    var at = p;
+    return at + offsetof(RaastaBorder, b);
+}
+
+# Whether a corner of `r` is not where one of `o` is, but no further from it than `least`. With `join` all such are made
+# one, each with the first that it is one with.
+fn _raasta_ground_close(g: *RaastaGround, r: *RaastaRing, o: *RaastaRing, least: f64, join): i64 {
+    var most: f64 = least * least;
+    for (var i = r.at; i < r.at + r.len; i += 1) {
+        var a: *HVec2f = _raasta_vec2_at(g.points.ptr + i * sizeof(HVec2f));
+        for (var j = o.at; j < o.at + o.len; j += 1) {
+            var b: *HVec2f = _raasta_vec2_at(g.points.ptr + j * sizeof(HVec2f));
+            var apart: f64 = _raasta_vec2_gap2(a, b);
+            if (apart > most || _raasta_vec2_same(a, b) == 1) { continue; }
+            if (join == 0) { return 1; }
+            var one = _raasta_ground_first(g, i);
+            var two = _raasta_ground_first(g, j);
+            if (one < two) { store64(g.work.ptr + 8 * two, one); } else { store64(g.work.ptr + 8 * one, two); }
+        }
+    }
+    return 0;
+}
+
+# Makes `work` a word for each corner: the first that is in the same place.
+#must_use
+fn _raasta_ground_same(g: *RaastaGround): i64 {
+    var n = g.points.len;
+    var size = 16;
+    while (size < 2 * n) { size = 2 * size; }
+    var work: *RaastaBuf = _raasta_ground_buf(g, offsetof(RaastaGround, work));
+    var e = _raasta_buf_reserve(work, n + size, 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    work.len = n;
+    var table = work.ptr + 8 * n;              # for each place in it 1 more than the corner that is there, or 0
+    _raasta_fill_words(table, 0, size);
+    for (var k = 0; k < n; k += 1) {
+        var at: *HVec2f = _raasta_vec2_at(g.points.ptr + k * sizeof(HVec2f));
+        var i = _raasta_vec2_hash(at) & (size - 1);
+        var found = k;
+        while (load64(table + 8 * i) != 0) {
+            var held = load64(table + 8 * i) - 1;
+            if (_raasta_vec2_same(at, _raasta_vec2_at(g.points.ptr + held * sizeof(HVec2f))) == 1) {
+                found = held;
+                break;
+            }
+            i = (i + 1) & (size - 1);
+        }
+        if (found == k) { store64(table + 8 * i, k + 1); }
+        store64(work.ptr + 8 * k, found);
+    }
+    return e;
+}
+
+# A number for the point `p`, the same for zeros of either sign.
+#must_use
+fn _raasta_vec2_hash(p: *HVec2f): i64 {
+    var x: f64 = p.x;
+    var y: f64 = p.y;
+    x = x + 0.0;                               # which makes a negative zero a positive one
+    y = y + 0.0;
+    var h = (load64(&x) * 0x9E3779B97F4A7C1) ^ (load64(&y) * 0x2545F4914F6CDD1D);
+    return (h >> 32) ^ (h >> 11);
+}
+
+# Turns every polygon counter-clockwise, and measures how far it is across all of them.
+fn _raasta_ground_turn(g: *RaastaGround): i64 {
+    var lo_x: f64 = F64_INFINITY;
+    var lo_y: f64 = F64_INFINITY;
+    var hi_x: f64 = -F64_INFINITY;
+    var hi_y: f64 = -F64_INFINITY;
+    for (var i = 0; i < g.rings.len; i += 1) {
+        var r: *RaastaRing = _raasta_ground_ring(g, i);
+        var corners = _raasta_ground_corners(g, r);
+        if (r.moved == 1) { r.way = _raasta_poly_way(corners, r.len); }
+        if (r.way == 0) { r.len = 0; }
+        if (r.way < 0) { _raasta_vec2_reverse(corners, r.len); }
+        for (var k = 0; k < r.len; k += 1) {
+            var at: *HVec2f = _raasta_vec2_at(corners + k * sizeof(HVec2f));
+            var x: f64 = at.x;
+            var y: f64 = at.y;
+            if (x < lo_x) { lo_x = x; }
+            if (x > hi_x) { hi_x = x; }
+            if (y < lo_y) { lo_y = y; }
+            if (y > hi_y) { hi_y = y; }
+        }
+    }
+    if (lo_x <= hi_x) { g.across = hi_x - lo_x + hi_y - lo_y; }
+    return 0;
+}
+
+# Turns the order of the `n` HVec2f records at `points` round.
+fn _raasta_vec2_reverse(points, n): i64 {
+    var i = 0;
+    var j = n - 1;
+    while (i < j) {
+        var held = load64(points + i * sizeof(HVec2f));
+        store64(points + i * sizeof(HVec2f), load64(points + j * sizeof(HVec2f)));
+        store64(points + j * sizeof(HVec2f), held);
+        i = i + 1;
+        j = j - 1;
+    }
+    return 0;
+}
+
+# Finds the borders of every polygon with those beside it.
+#must_use
+fn _raasta_ground_borders(g: *RaastaGround): i64 {
+    var parts: *RaastaBuf = _raasta_ground_buf(g, offsetof(RaastaGround, borders));
+    for (var i = 0; i < g.rings.len; i += 1) {
+        var r: *RaastaRing = _raasta_ground_ring(g, i);
+        var one = _raasta_ground_corners(g, r);
+        r.borders = parts.len;
+        for (var k = 0; k < r.beside_len; k += 1) {
+            var j = load64(g.beside.ptr + 8 * (r.beside + k));
+            var o: *RaastaRing = _raasta_ground_ring(g, j);
+            var e = _raasta_border_parts(one, r.len, _raasta_ground_corners(g, o), o.len, 0, j, parts);
+            if (e != RAASTA_ERR_NONE) { return e; }
+        }
+        r.borders_len = parts.len - r.borders;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# The coordinate of `p` along an axis, x or y, forwards or backwards: `turn` is 0 or 1 for the axis and 2 more for
+# backwards.
+#must_use
+fn _raasta_along(p: *HVec2f, turn): f64 {
+    var c: f64 = p.x;
+    if ((turn & 1) == 1) { c = p.y; }
+    if (turn > 1) { return -c; }
+    return c;
+}
+
+# Whether the part p of a border comes before the part q, of the same side: by where they begin along it, where they
+# end, who lies there, and what is left of their ends.
+#must_use
+fn _raasta_border_before(p: *RaastaBorder, q: *RaastaBorder, turn): i64 {
+    var a: f64 = _raasta_along(_raasta_border_a(p), turn);
+    var b: f64 = _raasta_along(_raasta_border_a(q), turn);
+    if (a != b) { return a < b; }
+    a = _raasta_along(_raasta_border_b(p), turn);
+    b = _raasta_along(_raasta_border_b(q), turn);
+    if (a != b) { return a < b; }
+    if (p.beside != q.beside) { return p.beside < q.beside; }
+    for (var k = 0; k < 4; k += 1) {
+        a = _raasta_along(_raasta_border_a(p), k);
+        b = _raasta_along(_raasta_border_a(q), k);
+        if (k > 1) {
+            a = _raasta_along(_raasta_border_b(p), k - 2);
+            b = _raasta_along(_raasta_border_b(q), k - 2);
+        }
+        if (a != b) { return a < b; }
+    }
+    return 0;
+}
+
+# Finds the walls of the polygon i in order, those that go straight on as one: what is left of each side without its
+# borders.
+#must_use
+fn _raasta_ground_walls(g: *RaastaGround, i): i64 {
+    var r: *RaastaRing = _raasta_ground_ring(g, i);
+    var corners = _raasta_ground_corners(g, r);
+    var cuts: *RaastaBuf = _raasta_ground_buf(g, offsetof(RaastaGround, work));
+    r.walls = g.walls.len;
+    for (var k = 0; k < r.len; k += 1) {
+        var a: *HVec2f = _raasta_vec2_at(corners + k * sizeof(HVec2f));
+        var b: *HVec2f = _raasta_vec2_at(corners + _raasta_after(k, r.len) * sizeof(HVec2f));
+        var dx: f64 = _raasta_along(b, 0) - _raasta_along(a, 0);
+        var dy: f64 = _raasta_along(b, 1) - _raasta_along(a, 1);
+        var turn = f64_abs(dx) < f64_abs(dy);
+        if (_raasta_along(b, turn) < _raasta_along(a, turn)) { turn = turn + 2; }
+        var e = _raasta_ground_cuts(g, r, k, turn);
+        for (var c = 0; c < cuts.len && e == RAASTA_ERR_NONE; c += 1) {
+            var p: *RaastaBorder = _raasta_border_at(cuts.ptr + c * sizeof(RaastaBorder));
+            var from: *HVec2f = _raasta_border_a(p);
+            var to: *HVec2f = _raasta_border_b(p);
+            var at: f64 = _raasta_along(a, turn);
+            if (_raasta_along(from, turn) > at) { e = _raasta_ground_wall(g, r, a, from); }
+            if (_raasta_along(to, turn) > at) { a = to; }
+        }
+        if (e != RAASTA_ERR_NONE) { return e; }
+        if (_raasta_along(b, turn) > _raasta_along(a, turn)) { e = _raasta_ground_wall(g, r, a, b); }
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    if (r.walls_len < 2) { return RAASTA_ERR_NONE; }
+    var first: *RaastaWall = _raasta_wall_at(g.walls.ptr + r.walls * sizeof(RaastaWall));
+    var last: *RaastaWall = _raasta_wall_at(g.walls.ptr + (g.walls.len - 1) * sizeof(RaastaWall));
+    if (_raasta_wall_goes_on(last, _raasta_wall_a(first), _raasta_wall_b(first)) == 1) {
+        first.a = last.a;
+        r.walls_len = r.walls_len - 1;
+        g.walls.len = g.walls.len - 1;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `work` the borders along the side k of `r` in their order along it.
+#must_use
+fn _raasta_ground_cuts(g: *RaastaGround, r: *RaastaRing, k, turn): i64 {
+    var cuts: *RaastaBuf = _raasta_ground_buf(g, offsetof(RaastaGround, work));
+    cuts.len = 0;
+    for (var i = r.borders; i < r.borders + r.borders_len; i += 1) {
+        var p: *RaastaBorder = _raasta_border_at(g.borders.ptr + i * sizeof(RaastaBorder));
+        if (p.edge != k) { continue; }
+        var e = _raasta_buf_append(cuts, p, 1, sizeof(RaastaBorder));
+        if (e != RAASTA_ERR_NONE) { return e; }
+        var at = cuts.len - 1;
+        while (at > 0) {
+            var before: *RaastaBorder = _raasta_border_at(cuts.ptr + (at - 1) * sizeof(RaastaBorder));
+            if (_raasta_border_before(p, before, turn) == 0) { break; }
+            *_raasta_border_at(cuts.ptr + at * sizeof(RaastaBorder)) = *before;
+            at = at - 1;
+        }
+        *_raasta_border_at(cuts.ptr + at * sizeof(RaastaBorder)) = *p;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Whether the wall `w` ends in a, and the way from a to b goes straight on there, and not back.
+#must_use
+fn _raasta_wall_goes_on(w: *RaastaWall, a: *HVec2f, b: *HVec2f): i64 {
+    var from: *HVec2f = _raasta_wall_a(w);
+    if (_raasta_vec2_same(_raasta_wall_b(w), a) == 0 || _raasta_turn(from, a, b) != 0) { return 0; }
+    return _raasta_facing(from, a, a, b, 1);
+}
+
+# Adds the wall from a to b to those of `r`, or makes the last one longer.
+#must_use
+fn _raasta_ground_wall(g: *RaastaGround, r: *RaastaRing, a: *HVec2f, b: *HVec2f): i64 {
+    if (r.walls_len > 0) {
+        var last: *RaastaWall = _raasta_wall_at(g.walls.ptr + (g.walls.len - 1) * sizeof(RaastaWall));
+        if (_raasta_wall_goes_on(last, a, b) == 1) {
+            last.b = *b;
+            return RAASTA_ERR_NONE;
+        }
+    }
+    var w: RaastaWall;
+    w.a = *a;
+    w.b = *b;
+    var e = _raasta_buf_append(_raasta_ground_buf(g, offsetof(RaastaGround, walls)), &w, 1, sizeof(RaastaWall));
+    if (e == RAASTA_ERR_NONE) { r.walls_len = r.walls_len + 1; }
+    return e;
+}
+
+# ── what a radius leaves of the ground ──────────────────────────────────────────────────────────────────────────────
+
+# A corner of a piece of ground, as what lies between the first corner of its polygon and it.
+struct RaastaSpot { x: f64; y: f64; }
+
+# A convex piece of ground: the first of its corners in a list of them, and how many it has.
+struct RaastaPiece { at; len; }
+
+# Work on what an agent of the radius `radius` can keep of the mesh `m`, polygon by polygon.
+#
+# `seen` has a word for each polygon: 1 more than the last one that it was found to lie near to. `turn` lists those near
+# the one at hand, and `walls` their walls, of which `table` tells which begin where. `left` and `left_parts` are what
+# is left of the polygon, RaastaSpot and RaastaPiece records, `after` and `after_parts` what the next shape leaves of
+# that; `inside`, `rest` and `sides` are for one cut. What is nearer than `tiny` to a line is on it; (ox, oy) is where
+# the polygon's first corner lies, and `touched` is 1 once a shape has taken something.
+#
+# `kept` and `kept_parts` are the pieces of all polygons, HVec2f and RaastaPiece records, and `first` has for each
+# polygon which of them is its first, and then how many there are.
+struct RaastaErosion {
+    ground: RaastaGround;
+    seen: RaastaBuf;
+    turn: RaastaBuf;
+    walls: RaastaBuf;
+    table: RaastaBuf;
+    left: RaastaBuf;
+    left_parts: RaastaBuf;
+    after: RaastaBuf;
+    after_parts: RaastaBuf;
+    inside: RaastaBuf;
+    rest: RaastaBuf;
+    sides: RaastaBuf;
+    kept: RaastaBuf;
+    kept_parts: RaastaBuf;
+    first: RaastaBuf;
+    m: *RaastaNavMesh;
+    radius: f64;
+    tiny: f64;
+    ox: f64;
+    oy: f64;
+    touched;
+}
+
+const _RAASTA_EROSION_BUFS = 14;
+
+# The most corners of a shape: where a fan stands, its two ends, and those of an arc of 16 parts.
+const _RAASTA_SHAPE_MOST = 19;
+
+# 2^-40, 2^-20 and 2^-10: of the size of a polygon what a cut can tell; what rounding can turn a wall by; and how short
+# the sum of two directions is when they are opposite.
+const _RAASTA_CUT_TINY = 0.0000000000009094947017729282379150390625;   # lit: 2⁻⁴⁰
+const _RAASTA_TURN_TINY = 0.00000095367431640625;                      # lit: 2⁻²⁰
+const _RAASTA_HALF_TURN = 0.0009765625;                                # lit: 2⁻¹⁰
+
+# The ground of `w`.
+#must_use
+#inline
+fn _raasta_erosion_ground(w: *RaastaErosion): *RaastaGround {
+    var p = w;
+    return p + offsetof(RaastaErosion, ground);
+}
+
+# The buffer of `w` at `offset`.
+#must_use
+#inline
+fn _raasta_erosion_buf(w: *RaastaErosion, offset): *RaastaBuf {
+    var p = w;
+    return p + offset;
+}
+
+# The address p as a corner of a piece.
+#must_use
+#inline
+fn _raasta_spot_at(p): *RaastaSpot { return p; }
+
+# The address p as a piece.
+#must_use
+#inline
+fn _raasta_piece_at(p): *RaastaPiece { return p; }
+
+# Whether a and b are one point; zeros of either sign are the same.
+#must_use
+#inline
+fn _raasta_spot_same(a: *RaastaSpot, b: *RaastaSpot): i64 { return a.x == b.x && a.y == b.y; }
+
+# The turn at b on the way from a over b to c, as _raasta_side has it.
+#must_use
+fn _raasta_spot_turn(a: *RaastaSpot, b: *RaastaSpot, c: *RaastaSpot): i64 {
+    return _raasta_side(a.x, a.y, b.x, b.y, c.x, c.y);
+}
+
+# Makes the corner at place k of `shape` the point (x, y).
+#inline
+fn _raasta_spot_put(shape, k, x: f64, y: f64): i64 {
+    var s: *RaastaSpot = _raasta_spot_at(shape + k * sizeof(RaastaSpot));
+    s.x = x;
+    s.y = y;
+    return 0;
+}
+
+# The direction to the left of the way from (ax, ay) to (bx, by), which are not one point, of length 1.
+#must_use
+fn _raasta_normal(ax: f64, ay: f64, bx: f64, by: f64): (f64, f64) {
+    var dx: f64 = bx - ax;
+    var dy: f64 = by - ay;
+    var size: f64 = f64_sqrt(dx * dx + dy * dy);
+    return (-dy / size, dx / size);
+}
+
+# ── cuts ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `sides` how far each of the `n` corners at `piece` lies to the left of the line from a to b, those nearer than
+# `tiny` on it. Returns the code and 1, or 0 when a and b are one point.
+#must_use
+fn _raasta_cut_sides(piece, n, a: *RaastaSpot, b: *RaastaSpot, tiny: f64, sides: *RaastaBuf): (i64, i64) {
+    var ax: f64 = a.x;
+    var ay: f64 = a.y;
+    var dx: f64 = b.x - ax;
+    var dy: f64 = b.y - ay;
+    var size: f64 = f64_sqrt(dx * dx + dy * dy);
+    if ((size > 0.0) == 0) { return (RAASTA_ERR_NONE, 0); }
+    var e = _raasta_buf_reserve(sides, n, 8);
+    if (e != RAASTA_ERR_NONE) { return (e, 0); }
+    for (var k = 0; k < n; k += 1) {
+        var p: *RaastaSpot = _raasta_spot_at(piece + k * sizeof(RaastaSpot));
+        var s: f64 = (dx * (p.y - ay) - dy * (p.x - ax)) / size;
+        if (f64_abs(s) <= tiny) { s = 0.0; }
+        store64(sides.ptr + 8 * k, load64(&s));
+    }
+    return (e, 1);
+}
+
+# Appends to `out`, which does not hold it, the part of the convex polygon of the `n` corners at `piece` on one side of
+# a line: on the left for a `sign` of 1, and on the right for -1. Nothing when it has no area. `sides` is as
+# _raasta_cut_sides makes it.
+#must_use
+fn _raasta_cut_part(piece, n, sides, sign: f64, out: *RaastaBuf): i64 {
+    var some = 0;
+    for (var i = 0; i < n && some == 0; i += 1) {
+        var side: f64 = load64(sides + 8 * i);
+        some = side * sign > 0.0;
+    }
+    if (some == 0) { return RAASTA_ERR_NONE; }
+    var e = _raasta_buf_reserve(out, out.len + 2 * n, sizeof(RaastaSpot));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var k = 0; k < n; k += 1) {
+        var next = k + 1;
+        if (next == n) { next = 0; }
+        var p: *RaastaSpot = _raasta_spot_at(piece + k * sizeof(RaastaSpot));
+        var s: f64 = load64(sides + 8 * k);
+        var t: f64 = load64(sides + 8 * next);
+        if (s * sign >= 0.0) {
+            _raasta_spot_put(out.ptr, out.len, p.x, p.y);
+            out.len = out.len + 1;
+        }
+        if (s * t < 0.0) {
+            var q: *RaastaSpot = _raasta_spot_at(piece + next * sizeof(RaastaSpot));
+            var at: f64 = s / (s - t);
+            _raasta_spot_put(out.ptr, out.len, p.x + at * (q.x - p.x), p.y + at * (q.y - p.y));
+            out.len = out.len + 1;
+        }
+    }
+    return e;
+}
+
+# Twice the area of the polygon of the `n` corners at `piece`.
+#must_use
+fn _raasta_cut_area2(piece, n): f64 {
+    var total: f64 = 0.0;
+    var o: *RaastaSpot = _raasta_spot_at(piece);
+    for (var k = 2; k < n; k += 1) {
+        var a: *RaastaSpot = _raasta_spot_at(piece + (k - 1) * sizeof(RaastaSpot));
+        var b: *RaastaSpot = _raasta_spot_at(piece + k * sizeof(RaastaSpot));
+        total = total + ((a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x));
+    }
+    return total;
+}
+
+# Appends the piece of the `n` corners at `piece` to what the shape at hand leaves.
+#must_use
+fn _raasta_cut_keep(w: *RaastaErosion, piece, n): i64 {
+    var part: RaastaPiece;
+    part.at = w.after.len;
+    part.len = n;
+    var e = _raasta_buf_append(_raasta_erosion_buf(w, offsetof(RaastaErosion, after)), piece, n, sizeof(RaastaSpot));
+    var parts: *RaastaBuf = _raasta_erosion_buf(w, offsetof(RaastaErosion, after_parts));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_append(parts, &part, 1, sizeof(RaastaPiece)); }
+    return e;
+}
+
+# Makes `inside` its part on one side of the line that `sides` is about: the left.
+#must_use
+fn _raasta_cut_inside(w: *RaastaErosion): i64 {
+    var rest: *RaastaBuf = _raasta_erosion_buf(w, offsetof(RaastaErosion, rest));
+    rest.len = 0;
+    var e = _raasta_cut_part(w.inside.ptr, w.inside.len, w.sides.ptr, 1.0, rest);
+    var held: RaastaBuf = w.inside;
+    w.inside = w.rest;
+    w.rest = held;
+    return e;
+}
+
+# Takes the convex shape of the `count` corners at `shape` from the convex piece of the `n` corners at `piece`, and
+# appends what is left, in convex pieces, to `after`: cut each time along the side that leaves most outside. A piece
+# that shares no ground with the shape stays whole.
+#must_use
+fn _raasta_cut_without(w: *RaastaErosion, piece, n, shape, count): i64 {
+    var inside: *RaastaBuf = _raasta_erosion_buf(w, offsetof(RaastaErosion, inside));
+    var rest: *RaastaBuf = _raasta_erosion_buf(w, offsetof(RaastaErosion, rest));
+    var sides: *RaastaBuf = _raasta_erosion_buf(w, offsetof(RaastaErosion, sides));
+    var after: *RaastaBuf = _raasta_erosion_buf(w, offsetof(RaastaErosion, after));
+    inside.len = 0;
+    var e = _raasta_buf_append(inside, piece, n, sizeof(RaastaSpot));
+    var some = 0;
+    for (var k = 0; k < count && e == RAASTA_ERR_NONE; k += 1) {
+        var a: *RaastaSpot = _raasta_spot_at(shape + k * sizeof(RaastaSpot));
+        var b: *RaastaSpot = _raasta_spot_at(shape + _raasta_after(k, count) * sizeof(RaastaSpot));
+        e, some = _raasta_cut_sides(inside.ptr, inside.len, a, b, w.tiny, sides);
+        if (e != RAASTA_ERR_NONE || some == 0) { continue; }
+        e = _raasta_cut_inside(w);
+        if (e == RAASTA_ERR_NONE && inside.len == 0) { return _raasta_cut_keep(w, piece, n); }
+    }
+    w.touched = 1;
+    inside.len = 0;
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_append(inside, piece, n, sizeof(RaastaSpot)); }
+    while (e == RAASTA_ERR_NONE && inside.len > 0) {
+        var best = -1;
+        var most: f64 = 0.0;
+        for (var i = 0; i < count && e == RAASTA_ERR_NONE; i += 1) {
+            var c: *RaastaSpot = _raasta_spot_at(shape + i * sizeof(RaastaSpot));
+            var d: *RaastaSpot = _raasta_spot_at(shape + _raasta_after(i, count) * sizeof(RaastaSpot));
+            e, some = _raasta_cut_sides(inside.ptr, inside.len, c, d, w.tiny, sides);
+            if (e != RAASTA_ERR_NONE || some == 0) { continue; }
+            rest.len = 0;
+            e = _raasta_cut_part(inside.ptr, inside.len, sides.ptr, -1.0, rest);
+            var size: f64 = _raasta_cut_area2(rest.ptr, rest.len);
+            if (size > most) {
+                best = i;
+                most = size;
+            }
+        }
+        if (e != RAASTA_ERR_NONE || best < 0) { return e; }
+        var from: *RaastaSpot = _raasta_spot_at(shape + best * sizeof(RaastaSpot));
+        var to: *RaastaSpot = _raasta_spot_at(shape + _raasta_after(best, count) * sizeof(RaastaSpot));
+        e, some = _raasta_cut_sides(inside.ptr, inside.len, from, to, w.tiny, sides);
+        rest.len = 0;
+        if (e == RAASTA_ERR_NONE) { e = _raasta_cut_part(inside.ptr, inside.len, sides.ptr, -1.0, rest); }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_cut_keep(w, rest.ptr, rest.len); }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_cut_inside(w); }
+    }
+    return e;
+}
+
+# Whether all of the `n` corners at `piece` lie to the right of one of the sides of the convex shape of the `count`
+# corners at `shape`, or on its line: then the two share no ground, and _raasta_cut_without would keep the piece whole.
+#must_use
+fn _raasta_cut_apart(piece, n, shape, count): i64 {
+    var last: *RaastaSpot = _raasta_spot_at(shape + (count - 1) * sizeof(RaastaSpot));
+    var ax: f64 = last.x;
+    var ay: f64 = last.y;
+    for (var k = 0; k < count; k += 1) {
+        var b: *RaastaSpot = _raasta_spot_at(shape + k * sizeof(RaastaSpot));
+        var dx: f64 = b.x - ax;
+        var dy: f64 = b.y - ay;
+        var i = 0;
+        while (i < n) {
+            var p: *RaastaSpot = _raasta_spot_at(piece + i * sizeof(RaastaSpot));
+            if (dx * (p.y - ay) - dy * (p.x - ax) > 0.0) { break; }
+            i = i + 1;
+        }
+        if (i == n && (dx != 0.0 || dy != 0.0)) { return 1; }
+        ax = b.x;
+        ay = b.y;
+    }
+    return 0;
+}
+
+# Takes the convex shape of the `count` corners at `shape` from what is left of the polygon.
+#must_use
+fn _raasta_cut_shape(w: *RaastaErosion, shape, count): i64 {
+    var first = 0;                             # of the pieces that may share ground with it
+    while (first < w.left_parts.len) {
+        var one: *RaastaPiece = _raasta_piece_at(w.left_parts.ptr + first * sizeof(RaastaPiece));
+        if (_raasta_cut_apart(w.left.ptr + one.at * sizeof(RaastaSpot), one.len, shape, count) == 0) { break; }
+        first = first + 1;
+    }
+    if (first == w.left_parts.len) { return RAASTA_ERR_NONE; }
+    w.after.len = 0;
+    w.after_parts.len = 0;
+    for (var k = 0; k < w.left_parts.len; k += 1) {
+        var p: *RaastaPiece = _raasta_piece_at(w.left_parts.ptr + k * sizeof(RaastaPiece));
+        var piece = w.left.ptr + p.at * sizeof(RaastaSpot);
+        var e = RAASTA_ERR_NONE;
+        var apart = k < first;
+        if (k > first) { apart = _raasta_cut_apart(piece, p.len, shape, count); }
+        if (apart == 1) {
+            e = _raasta_cut_keep(w, piece, p.len);
+        } else {
+            e = _raasta_cut_without(w, piece, p.len, shape, count);
+        }
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    var held: RaastaBuf = w.left;
+    w.left = w.after;
+    w.after = held;
+    held = w.left_parts;
+    w.left_parts = w.after_parts;
+    w.after_parts = held;
+    return RAASTA_ERR_NONE;
+}
+
+# Takes from the `n` corners at `piece` those that rounding has made equal, straight or reflex, and returns how many are
+# left: 0 when nothing is, or a sliver no wider than `least`, for a corner that stands on a wall is not exactly on it.
+fn _raasta_piece_settle(piece, n, least: f64): i64 {
+    if (n < 3) { return 0; }
+    var last: RaastaSpot = *_raasta_spot_at(piece + (n - 1) * sizeof(RaastaSpot));
+    var left = 0;
+    for (var i = 0; i < n; i += 1) {
+        var here: RaastaSpot = *_raasta_spot_at(piece + i * sizeof(RaastaSpot));
+        if (_raasta_spot_same(&here, &last) == 0) {
+            *_raasta_spot_at(piece + left * sizeof(RaastaSpot)) = here;
+            left = left + 1;
+        }
+        last = here;
+    }
+    var k = 0;
+    while (left > 2 && k < left) {
+        var a: *RaastaSpot = _raasta_spot_at(piece + (k + left - 1) % left * sizeof(RaastaSpot));
+        var b: *RaastaSpot = _raasta_spot_at(piece + k * sizeof(RaastaSpot));
+        if (_raasta_spot_turn(a, b, _raasta_spot_at(piece + _raasta_after(k, left) * sizeof(RaastaSpot))) > 0) {
+            k = k + 1;
+            continue;
+        }
+        left = left - 1;
+        for (var j = k; j < left; j += 1) {
+            *_raasta_spot_at(piece + j * sizeof(RaastaSpot)) = *_raasta_spot_at(piece + (j + 1) * sizeof(RaastaSpot));
+        }
+        k = 0;                                 # the turns at both its neighbours have changed
+    }
+    if (left < 3) { return 0; }
+    for (var s = 0; s < left; s += 1) {
+        var from: *RaastaSpot = _raasta_spot_at(piece + s * sizeof(RaastaSpot));
+        var to: *RaastaSpot = _raasta_spot_at(piece + _raasta_after(s, left) * sizeof(RaastaSpot));
+        var dx: f64 = to.x - from.x;
+        var dy: f64 = to.y - from.y;
+        var high: f64 = 0.0;                   # which the side's own corners are at
+        for (var t = 0; t < left; t += 1) {
+            var p: *RaastaSpot = _raasta_spot_at(piece + t * sizeof(RaastaSpot));
+            var up: f64 = dx * (p.y - from.y) - dy * (p.x - from.x);
+            if (up > high) { high = up; }
+        }
+        if ((high / f64_sqrt(dx * dx + dy * dy) > least) == 0) { return 0; }
+    }
+    return left;
+}
+
+# Makes the pieces at the places k and j, which is the later one, one piece at k when they have a whole side in common
+# and are convex together: 1 when so, else 0. And the code.
+#must_use
+fn _raasta_piece_join(w: *RaastaErosion, k, j): (i64, i64) {
+    var left: *RaastaBuf = _raasta_erosion_buf(w, offsetof(RaastaErosion, left));
+    var parts = w.left_parts.ptr;
+    var one: *RaastaPiece = _raasta_piece_at(parts + k * sizeof(RaastaPiece));
+    var two: *RaastaPiece = _raasta_piece_at(parts + j * sizeof(RaastaPiece));
+    var n = one.len;
+    var m = two.len;
+    var e = _raasta_buf_reserve(left, left.len + n + m, sizeof(RaastaSpot));
+    if (e != RAASTA_ERR_NONE) { return (e, 0); }
+    var p = left.ptr + one.at * sizeof(RaastaSpot);
+    var q = left.ptr + two.at * sizeof(RaastaSpot);
+    for (var i = 0; i < n; i += 1) {
+        var a: *RaastaSpot = _raasta_spot_at(p + i * sizeof(RaastaSpot));
+        var b: *RaastaSpot = _raasta_spot_at(p + _raasta_after(i, n) * sizeof(RaastaSpot));
+        for (var t = 0; t < m; t += 1) {
+            if (_raasta_spot_same(_raasta_spot_at(q + t * sizeof(RaastaSpot)), b) == 0) { continue; }
+            if (_raasta_spot_same(_raasta_spot_at(q + _raasta_after(t, m) * sizeof(RaastaSpot)), a) == 0) { continue; }
+            var out = left.ptr + left.len * sizeof(RaastaSpot);
+            var many = n + m - 2;
+            for (var c = 0; c < many; c += 1) {
+                var from = p + (i + 1 + c) % n * sizeof(RaastaSpot);
+                if (c >= n) { from = q + (t + 2 + c - n) % m * sizeof(RaastaSpot); }
+                *_raasta_spot_at(out + c * sizeof(RaastaSpot)) = *_raasta_spot_at(from);
+            }
+            for (var h = 0; h < many; h += 1) {
+                var u: *RaastaSpot = _raasta_spot_at(out + (h + many - 1) % many * sizeof(RaastaSpot));
+                var v: *RaastaSpot = _raasta_spot_at(out + (h + 1) % many * sizeof(RaastaSpot));
+                if (_raasta_spot_turn(u, _raasta_spot_at(out + h * sizeof(RaastaSpot)), v) < 0) { return (e, 0); }
+            }
+            many = _raasta_piece_settle(out, many, 0.0);
+            if (many == 0) { return (e, 0); }
+            one.at = left.len;
+            one.len = many;
+            left.len = left.len + many;
+            w.left_parts.len = w.left_parts.len - 1;
+            for (var x = j; x < w.left_parts.len; x += 1) {
+                var next = parts + (x + 1) * sizeof(RaastaPiece);
+                *_raasta_piece_at(parts + x * sizeof(RaastaPiece)) = *_raasta_piece_at(next);
+            }
+            return (e, 1);
+        }
+    }
+    return (e, 0);
+}
+
+# Joins what is left as far as it goes, the first two that can be joined first.
+#must_use
+fn _raasta_piece_rejoin(w: *RaastaErosion): i64 {
+    var k = 0;
+    while (k < w.left_parts.len) {
+        var joined = 0;
+        for (var j = k + 1; j < w.left_parts.len && joined == 0; j += 1) {
+            var e = 0;
+            e, joined = _raasta_piece_join(w, k, j);
+            if (e != RAASTA_ERR_NONE) { return e; }
+        }
+        if (joined == 1) { k = 0; } else { k = k + 1; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# ── what a wall takes ───────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `shape` the strip that a wall from (ax, ay) to (bx, by) takes: as wide as the radius. Returns its corners'
+# number.
+#must_use
+fn _raasta_shape_strip(ax: f64, ay: f64, bx: f64, by: f64, radius: f64, shape): i64 {
+    var x, y = _raasta_normal(ax, ay, bx, by);
+    _raasta_spot_put(shape, 0, ax, ay);
+    _raasta_spot_put(shape, 1, bx, by);
+    _raasta_spot_put(shape, 2, bx + radius * x, by + radius * y);
+    _raasta_spot_put(shape, 3, ax + radius * x, ay + radius * y);
+    return 4;
+}
+
+# Makes `shape` the fan about (vx, vy) from the direction (px, py) counter-clockwise to (qx, qy), half a turn at most,
+# each of length 1: the ground there within the radius. Its arc is a line drawn outside the circle: it is halved until a
+# part spans 22.5 degrees at most, and the corners are where the tangents at the ends of the parts meet. Returns its
+# corners' number.
+#must_use
+fn _raasta_shape_fan(vx: f64, vy: f64, px: f64, py: f64, qx: f64, qy: f64, radius: f64, shape): i64 {
+    var ends[272];                             # of the parts, 16 at most: a RaastaSpot each, and one more
+    var parts = 1;
+    var none = 0;
+    _raasta_spot_put(&ends, 0, px, py);
+    _raasta_spot_put(&ends, 1, qx, qy);
+    for (var round = 0; round < 4; round += 1) {                              # half a turn has 8 parts
+        var u: *RaastaSpot = _raasta_spot_at(&ends);
+        var v: *RaastaSpot = _raasta_spot_at(&ends + sizeof(RaastaSpot));
+        var across: f64 = u.x * v.y - u.y * v.x;
+        var ahead: f64 = u.x * v.x + u.y * v.y;
+        if (ahead > 0.0 && across < 0.0 && across > -_RAASTA_TURN_TINY) {     # no turn at all, but for rounding
+            none = 1;
+            break;
+        }
+        if (across >= 0.0 && ahead >= _RAASTA_COS_STEP) { break; }
+        for (var i = parts; i > 0; i -= 1) {
+            var b: RaastaSpot = *_raasta_spot_at(&ends + i * sizeof(RaastaSpot));
+            var a: *RaastaSpot = _raasta_spot_at(&ends + (i - 1) * sizeof(RaastaSpot));
+            var x: f64 = a.x + b.x;
+            var y: f64 = a.y + b.y;
+            var size: f64 = f64_sqrt(x * x + y * y);
+            if (size < _RAASTA_HALF_TURN) {
+                x = -a.y;
+                y = a.x;
+            } else {
+                x = x / size;
+                y = y / size;
+            }
+            _raasta_spot_put(&ends, 2 * i, b.x, b.y);
+            _raasta_spot_put(&ends, 2 * i - 1, x, y);
+        }
+        parts = 2 * parts;
+    }
+    _raasta_spot_put(shape, 0, vx, vy);
+    _raasta_spot_put(shape, 1, vx + radius * px, vy + radius * py);
+    var n = 2;
+    if (none == 1) {
+        _raasta_spot_put(shape, 2, vx + radius * px, vy + radius * py);
+        n = 3;
+        parts = 0;
+    }
+    for (var k = 0; k < parts; k += 1) {
+        var c: *RaastaSpot = _raasta_spot_at(&ends + k * sizeof(RaastaSpot));
+        var d: *RaastaSpot = _raasta_spot_at(&ends + (k + 1) * sizeof(RaastaSpot));
+        var most: f64 = 1.0 + (c.x * d.x + c.y * d.y);                        # lit: the length of both, multiplied
+        _raasta_spot_put(shape, n, vx + radius * ((c.x + d.x) / most), vy + radius * ((c.y + d.y) / most));
+        n = n + 1;
+    }
+    _raasta_spot_put(shape, n, vx + radius * qx, vy + radius * qy);
+    return n + 1;
+}
+
+# How the way from v to c lies to that from v to a, for a wall that comes from a and one that leaves for c: 0 right of
+# it, 1 straight on, 2 left of it, 3 straight back. Two walls a hair apart, the sides of one shut door, are straight
+# back like those that lie on each other.
+#must_use
+fn _raasta_wall_rank(a: *HVec2f, v: *HVec2f, c: *HVec2f): i64 {
+    var x: f64 = v.x;
+    var y: f64 = v.y;
+    var px: f64 = a.x;
+    var py: f64 = a.y;
+    var qx: f64 = c.x;
+    var qy: f64 = c.y;
+    px = px - x;
+    py = py - y;
+    qx = qx - x;
+    qy = qy - y;
+    if (px * qx + py * qy > 0.0) {
+        var short: f64 = f64_sqrt(px * px + py * py);
+        var long: f64 = f64_sqrt(qx * qx + qy * qy);
+        if (short > long) {
+            var held: f64 = short;
+            short = long;
+            long = held;
+        }
+        var far: f64 = _raasta_farthest(a, 1, _raasta_farthest(v, 1, _raasta_farthest(c, 1, 0.0)));
+        # How far the nearer end is from the other wall.
+        var apart: f64 = f64_abs(px * qy - py * qx) / long;
+        var slack: f64 = _raasta_border_slack(far);
+        if (apart <= slack && apart <= short * 0.25) { return 3; }            # lit: as corners that are one
+    }
+    return 1 + _raasta_turn(v, a, c);
+}
+
+# Makes `table` tell which of `walls` begin where: `size` words, a power of 2, each the first of a chain, and for each
+# wall the next in its chain; 1 more than its place, or 0 at an end.
+#must_use
+fn _raasta_erosion_table(w: *RaastaErosion): (i64, i64) {
+    var n = w.walls.len;
+    var size = 4;
+    while (size < 2 * n) { size = 2 * size; }
+    var e = _raasta_buf_reserve(_raasta_erosion_buf(w, offsetof(RaastaErosion, table)), size + n, 8);
+    if (e != RAASTA_ERR_NONE) { return (e, 0); }
+    _raasta_fill_words(w.table.ptr, 0, size);
+    for (var k = n - 1; k >= 0; k -= 1) {                                     # so that a chain is in their order
+        var one: *RaastaWall = _raasta_wall_at(w.walls.ptr + k * sizeof(RaastaWall));
+        var chain = w.table.ptr + 8 * (_raasta_vec2_hash(_raasta_wall_a(one)) & (size - 1));
+        store64(w.table.ptr + 8 * (size + k), load64(chain));
+        store64(chain, k + 1);
+    }
+    return (e, size);
+}
+
+# The end of the wall that goes on from the end v of the one from a along the same ground, and its rank: the first one
+# clockwise. (0, 0) when there is none. `size` is that of the table.
+#must_use
+fn _raasta_erosion_next(w: *RaastaErosion, size, a: *HVec2f, v: *HVec2f): (i64, i64) {
+    var best: *HVec2f = 0;
+    var rank = 0;
+    var k = load64(w.table.ptr + 8 * (_raasta_vec2_hash(v) & (size - 1)));
+    while (k > 0) {
+        var one: *RaastaWall = _raasta_wall_at(w.walls.ptr + (k - 1) * sizeof(RaastaWall));
+        k = load64(w.table.ptr + 8 * (size + k - 1));
+        if (_raasta_vec2_same(_raasta_wall_a(one), v) == 0) { continue; }
+        var c: *HVec2f = _raasta_wall_b(one);
+        var here = _raasta_wall_rank(a, v, c);
+        var nearer = best == 0 || here < rank;
+        if (nearer == 0 && here == rank && (here & 1) == 0) { nearer = _raasta_turn(v, best, c) > 0; }
+        if (nearer == 1) {
+            best = c;
+            rank = here;
+        }
+    }
+    return (best, rank);
+}
+
+# Takes from what is left the ground round the end of the wall `one` that no strip covers: none where the ground does
+# not turn round it. A wall that ends at nothing takes half a circle. Where a wall folds back it can be a hair more than
+# that, and is taken in two parts, as every shape has to be convex.
+#must_use
+fn _raasta_erosion_fan(w: *RaastaErosion, size, one: *RaastaWall): i64 {
+    var a: *HVec2f = _raasta_wall_a(one);
+    var v: *HVec2f = _raasta_wall_b(one);
+    var goes, rank = _raasta_erosion_next(w, size, a, v);
+    if (goes != 0 && rank < 2) { return RAASTA_ERR_NONE; }
+    var ax: f64 = a.x;
+    var ay: f64 = a.y;
+    var vx: f64 = v.x;
+    var vy: f64 = v.y;
+    ax = ax - w.ox;
+    ay = ay - w.oy;
+    vx = vx - w.ox;
+    vy = vy - w.oy;
+    var qx, qy = _raasta_normal(ax, ay, vx, vy);
+    var px: f64 = -qx;
+    var py: f64 = -qy;
+    if (goes != 0) {
+        var c: *HVec2f = _raasta_vec2_at(goes);
+        var cx: f64 = c.x;
+        var cy: f64 = c.y;
+        px, py = _raasta_normal(vx, vy, cx - w.ox, cy - w.oy);
+    }
+    var shape[304];                            # _RAASTA_SHAPE_MOST corners
+    var n = 0;
+    if (goes != 0 && rank == 3 && px * qy - py * qx < 0.0) {
+        n = _raasta_shape_fan(vx, vy, px, py, -py, px, w.radius, &shape);
+        var e = _raasta_cut_shape(w, &shape, n);
+        if (e != RAASTA_ERR_NONE) { return e; }
+        var held: f64 = px;
+        px = -py;
+        py = held;
+    }
+    n = _raasta_shape_fan(vx, vy, px, py, qx, qy, w.radius, &shape);
+    return _raasta_cut_shape(w, &shape, n);
+}
+
+# ── erosion ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Whether the part `p` of a border is within the radius of the convex polygon of the `n` corners at `corners`: when one
+# end is in it, or an end is that near to a side, or a corner that near to the part.
+#must_use
+fn _raasta_erosion_reaches(w: *RaastaErosion, corners, n, p: *RaastaBorder): i64 {
+    var ax: f64 = p.a.x;
+    var ay: f64 = p.a.y;
+    var bx: f64 = p.b.x;
+    var by: f64 = p.b.y;
+    if (_raasta_poly_where(corners, n, ax, ay) > 0 || _raasta_poly_where(corners, n, bx, by) > 0) { return 1; }
+    var last: *HVec2f = _raasta_vec2_at(corners + (n - 1) * sizeof(HVec2f));
+    var cx: f64 = last.x;
+    var cy: f64 = last.y;
+    for (var k = 0; k < n; k += 1) {
+        var at: *HVec2f = _raasta_vec2_at(corners + k * sizeof(HVec2f));
+        var dx: f64 = at.x;
+        var dy: f64 = at.y;
+        if (_raasta_side_within(ax, ay, cx, cy, dx, dy, w.radius) == 1) { return 1; }
+        if (_raasta_side_within(bx, by, cx, cy, dx, dy, w.radius) == 1) { return 1; }
+        if (_raasta_side_within(dx, dy, ax, ay, bx, by, w.radius) == 1) { return 1; }
+        cx = dx;
+        cy = dy;
+    }
+    return 0;
+}
+
+# Whether the point (x, y) is nearer than `radius` to the side from (ax, ay) to (bx, by).
+#must_use
+fn _raasta_side_within(x: f64, y: f64, ax: f64, ay: f64, bx: f64, by: f64, radius: f64): i64 {
+    var near_x, near_y = _raasta_nearest_on_side(x, y, ax, ay, bx, by);
+    var dx: f64 = x - near_x;
+    var dy: f64 = y - near_y;
+    return f64_sqrt(dx * dx + dy * dy) < radius;
+}
+
+# Makes `walls` those that can take ground from the polygon i: its own, and those of the polygons that can be reached
+# from it through borders within the radius, polygon by polygon in the order in which they are reached.
+#must_use
+fn _raasta_erosion_near(w: *RaastaErosion, i): i64 {
+    var g: *RaastaGround = _raasta_erosion_ground(w);
+    var r: *RaastaRing = _raasta_ground_ring(g, i);
+    var corners = _raasta_ground_corners(g, r);
+    var walls: *RaastaBuf = _raasta_erosion_buf(w, offsetof(RaastaErosion, walls));
+    walls.len = 0;
+    w.turn.len = 1;
+    store64(w.turn.ptr, i);
+    store64(w.seen.ptr + 8 * i, i + 1);
+    for (var at = 0; at < w.turn.len; at += 1) {
+        var k = load64(w.turn.ptr + 8 * at);
+        var o: *RaastaRing = _raasta_ground_ring(g, k);
+        for (var b = o.borders; b < o.borders + o.borders_len; b += 1) {
+            var p: *RaastaBorder = _raasta_border_at(g.borders.ptr + b * sizeof(RaastaBorder));
+            var j = p.beside;
+            if (load64(w.seen.ptr + 8 * j) == i + 1) { continue; }
+            if (k != i && _raasta_erosion_reaches(w, corners, r.len, p) == 0) { continue; }
+            store64(w.seen.ptr + 8 * j, i + 1);
+            store64(w.turn.ptr + 8 * w.turn.len, j);
+            w.turn.len = w.turn.len + 1;
+        }
+        var e = _raasta_buf_append(walls, g.walls.ptr + o.walls * sizeof(RaastaWall), o.walls_len, sizeof(RaastaWall));
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Adds a piece of the `n` corners at `points`, HVec2f records, to those that are kept.
+#must_use
+fn _raasta_erosion_keep(w: *RaastaErosion, points, n): i64 {
+    var part: RaastaPiece;
+    part.at = w.kept.len;
+    part.len = n;
+    var e = _raasta_buf_append(_raasta_erosion_buf(w, offsetof(RaastaErosion, kept)), points, n, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var parts: *RaastaBuf = _raasta_erosion_buf(w, offsetof(RaastaErosion, kept_parts));
+    return _raasta_buf_append(parts, &part, 1, sizeof(RaastaPiece));
+}
+
+# Makes `left` the polygon i, all of it, and `tiny` what a cut of it can tell.
+#must_use
+fn _raasta_erosion_whole(w: *RaastaErosion, corners, n): i64 {
+    var o: *HVec2f = _raasta_vec2_at(corners);
+    w.ox = o.x;
+    w.oy = o.y;
+    w.touched = 0;
+    var part: RaastaPiece;
+    part.at = 0;
+    part.len = n;
+    var parts: *RaastaBuf = _raasta_erosion_buf(w, offsetof(RaastaErosion, left_parts));
+    parts.len = 0;
+    var e = _raasta_buf_append(parts, &part, 1, sizeof(RaastaPiece));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    e = _raasta_buf_reserve(_raasta_erosion_buf(w, offsetof(RaastaErosion, left)), n, sizeof(RaastaSpot));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var size: f64 = w.radius;
+    for (var k = 0; k < n; k += 1) {
+        var at: *HVec2f = _raasta_vec2_at(corners + k * sizeof(HVec2f));
+        var x: f64 = at.x;
+        var y: f64 = at.y;
+        x = x - w.ox;
+        y = y - w.oy;
+        _raasta_spot_put(w.left.ptr, k, x, y);
+        size = _raasta_max(size, _raasta_max(f64_abs(x), f64_abs(y)));
+    }
+    w.left.len = n;
+    w.tiny = size * _RAASTA_CUT_TINY;
+    return e;
+}
+
+# Takes from the polygon that is left what lies within the radius of a wall.
+#must_use
+fn _raasta_erosion_take(w: *RaastaErosion): i64 {
+    var shape[304];                            # _RAASTA_SHAPE_MOST corners
+    for (var k = 0; k < w.walls.len && w.left_parts.len > 0; k += 1) {
+        var one: *RaastaWall = _raasta_wall_at(w.walls.ptr + k * sizeof(RaastaWall));
+        var ax: f64 = one.a.x;
+        var ay: f64 = one.a.y;
+        var bx: f64 = one.b.x;
+        var by: f64 = one.b.y;
+        var n = _raasta_shape_strip(ax - w.ox, ay - w.oy, bx - w.ox, by - w.oy, w.radius, &shape);
+        var e = _raasta_cut_shape(w, &shape, n);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    if (w.left_parts.len == 0 || w.walls.len == 0) { return RAASTA_ERR_NONE; }
+    var e2, size = _raasta_erosion_table(w);
+    for (var i = 0; i < w.walls.len && w.left_parts.len > 0 && e2 == RAASTA_ERR_NONE; i += 1) {
+        e2 = _raasta_erosion_fan(w, size, _raasta_wall_at(w.walls.ptr + i * sizeof(RaastaWall)));
+    }
+    return e2;
+}
+
+# Adds what the polygon i keeps to the pieces that are kept, wound as it is.
+#must_use
+fn _raasta_erosion_poly(w: *RaastaErosion, i): i64 {
+    var g: *RaastaGround = _raasta_erosion_ground(w);
+    var r: *RaastaRing = _raasta_ground_ring(g, i);
+    if (r.len == 0) { return RAASTA_ERR_NONE; }
+    var corners = _raasta_ground_corners(g, r);
+    var e = _raasta_erosion_near(w, i);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_erosion_whole(w, corners, r.len); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_erosion_take(w); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    if (w.touched == 0) {
+        var after: *RaastaBuf = _raasta_erosion_buf(w, offsetof(RaastaErosion, after));
+        after.len = 0;
+        e = _raasta_buf_append(after, w.left.ptr, r.len, sizeof(RaastaSpot));
+        if (e != RAASTA_ERR_NONE) { return e; }
+        if (_raasta_piece_settle(after.ptr, r.len, w.tiny) == 0) { return e; }           # thinner than a cut can tell
+        if (r.moved == 0) {
+            var p: *RaastaNavPoly = _raasta_mesh_poly(w.m, i);
+            return _raasta_erosion_keep(w, p.vertices.ptr, r.len);
+        }
+    }
+    var least: f64 = 4.0 * _RAASTA_F32_EPSILON * _raasta_farthest(corners, r.len, 0.0);  # lit: as the ground's hair
+    least = _raasta_max(least, g.hair);
+    var some = 0;
+    for (var k = 0; k < w.left_parts.len; k += 1) {
+        var part: RaastaPiece = *_raasta_piece_at(w.left_parts.ptr + k * sizeof(RaastaPiece));
+        var points = w.left.ptr + part.at * sizeof(RaastaSpot);
+        for (var c = 0; c < part.len; c += 1) {
+            var s: *RaastaSpot = _raasta_spot_at(points + c * sizeof(RaastaSpot));
+            var x: f32 = s.x + w.ox;
+            var y: f32 = s.y + w.oy;
+            s.x = x;
+            s.y = y;
+        }
+        part.len = _raasta_piece_settle(points, part.len, least);
+        if (part.len == 0) { continue; }
+        *_raasta_piece_at(w.left_parts.ptr + some * sizeof(RaastaPiece)) = part;
+        some = some + 1;
+    }
+    w.left_parts.len = some;
+    e = _raasta_piece_rejoin(w);
+    for (var j = 0; j < w.left_parts.len && e == RAASTA_ERR_NONE; j += 1) {
+        e = _raasta_erosion_round(w, _raasta_piece_at(w.left_parts.ptr + j * sizeof(RaastaPiece)), r.way);
+    }
+    return e;
+}
+
+# Adds the piece `part` of what is left, whose corners are f32s, to those that are kept, turned round for a `way` of -1.
+#must_use
+fn _raasta_erosion_round(w: *RaastaErosion, part: *RaastaPiece, way): i64 {
+    w.rest.len = 0;
+    var e = _raasta_buf_reserve(_raasta_erosion_buf(w, offsetof(RaastaErosion, rest)), part.len, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var k = 0; k < part.len; k += 1) {
+        var s: *RaastaSpot = _raasta_spot_at(w.left.ptr + (part.at + k) * sizeof(RaastaSpot));
+        var p: *HVec2f = _raasta_vec2_at(w.rest.ptr + k * sizeof(HVec2f));
+        p.x = s.x;
+        p.y = s.y;
+    }
+    if (way < 0) { _raasta_vec2_reverse(w.rest.ptr, part.len); }
+    return _raasta_erosion_keep(w, w.rest.ptr, part.len);
+}
+
+# Appends to `turn` those of the pieces of the polygon q that have a border with the piece k of the polygon i, and are
+# not k.
+#must_use
+fn _raasta_erosion_beside(w: *RaastaErosion, k, i, q, hair: f64): i64 {
+    var g: *RaastaGround = _raasta_erosion_ground(w);
+    var r: *RaastaRing = _raasta_ground_ring(g, i);
+    var o: *RaastaRing = _raasta_ground_ring(g, q);
+    var one: *RaastaPiece = _raasta_piece_at(w.kept_parts.ptr + k * sizeof(RaastaPiece));
+    var corners = w.kept.ptr + one.at * sizeof(HVec2f);
+    var turned = r.way != o.way;
+    for (var j = load64(w.first.ptr + 8 * q); j < load64(w.first.ptr + 8 * q + 8); j += 1) {
+        if (j == k) { continue; }
+        var two: *RaastaPiece = _raasta_piece_at(w.kept_parts.ptr + j * sizeof(RaastaPiece));
+        var others = w.kept.ptr + two.at * sizeof(HVec2f);
+        if (_raasta_border_there(corners, one.len, others, two.len, turned, hair) == 0) { continue; }
+        var e = _raasta_buf_append(_raasta_erosion_buf(w, offsetof(RaastaErosion, turn)), &j, 1, 8);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Adds the pieces of the polygon i to `out`. Each lists first the other pieces of its polygon that it touches, and then
+# those of the polygons that its own lists.
+#must_use
+fn _raasta_erosion_add(w: *RaastaErosion, i, hair: f64, out: *RaastaNavMesh): i64 {
+    var p: *RaastaNavPoly = _raasta_mesh_poly(w.m, i);
+    for (var k = load64(w.first.ptr + 8 * i); k < load64(w.first.ptr + 8 * i + 8); k += 1) {
+        w.turn.len = 0;
+        var e = _raasta_erosion_beside(w, k, i, i, hair);
+        for (var n = 0; n < p.neighbors.len && e == RAASTA_ERR_NONE; n += 1) {
+            var q = load64(p.neighbors.ptr + 8 * n);
+            if (q == i || _raasta_mesh_get(w.m, q) == 0) { continue; }
+            e = _raasta_erosion_beside(w, k, i, q, hair);
+        }
+        if (e != RAASTA_ERR_NONE) { return e; }
+        var part: *RaastaPiece = _raasta_piece_at(w.kept_parts.ptr + k * sizeof(RaastaPiece));
+        var made: RaastaNavPoly;               # a view of what is listed here, and nothing to be freed
+        raasta_nav_poly_init(&made, 0);
+        made.id = k;
+        made.vertices.ptr = w.kept.ptr + part.at * sizeof(HVec2f);
+        made.vertices.len = part.len;
+        made.neighbors = w.turn;
+        made.layer = p.layer;
+        made.cost = p.cost;
+        e = _raasta_mesh_add(out, &made);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Adds what an agent of the radius w.radius can keep of the mesh w.m to `out`, which is empty.
+#must_use
+fn _raasta_erosion_run(w: *RaastaErosion, out: *RaastaNavMesh): i64 {
+    var g: *RaastaGround = _raasta_erosion_ground(w);
+    var n = w.m.polys.len;
+    var e = _raasta_ground_build(g, w.m);
+    if (e != RAASTA_ERR_NONE || (w.radius < g.across) == 0) { return e; }     # nowhere is that far from every wall
+    e = _raasta_buf_reserve(_raasta_erosion_buf(w, offsetof(RaastaErosion, seen)), n, 8);
+    e = e | _raasta_buf_reserve(_raasta_erosion_buf(w, offsetof(RaastaErosion, turn)), n, 8);
+    e = e | _raasta_buf_reserve(_raasta_erosion_buf(w, offsetof(RaastaErosion, first)), n + 1, 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    _raasta_fill_words(w.seen.ptr, 0, n);
+    for (var i = 0; i < n && e == RAASTA_ERR_NONE; i += 1) {
+        store64(w.first.ptr + 8 * i, w.kept_parts.len);
+        e = _raasta_erosion_poly(w, i);
+    }
+    store64(w.first.ptr + 8 * n, w.kept_parts.len);
+    # Pieces that belong together can be as far apart as a sliver between them is wide that was too thin to keep.
+    var hair: f64 = _raasta_max(g.hair, 4.0 * _RAASTA_F32_EPSILON * g.far);   # lit: what one of them is, on either side
+    for (var k = 0; k < n && e == RAASTA_ERR_NONE; k += 1) { e = _raasta_erosion_add(w, k, hair, out); }
+    return e;
+}
+
+# Makes `out` the mesh `m` for an agent of the radius `radius`: each polygon without what lies within the radius of a
+# wall, in convex pieces with its cost and its layer, those of each polygon in turn (ADR 005 rows 19 and 45). Their ids
+# count from 0, so that each is its piece's place. A wall is a part of a side where no polygon beside it lies: two are
+# beside each other when either lists the other and they have a border. An arc of the radius round a corner is taken in
+# straight parts, which cut off a fiftieth of the radius more at most.
+#
+# A radius that is not above 0 makes `out` a copy. `out` may be `m`; else it must be a mesh too, in whose place the new
+# one comes. RAASTA_ERR_OUT_OF_MEMORY leaves it as it was.
+#must_use
+fn raasta_erode_navmesh(m: *RaastaNavMesh, radius: f32, out: *RaastaNavMesh, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::erode_navmesh");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var made: RaastaNavMesh;
+    raasta_nav_mesh_init(&made, out.polys.owner);
+    var wide: f64 = radius;
+    var e = RAASTA_ERR_NONE;
+    if (wide > 0.0) {
+        var w: RaastaErosion;
+        var g: *RaastaGround = _raasta_erosion_ground(&w);
+        _raasta_ground_init(g);
+        var at = offsetof(RaastaErosion, seen);
+        for (var b = 0; b < _RAASTA_EROSION_BUFS; b += 1) { raasta_buf_init(&w + at + b * sizeof(RaastaBuf), 0); }
+        w.m = m;
+        w.radius = wide;
+        e = _raasta_erosion_run(&w, &made);
+        for (var c = 0; c < _RAASTA_EROSION_BUFS; c += 1) { raasta_buf_drop(&w + at + c * sizeof(RaastaBuf)); }
+        _raasta_ground_drop(g);
+    } else {
+        for (var k = 0; k < m.polys.len && e == RAASTA_ERR_NONE; k += 1) {
+            e = _raasta_mesh_add(&made, _raasta_mesh_poly(m, k));
+        }
+    }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_mesh_drop(&made);
+        return _raasta_fail(err, e, "a mesh without what a radius takes");
+    }
+    raasta_nav_mesh_drop(out);
+    *out = made;
+    return e;
+}

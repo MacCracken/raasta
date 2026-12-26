@@ -597,13 +597,21 @@ fn raasta_nav_mesh_add_poly(m: *RaastaNavMesh, poly: *RaastaNavPoly, err: *Raast
     if (_raasta_nav_poly_fits(poly) == 0) {
         return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "an id, a layer or a neighbour that is no 32-bit count");
     }
+    var e = _raasta_mesh_add(m, poly);
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a polygon of a mesh"); }
+    return e;
+}
+
+# raasta_nav_mesh_add_poly for the library itself, whose numbers are u32s.
+#must_use
+fn _raasta_mesh_add(m: *RaastaNavMesh, poly: *RaastaNavPoly): i64 {
     var p: RaastaNavPoly = *poly;              # it may be one of the mesh's own, and move
     var points: *RaastaBuf = _raasta_mesh_buf(m, offsetof(RaastaNavMesh, points));
     var links: *RaastaBuf = _raasta_mesh_buf(m, offsetof(RaastaNavMesh, links));
     var own = _raasta_mesh_within(points, p.vertices.ptr);
     var own_links = _raasta_mesh_within(links, p.neighbors.ptr);
     var e = _raasta_mesh_room(m, 1, p.vertices.len, p.neighbors.len);
-    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a polygon of a mesh"); }
+    if (e != RAASTA_ERR_NONE) { return e; }
     var corner = points.len;
     var link = links.len;
     _raasta_mesh_append(points, p.vertices.ptr, own, p.vertices.len);

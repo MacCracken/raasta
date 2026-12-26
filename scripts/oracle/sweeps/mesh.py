@@ -669,6 +669,64 @@ def carved(rng, rules, t):
             mesh.find_path_carved(a, b, carver), polys, point(a), point(b), allowed=lambda i: i not in want))
 
 
+@sweep(1)
+def obstacles(rng, rules, t):
+    """What an obstacle blocks that is a line, a point or nowhere; and a carver's list of obstacles, whose ids can come twice."""
+    def says(label, got, want):
+        t.add("obstacles", wrong="" if got == want else f"{label}: {got}, not {want}", says=label)
+
+    def blocked(rings, *shapes):
+        mesh, carver = model.NavMesh(rules), model.ObstacleCarver(rules)
+        for k, ring in enumerate(rings):
+            mesh.add_poly(model.NavPoly(k, ring))
+        for shape in shapes:
+            carver.add(mesh, shape)
+        return mesh, carver
+    for _ in range(3000):
+        grid = rng.choice((1.0, 1.0, .1, 1e6))
+
+        def at():
+            return tuple(M.f32(rng.randint(-3, 3) * grid) for _ in "xy")
+        a, b, c = at(), at(), at()
+        ring = rng.choice(([a], [a, a], [a, b], [a, b, a], [a, b, a, b], [b, a, a]))
+        shape = ("rect", c, at()) if rng.random() < .7 else ("circle", c, M.f32(grid * rng.choice((.5, 1.0, 1.5, 2.5))))
+        want = line_meets([point(v) for v in ring], *map(point, shape[1:])) if shape[0] == "rect" else plane.disc_blocks([point(v) for v in ring], point(c), q(shape[2]))
+        says(f"{shape} over {ring}", blocked([ring], shape)[1].blocked, [0] if want else [])
+    square = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    torn = [[(bad, 0.0) if j == k else v for j, v in enumerate(square)] for k in range(4) for bad in (NAN, INF, -INF)]
+    big, all_ = ("circle", (.5, .5), 1e6), ("rect", (-INF, -INF), (INF, INF))
+    for shape in (big, all_):
+        says(f"{shape} over what is nowhere", blocked([*torn, [], square], shape)[1].blocked, [13])
+    for shape in (("circle", (NAN, .5), 1.0), ("circle", (.5, INF), INF), ("circle", (.5, .5), NAN), ("circle", (.5, .5), 0.0), ("circle", (.5, .5), -1.0),
+                  ("rect", (NAN, 0.0), (1.0, 1.0)), ("rect", (0.0, 0.0), (1.0, NAN)), ("rect", (1.0, 1.0), (0.0, 0.0))):
+        says(f"{shape} blocks nothing", blocked([square], shape)[1].blocked, [])
+    says("a disc without end", blocked([square], ("circle", (.5, .5), INF))[1].blocked, [0])
+    mesh, carver = blocked([square], big, all_)
+    carver.next_id = 2 ** 32 - 1
+    says("ids after the last", ([carver.add(mesh, big) for _ in range(2)], [k for k, _ in carver.obstacles]), ([2 ** 32 - 1, 0], [0, 1, 2 ** 32 - 1, 0]))
+    says("both of one id go", (carver.remove(mesh, 0), carver.remove(mesh, 0), [k for k, _ in carver.obstacles], carver.blocked), (True, False, [1, 2 ** 32 - 1], [0]))
+    says("the last ones go", (carver.remove(mesh, 2 ** 32 - 1), carver.blocked, carver.remove(mesh, 1), carver.blocked), (True, [0], True, []))
+    carver.add(mesh, big)
+    carver.clear()
+    says("cleared", (carver.obstacles, carver.blocked, carver.next_id), ([], [], 2))
+
+
+def line_meets(points, lo, hi):
+    """Whether a point of the line between points in a row lies inside a box: the open stretch of its parameter that does, cut to [0, 1]."""
+    a, b = min(points), max(points)
+    first, last = F(-1), F(2)
+    for u, v, low, high in zip(a, b, lo, hi):
+        if u == v:
+            if not low < u < high:
+                return False
+            continue
+        s, e = sorted(((low - u) / F(v - u), (high - u) / F(v - u)))
+        if low >= high:
+            return False
+        first, last = max(first, s), min(last, e)
+    return first < last and first < 1 and last > 0
+
+
 def overlaps(verts, shape):
     kind, a, b = shape
     if kind == "circle":

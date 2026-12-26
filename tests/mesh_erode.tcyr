@@ -1,0 +1,519 @@
+# mesh_erode.tcyr — a navigation mesh for an agent with a radius: the tests of 1.1.0's mesh.rs, and what the port adds,
+# which is every wall within the radius (ADR 005 row 19), polygons that become several (row 45), corners that nearly
+# meet, polygons that are none, refusals, and memory that can run out and is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh_erode.cyr"
+
+var outline: i64[8];                                       # HVec2f records
+var corners = 0;                                           # how many of them count
+var words: i64[8];                                         # neighbours
+var mesh: *RaastaNavMesh = 0;
+var small: *RaastaNavMesh = 0;                             # what is left of it
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# Puts (x, y) at p.
+fn put(p: *HVec2f, x: f64, y: f64): i64 {
+    p.x = x;
+    p.y = y;
+    return 0;
+}
+
+# Adds the corner (x, y) to the outline.
+fn at(x: f64, y: f64): i64 {
+    put(&outline + 8 * corners, x, y);
+    corners = corners + 1;
+    return 0;
+}
+
+# Makes the outline the rectangle from (x, y) to (u, v).
+fn box(x: f64, y: f64, u: f64, v: f64): i64 {
+    corners = 0;
+    at(x, y);
+    at(u, y);
+    at(u, v);
+    return at(x, v);
+}
+
+# Adds the outline to the mesh as its next polygon, or as the polygon `id` when that is not below 0. Its neighbours are
+# the digits of `beside`.
+fn add_as(id, beside: cstring, cost: f64, layer): i64 {
+    var p: RaastaNavPoly;
+    raasta_nav_poly_init(&p, 0);
+    p.id = id;
+    if (id < 0) { p.id = mesh.polys.len; }
+    p.cost = cost;
+    p.layer = layer;
+    var n = strlen(beside);
+    for (var k = 0; k < n; k += 1) { words[k] = load8(beside + k) - 48; }
+    var e = raasta_nav_poly_set(&p, &outline, corners, &words, n);
+    if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_add_poly(mesh, &p, 0); }
+    raasta_nav_poly_drop(&p);
+    assert_eq(e, RAASTA_ERR_NONE, "a polygon");
+    return 0;
+}
+
+# Adds the outline to the mesh as its next polygon.
+fn add(beside: cstring): i64 { return add_as(-1, beside, 1.0, 0); }
+
+# Makes `small` what the radius leaves of the mesh. Returns how many polygons that are.
+fn erode(radius: f64): i64 {
+    var r: f32 = radius;
+    assert_eq(raasta_erode_navmesh(mesh, r, small, 0), RAASTA_ERR_NONE, "eroded");
+    return raasta_nav_mesh_poly_count(small);
+}
+
+# The coordinate k of the polygon i of what is left: x and y in turn.
+fn part(i, k): f64 {
+    var p: *RaastaNavPoly = _raasta_mesh_poly(small, i);
+    var x: f32 = load32(p.vertices.ptr + 4 * k);
+    var wide: f64 = x;
+    return wide;
+}
+
+# 1 when the polygon i of what is left is the rectangle from (x, y) to (u, v), from whatever corner on and either way
+# round. Another is printed.
+fn is_box(i, x: f64, y: f64, u: f64, v: f64): i64 {
+    var p: *RaastaNavPoly = _raasta_mesh_poly(small, i);
+    var seen = 0;
+    for (var k = 0; k < p.vertices.len; k += 1) {
+        var a: f64 = part(i, 2 * k);
+        var b: f64 = part(i, 2 * k + 1);
+        if (a == x && b == y) { seen = seen | 1; }
+        if (a == u && b == y) { seen = seen | 2; }
+        if (a == u && b == v) { seen = seen | 4; }
+        if (a == x && b == v) { seen = seen | 8; }
+    }
+    if (p.vertices.len == 4 && seen == 15) { return 1; }
+    for (var j = 0; j < p.vertices.len; j += 1) {
+        fmt_float(part(i, 2 * j), 6);
+        print(" ", 1);
+        fmt_float(part(i, 2 * j + 1), 6);
+        println(" is a corner");
+    }
+    return 0;
+}
+
+# 1 when the neighbours of the polygon i of what is left are the digits of `want`.
+fn beside(i, want: cstring): i64 {
+    var p: *RaastaNavPoly = _raasta_mesh_poly(small, i);
+    if (p.neighbors.len != strlen(want)) { return 0; }
+    for (var k = 0; k < p.neighbors.len; k += 1) {
+        if (load64(p.neighbors.ptr + 8 * k) != load8(want + k) - 48) { return 0; }
+    }
+    return 1;
+}
+
+# How much ground is left: the sum of the areas.
+fn ground(m: *RaastaNavMesh): f64 {
+    var sum: f64 = 0.0;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        var one: f64 = 0.0;
+        for (var i = 0; i < p.vertices.len; i += 1) {
+            var a: *HVec2f = _raasta_vec2_at(p.vertices.ptr + 8 * i);
+            var b: *HVec2f = _raasta_vec2_at(p.vertices.ptr + 8 * ((i + 1) % p.vertices.len));
+            var ax: f64 = a.x;
+            var ay: f64 = a.y;
+            var bx: f64 = b.x;
+            var by: f64 = b.y;
+            one = one + (ax * by - ay * bx);
+        }
+        sum = sum + f64_abs(one) * 0.5;
+    }
+    return sum;
+}
+
+# Whether a and b are nearer to each other than a thousandth.
+fn close(a: f64, b: f64): i64 { return f64_abs(a - b) < 0.001; }
+
+# Whether the point (x, y) is on what is left.
+fn stands(x: f64, y: f64): i64 {
+    var p: HVec2f;
+    put(&p, x, y);
+    return raasta_nav_mesh_find_poly_at(small, &p) >= 0;
+}
+
+# How many polygons are on the path from (x, y) to (u, v) over what is left; 0 when there is none.
+fn way(x: f64, y: f64, u: f64, v: f64): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, x, y);
+    put(&b, u, v);
+    assert_eq(raasta_nav_mesh_find_path(small, &a, &b, &path, 0), RAASTA_ERR_NONE, "a search");
+    return path.len;
+}
+
+# Makes the mesh the squares of one from (0, 0) and (1, 0), side by side.
+fn squares(): i64 {
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0);
+    add("1");
+    box(1.0, 0.0, 2.0, 1.0);
+    return add("0");
+}
+
+# The tests that erode a mesh.
+fn ported() {
+    test_group("mesh.rs: erosion");
+    # rust src/mesh.rs: erode_basic
+    squares();
+    assert_eq(erode(0.1), 2, "both are left");
+    for (var k = 0; k < 2; k += 1) {
+        var c: HVec2f;
+        raasta_nav_poly_centroid(_raasta_mesh_poly(small, k), &c);
+        var x: f64 = c.x;
+        var y: f64 = c.y;
+        assert(x > f64_from(k) && x < f64_from(k + 1) && y > 0.4 && y < 0.6, "... each where it was");
+    }
+    # rust src/mesh.rs: erode_zero_radius
+    assert_eq(erode(0.0), 2, "nothing is taken");
+    assert(is_box(0, 0.0, 0.0, 1.0, 1.0) == 1 && is_box(1, 1.0, 0.0, 2.0, 1.0) == 1, "... from either");
+    # rust src/mesh.rs: erode_large_radius_removes_small_polys
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(0.0, 0.0);
+    at(0.5, 0.0);
+    at(0.25, 0.5);
+    add("");
+    assert_eq(erode(1.0), 0, "a small triangle");
+    # rust src/mesh.rs: erode_renumbers_ids_so_pathfinding_works
+    box(10.0, 0.0, 20.0, 10.0);
+    add("2");
+    box(20.0, 0.0, 30.0, 10.0);
+    add("1");
+    assert_eq(erode(1.0), 2, "the first one is gone");
+    for (var i = 0; i < 2; i += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(small, i);
+        assert_eq(p.id, i, "ids are places");
+    }
+    assert(beside(0, "1") == 1 && beside(1, "0") == 1, "... for neighbours too");
+    assert(way(25.0, 5.0, 15.0, 5.0) == 2 && way(15.0, 5.0, 25.0, 5.0) == 2, "a path leads both ways");
+    # rust src/mesh.rs: erode_removes_over_eroded_polygon
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 2.0);
+    add("");
+    assert_eq(erode(1.5), 0, "narrower than twice the radius");
+    assert_eq(stands(5.0, 1.0), 0, "... holds nothing");
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0);
+    add("");
+    assert_eq(erode(6.0), 0, "a square that is too small");
+    assert_eq(erode(4.5), 1, "... and just large enough");
+    assert(close(ground(small), 1.0), "... for a square of one");
+    return 0;
+}
+
+# What a radius takes, and what not.
+fn walls() {
+    test_group("walls take ground, and doors do not");
+    squares();
+    assert_eq(erode(0.25), 2, "two rooms");
+    assert_eq(is_box(0, 0.25, 0.25, 1.0, 0.75), 1, "the first up to the door");
+    assert_eq(is_box(1, 1.0, 0.25, 1.75, 0.75), 1, "the second from there");
+    assert(beside(0, "1") == 1 && beside(1, "0") == 1, "... beside each other");
+
+    # A door that one side lists is one; one that neither lists is a wall.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0);
+    add("1");
+    box(1.0, 0.0, 2.0, 1.0);
+    add("");
+    assert(erode(0.25) == 2 && is_box(1, 1.0, 0.25, 1.75, 0.75) == 1, "a door in one list");
+    assert(beside(0, "1") == 1 && beside(1, "") == 1, "... leads one way");
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0);
+    add("");
+    box(1.0, 0.0, 2.0, 1.0);
+    add("");
+    assert(erode(0.25) == 2 && is_box(1, 1.25, 0.25, 1.75, 0.75) == 1, "a wall between them");
+
+    # A wall takes ground from a room behind an open one: the corner at (2, 2) from the square across it.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 2.0, 2.0);
+    add("12");
+    box(2.0, 0.0, 4.0, 2.0);
+    add("0");
+    box(0.0, 2.0, 2.0, 4.0);
+    add("0");
+    var n = erode(0.5);
+    assert(n > 3, "the corner room becomes several");
+    assert_eq(stands(1.75, 1.75), 0, "too near to the corner");
+    assert_eq(stands(1.6, 1.6), 1, "far enough from it");
+    assert_eq(stands(1.75, 1.0), 1, "in the way through");
+    assert(way(3.0, 1.0, 1.0, 3.0) > 2, "round the corner");
+    var lost: f64 = ground(mesh) - ground(small);
+    # Of 12: two strips of 3 and 2, and 1/4 - pi/16 at the corner, are left. Straight cuts take a little more, not less.
+    assert(lost > 6.9463 && lost < 6.95, "a strip along each wall, and a quarter of a circle");
+
+    # A radius reaches through a narrow room into the next.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 4.0, 4.0);
+    add("1");
+    box(4.0, 0.0, 4.25, 4.0);
+    add("0");
+    assert_eq(erode(1.0), 1, "the narrow one is gone");
+    assert_eq(is_box(0, 1.0, 1.0, 3.25, 3.0), 1, "... and the wall behind it is minded");
+    assert(beside(0, "") == 1, "nobody is beside");
+
+    # A side that goes straight on is one, and a corner in it takes nothing.
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(0.0, 0.0);
+    at(1.0, 0.0);
+    at(2.0, 0.0);
+    at(2.0, 2.0);
+    at(0.0, 2.0);
+    add("");
+    assert(erode(0.5) == 1 && is_box(0, 0.5, 0.5, 1.5, 1.5) == 1, "a corner in a side");
+    return 0;
+}
+
+# What a piece keeps of its polygon.
+fn kept() {
+    test_group("what a piece keeps");
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(0.0, 2.0);
+    at(2.0, 2.0);
+    at(2.0, 0.0);
+    at(0.0, 0.0);
+    add_as(-1, "", 2.5, 7);
+    assert_eq(erode(0.5), 1, "a room wound clockwise");
+    var p: *RaastaNavPoly = _raasta_mesh_poly(small, 0);
+    var cost: f64 = p.cost;
+    assert(cost == 2.5 && p.layer == 7, "its cost and its layer");
+    assert(_raasta_poly_way(p.vertices.ptr, p.vertices.len) < 0, "... and its way round");
+    var least: f64 = small.min_cost;
+    assert(least == 2.5, "... and the least cost of the mesh");
+
+    # A room that no wall is near to stays as it is, to the bit.
+    raasta_nav_mesh_new(mesh);
+    for (var k = 0; k < 9; k += 1) {
+        var x: f64 = 4.0 * f64_from(k % 3) + 0.1;
+        var y: f64 = 4.0 * f64_from(k / 3) + 0.1;
+        box(x, y, x + 4.0, y + 4.0);
+        var list[5];
+        var m = 0;
+        if (k % 3 > 0) {
+            store8(&list + m, 47 + k);
+            m = m + 1;
+        }
+        if (k % 3 < 2) {
+            store8(&list + m, 49 + k);
+            m = m + 1;
+        }
+        if (k > 2) {
+            store8(&list + m, 45 + k);
+            m = m + 1;
+        }
+        if (k < 6) {
+            store8(&list + m, 51 + k);
+            m = m + 1;
+        }
+        store8(&list + m, 0);
+        add(&list);
+    }
+    assert_eq(erode(1.0), 9, "nine rooms");
+    var before: *RaastaNavPoly = _raasta_mesh_poly(mesh, 4);
+    var after: *RaastaNavPoly = _raasta_mesh_poly(small, 4);
+    assert(after.vertices.len == 4 && memeq(before.vertices.ptr, after.vertices.ptr, 32) == 1, "the one in the middle");
+    assert(beside(4, "3517") == 1, "... beside the same four");
+
+    # In its own place.
+    var want: f64 = ground(small);
+    var one: f32 = 1.0;
+    assert_eq(raasta_erode_navmesh(mesh, one, mesh, 0), RAASTA_ERR_NONE, "in the mesh's own place");
+    var got: f64 = ground(mesh);
+    assert(got == want && mesh.polys.len == 9, "... it is the same");
+    return 0;
+}
+
+# Radii and polygons that are none, and corners that nearly meet.
+fn odd() {
+    test_group("what is odd");
+    squares();
+    assert(erode(-1.0) == 2 && is_box(0, 0.0, 0.0, 1.0, 1.0) == 1, "a radius below 0");
+    assert(erode(F64_NAN) == 2 && is_box(1, 1.0, 0.0, 2.0, 1.0) == 1, "one that is no number");
+    assert_eq(erode(F64_INFINITY), 0, "one without end");
+    assert_eq(erode(1000000.0), 0, "one wider than the world");
+    raasta_nav_mesh_new(mesh);
+    assert_eq(erode(1.0), 0, "a mesh without polygons");
+
+    # No corners, a line, a corner without end: none is there, and none is in the way.
+    box(0.0, 0.0, 1.0, 1.0);
+    add("1234");
+    box(1.0, 0.0, 2.0, 1.0);
+    add("0");
+    corners = 0;
+    add("0");
+    at(0.0, 0.0);
+    at(0.0, 1.0);
+    add("0");
+    corners = 0;
+    at(0.0, 0.0);
+    at(0.0, 1.0);
+    at(-F64_INFINITY, 1.0);
+    add("0");
+    assert_eq(erode(0.25), 2, "two rooms, and three that are none");
+    assert(is_box(0, 0.25, 0.25, 1.0, 0.75) == 1 && beside(0, "1") == 1, "... beside the first");
+
+    # Ids that are no places are nobody's neighbours.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0);
+    add_as(1, "0", 1.0, 0);
+    box(1.0, 0.0, 2.0, 1.0);
+    add_as(0, "1", 1.0, 0);
+    assert(erode(0.25) == 2 && is_box(0, 0.25, 0.25, 0.75, 0.75) == 1, "ids that are no places");
+    assert(beside(0, "") == 1 && beside(1, "") == 1, "... are beside nobody");
+
+    # Itself in the list, and one twice.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0);
+    add("011");
+    box(1.0, 0.0, 2.0, 1.0);
+    add("0");
+    assert(erode(0.25) == 2 && beside(0, "11") == 1 && beside(1, "0") == 1, "beside itself, and beside one twice");
+
+    # A hair between the corners of two rooms is no wall, and more than that is one.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0);
+    add("1");
+    box(1.00000762939453125, 0.0, 2.0, 1.0);
+    add("0");
+    assert(erode(0.25) == 2 && is_box(1, 1.0, 0.25, 1.75, 0.75) == 1, "a hair between them");
+    assert(beside(0, "1") == 1 && beside(1, "0") == 1, "... does not part them");
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0);
+    add("1");
+    box(1.0009765625, 0.0, 2.0, 1.0);
+    add("0");
+    assert(erode(0.25) == 2 && is_box(1, 1.2509765625, 0.25, 1.75, 0.75) == 1, "a crack");
+    assert(beside(0, "") == 1 && beside(1, "") == 1, "... does");
+    return 0;
+}
+
+# 1 when `err` has the code `e` and that text. It is forgotten then.
+fn refused(err: *RaastaError, e, code, why: cstring): i64 {
+    var good = e == code && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    raasta_error_drop(err);
+    return good;
+}
+
+var given = 0;                     # blocks that the Allocator below handed out
+
+# Hands out a block of the freelist, and counts it.
+fn count_alloc(state, n): i64 {
+    given = given + 1;
+    return fl_alloc(n);
+}
+
+# Takes a block back.
+fn count_free(state, p): i64 { return fl_free(p); }
+
+# Erodes the mesh after `room` blocks. Returns the code, or -1 when a refusal has changed what was there.
+fn try(room, radius: f64): i64 {
+    var err: RaastaError;
+    raasta_error_init(&err, bump_allocator());             # so that its message is not refused too
+    var r: f32 = radius;
+    var before = small.points.ptr;
+    fl_fail_after(room);
+    var e = raasta_erode_navmesh(mesh, r, small, &err);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_NONE) { return e; }
+    if (small.polys.len != 1 || small.points.ptr != before) { return -1; }
+    if (refused(&err, e, RAASTA_ERR_OUT_OF_MEMORY, "a mesh without what a radius takes") == 0) { return -1; }
+    return e;
+}
+
+# Every allocation is refused in turn; what a mesh holds is its Allocator's.
+fn memory() {
+    test_group("memory that runs out, and whose it is");
+    for (var round = 0; round < 3; round += 1) {
+        var live = fl_live_count();
+        raasta_nav_mesh_new(mesh);
+        box(0.0, 0.0, 4.0, 4.0);
+        add("");
+        assert_eq(erode(0.5), 1, "a mesh that is there");
+        raasta_nav_mesh_new(mesh);
+        box(0.0, 0.0, 2.0, 2.0);
+        add("12");
+        box(2.0, 0.0, 4.0, 2.0);
+        if (round == 1) { box(2.00000762939453125, 0.0, 4.0, 2.0); }                   # corners to be made one
+        add("0");
+        box(0.0, 2.0, 2.0, 4.0);
+        add("0");
+        var radius: f64 = 0.5;
+        if (round == 2) { radius = 0.0; }
+        var room = 0;
+        while (room < 200) {
+            var e = try(room, radius);
+            if (e != RAASTA_ERR_OUT_OF_MEMORY) {
+                assert_eq(e, RAASTA_ERR_NONE, "an erosion without memory changes nothing");
+                break;
+            }
+            room = room + 1;
+        }
+        assert(room > 2 && room < 200, "there was too little memory at first");
+        assert(small.polys.len >= 3, "it is eroded at last");
+        raasta_nav_mesh_drop(mesh);
+        raasta_nav_mesh_drop(small);
+        assert(fl_live_count() <= live, "what was taken is given back");
+    }
+
+    # The result is the Allocator's of the mesh that it replaces.
+    squares();
+    var live2 = fl_live_count();
+    var a = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    var own: RaastaNavMesh;
+    var r: f32 = 0.25;
+    raasta_nav_mesh_init(&own, a);
+    assert_eq(raasta_erode_navmesh(mesh, r, &own, 0), RAASTA_ERR_NONE, "into another's mesh");
+    assert(given > 0 && own.polys.owner == a && own.points.owner == a && own.polys.len == 2, "... with its memory");
+    raasta_nav_mesh_drop(&own);
+    assert_eq(fl_live_count(), live2, "every block is given back");
+    return 0;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    var s: RaastaNavMesh;
+    mesh = &m;
+    small = &s;
+    raasta_nav_mesh_init(mesh, 0);
+    raasta_nav_mesh_init(small, 0);
+    ported();
+    walls();
+    kept();
+    odd();
+    memory();
+    raasta_nav_mesh_drop(mesh);
+    raasta_nav_mesh_drop(small);
+    raasta_buf_drop(&path);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

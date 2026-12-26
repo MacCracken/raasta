@@ -1,0 +1,635 @@
+# mesh_carve.tcyr — obstacles over a navigation mesh, and paths round them: the tests of 1.1.0's mesh.rs, and what the
+# port adds, which is obstacles that overlap a polygon beside its middle or only touch it (ADR 005 row 18), refusals,
+# and memory that is owned, can run out, and is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh_carve.cyr"
+
+var outline: i64[8];                                       # HVec2f records
+var corners = 0;                                           # how many of them count
+var words: i64[8];                                         # neighbours
+var mesh: *RaastaNavMesh = 0;
+var carver: *RaastaObstacleCarver = 0;
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# Puts (x, y) at p.
+fn put(p: *HVec2f, x: f64, y: f64): i64 {
+    p.x = x;
+    p.y = y;
+    return 0;
+}
+
+# Adds the corner (x, y) to the outline.
+fn at(x: f64, y: f64): i64 {
+    put(&outline + 8 * corners, x, y);
+    corners = corners + 1;
+    return 0;
+}
+
+# Makes the outline the rectangle from (x, y) to (u, v).
+fn box(x: f64, y: f64, u: f64, v: f64): i64 {
+    corners = 0;
+    at(x, y);
+    at(u, y);
+    at(u, v);
+    return at(x, v);
+}
+
+# Adds the outline to the mesh as the polygon `id`, at that cost. Its neighbours are the digits of `beside`.
+fn add(id, beside: cstring, cost: f64): i64 {
+    var p: RaastaNavPoly;
+    raasta_nav_poly_init(&p, 0);
+    p.id = id;
+    p.cost = cost;
+    var n = strlen(beside);
+    for (var k = 0; k < n; k += 1) { words[k] = load8(beside + k) - 48; }
+    var e = raasta_nav_poly_set(&p, &outline, corners, &words, n);
+    if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_add_poly(mesh, &p, 0); }
+    raasta_nav_poly_drop(&p);
+    assert_eq(e, RAASTA_ERR_NONE, "a polygon");
+    return 0;
+}
+
+# Adds a disc about (x, y). Returns its id, or -1 with the code in an assertion.
+fn disc(x: f64, y: f64, radius: f64): i64 {
+    var s: RaastaCarveShape;
+    var c: HVec2f;
+    var r: f32 = radius;
+    var id = -1;
+    put(&c, x, y);
+    raasta_carve_shape_circle(&s, &c, r);
+    assert_eq(raasta_obstacle_carver_add_obstacle(carver, mesh, &s, &id, 0), RAASTA_ERR_NONE, "a disc");
+    return id;
+}
+
+# Adds the rectangle from (x, y) to (u, v). Returns its id.
+fn block(x: f64, y: f64, u: f64, v: f64): i64 {
+    var s: RaastaCarveShape;
+    var lo: HVec2f;
+    var hi: HVec2f;
+    var id = -1;
+    put(&lo, x, y);
+    put(&hi, u, v);
+    raasta_carve_shape_rect(&s, &lo, &hi);
+    assert_eq(raasta_obstacle_carver_add_obstacle(carver, mesh, &s, &id, 0), RAASTA_ERR_NONE, "a rectangle");
+    return id;
+}
+
+# Takes the obstacle `id` out: 1 when there was one.
+fn take(id): i64 {
+    var removed = 7;
+    assert_eq(raasta_obstacle_carver_remove_obstacle(carver, mesh, id, &removed, 0), RAASTA_ERR_NONE, "taken out");
+    return removed;
+}
+
+# Whether an obstacle blocks the polygon `id`.
+fn shut(id): i64 { return raasta_obstacle_carver_is_blocked(carver, id); }
+
+# 1 when the path from (x, y) to (u, v) round the obstacles has the ids `want`, between blanks; "" for none. Another is
+# printed.
+fn goes(x: f64, y: f64, u: f64, v: f64, want: cstring): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, x, y);
+    put(&b, u, v);
+    text.len = 0;
+    var e = raasta_nav_mesh_find_path_carved(mesh, &a, &b, carver, &path, 0);
+    for (var k = 0; k < path.len; k += 1) {
+        if (k > 0) { e = e | _raasta_buf_cstr(&text, " "); }
+        e = e | _raasta_buf_int(&text, load64(path.ptr + 8 * k));
+    }
+    var good = e == RAASTA_ERR_NONE && text.len == strlen(want);
+    if (good == 1 && text.len > 0) { good = memeq(text.ptr, want, text.len); }
+    if (good == 0) {
+        str_print(str_new(text.ptr, text.len));
+        println(" is the path");
+    }
+    return good;
+}
+
+# 1 when `text` is `want`; else it is printed.
+fn says(want: cstring): i64 {
+    if (text.len == strlen(want) && memeq(text.ptr, want, text.len) == 1) { return 1; }
+    str_print(str_new(text.ptr, text.len));
+    println(" is the text");
+    return 0;
+}
+
+# Forgets the mesh and the obstacles.
+fn anew(): i64 {
+    raasta_nav_mesh_new(mesh);
+    return raasta_obstacle_carver_new(carver);
+}
+
+# Makes the mesh the square of ten from (0, 0), alone.
+fn square(): i64 {
+    anew();
+    box(0.0, 0.0, 10.0, 10.0);
+    return add(0, "", 1.0);
+}
+
+# Makes the mesh four squares of ten about (10, 10).
+fn four(): i64 {
+    anew();
+    box(0.0, 0.0, 10.0, 10.0);
+    add(0, "12", 1.0);
+    box(10.0, 0.0, 20.0, 10.0);
+    add(1, "03", 1.0);
+    box(0.0, 10.0, 10.0, 20.0);
+    add(2, "03", 1.0);
+    box(10.0, 10.0, 20.0, 20.0);
+    return add(3, "12", 1.0);
+}
+
+# The tests of what an obstacle blocks.
+fn ported_obstacles() {
+    test_group("mesh.rs: obstacles");
+    # rust src/mesh.rs: carver_basic
+    anew();
+    box(0.0, 0.0, 10.0, 10.0);
+    add(0, "1", 1.0);
+    box(10.0, 0.0, 20.0, 10.0);
+    add(1, "0", 1.0);
+    assert_eq(shut(0), 0, "nothing is blocked at first");
+    var id = disc(5.0, 5.0, 3.0);
+    assert_eq(shut(0), 1, "a disc about the middle");
+    assert_eq(shut(1), 0, "... blocks no other");
+    assert_eq(take(id), 1, "it is taken out");
+    assert_eq(shut(0), 0, "... and blocks nothing");
+    # rust src/mesh.rs: carver_rect
+    square();
+    block(3.0, 3.0, 7.0, 7.0);
+    assert_eq(shut(0), 1, "a rectangle");
+    # rust src/mesh.rs: carver_clear
+    anew();
+    corners = 0;
+    at(0.0, 0.0);
+    at(10.0, 0.0);
+    at(5.0, 10.0);
+    add(0, "", 1.0);
+    disc(5.0, 3.0, 5.0);
+    assert_eq(shut(0), 1, "a triangle");
+    assert_eq(raasta_obstacle_carver_clear(carver), RAASTA_ERR_NONE, "all are taken out");
+    assert_eq(shut(0), 0, "... and nothing is blocked");
+    assert_eq(raasta_obstacle_carver_obstacle_count(carver), 0, "... and there is none");
+    # rust src/mesh.rs: carve_shape_circle_miss
+    square();
+    disc(50.0, 50.0, 1.0);
+    assert_eq(shut(0), 0, "a disc far away");
+    # rust src/mesh.rs: carver_remove_nonexistent
+    anew();
+    assert_eq(take(999), 0, "one that there is not");
+    # rust src/mesh.rs: carver_multiple_obstacles
+    anew();
+    box(0.0, 0.0, 10.0, 10.0);
+    add(0, "", 1.0);
+    box(20.0, 0.0, 30.0, 10.0);
+    add(1, "", 1.0);
+    id = disc(5.0, 5.0, 2.0);
+    disc(25.0, 5.0, 2.0);
+    assert(shut(0) == 1 && shut(1) == 1, "a disc in each");
+    assert_eq(raasta_obstacle_carver_obstacle_count(carver), 2, "... are two");
+    take(id);
+    assert(shut(0) == 0 && shut(1) == 1, "one is gone");
+    assert_eq(raasta_obstacle_carver_obstacle_count(carver), 1, "... and one is left");
+    # rust src/mesh.rs: carver_serde_roundtrip
+    raasta_obstacle_carver_default(carver);
+    text.len = 0;
+    assert_eq(raasta_obstacle_carver_to_json(carver, &text), RAASTA_ERR_NONE, "a carver without obstacles is written");
+    assert(says("{\"blocked\":[],\"obstacles\":[],\"next_id\":0}"), "... as 1.1.0 writes it");
+    disc(1.0, 1.0, 1.0);
+    assert_eq(raasta_obstacle_carver_from_json(carver, text.ptr, text.len, 0), RAASTA_ERR_NONE, "... and read");
+    assert_eq(raasta_obstacle_carver_obstacle_count(carver), 0, "... in place of what was there");
+    return 0;
+}
+
+# The tests of paths round obstacles, and those parts of others that look for one.
+fn ported_paths() {
+    test_group("mesh.rs: paths round obstacles");
+    # rust src/mesh.rs: find_path_carved_routes_around
+    four();
+    assert(goes(5.0, 5.0, 15.0, 15.0, "0 1 3"), "no obstacle");
+    disc(15.0, 5.0, 3.0);
+    assert(goes(5.0, 5.0, 15.0, 15.0, "0 2 3"), "round the one that is blocked");
+    disc(5.0, 15.0, 3.0);
+    assert(goes(5.0, 5.0, 15.0, 15.0, ""), "both ways are blocked");
+    take(0);
+    assert(goes(5.0, 5.0, 15.0, 15.0, "0 1 3"), "one is open again");
+    # rust src/mesh.rs: find_path_carved_blocked_start
+    square();
+    assert(goes(5.0, 5.0, 5.0, 5.0, "0"), "it starts where it ends");
+    disc(5.0, 5.0, 3.0);
+    assert(goes(5.0, 5.0, 5.0, 5.0, ""), "... which is blocked");
+    # Of astar_with_mismatched_ids_does_not_panic and astar_optimal_with_costs_below_one, which mesh_search.tcyr has.
+    anew();
+    box(0.0, 0.0, 1.0, 1.0);
+    add(8, "9", 1.0);
+    box(1.0, 0.0, 2.0, 1.0);
+    add(9, "8", 1.0);
+    assert(goes(0.5, 0.5, 1.5, 0.5, ""), "ids that are not places");
+    four();
+    var cheap: f32 = 0.01;
+    raasta_nav_mesh_set_poly_cost(mesh, 2, cheap);
+    assert(goes(5.0, 5.0, 15.0, 15.0, "0 2 3"), "by way of a cheap one");
+    disc(5.0, 15.0, 1.0);
+    assert(goes(5.0, 5.0, 15.0, 15.0, "0 1 3"), "... unless it is blocked");
+    # An end on the border of a blocked polygon is in the other.
+    four();
+    disc(5.0, 5.0, 1.0);
+    assert(goes(10.0, 5.0, 15.0, 15.0, "1 3"), "from a blocked polygon's border");
+    return 0;
+}
+
+# An obstacle blocks what it overlaps, wherever, and not what it touches.
+fn overlaps() {
+    test_group("what an obstacle blocks");
+    square();
+    take(block(9.5, 9.5, 30.0, 30.0));
+    assert_eq(shut(0), 0, "nothing");
+    var id = block(9.5, 9.5, 30.0, 30.0);
+    assert_eq(shut(0), 1, "a rectangle over a corner, far from the middle");
+    take(id);
+    id = block(10.0, 0.0, 12.0, 10.0);
+    assert_eq(shut(0), 0, "one along a side");
+    take(id);
+    id = block(-5.0, -5.0, 0.0, 0.0);
+    assert_eq(shut(0), 0, "one at a corner");
+    take(id);
+    id = block(-5.0, -5.0, 50.0, 50.0);
+    assert_eq(shut(0), 1, "one that the polygon lies in");
+    take(id);
+    id = block(-F64_INFINITY, 9.0, F64_INFINITY, F64_INFINITY);
+    assert_eq(shut(0), 1, "one without end");
+    take(id);
+    id = block(7.0, 7.0, 3.0, 3.0);
+    assert_eq(shut(0), 0, "one the wrong way round");
+    take(id);
+    id = block(F64_NAN, 3.0, 7.0, 7.0);
+    assert_eq(shut(0), 0, "one that is nowhere");
+    take(id);
+    id = disc(13.0, 14.0, 5.0);
+    assert_eq(shut(0), 0, "a disc that touches a corner");
+    take(id);
+    id = disc(13.0, 14.0, 5.0001);
+    assert_eq(shut(0), 1, "... and one that reaches over it");
+    take(id);
+    id = disc(12.0, 5.0, 2.0);
+    assert_eq(shut(0), 0, "a disc that touches a side");
+    take(id);
+    id = disc(5.0, 5.0, 0.0);
+    assert_eq(shut(0), 0, "a disc of no size");
+    take(id);
+    id = disc(5.0, 5.0, -1.0);
+    assert_eq(shut(0), 0, "... and of less");
+    take(id);
+    id = disc(5.0, 5.0, F64_NAN);
+    assert_eq(shut(0), 0, "... and of what is no number");
+    take(id);
+    id = disc(5.0, 5.0, F64_INFINITY);
+    assert_eq(shut(0), 1, "... and without end");
+    take(id);
+
+    # A triangle whose bounds the rectangle reaches into, and it does not.
+    anew();
+    corners = 0;
+    at(0.0, 0.0);
+    at(10.0, 0.0);
+    at(0.0, 10.0);
+    add(0, "", 1.0);
+    id = block(5.0, 5.0, 10.0, 10.0);
+    assert_eq(shut(0), 0, "a rectangle that touches the long side");
+    take(id);
+    id = block(4.9375, 5.0, 10.0, 10.0);
+    assert_eq(shut(0), 1, "... and one that reaches over it");
+    take(id);
+    corners = 0;
+    at(0.0, 10.0);
+    at(10.0, 0.0);
+    at(0.0, 0.0);
+    raasta_nav_mesh_new(mesh);
+    add(0, "", 1.0);
+    id = block(5.0, 5.0, 10.0, 10.0);
+    assert_eq(shut(0), 0, "wound the other way");
+    take(id);
+    block(4.9375, 5.0, 10.0, 10.0);
+    assert_eq(shut(0), 1, "... too");
+
+    # What has no area is blocked where it lies inside; what has no corners, or one that is nowhere, never is.
+    anew();
+    corners = 0;
+    at(1.0, 0.0);
+    at(1.0, 4.0);
+    add(0, "", 1.0);
+    corners = 0;
+    at(1.0, 1.0);
+    add(1, "", 1.0);
+    corners = 0;
+    add(2, "", 1.0);
+    corners = 0;
+    at(0.0, 0.0);
+    at(F64_INFINITY, 0.0);
+    at(1.0, 1.0);
+    add(3, "", 1.0);
+    id = block(0.0, 0.0, 2.0, 2.0);
+    assert(shut(0) == 1 && shut(1) == 1, "a line and a point");
+    assert(shut(2) == 0 && shut(3) == 0, "no corners, and a corner without end");
+    take(id);
+    id = block(1.0, 0.0, 2.0, 2.0);
+    assert(shut(0) == 0 && shut(1) == 0, "both on the rectangle's side");
+    take(id);
+    disc(1.5, 1.5, 0.75);
+    assert(shut(0) == 1 && shut(1) == 1, "a line and a point in a disc");
+    return 0;
+}
+
+# What a carver tells, and its ids.
+fn lists() {
+    test_group("a carver's lists");
+    four();
+    var p, n = raasta_obstacle_carver_blocked_polys(carver);
+    assert(p == 0 && n == 0, "nothing is blocked");
+    p, n = raasta_obstacle_carver_obstacles(carver);
+    assert(p == 0 && n == 0, "... by nothing");
+    disc(5.0, 15.0, 2.0);
+    block(8.0, 4.0, 12.0, 6.0);
+    p, n = raasta_obstacle_carver_blocked_polys(carver);
+    assert(n == 3 && load64(p) == 0 && load64(p + 8) == 1 && load64(p + 16) == 2, "three polygons in their order");
+    p, n = raasta_obstacle_carver_obstacles(carver);
+    var o: *RaastaCarvedObstacle = _raasta_carved_at(p);
+    var q: *RaastaCarvedObstacle = _raasta_carved_at(p + sizeof(RaastaCarvedObstacle));
+    var x: f64 = o.shape.center.x;
+    var r: f64 = o.shape.radius;
+    var y: f64 = q.shape.max.y;
+    assert(n == 2 && o.id == 0 && q.id == 1, "two obstacles");
+    assert(o.shape.kind == RAASTA_CARVE_SHAPE_CIRCLE && x == 5.0 && r == 2.0, "the disc");
+    assert(q.shape.kind == RAASTA_CARVE_SHAPE_RECT && y == 6.0, "the rectangle");
+    assert(streq(raasta_carve_shape_name(q.shape.kind), "Rect") == 1, "... has a name");
+    assert(streq(raasta_carve_shape_name(0), "Circle") == 1, "a disc's");
+    for (var kind = -1; kind < 3; kind += 3) {
+        assert(streq(raasta_carve_shape_name(kind), "Unknown") == 1, "what is no kind");
+    }
+    assert_eq(raasta_obstacle_carver_remove_obstacle(carver, mesh, 0, 0, 0), RAASTA_ERR_NONE, "nobody asks whether");
+    assert(shut(2) == 0 && raasta_obstacle_carver_obstacle_count(carver) == 1, "... it was there");
+    assert_eq(disc(0.0, 0.0, 1.0), 2, "ids count on");
+    raasta_obstacle_carver_clear(carver);
+    p, n = raasta_obstacle_carver_blocked_polys(carver);
+    assert(p == 0 && n == 0, "nothing is blocked again");
+    p, n = raasta_obstacle_carver_obstacles(carver);
+    assert(p == 0 && n == 0, "... by nothing");
+    assert_eq(disc(0.0, 0.0, 1.0), 3, "ids count on when all are gone too");
+    carver.next_id = 4294967295;
+    assert_eq(disc(0.0, 0.0, 1.0), 4294967295, "the last one there is");
+    assert_eq(disc(0.0, 0.0, 1.0), 0, "... and the first");
+
+    # A polygon that comes later is looked at with the next obstacle, as in 1.1.0.
+    square();
+    disc(15.0, 5.0, 1.0);
+    box(10.0, 0.0, 20.0, 10.0);
+    add(1, "", 1.0);
+    assert_eq(shut(1), 0, "it is open still");
+    disc(50.0, 5.0, 1.0);
+    assert_eq(shut(1), 1, "... and then it is");
+    return 0;
+}
+
+# 1 when `err` has the code `e` and that text. It is forgotten then.
+fn refused(err: *RaastaError, e, code, why: cstring): i64 {
+    var good = e == code && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    if (good == 0) {
+        str_print(str_new(err.msg.ptr, err.msg.len));
+        println(" is the message");
+    }
+    raasta_error_drop(err);
+    return good;
+}
+
+# What is refused, and what is as it was then.
+fn refusals() {
+    test_group("what is refused");
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    square();
+    var s: RaastaCarveShape;
+    var c: HVec2f;
+    var one: f32 = 1.0;
+    var id = 77;
+    put(&c, 5.0, 5.0);
+    raasta_carve_shape_circle(&s, &c, one);
+    for (var kind = -1; kind < 4; kind += 3) {
+        s.kind = kind;
+        var e = raasta_obstacle_carver_add_obstacle(carver, mesh, &s, &id, &err);
+        assert(refused(&err, e, RAASTA_ERR_INVALID_PARAMETER, "an obstacle of no known shape"), "no kind of shape");
+        text.len = 0;
+        assert_eq(raasta_carve_shape_to_json(&s, &text), RAASTA_ERR_INVALID_PARAMETER, "... is not written");
+        assert_eq(text.len, 0, "... in part");
+    }
+    assert(id == 77 && carver.next_id == 0 && carver.obstacles.len == 0, "nothing has changed");
+    var o: RaastaCarvedObstacle;
+    s.kind = RAASTA_CARVE_SHAPE_CIRCLE;
+    o.shape = s;
+    o.id = -1;
+    assert_eq(raasta_carved_obstacle_to_json(&o, &text), RAASTA_ERR_INVALID_PARAMETER, "an id below 0");
+    o.id = 4294967296;
+    assert_eq(raasta_carved_obstacle_to_json(&o, &text), RAASTA_ERR_INVALID_PARAMETER, "... and past the last");
+    o.id = 5;
+    o.shape.kind = 9;
+    assert_eq(raasta_carved_obstacle_to_json(&o, &text), RAASTA_ERR_INVALID_PARAMETER, "... and no kind of shape");
+    assert_eq(text.len, 0, "none is written in part");
+    o.shape.kind = RAASTA_CARVE_SHAPE_CIRCLE;
+    assert_eq(raasta_carved_obstacle_to_json(&o, &text), RAASTA_ERR_NONE, "an obstacle");
+    assert(says("{\"id\":5,\"shape\":{\"Circle\":{\"center\":[5.0,5.0],\"radius\":1.0}}}"), "... as serde writes it");
+    # A text that breaks off after its values were read.
+    var late: cstring = "{\"Circle\":{\"center\":[1.0,2.0],\"radius\":3.0}} 1";
+    assert_eq(raasta_carve_shape_from_json(_raasta_carved_shape(&o), late, strlen(late), 0), RAASTA_ERR_DESERIALIZE,
+        "more than a shape");
+    var x: f64 = o.shape.center.x;
+    assert(x == 5.0, "... leaves it as it was");
+    late = "{\"id\":6,\"shape\":{\"Circle\":{\"center\":[1.0,2.0],\"radius\":3.0}}} 1";
+    assert_eq(raasta_carved_obstacle_from_json(&o, late, strlen(late), 0), RAASTA_ERR_DESERIALIZE,
+        "more than one obstacle");
+    assert_eq(o.id, 5, "... leaves it as it was");
+    disc(5.0, 5.0, 1.0);
+    text.len = 0;
+    var bad: cstring = "{\"blocked\":[],\"obstacles\":[],\"next_id\":-1}";
+    var e2 = raasta_obstacle_carver_from_json(carver, bad, strlen(bad), &err);
+    assert(refused(&err, e2, RAASTA_ERR_DESERIALIZE, "next_id: expected a 32-bit count"), "a next id below 0");
+    assert(carver.obstacles.len == 1 && shut(0) == 1, "... leaves the carver as it was");
+    return 0;
+}
+
+var given = 0;                     # blocks that the Allocator below handed out
+
+# Hands out a block of the freelist, and counts it.
+fn count_alloc(state, n): i64 {
+    given = given + 1;
+    return fl_alloc(n);
+}
+
+# Takes a block back.
+fn count_free(state, p): i64 { return fl_free(p); }
+
+# What can run out of memory.
+enum Task {
+    ADD = 0;
+    REMOVE = 1;
+    COPY = 2;
+    READ = 3;
+    WRITE = 4;
+    FIND = 5;
+    TASKS = 6;
+}
+
+# Does `task` after `room` blocks. Returns the code, or -1 when a refusal has changed something.
+fn try(task, room): i64 {
+    var err: RaastaError;
+    raasta_error_init(&err, bump_allocator());             # so that its message is not refused too
+    var other: RaastaObstacleCarver;
+    raasta_obstacle_carver_init(&other, 0);
+    var shape: RaastaCarveShape = *_raasta_carved_shape(_raasta_carver_obstacle(carver, 0));
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, 5.0, 5.0);
+    put(&b, 235.0, 5.0);
+    var word = 77;
+    var out: RaastaBuf;
+    raasta_buf_init(&out, 0);
+    var e = 0;
+    var why: cstring = "";
+    var count = carver.obstacles.len;
+    var closed = carver.blocked.len;
+    var next = carver.next_id;
+    fl_fail_after(room);
+    match task {
+        ADD => { e = raasta_obstacle_carver_add_obstacle(carver, mesh, &shape, &word, &err); }
+        REMOVE => { e = raasta_obstacle_carver_remove_obstacle(carver, mesh, 1, &word, &err); }
+        COPY => { e = raasta_obstacle_carver_clone(&other, carver); }
+        READ => { e = raasta_obstacle_carver_from_json(&other, text.ptr, text.len, &err); }
+        WRITE => { e = raasta_obstacle_carver_to_json(carver, &out); }
+        FIND => { e = raasta_nav_mesh_find_path_carved(mesh, &a, &b, carver, &path, &err); }
+        _ => { e = -1; }
+    }
+    fl_fail_after(0 - 1);
+    var kept = carver.obstacles.len == count && carver.blocked.len == closed && carver.next_id == next && word == 77;
+    kept = kept == 1 && other.obstacles.len == 0 && other.blocked.len == 0 && out.len == 0 && path.len == 0;
+    if (e == RAASTA_ERR_NONE) { kept = (task != COPY && task != READ) || other.obstacles.len == count; }
+    raasta_obstacle_carver_drop(&other);
+    raasta_buf_drop(&out);
+    raasta_buf_drop(&path);
+    if (kept == 0) { return -1; }
+    return e;
+}
+
+# Every allocation is refused in turn; what a carver holds is its Allocator's.
+fn memory() {
+    test_group("memory that runs out, and whose it is");
+    anew();
+    for (var k = 0; k < 24; k += 1) {
+        var x: f64 = 10.0 * f64_from(k);
+        box(x, 0.0, x + 10.0, 10.0);
+        corners = 4;
+        add(k, "", 1.0);
+        var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, k);
+        assert_eq(p.id, k, "a square");
+    }
+    disc(5.0, 25.0, 1.0);
+    block(12.0, 2.0, 228.0, 4.0);
+    for (var more = 0; more < 6; more += 1) { block(12.0, 5.0, 228.0, 6.0); }
+    text.len = 0;
+    assert_eq(raasta_obstacle_carver_to_json(carver, &text), RAASTA_ERR_NONE, "it is written");
+    raasta_buf_drop(&path);
+    var live = fl_live_count();
+    for (var task = 0; task < TASKS; task += 1) {
+        var room = 0;
+        while (room < 60) {
+            var e = try(task, room);
+            if (e != RAASTA_ERR_OUT_OF_MEMORY) {
+                assert_eq(e, RAASTA_ERR_NONE, "what is refused memory changes nothing");
+                break;
+            }
+            room = room + 1;
+        }
+        assert(room > 0 && room < 60, "there was too little memory at first");
+        if (task > REMOVE) { assert_eq(fl_live_count(), live, "what was taken is given back"); }
+        live = fl_live_count();
+    }
+
+    # A shape whose text begins in the room that is left, and does not end there.
+    var part: RaastaBuf;
+    raasta_buf_init(&part, 0);
+    assert_eq(_raasta_buf_reserve(&part, 8, 1), RAASTA_ERR_NONE, "a little room");
+    var full = part.cap - 2;
+    part.len = full;
+    fl_fail_after(0);
+    var short = raasta_carve_shape_to_json(_raasta_carved_shape(_raasta_carver_obstacle(carver, 0)), &part);
+    fl_fail_after(0 - 1);
+    assert(short == RAASTA_ERR_OUT_OF_MEMORY && part.len == full, "none of it is left behind");
+    raasta_buf_drop(&part);
+
+    # A copy has what the carver has, and memory of its own.
+    var a = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    var own: RaastaObstacleCarver;
+    var copy: RaastaObstacleCarver;
+    own.next_id = 9;
+    raasta_obstacle_carver_init(&own, a);
+    assert_eq(own.next_id, 0, "a new one's ids begin at 0");
+    assert_eq(raasta_obstacle_carver_from_json(&own, text.ptr, text.len, 0), RAASTA_ERR_NONE, "one is read");
+    assert(given > 0 && own.blocked.owner == a && own.obstacles.owner == a, "... with its Allocator's memory");
+    given = 0;
+    assert_eq(raasta_obstacle_carver_clone(&copy, &own), RAASTA_ERR_NONE, "a copy");
+    assert(given == 2 && copy.blocked.owner == a && copy.next_id == own.next_id, "... has its own");
+    given = 0;
+    var gone = 0;
+    assert_eq(raasta_obstacle_carver_remove_obstacle(&own, mesh, 0, &gone, 0), RAASTA_ERR_NONE, "one is taken out");
+    assert(gone == 1 && given > 0 && own.blocked.owner == a, "... and the list is the Allocator's again");
+    assert(copy.obstacles.len == own.obstacles.len + 1, "... which the copy does not mind");
+    raasta_obstacle_carver_drop(&own);
+    raasta_obstacle_carver_drop(&copy);
+    assert_eq(fl_live_count(), live, "every block is given back");
+    return 0;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    var c: RaastaObstacleCarver;
+    mesh = &m;
+    carver = &c;
+    raasta_nav_mesh_init(mesh, 0);
+    raasta_obstacle_carver_init(carver, 0);
+    ported_obstacles();
+    ported_paths();
+    overlaps();
+    lists();
+    refusals();
+    memory();
+    raasta_nav_mesh_drop(mesh);
+    raasta_obstacle_carver_drop(carver);
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&text);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);
