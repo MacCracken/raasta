@@ -583,6 +583,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-25**: M4's third part is done: off-mesh links, and the six searches over a mesh. It brought up no choice. Its differences from
+  1.1.0 are ADR 005 rows 131 to 134.
 - **2026-12-25**: M4's second part is done: the mesh, with its polygons, baking, queries and formats. It brought up no choice. Its
   differences from 1.1.0 are ADR 005 rows 125 to 130.
 - **2026-12-25**: M4's first part is done: triangulation, and the exact sign that the mesh modules share. It brought up no choice. Its

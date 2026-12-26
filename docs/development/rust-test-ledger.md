@@ -5,14 +5,14 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**317 of 744 tests, 32 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**352 of 744 tests, 38 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
 | M1 | 14 of 14 |  |  |
 | M2 | 156 of 156 | 22 of 22 |  |
 | M3 | 77 of 77 | 4 of 4 |  |
-| M4 | 70 of 160 | 6 of 15 |  |
+| M4 | 105 of 160 | 12 of 15 |  |
 | M5 | 0 of 62 | 0 of 2 |  |
 | M6 | 0 of 72 | 0 of 3 |  |
 | M7 | 0 of 145 | 0 of 9 |  |
@@ -415,22 +415,22 @@
 | `src/mesh.rs` | `contains_point_inside` | M4 | `tests/mesh.tcyr:167` |
 | `src/mesh.rs` | `contains_point_outside` | M4 | `tests/mesh.tcyr:170` |
 | `src/mesh.rs` | `find_poly_at` | M4 | `tests/mesh.tcyr:242` |
-| `src/mesh.rs` | `navmesh_path_same_poly` | M4 | — |
-| `src/mesh.rs` | `navmesh_path_across_polys` | M4 | — |
-| `src/mesh.rs` | `navmesh_path_unreachable` | M4 | — |
+| `src/mesh.rs` | `navmesh_path_same_poly` | M4 | `tests/mesh_search.tcyr:219` |
+| `src/mesh.rs` | `navmesh_path_across_polys` | M4 | `tests/mesh_search.tcyr:221` |
+| `src/mesh.rs` | `navmesh_path_unreachable` | M4 | `tests/mesh_search.tcyr:223` |
 | `src/mesh.rs` | `navmesh_poly_count` | M4 | `tests/mesh.tcyr:244` |
 | `src/mesh.rs` | `empty_poly_centroid` | M4 | `tests/mesh.tcyr:172` |
 | `src/mesh.rs` | `triangle_contains` | M4 | `tests/mesh.tcyr:175` |
 | `src/mesh.rs` | `navmesh_get_poly` | M4 | `tests/mesh.tcyr:246` |
 | `src/mesh.rs` | `navmesh_serde_roundtrip` | M4 | `tests/mesh.tcyr:248` |
 | `src/mesh.rs` | `degenerate_poly_contains_point` | M4 | `tests/mesh.tcyr:185` |
-| `src/mesh.rs` | `empty_mesh` | M4 | — |
-| `src/mesh.rs` | `disconnected_polys` | M4 | — |
+| `src/mesh.rs` | `empty_mesh` | M4 | `tests/mesh_search.tcyr:236` |
+| `src/mesh.rs` | `disconnected_polys` | M4 | `tests/mesh_search.tcyr:240` |
 | `src/mesh.rs` | `navpoly_id_serde_roundtrip` | M4 | `tests/mesh.tcyr:229` |
 | `src/mesh.rs` | `bake_square` | M4 | `tests/mesh.tcyr:284` |
 | `src/mesh.rs` | `bake_l_shape` | M4 | `tests/mesh.tcyr:287` |
 | `src/mesh.rs` | `bake_neighbors_connected` | M4 | `tests/mesh.tcyr:291` |
-| `src/mesh.rs` | `bake_pathfinding_works` | M4 | — |
+| `src/mesh.rs` | `bake_pathfinding_works` | M4 | `tests/mesh_search.tcyr:250` |
 | `src/mesh.rs` | `bake_empty` | M4 | `tests/mesh.tcyr:300` |
 | `src/mesh.rs` | `bake_triangle` | M4 | `tests/mesh.tcyr:303` |
 | `src/mesh.rs` | `closest_point_inside` | M4 | `tests/mesh.tcyr:254` |
@@ -439,27 +439,27 @@
 | `src/mesh.rs` | `raycast_hits_edge` | M4 | `tests/mesh.tcyr:261` |
 | `src/mesh.rs` | `raycast_misses` | M4 | `tests/mesh.tcyr:267` |
 | `src/mesh.rs` | `raycast_empty_mesh` | M4 | `tests/mesh.tcyr:274` |
-| `src/mesh.rs` | `partial_path_mesh_unreachable` | M4 | — |
-| `src/mesh.rs` | `partial_path_mesh_goal_off_mesh` | M4 | — |
-| `src/mesh.rs` | `partial_path_mesh_reachable_returns_full` | M4 | — |
-| `src/mesh.rs` | `partial_path_mesh_start_off_mesh` | M4 | — |
-| `src/mesh.rs` | `area_cost_basic` | M4 | — |
-| `src/mesh.rs` | `area_cost_expensive_polygon` | M4 | — |
+| `src/mesh.rs` | `partial_path_mesh_unreachable` | M4 | `tests/mesh_search.tcyr:247` |
+| `src/mesh.rs` | `partial_path_mesh_goal_off_mesh` | M4 | `tests/mesh_search.tcyr:225` |
+| `src/mesh.rs` | `partial_path_mesh_reachable_returns_full` | M4 | `tests/mesh_search.tcyr:227` |
+| `src/mesh.rs` | `partial_path_mesh_start_off_mesh` | M4 | `tests/mesh_search.tcyr:229` |
+| `src/mesh.rs` | `area_cost_basic` | M4 | `tests/mesh_search.tcyr:284` |
+| `src/mesh.rs` | `area_cost_expensive_polygon` | M4 | `tests/mesh_search.tcyr:310` |
 | `src/mesh.rs` | `set_poly_cost` | M4 | `tests/mesh.tcyr:308` |
 | `src/mesh.rs` | `area_cost_multiplier_default` | M4 | `tests/mesh.tcyr:370` |
 | `src/mesh.rs` | `area_cost_multiplier_set_get` | M4 | `tests/mesh.tcyr:373` |
 | `src/mesh.rs` | `area_cost_multiplier_serde_roundtrip` | M4 | `tests/mesh.tcyr:379` |
-| `src/mesh.rs` | `find_path_with_costs_same_as_find_path_default` | M4 | — |
-| `src/mesh.rs` | `find_path_with_links_teleport` | M4 | — |
-| `src/mesh.rs` | `find_path_with_links_disabled` | M4 | — |
-| `src/mesh.rs` | `find_path_with_links_bidirectional` | M4 | — |
+| `src/mesh.rs` | `find_path_with_costs_same_as_find_path_default` | M4 | `tests/mesh_search.tcyr:231` |
+| `src/mesh.rs` | `find_path_with_links_teleport` | M4 | `tests/mesh_search.tcyr:326` |
+| `src/mesh.rs` | `find_path_with_links_disabled` | M4 | `tests/mesh_search.tcyr:332` |
+| `src/mesh.rs` | `find_path_with_links_bidirectional` | M4 | `tests/mesh_search.tcyr:338` |
 | `src/mesh.rs` | `set_poly_cost_clamps_zero` | M4 | `tests/mesh.tcyr:313` |
 | `src/mesh.rs` | `query_filter_allows_all_by_default` | M4 | `tests/mesh.tcyr:393` |
 | `src/mesh.rs` | `query_filter_exclude` | M4 | `tests/mesh.tcyr:395` |
 | `src/mesh.rs` | `query_filter_include_only` | M4 | `tests/mesh.tcyr:400` |
 | `src/mesh.rs` | `query_filter_exclude_idempotent` | M4 | `tests/mesh.tcyr:408` |
-| `src/mesh.rs` | `find_path_filtered_excludes_poly` | M4 | — |
-| `src/mesh.rs` | `find_path_filtered_include_only` | M4 | — |
+| `src/mesh.rs` | `find_path_filtered_excludes_poly` | M4 | `tests/mesh_search.tcyr:313` |
+| `src/mesh.rs` | `find_path_filtered_include_only` | M4 | `tests/mesh_search.tcyr:319` |
 | `src/mesh.rs` | `query_filter_serde_roundtrip` | M4 | `tests/mesh.tcyr:411` |
 | `src/mesh.rs` | `query_filter_clear` | M4 | `tests/mesh.tcyr:422` |
 | `src/mesh.rs` | `random_point_on_mesh` | M4 | `tests/mesh.tcyr:324` |
@@ -482,30 +482,30 @@
 | `src/mesh.rs` | `carver_remove_nonexistent` | M4 | — |
 | `src/mesh.rs` | `carver_multiple_obstacles` | M4 | — |
 | `src/mesh.rs` | `find_path_carved_blocked_start` | M4 | — |
-| `src/mesh.rs` | `layers_basic_path` | M4 | — |
-| `src/mesh.rs` | `layers_filtering_blocks_path` | M4 | — |
-| `src/mesh.rs` | `layers_empty_allowed_no_path` | M4 | — |
+| `src/mesh.rs` | `layers_basic_path` | M4 | `tests/mesh_search.tcyr:294` |
+| `src/mesh.rs` | `layers_filtering_blocks_path` | M4 | `tests/mesh_search.tcyr:287` |
+| `src/mesh.rs` | `layers_empty_allowed_no_path` | M4 | `tests/mesh_search.tcyr:233` |
 | `src/mesh.rs` | `erode_basic` | M4 | — |
 | `src/mesh.rs` | `erode_zero_radius` | M4 | — |
 | `src/mesh.rs` | `erode_large_radius_removes_small_polys` | M4 | — |
 | `src/mesh.rs` | `navpoly_zero_area` | M4 | `tests/mesh.tcyr:191` |
 | `src/mesh.rs` | `navpoly_single_vertex` | M4 | `tests/mesh.tcyr:198` |
 | `src/mesh.rs` | `navpoly_two_vertices` | M4 | `tests/mesh.tcyr:201` |
-| `src/mesh.rs` | `navmesh_invalid_neighbor_id` | M4 | — |
+| `src/mesh.rs` | `navmesh_invalid_neighbor_id` | M4 | `tests/mesh_search.tcyr:262` |
 | `src/mesh.rs` | `erode_renumbers_ids_so_pathfinding_works` | M4 | — |
-| `src/mesh.rs` | `astar_with_mismatched_ids_does_not_panic` | M4 | — |
+| `src/mesh.rs` | `astar_with_mismatched_ids_does_not_panic` | M4 | `tests/mesh_search.tcyr:271` |
 | `src/mesh.rs` | `erode_removes_over_eroded_polygon` | M4 | — |
 | `src/mesh.rs` | `erode_keeps_portal_edges_connected` | M4 | — |
 | `src/mesh.rs` | `from_bytes_rejects_hostile_counts_without_allocating` | M4 | `tests/mesh.tcyr:503` |
-| `src/mesh.rs` | `binary_roundtrip_preserves_layer` | M4 | — |
+| `src/mesh.rs` | `binary_roundtrip_preserves_layer` | M4 | `tests/mesh_search.tcyr:298` |
 | `src/mesh.rs` | `from_bytes_reads_version_1` | M4 | `tests/mesh.tcyr:521` |
 | `src/mesh.rs` | `random_point_is_uniform_within_polygon` | M4 | `tests/mesh.tcyr:332` |
 | `src/mesh.rs` | `random_point_skips_zero_area_polygon` | M4 | `tests/mesh.tcyr:350` |
 | `src/mesh.rs` | `contains_point_edge_cases` | M4 | `tests/mesh.tcyr:204` |
-| `src/mesh.rs` | `astar_optimal_with_costs_below_one` | M4 | — |
-| `src/mesh.rs` | `astar_optimal_with_cheap_multiplier` | M4 | — |
-| `src/mesh.rs` | `set_poly_cost_raises_min_cost_back` | M4 | — |
-| `src/mesh.rs` | `astar_optimal_with_cheap_offmesh_link` | M4 | — |
+| `src/mesh.rs` | `astar_optimal_with_costs_below_one` | M4 | `tests/mesh_search.tcyr:349` |
+| `src/mesh.rs` | `astar_optimal_with_cheap_multiplier` | M4 | `tests/mesh_search.tcyr:363` |
+| `src/mesh.rs` | `set_poly_cost_raises_min_cost_back` | M4 | `tests/mesh_search.tcyr:356` |
+| `src/mesh.rs` | `astar_optimal_with_cheap_offmesh_link` | M4 | `tests/mesh_search.tcyr:369` |
 | `src/mesh.rs` | `to_bytes_capacity_is_exact` | M4 | `tests/mesh.tcyr:486` |
 | `src/mesh3d.rs` | `centroid_3d` | M5 | — |
 | `src/mesh3d.rs` | `normal_3d` | M5 | — |
@@ -548,13 +548,13 @@
 | `src/multilayer.rs` | `multilayer_remove_connected_layer` | M5 | — |
 | `src/multilayer.rs` | `same_layer_query_uses_connections_when_needed` | M5 | — |
 | `src/multilayer.rs` | `cross_layer_path_is_optimal_with_cheap_connection` | M5 | — |
-| `src/offmesh.rs` | `registry_add_remove` | M4 | — |
-| `src/offmesh.rs` | `registry_enable_disable` | M4 | — |
-| `src/offmesh.rs` | `bidirectional_links` | M4 | — |
-| `src/offmesh.rs` | `one_way_links` | M4 | — |
-| `src/offmesh.rs` | `link_serde_roundtrip` | M4 | — |
-| `src/offmesh.rs` | `remove_nonexistent_link` | M4 | — |
-| `src/offmesh.rs` | `cost_clamped_to_zero` | M4 | — |
+| `src/offmesh.rs` | `registry_add_remove` | M4 | `tests/offmesh.tcyr:59` |
+| `src/offmesh.rs` | `registry_enable_disable` | M4 | `tests/offmesh.tcyr:66` |
+| `src/offmesh.rs` | `bidirectional_links` | M4 | `tests/offmesh.tcyr:76` |
+| `src/offmesh.rs` | `one_way_links` | M4 | `tests/offmesh.tcyr:81` |
+| `src/offmesh.rs` | `link_serde_roundtrip` | M4 | `tests/offmesh.tcyr:86` |
+| `src/offmesh.rs` | `remove_nonexistent_link` | M4 | `tests/offmesh.tcyr:95` |
+| `src/offmesh.rs` | `cost_clamped_to_zero` | M4 | `tests/offmesh.tcyr:98` |
 | `src/parallel.rs` | `parallel_grid_paths` | M8 | — |
 | `src/parallel.rs` | `parallel_grid_paths_mixed` | M8 | — |
 | `src/parallel.rs` | `parallel_path_results` | M8 | — |
@@ -772,13 +772,13 @@
 | `benches/benchmarks.rs` | `grid_astar_50x50_obstacles` | M2 | `tests/grid.bcyr:161` |
 | `benches/benchmarks.rs` | `flow_field_20x20` | M2 | `tests/grid.bcyr:119` |
 | `benches/benchmarks.rs` | `flow_field_50x50` | M2 | `tests/grid.bcyr:144` |
-| `benches/benchmarks.rs` | `navmesh_path_10_polys` | M4 | — |
+| `benches/benchmarks.rs` | `navmesh_path_10_polys` | M4 | `tests/mesh_search.bcyr:129` |
 | `benches/benchmarks.rs` | `steer_seek` | M7 | — |
 | `benches/benchmarks.rs` | `steer_arrive` | M7 | — |
 | `benches/benchmarks.rs` | `grid_astar_batch_100` | M2 | `tests/grid.bcyr:150` |
-| `benches/benchmarks.rs` | `navmesh_path_100_polys` | M4 | — |
-| `benches/benchmarks.rs` | `navmesh_path_500_polys` | M4 | — |
-| `benches/benchmarks.rs` | `navmesh_path_1000_polys` | M4 | — |
+| `benches/benchmarks.rs` | `navmesh_path_100_polys` | M4 | `tests/mesh_search.bcyr:132` |
+| `benches/benchmarks.rs` | `navmesh_path_500_polys` | M4 | `tests/mesh_search.bcyr:139` |
+| `benches/benchmarks.rs` | `navmesh_path_1000_polys` | M4 | `tests/mesh_search.bcyr:142` |
 | `benches/benchmarks.rs` | `avoid_obstacles_10` | M7 | — |
 | `benches/benchmarks.rs` | `agent_tick` | M7 | — |
 | `benches/benchmarks.rs` | `jps_50x50` | M2 | `tests/grid.bcyr:132` |
@@ -803,8 +803,8 @@
 | `benches/benchmarks.rs` | `query_object_50x50` | M2 | `tests/grid.bcyr:132` |
 | `benches/benchmarks.rs` | `dstar_compute_50x50` | M3 | `tests/dstar.bcyr:83` |
 | `benches/benchmarks.rs` | `dstar_replan_50x50` | M3 | `tests/dstar.bcyr:94` |
-| `benches/benchmarks.rs` | `navmesh_path_costs_100` | M4 | — |
-| `benches/benchmarks.rs` | `navmesh_path_filtered_100` | M4 | — |
+| `benches/benchmarks.rs` | `navmesh_path_costs_100` | M4 | `tests/mesh_search.bcyr:134` |
+| `benches/benchmarks.rs` | `navmesh_path_filtered_100` | M4 | `tests/mesh_search.bcyr:136` |
 | `benches/benchmarks.rs` | `navmesh_path_carved_100` | M4 | — |
 | `benches/benchmarks.rs` | `navmesh_to_bytes_100` | M4 | `tests/mesh.bcyr:169` |
 | `benches/benchmarks.rs` | `navmesh_from_bytes_100` | M4 | `tests/mesh.bcyr:171` |

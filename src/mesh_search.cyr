@@ -1,0 +1,651 @@
+# mesh_search.cyr — paths over a navigation mesh, polygon by polygon: plain, partial, with an agent's factors on the
+# costs, with a filter, over off-mesh links, and on some layers.
+# spec: mesh.rs
+#
+# A path is the ids of its polygons, a word for each, from one that holds the start to one that holds the goal. It costs
+# the distances between the middles of its polygons, each times the cost of the polygon entered, and is the cheapest
+# there is. A cost runs on in f64 (ADR 007) and replaces another only when it is less, and of equal entries of the open
+# list the lower id leaves first (ADR 008): so of several cheapest paths each search always gives the same one.
+#
+# A polygon of infinite cost can be left for a neighbour, but not entered, and no off-mesh link leads in or out of it,
+# for the walk to the link is in it. A polygon whose id is not its place, or that has no corner or
+# one that is not finite, is in no path. A cost below 0 counts as 0, and one that is no number as infinity.
+#
+# A search that finds no path succeeds, and leaves the path without ids; one that is found has at least one.
+
+# A polygon that holds the start or the goal, by its place; and what the walk between that point and the polygon's
+# middle costs, which decides between several, so that it is 0 where there is but one.
+struct RaastaMeshEnd { at; walk: f64; }
+
+# One search over the polygons of a mesh. `q` counts them by their places; its `closed` holds some of the _RAASTA_MESH_*
+# for each. The first `starts` of `ends` hold the start, and the others the goal; each is a RaastaMeshEnd. `found` is
+# the polygon that the path ends in, or -1, and with `alone` it is the whole path; `best` is what the cheapest path
+# costs that was found but may not be the cheapest. No unit of distance costs less than `scale`.
+#
+# The agent's own: `filter`, `costs` and `off_mesh`, the addresses of a RaastaNavQueryFilter, a RaastaAreaCostMultiplier
+# and a RaastaOffMeshLinkRegistry, or 0; and with `layered` the `many` words at `layers`. `factors` has the factor on
+# each polygon's cost, an f64, when there are `costs`.
+struct RaastaMeshSearch {
+    q: RaastaSearch;
+    ends: RaastaBuf;
+    factors: RaastaBuf;
+    starts;
+    found;
+    alone;
+    best: f64;
+    scale: f64;
+    filter;
+    costs;
+    off_mesh;
+    layered;
+    layers;
+    many;
+}
+
+# What is known of a polygon during a search: it is not to be entered any more, or at all; it holds the goal; an
+# off-mesh link leads out of it.
+const _RAASTA_MESH_CLOSED = 1;
+const _RAASTA_MESH_GOAL = 2;
+const _RAASTA_MESH_LINKED = 4;
+
+# Eight polygons closed.
+const _RAASTA_MESH_ALL_CLOSED = 0x0101010101010101;
+
+# The address p as an end.
+#must_use
+#inline
+fn _raasta_mesh_end_at(p): *RaastaMeshEnd { return p; }
+
+# The end at place k.
+#must_use
+#inline
+fn _raasta_mesh_end(s: *RaastaMeshSearch, k): *RaastaMeshEnd {
+    return _raasta_mesh_end_at(s.ends.ptr + k * sizeof(RaastaMeshEnd));
+}
+
+# The address p as a filter.
+#must_use
+#inline
+fn _raasta_filter_at(p): *RaastaNavQueryFilter { return p; }
+
+# The address p as an agent's factors.
+#must_use
+#inline
+fn _raasta_multiplier_at(p): *RaastaAreaCostMultiplier { return p; }
+
+# The address p as off-mesh links.
+#must_use
+#inline
+fn _raasta_registry_at(p): *RaastaOffMeshLinkRegistry { return p; }
+
+# The shared search inside `s`.
+#must_use
+#inline
+fn _raasta_mesh_search_q(s: *RaastaMeshSearch): *RaastaSearch {
+    var p = s;
+    return p + offsetof(RaastaMeshSearch, q);
+}
+
+# A buffer inside `s`, by its field's offset.
+#must_use
+#inline
+fn _raasta_mesh_search_buf(s: *RaastaMeshSearch, offset): *RaastaBuf {
+    var p = s;
+    return p + offset;
+}
+
+# Makes `s` a search that holds nothing, for an agent that brings nothing along.
+fn _raasta_mesh_search_init(s: *RaastaMeshSearch): i64 {
+    s.filter = 0;
+    s.costs = 0;
+    s.off_mesh = 0;
+    s.layered = 0;
+    raasta_buf_init(_raasta_mesh_search_buf(s, offsetof(RaastaMeshSearch, ends)), 0);
+    raasta_buf_init(_raasta_mesh_search_buf(s, offsetof(RaastaMeshSearch, factors)), 0);
+    return _raasta_search_init(_raasta_mesh_search_q(s), 0);
+}
+
+# Frees what `s` holds.
+fn _raasta_mesh_search_drop(s: *RaastaMeshSearch): i64 {
+    raasta_buf_drop(_raasta_mesh_search_buf(s, offsetof(RaastaMeshSearch, ends)));
+    raasta_buf_drop(_raasta_mesh_search_buf(s, offsetof(RaastaMeshSearch, factors)));
+    return _raasta_search_drop(_raasta_mesh_search_q(s));
+}
+
+# ── distances and costs ─────────────────────────────────────────────────────────────────────────────────────────────
+
+# The distance between the middles of two polygons.
+#must_use
+fn _raasta_mesh_apart(m: *RaastaNavMesh, i, j): f64 {
+    var a: *RaastaPolyShape = _raasta_mesh_shape(m, i);
+    var b: *RaastaPolyShape = _raasta_mesh_shape(m, j);
+    var ax: f64 = a.from.x;
+    var ay: f64 = a.from.y;
+    var bx: f64 = b.from.x;
+    var by: f64 = b.from.y;
+    var x: f64 = (ax - bx) + (a.dx - b.dx);
+    var y: f64 = (ay - by) + (a.dy - b.dy);
+    return f64_sqrt(x * x + y * y);
+}
+
+# The distance between the point `p` and the middle of a polygon.
+#must_use
+fn _raasta_mesh_from(m: *RaastaNavMesh, i, p: *HVec2f): f64 {
+    var a: *RaastaPolyShape = _raasta_mesh_shape(m, i);
+    var ax: f64 = a.from.x;
+    var ay: f64 = a.from.y;
+    var px: f64 = p.x;
+    var py: f64 = p.y;
+    var x: f64 = (ax - px) + a.dx;
+    var y: f64 = (ay - py) + a.dy;
+    return f64_sqrt(x * x + y * y);
+}
+
+# What a unit of distance in a polygon costs this agent: infinity where it is not to be entered.
+#must_use
+fn _raasta_mesh_unit(s: *RaastaMeshSearch, m: *RaastaNavMesh, i): f64 {
+    var p: *RaastaNavPoly = _raasta_mesh_poly(m, i);
+    var cost: f64 = p.cost;
+    if (s.costs != 0) {
+        var factor: f64 = load64(s.factors.ptr + 8 * i);
+        cost = cost * factor;
+    }
+    if (cost > 0.0) { return cost; }
+    if (cost != cost) { return F64_INFINITY; }
+    return 0.0;
+}
+
+# What it costs to go from the middle of the first polygon of `l` to that of its other, over the link: the walk to its
+# start, the link, and the walk from its end. No number, or infinity, when it cannot be done.
+#must_use
+fn _raasta_mesh_over(s: *RaastaMeshSearch, m: *RaastaNavMesh, l: *RaastaOffMeshLink): f64 {
+    var p = l;
+    var there: f64 = _raasta_mesh_from(m, l.start_poly, p + offsetof(RaastaOffMeshLink, start));
+    var on: f64 = _raasta_mesh_from(m, l.end_poly, p + offsetof(RaastaOffMeshLink, end));
+    var start_unit: f64 = _raasta_mesh_unit(s, m, l.start_poly);
+    var end_unit: f64 = _raasta_mesh_unit(s, m, l.end_poly);
+    var cost: f64 = l.cost;
+    if (cost < 0.0) { cost = 0.0; }
+    return (there * start_unit + cost) + on * end_unit;
+}
+
+# ── making ready ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Puts the factor on the cost of each polygon in `factors`. No path costs less than with the least of them everywhere,
+# and `scale` is made that one.
+#must_use
+fn _raasta_mesh_search_factors(s: *RaastaMeshSearch, m: *RaastaNavMesh): i64 {
+    var e = _raasta_buf_reserve(_raasta_mesh_search_buf(s, offsetof(RaastaMeshSearch, factors)), m.polys.len, 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var one: f64 = 1.0;                        # lit: the factor of a polygon without one
+    _raasta_fill_words(s.factors.ptr, load64(&one), m.polys.len);
+    var c: *RaastaAreaCostMultiplier = _raasta_multiplier_at(s.costs);
+    for (var k = c.multipliers.len - 1; k >= 0; k -= 1) {              # of two for one polygon the first counts
+        var held: *RaastaAreaCost = _raasta_area_cost_at(c.multipliers.ptr + k * sizeof(RaastaAreaCost));
+        var factor: f64 = held.factor;
+        if (held.id < m.polys.len) { store64(s.factors.ptr + 8 * held.id, load64(&factor)); }
+        if (factor < s.scale) { s.scale = factor; }
+    }
+    if (s.scale < 0.0) { s.scale = 0.0; }
+    return e;
+}
+
+# Whether the word `layer` is among those that the search may use.
+#must_use
+fn _raasta_mesh_search_on(s: *RaastaMeshSearch, layer): i64 {
+    for (var k = 0; k < s.many; k += 1) {
+        if (load64(s.layers + 8 * k) == layer) { return 1; }
+    }
+    return 0;
+}
+
+# Whether the agent may enter `p`, its cost aside.
+#must_use
+fn _raasta_mesh_search_allows(s: *RaastaMeshSearch, p: *RaastaNavPoly): i64 {
+    if (s.layered == 1) { return _raasta_mesh_search_on(s, p.layer); }
+    if (s.filter != 0) { return raasta_nav_query_filter_allows(_raasta_filter_at(s.filter), p.id); }
+    return 1;
+}
+
+# Appends to `ends` the polygons that a path may begin or end in for the point `at`: those that hold it, up to the first
+# that holds it inside, since all lie side by side. Of these the ones of infinite cost only when there are no others.
+# `walk` is what a unit of distance costs there.
+#must_use
+fn _raasta_mesh_search_ends(s: *RaastaMeshSearch, m: *RaastaNavMesh, at: *HVec2f): i64 {
+    var ends: *RaastaBuf = _raasta_mesh_search_buf(s, offsetof(RaastaMeshSearch, ends));
+    var first = ends.len;
+    var open = 0;
+    var x: f64 = at.x;
+    var y: f64 = at.y;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var where = _raasta_mesh_where(m, k, x, y);
+        if (where == 0) { continue; }
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        if (_raasta_mesh_search_allows(s, p) == 0) { continue; }
+        if (p.id == k) {
+            var end: RaastaMeshEnd;
+            end.at = k;
+            end.walk = _raasta_mesh_unit(s, m, k);
+            var e = _raasta_buf_append(ends, &end, 1, sizeof(RaastaMeshEnd));
+            if (e != RAASTA_ERR_NONE) { return e; }
+            if (end.walk < F64_INFINITY) { open = open + 1; }
+        }
+        if (where == 2) { break; }
+    }
+    if (open == 0) { return RAASTA_ERR_NONE; }
+    var left = first;
+    for (var i = first; i < ends.len; i += 1) {
+        var held: *RaastaMeshEnd = _raasta_mesh_end(s, i);
+        if (held.walk < F64_INFINITY) {
+            *_raasta_mesh_end(s, left) = *held;
+            left = left + 1;
+        }
+    }
+    ends.len = left;
+    return RAASTA_ERR_NONE;
+}
+
+# The polygon that holds both the start and the goal, or -1: the cheapest one, and of equals the first.
+#must_use
+fn _raasta_mesh_search_both(s: *RaastaMeshSearch): i64 {
+    var both = -1;
+    var least: f64 = 0.0;
+    for (var i = 0; i < s.starts; i += 1) {
+        var a: *RaastaMeshEnd = _raasta_mesh_end(s, i);
+        for (var j = s.starts; j < s.ends.len; j += 1) {
+            var b: *RaastaMeshEnd = _raasta_mesh_end(s, j);
+            if (a.at == b.at && (both < 0 || a.walk < least)) {
+                both = a.at;
+                least = a.walk;
+            }
+        }
+    }
+    return both;
+}
+
+# Makes `walk` of the ends from place `first` to before `last`, which hold the point `at`, what the walk costs.
+fn _raasta_mesh_search_walks(s: *RaastaMeshSearch, m: *RaastaNavMesh, first, last, at: *HVec2f): i64 {
+    for (var k = first; k < last; k += 1) {
+        var end: *RaastaMeshEnd = _raasta_mesh_end(s, k);
+        var far: f64 = 0.0;
+        if (last - first > 1 && end.walk < F64_INFINITY) { far = _raasta_mesh_from(m, end.at, at) * end.walk; }
+        end.walk = far;
+    }
+    return 0;
+}
+
+# Closes the polygons that the agent may not enter.
+fn _raasta_mesh_search_bar(s: *RaastaMeshSearch, m: *RaastaNavMesh): i64 {
+    var closed = s.q.closed.ptr;
+    var n = m.polys.len;
+    if (s.layered == 1) {
+        for (var k = 0; k < n; k += 1) {
+            var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+            if (_raasta_mesh_search_on(s, p.layer) == 0) { store8(closed + k, _RAASTA_MESH_CLOSED); }
+        }
+    }
+    if (s.filter == 0) { return 0; }
+    var f: *RaastaNavQueryFilter = _raasta_filter_at(s.filter);
+    if (f.include_only.len > 0) {
+        _raasta_fill_words(closed, _RAASTA_MESH_ALL_CLOSED, (n + 7) >> 3);
+        for (var i = 0; i < f.include_only.len; i += 1) {
+            var only = load64(f.include_only.ptr + 8 * i);
+            if (only < n) { store8(closed + only, 0); }
+        }
+    }
+    for (var j = 0; j < f.exclude.len; j += 1) {
+        var out = load64(f.exclude.ptr + 8 * j);
+        if (out < n) { store8(closed + out, _RAASTA_MESH_CLOSED); }
+    }
+    return 0;
+}
+
+# Marks the polygon at place k.
+#inline
+fn _raasta_mesh_search_mark(s: *RaastaMeshSearch, k, what): i64 {
+    store8(s.q.closed.ptr + k, load8(s.q.closed.ptr + k) | what);
+    return 0;
+}
+
+# Marks the polygons that a link leads out of, and lowers `scale` to what the cheapest link costs for each unit of the
+# distance between its polygons.
+fn _raasta_mesh_search_link(s: *RaastaMeshSearch, m: *RaastaNavMesh): i64 {
+    var r: *RaastaOffMeshLinkRegistry = _raasta_registry_at(s.off_mesh);
+    for (var k = 0; k < r.links.len; k += 1) {
+        var l: *RaastaOffMeshLink = _raasta_off_mesh_link(r, k);
+        if (l.enabled == 0 || _raasta_mesh_get(m, l.start_poly) == 0 || _raasta_mesh_get(m, l.end_poly) == 0) {
+            continue;
+        }
+        _raasta_mesh_search_mark(s, l.start_poly, _RAASTA_MESH_LINKED);
+        if (l.bidirectional != 0) { _raasta_mesh_search_mark(s, l.end_poly, _RAASTA_MESH_LINKED); }
+        var over: f64 = _raasta_mesh_over(s, m, l);
+        var far: f64 = _raasta_mesh_apart(m, l.start_poly, l.end_poly);
+        var each: f64 = over / far;            # no number, or infinity, where the two are in one place
+        if (each < s.scale) { s.scale = each; }
+    }
+    return 0;
+}
+
+# ── the search ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# No more than the rest of a way costs from a polygon on: to the goal by way of the end for which that is least. 0 when
+# there is no end.
+#must_use
+fn _raasta_mesh_search_estimate(s: *RaastaMeshSearch, m: *RaastaNavMesh, i): f64 {
+    var least: f64 = 0.0;
+    for (var k = s.starts; k < s.ends.len; k += 1) {
+        var end: *RaastaMeshEnd = _raasta_mesh_end(s, k);
+        var rest: f64 = _raasta_mesh_apart(m, i, end.at) * s.scale + end.walk;
+        if (k == s.starts || rest < least) { least = rest; }
+    }
+    return least;
+}
+
+# Notes a way to the polygon j that costs `there` and comes from i, or from nowhere for -1, if it is cheaper than the
+# one that is known.
+#must_use
+fn _raasta_mesh_search_reach(s: *RaastaMeshSearch, m: *RaastaNavMesh, j, i, there: f64): i64 {
+    var known: f64 = load64(s.q.cost.ptr + 8 * j);
+    if ((there < known) == 0) { return RAASTA_ERR_NONE; }              # nor is one that is no number
+    store64(s.q.cost.ptr + 8 * j, load64(&there));
+    store64(s.q.from.ptr + 8 * j, i + 1);
+    var rest: f64 = _raasta_mesh_search_estimate(s, m, j);
+    return _raasta_heap_push(_raasta_search_list(_raasta_mesh_search_q(s)), there + rest, j);
+}
+
+# Makes `s` ready to go from the polygons that hold the start: they are on the open list, and no other is.
+#must_use
+fn _raasta_mesh_search_start(s: *RaastaMeshSearch, m: *RaastaNavMesh): i64 {
+    var e = _raasta_search_blank(_raasta_mesh_search_q(s), m.polys.len);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    s.best = F64_INFINITY;
+    _raasta_mesh_search_bar(s, m);
+    if (s.off_mesh != 0) { _raasta_mesh_search_link(s, m); }
+    for (var k = s.starts; k < s.ends.len; k += 1) {
+        var goal: *RaastaMeshEnd = _raasta_mesh_end(s, k);
+        _raasta_mesh_search_mark(s, goal.at, _RAASTA_MESH_GOAL);
+    }
+    for (var i = 0; i < s.starts && e == RAASTA_ERR_NONE; i += 1) {
+        var end: *RaastaMeshEnd = _raasta_mesh_end(s, i);
+        e = _raasta_mesh_search_reach(s, m, end.at, -1, end.walk);
+    }
+    return e;
+}
+
+# What the way that is known to the polygon i costs, with the walk from its middle to the goal, which it holds.
+#must_use
+fn _raasta_mesh_search_total(s: *RaastaMeshSearch, i): f64 {
+    var total: f64 = load64(s.q.cost.ptr + 8 * i);
+    for (var k = s.starts; k < s.ends.len; k += 1) {
+        var end: *RaastaMeshEnd = _raasta_mesh_end(s, k);
+        if (end.at == i) { total = total + end.walk; }
+    }
+    return total;
+}
+
+# Takes the next polygon off the open list and closes it: its place, or -1 when there is none left or the cheapest path
+# is known. A way to an end may be dearer than one to another that is still open: then it is kept as the best so far,
+# and holds once all that is left costs more.
+#must_use
+fn _raasta_mesh_search_next(s: *RaastaMeshSearch): i64 {
+    var open: *RaastaBuf = _raasta_search_list(_raasta_mesh_search_q(s));
+    var top: RaastaOpen;
+    while (_raasta_heap_pop(open, &top) == 1) {
+        if (top.cost > s.best) { return -1; }
+        var i = top.idx;
+        var known = load8(s.q.closed.ptr + i);
+        if ((known & _RAASTA_MESH_GOAL) != 0) {
+            var total: f64 = _raasta_mesh_search_total(s, i);
+            if (total <= top.cost) {
+                s.found = i;
+                return -1;
+            }
+            if (total < s.best) {
+                s.best = total;
+                s.found = i;
+            }
+        }
+        if ((known & _RAASTA_MESH_CLOSED) == 0) {
+            store8(s.q.closed.ptr + i, known | _RAASTA_MESH_CLOSED);
+            return i;
+        }
+    }
+    return -1;
+}
+
+# Looks at the ways that lead on from the polygon i: to its neighbours, in their order, and over off-mesh links.
+#must_use
+fn _raasta_mesh_search_expand(s: *RaastaMeshSearch, m: *RaastaNavMesh, i): i64 {
+    var p: *RaastaNavPoly = _raasta_mesh_poly(m, i);
+    var here: f64 = load64(s.q.cost.ptr + 8 * i);
+    var beside = p.neighbors.ptr;
+    var end = beside + 8 * p.neighbors.len;
+    while (beside < end) {
+        var j = load64(beside);
+        beside = beside + 8;
+        if (_raasta_mesh_get(m, j) == 0) { continue; }
+        if ((load8(s.q.closed.ptr + j) & _RAASTA_MESH_CLOSED) != 0) { continue; }
+        var unit: f64 = _raasta_mesh_unit(s, m, j);
+        var far: f64 = _raasta_mesh_apart(m, i, j);
+        var e = _raasta_mesh_search_reach(s, m, j, i, here + far * unit);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    if ((load8(s.q.closed.ptr + i) & _RAASTA_MESH_LINKED) == 0) { return RAASTA_ERR_NONE; }
+    var r: *RaastaOffMeshLinkRegistry = _raasta_registry_at(s.off_mesh);
+    for (var k = 0; k < r.links.len; k += 1) {
+        var l: *RaastaOffMeshLink = _raasta_off_mesh_link(r, k);
+        if (_raasta_off_mesh_link_leaves(l, i) == 0) { continue; }
+        var to = l.end_poly;
+        if (l.start_poly != i) { to = l.start_poly; }
+        if (_raasta_mesh_get(m, to) == 0) { continue; }
+        if ((load8(s.q.closed.ptr + to) & _RAASTA_MESH_CLOSED) != 0) { continue; }
+        var over: f64 = _raasta_mesh_over(s, m, l);
+        var e2 = _raasta_mesh_search_reach(s, m, to, i, here + over);
+        if (e2 != RAASTA_ERR_NONE) { return e2; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `path` the ids on the way that was found, or leaves it without ids where none was. RAASTA_ERR_OUT_OF_MEMORY
+# leaves `path` as it was.
+#must_use
+fn _raasta_mesh_search_path(s: *RaastaMeshSearch, path: *RaastaBuf): i64 {
+    var i = s.found;
+    var n = 1;
+    if (s.alone == 0) { n = _raasta_search_steps(_raasta_mesh_search_q(s), i); }
+    var e = _raasta_buf_reserve(path, n, 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    path.len = n;
+    if (s.alone == 1) {
+        store64(path.ptr, i);
+        return e;
+    }
+    while (i >= 0) {
+        n = n - 1;
+        store64(path.ptr + 8 * n, i);
+        i = load64(s.q.from.ptr + 8 * i) - 1;
+    }
+    return e;
+}
+
+# Finds the ends of a path from `start` to `goal`, and what bounds its cost from below.
+#must_use
+fn _raasta_mesh_search_aim(s: *RaastaMeshSearch, m: *RaastaNavMesh, start: *HVec2f, goal: *HVec2f): i64 {
+    s.scale = 1.0;                             # lit: a normal cost
+    if (s.costs != 0) {
+        var refused = _raasta_mesh_search_factors(s, m);
+        if (refused != RAASTA_ERR_NONE) { return refused; }
+    }
+    var least: f64 = m.min_cost;
+    if (least < 0.0) { least = 0.0; }
+    if (least < 1.0) { s.scale = least * s.scale; }                    # lit: no more than a normal cost
+    var e = _raasta_mesh_search_ends(s, m, start);
+    s.starts = s.ends.len;
+    if (e != RAASTA_ERR_NONE) { return e; }
+    return _raasta_mesh_search_ends(s, m, goal);
+}
+
+# Looks for the cheapest path from `start` to `goal` for the agent of `s`: what all searches come down to.
+#must_use
+fn _raasta_mesh_search_run(s: *RaastaMeshSearch, m: *RaastaNavMesh, start: *HVec2f, goal: *HVec2f): i64 {
+    s.found = -1;
+    s.alone = 0;
+    var e = _raasta_mesh_search_aim(s, m, start, goal);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var both = _raasta_mesh_search_both(s);
+    if (both >= 0) {
+        s.found = both;
+        s.alone = 1;
+        return e;
+    }
+    _raasta_mesh_search_walks(s, m, 0, s.starts, start);
+    _raasta_mesh_search_walks(s, m, s.starts, s.ends.len, goal);
+    if (s.starts == 0 || s.starts == s.ends.len) { return e; }
+    e = _raasta_mesh_search_start(s, m);
+    while (e == RAASTA_ERR_NONE) {
+        var i = _raasta_mesh_search_next(s);
+        if (i < 0) { break; }
+        e = _raasta_mesh_search_expand(s, m, i);
+    }
+    return e;
+}
+
+# Looks for the polygon nearest to `goal` of those in reach, after _raasta_mesh_search_run found no path: all of them,
+# the cheapest to reach first.
+#must_use
+fn _raasta_mesh_search_nearest(s: *RaastaMeshSearch, m: *RaastaNavMesh, goal: *HVec2f): i64 {
+    s.ends.len = s.starts;                     # nothing ends the search, and nothing is estimated
+    var e = _raasta_mesh_search_start(s, m);
+    var x: f64 = goal.x;
+    var y: f64 = goal.y;
+    var end = -1;
+    var end_x: f64 = 0.0;
+    var end_y: f64 = 0.0;
+    while (e == RAASTA_ERR_NONE) {
+        var i = _raasta_mesh_search_next(s);
+        if (i < 0) { break; }
+        var near_x: f64 = x;
+        var near_y: f64 = y;
+        if (_raasta_mesh_where(m, i, x, y) == 0) {
+            var p: *RaastaNavPoly = _raasta_mesh_poly(m, i);
+            var on_x, on_y = _raasta_nearest_on_border(p.vertices.ptr, p.vertices.len, x, y);
+            near_x = on_x;
+            near_y = on_y;
+        }
+        if (end < 0 || _raasta_nearer(x, y, near_x, near_y, end_x, end_y) == 1) {
+            end = i;
+            end_x = near_x;
+            end_y = near_y;
+        }
+        if (_raasta_all_finite(goal, 1) == 0) { break; }
+        e = _raasta_mesh_search_expand(s, m, i);
+    }
+    s.found = end;
+    return e;
+}
+
+# Writes what `s` found to `path` unless the search failed with e, drops `s`, and returns the code with its message.
+#must_use
+fn _raasta_mesh_search_end(s: *RaastaMeshSearch, e, path: *RaastaBuf, err: *RaastaError): i64 {
+    if (e == RAASTA_ERR_NONE) { e = _raasta_mesh_search_path(s, path); }
+    _raasta_mesh_search_drop(s);
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a search over a mesh"); }
+    return e;
+}
+
+# ── what a caller asks for ──────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `path`, a buffer of words, the ids of the polygons on a cheapest path from `start` to `goal`. It has no id when
+# there is no path, or when no polygon holds an end. A point on a border is in each polygon that it touches, and the
+# path begins or ends in the one for which it is cheapest. RAASTA_ERR_OUT_OF_MEMORY leaves `path` as it was.
+#must_use
+fn raasta_nav_mesh_find_path(m: *RaastaNavMesh, start: *HVec2f, goal: *HVec2f, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::find_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var s: RaastaMeshSearch;
+    _raasta_mesh_search_init(&s);
+    return _raasta_mesh_search_end(&s, _raasta_mesh_search_run(&s, m, start, goal), path, err);
+}
+
+# raasta_nav_mesh_find_path for an agent whose factors are `costs`: each polygon's cost counts as many times.
+#must_use
+fn raasta_nav_mesh_find_path_with_costs(m: *RaastaNavMesh, start: *HVec2f, goal: *HVec2f,
+  costs: *RaastaAreaCostMultiplier, path: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::find_path_with_costs");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var s: RaastaMeshSearch;
+    _raasta_mesh_search_init(&s);
+    s.costs = costs;
+    return _raasta_mesh_search_end(&s, _raasta_mesh_search_run(&s, m, start, goal), path, err);
+}
+
+# raasta_nav_mesh_find_path that also leads over the off-mesh links `links`. A link costs its own cost, and the walks
+# from the middle of its first polygon to its start and from its end to the middle of its other, each at the cost of the
+# polygon.
+#must_use
+fn raasta_nav_mesh_find_path_with_links(m: *RaastaNavMesh, start: *HVec2f, goal: *HVec2f,
+  links: *RaastaOffMeshLinkRegistry, path: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::find_path_with_links");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var s: RaastaMeshSearch;
+    _raasta_mesh_search_init(&s);
+    s.off_mesh = links;
+    return _raasta_mesh_search_end(&s, _raasta_mesh_search_run(&s, m, start, goal), path, err);
+}
+
+# raasta_nav_mesh_find_path over the polygons that `filter` allows, as if there were no others.
+#must_use
+fn raasta_nav_mesh_find_path_filtered(m: *RaastaNavMesh, start: *HVec2f, goal: *HVec2f, filter: *RaastaNavQueryFilter,
+  path: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::find_path_filtered");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var s: RaastaMeshSearch;
+    _raasta_mesh_search_init(&s);
+    s.filter = filter;
+    return _raasta_mesh_search_end(&s, _raasta_mesh_search_run(&s, m, start, goal), path, err);
+}
+
+# raasta_nav_mesh_find_path over the polygons whose layer is one of the `n` words at `layers`, as if there were no
+# others. RAASTA_ERR_INVALID_PARAMETER for a count below 0 leaves `path` as it was.
+#must_use
+fn raasta_nav_mesh_find_path_on_layers(m: *RaastaNavMesh, start: *HVec2f, goal: *HVec2f, layers, n, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::find_path_on_layers");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a count of layers below 0"); }
+    var s: RaastaMeshSearch;
+    _raasta_mesh_search_init(&s);
+    s.layered = 1;
+    s.layers = layers;
+    s.many = n;
+    return _raasta_mesh_search_end(&s, _raasta_mesh_search_run(&s, m, start, goal), path, err);
+}
+
+# Makes `path` a cheapest path from `start` to `goal`, or where that cannot be reached, to the polygon nearest to it
+# that can: of equally near ones the cheapest to reach, and then the one with the lower id. `goal` may lie off the mesh;
+# one that is not finite is near to nothing, and the path stays where it starts. `path` has no id only when no polygon
+# holds `start`. RAASTA_ERR_OUT_OF_MEMORY leaves it as it was.
+#must_use
+fn raasta_nav_mesh_find_path_partial(m: *RaastaNavMesh, start: *HVec2f, goal: *HVec2f, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::mesh::find_path_partial");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var s: RaastaMeshSearch;
+    _raasta_mesh_search_init(&s);
+    var e = _raasta_mesh_search_run(&s, m, start, goal);
+    if (e == RAASTA_ERR_NONE && s.found < 0 && s.starts > 0) { e = _raasta_mesh_search_nearest(&s, m, goal); }
+    return _raasta_mesh_search_end(&s, e, path, err);
+}

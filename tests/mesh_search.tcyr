@@ -1,0 +1,668 @@
+# mesh_search.tcyr — paths over a navigation mesh: the tests of 1.1.0's mesh.rs that look for a path, and what the port
+# adds, which is ends on borders, closed polygons, refusals, and memory that is owned, can run out, and is given back.
+# Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+
+# The searches.
+enum Way {
+    PLAIN = 0;
+    COSTS = 1;
+    FILTERED = 2;
+    LINKS = 3;
+    LAYERS = 4;
+    PARTIAL = 5;
+    WAYS = 6;
+}
+
+const MOST = 64;
+
+var outline: i64[MOST];                                    # HVec2f records
+var corners = 0;                                           # how many of them count
+var words: i64[MOST];                                      # neighbours, ids or layers
+var mesh: *RaastaNavMesh = 0;
+var costs: *RaastaAreaCostMultiplier = 0;                  # what the agent brings along
+var filter: *RaastaNavQueryFilter = 0;
+var links: *RaastaOffMeshLinkRegistry = 0;
+var layers: i64[4];
+var many = 0;                                              # how many layers count
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# Puts (x, y) at p.
+fn put(p: *HVec2f, x: f64, y: f64): i64 {
+    p.x = x;
+    p.y = y;
+    return 0;
+}
+
+# Adds the corner (x, y) to the outline.
+fn at(x: f64, y: f64): i64 {
+    put(&outline + 8 * corners, x, y);
+    corners = corners + 1;
+    return 0;
+}
+
+# Makes the outline the rectangle from (x, y) to (u, v).
+fn box(x: f64, y: f64, u: f64, v: f64): i64 {
+    corners = 0;
+    at(x, y);
+    at(u, y);
+    at(u, v);
+    return at(x, v);
+}
+
+# Makes the outline 1.1.0's tiny triangle about (x, y).
+fn tiny(x: f64, y: f64): i64 {
+    corners = 0;
+    at(x - 0.1, y - 0.1);
+    at(x + 0.1, y - 0.1);
+    return at(x, y + 0.1);
+}
+
+# Adds the outline to the mesh as the polygon `id` on `layer`, at that cost. Its neighbours are the digits of `beside`.
+fn add(id, beside: cstring, cost: f64, layer): i64 {
+    var p: RaastaNavPoly;
+    raasta_nav_poly_init(&p, 0);
+    p.id = id;
+    p.cost = cost;
+    p.layer = layer;
+    var n = strlen(beside);
+    for (var k = 0; k < n; k += 1) { words[k] = load8(beside + k) - 48; }
+    var e = raasta_nav_poly_set(&p, &outline, corners, &words, n);
+    if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_add_poly(mesh, &p, 0); }
+    raasta_nav_poly_drop(&p);
+    assert_eq(e, RAASTA_ERR_NONE, "a polygon");
+    return 0;
+}
+
+# Looks for a path from (x, y) to (u, v). Returns the code.
+fn seek(way, x: f64, y: f64, u: f64, v: f64, err: *RaastaError): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, x, y);
+    put(&b, u, v);
+    match way {
+        PLAIN => { return raasta_nav_mesh_find_path(mesh, &a, &b, &path, err); }
+        COSTS => { return raasta_nav_mesh_find_path_with_costs(mesh, &a, &b, costs, &path, err); }
+        FILTERED => { return raasta_nav_mesh_find_path_filtered(mesh, &a, &b, filter, &path, err); }
+        LINKS => { return raasta_nav_mesh_find_path_with_links(mesh, &a, &b, links, &path, err); }
+        LAYERS => { return raasta_nav_mesh_find_path_on_layers(mesh, &a, &b, &layers, many, &path, err); }
+        PARTIAL => { return raasta_nav_mesh_find_path_partial(mesh, &a, &b, &path, err); }
+        _ => { return -1; }
+    }
+    return -1;
+}
+
+# 1 when the path from (x, y) to (u, v) has the ids `want`, between blanks; "" for none. Another is printed.
+fn goes(way, x: f64, y: f64, u: f64, v: f64, want: cstring): i64 {
+    text.len = 0;
+    var e = seek(way, x, y, u, v, 0);
+    for (var k = 0; k < path.len; k += 1) {
+        if (k > 0) { e = e | _raasta_buf_cstr(&text, " "); }
+        e = e | _raasta_buf_int(&text, load64(path.ptr + 8 * k));
+    }
+    var good = e == RAASTA_ERR_NONE && text.len == strlen(want);
+    if (good == 1 && text.len > 0) { good = memeq(text.ptr, want, text.len); }
+    if (good == 0) {
+        str_print(str_new(text.ptr, text.len));
+        println(" is the path");
+    }
+    return good;
+}
+
+# Whether each search but `except` gives the path `want`, for an agent that brings nothing along.
+fn all_go(except, x: f64, y: f64, u: f64, v: f64, want: cstring): i64 {
+    var good = 1;
+    raasta_area_cost_multiplier_new(costs);
+    raasta_nav_query_filter_new(filter);
+    raasta_off_mesh_link_registry_new(links);
+    layers[0] = 0;
+    many = 1;
+    for (var way = 0; way < WAYS; way += 1) {
+        if (way != except) { good = good & goes(way, x, y, u, v, want); }
+    }
+    return good;
+}
+
+# Adds a link from (x, y) in the polygon `from` to (u, v) in `to`, and returns its id.
+fn join(from, x: f64, y: f64, to, u: f64, v: f64, cost: f64, both): i64 {
+    var d: RaastaOffMeshLinkDesc;
+    var p = &d;
+    put(p + offsetof(RaastaOffMeshLinkDesc, start), x, y);
+    put(p + offsetof(RaastaOffMeshLinkDesc, end), u, v);
+    d.start_poly = from;
+    d.end_poly = to;
+    d.cost = cost;
+    d.bidirectional = both;
+    d.link_type = RAASTA_LINK_TYPE_TELEPORT;
+    var id = -1;
+    assert_eq(raasta_off_mesh_link_registry_add_link(links, &d, &id, 0), RAASTA_ERR_NONE, "a link");
+    return id;
+}
+
+# Makes the mesh 1.1.0's two squares beside each other.
+fn squares(): i64 {
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0);
+    add(0, "1", 1.0, 0);
+    box(1.0, 0.0, 2.0, 1.0);
+    return add(1, "0", 1.0, 0);
+}
+
+# Makes the mesh two squares with nothing between, the second at x = `far`.
+fn apart(far: f64): i64 {
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0);
+    add(0, "", 1.0, 0);
+    box(far, 0.0, far + 10.0, 10.0);
+    return add(1, "", 1.0, 0);
+}
+
+# Makes the mesh three squares in a row, that in the middle on `layer`.
+fn row(layer): i64 {
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0);
+    add(0, "1", 1.0, 0);
+    box(10.0, 0.0, 20.0, 10.0);
+    add(1, "02", 1.0, layer);
+    box(20.0, 0.0, 30.0, 10.0);
+    return add(2, "1", 1.0, 0);
+}
+
+# Makes the mesh four squares about (10, 10), of which 1 and 2 are between 0 and 3 and cost as much.
+fn four(first: f64, second: f64): i64 {
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0);
+    add(0, "12", 1.0, 0);
+    box(10.0, 0.0, 20.0, 10.0);
+    add(1, "03", first, 0);
+    box(0.0, 10.0, 10.0, 20.0);
+    add(2, "03", second, 0);
+    box(10.0, 10.0, 20.0, 20.0);
+    return add(3, "12", 1.0, 0);
+}
+
+# Makes the mesh 1.1.0's: middles S(0,0) X(10,0) Y(0,10) Z(9,2) G(20,0), of which Y and Z cost `cheap`.
+fn detour(cheap: f64): i64 {
+    raasta_nav_mesh_new(mesh);
+    tiny(0.0, 0.0);
+    add(0, "12", 1.0, 0);
+    tiny(10.0, 0.0);
+    add(1, "034", 1.0, 0);
+    tiny(0.0, 10.0);
+    add(2, "03", cheap, 0);
+    tiny(9.0, 2.0);
+    add(3, "21", cheap, 0);
+    tiny(20.0, 0.0);
+    return add(4, "1", 1.0, 0);
+}
+
+# The tests of mesh.rs that look for a path from one polygon to the next.
+fn ported_paths() {
+    test_group("mesh.rs: paths");
+    squares();
+    # rust src/mesh.rs: navmesh_path_same_poly
+    assert(goes(PLAIN, 0.2, 0.2, 0.8, 0.8, "0"), "within a polygon");
+    # rust src/mesh.rs: navmesh_path_across_polys
+    assert(goes(PLAIN, 0.5, 0.5, 1.5, 0.5, "0 1"), "from one to its neighbour");
+    # rust src/mesh.rs: navmesh_path_unreachable
+    assert(goes(PLAIN, 0.5, 0.5, 5.0, 5.0, ""), "to no polygon");
+    # rust src/mesh.rs: partial_path_mesh_goal_off_mesh
+    assert(goes(PARTIAL, 0.5, 0.5, 50.0, 50.0, "0 1"), "to the polygon nearest to a goal off the mesh");
+    # rust src/mesh.rs: partial_path_mesh_reachable_returns_full
+    assert(goes(PARTIAL, 0.5, 0.5, 1.5, 0.5, "0 1"), "all the way where it can");
+    # rust src/mesh.rs: partial_path_mesh_start_off_mesh
+    assert(goes(PARTIAL, 50.0, 50.0, 0.5, 0.5, ""), "from no polygon");
+    # rust src/mesh.rs: find_path_with_costs_same_as_find_path_default
+    assert(goes(COSTS, 0.5, 0.5, 1.5, 0.5, "0 1"), "without a factor");
+    # rust src/mesh.rs: layers_empty_allowed_no_path
+    many = 0;
+    assert(goes(LAYERS, 0.5, 0.5, 1.5, 0.5, ""), "on no layer");
+    # rust src/mesh.rs: empty_mesh
+    raasta_nav_mesh_new(mesh);
+    assert(raasta_nav_mesh_poly_count(mesh) == 0, "a mesh without polygons");
+    assert(all_go(-1, 0.0, 0.0, 1.0, 1.0, ""), "... has no path");
+    # rust src/mesh.rs: disconnected_polys
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0);
+    add(0, "", 1.0, 0);
+    box(10.0, 10.0, 11.0, 11.0);
+    add(1, "", 1.0, 0);
+    assert(goes(PLAIN, 0.5, 0.5, 10.5, 10.5, ""), "between polygons that are no neighbours");
+    # rust src/mesh.rs: partial_path_mesh_unreachable
+    apart(100.0);
+    assert(goes(PARTIAL, 5.0, 5.0, 105.0, 5.0, "0"), "no further than where it starts");
+    # rust src/mesh.rs: bake_pathfinding_works
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(0.0, 0.0);
+    at(6.0, 0.0);
+    at(6.0, 1.0);
+    at(3.0, 1.0);
+    at(3.0, 3.0);
+    at(0.0, 3.0);
+    assert_eq(raasta_nav_mesh_bake(mesh, &outline, corners, 0), RAASTA_ERR_NONE, "a bake");
+    assert_eq(seek(PLAIN, 0.5, 0.5, 0.5, 2.5, 0), RAASTA_ERR_NONE, "a path over what was baked");
+    assert(path.len > 0, "... leads from one end to another");
+    # rust src/mesh.rs: navmesh_invalid_neighbor_id
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(0.0, 0.0);
+    at(10.0, 0.0);
+    at(5.0, 10.0);
+    add(0, "9", 1.0, 0);
+    assert(goes(PLAIN, 5.0, 3.0, 5.0, 3.0, "0"), "a neighbour that is not there");
+    assert(goes(PARTIAL, 5.0, 3.0, 50.0, 3.0, "0"), "... leads nowhere");
+    # rust src/mesh.rs: astar_with_mismatched_ids_does_not_panic
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0);
+    add(8, "9", 1.0, 0);
+    box(1.0, 0.0, 2.0, 1.0);
+    add(9, "8", 1.0, 0);
+    assert(all_go(-1, 0.5, 0.5, 1.5, 0.5, ""), "ids that are not places");
+    return 0;
+}
+
+# Those with an agent that brings something along.
+fn ported_agents() {
+    test_group("mesh.rs: costs, filters, links and layers");
+    # rust src/mesh.rs: area_cost_basic
+    row(1);
+    assert(goes(PLAIN, 5.0, 5.0, 25.0, 5.0, "0 1 2"), "along three polygons");
+    # rust src/mesh.rs: layers_filtering_blocks_path
+    layers[0] = 0;
+    layers[1] = 1;
+    many = 1;
+    assert(goes(LAYERS, 5.0, 5.0, 25.0, 5.0, ""), "the one in the middle is on another layer");
+    many = 2;
+    assert(goes(LAYERS, 5.0, 5.0, 25.0, 5.0, "0 1 2"), "... which may be used");
+    # rust src/mesh.rs: layers_basic_path
+    many = 1;
+    squares();
+    assert(goes(LAYERS, 0.5, 0.5, 1.5, 0.5, "0 1"), "all on one layer");
+    # rust src/mesh.rs: binary_roundtrip_preserves_layer
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0);
+    add(0, "1", 1.0, 2);
+    box(1.0, 0.0, 2.0, 1.0);
+    add(1, "0", 1.0, 2);
+    text.len = 0;
+    var e = raasta_nav_mesh_to_bytes(mesh, &text) | raasta_nav_mesh_from_bytes(mesh, text.ptr, text.len, 0);
+    var first: *RaastaNavPoly = raasta_nav_mesh_get_poly(mesh, 0);
+    layers[0] = 2;
+    assert(e == RAASTA_ERR_NONE && first.layer == 2, "a layer that was written and read");
+    assert(goes(LAYERS, 0.5, 0.5, 1.5, 0.5, "0 1"), "... may be used");
+    # rust src/mesh.rs: area_cost_expensive_polygon
+    four(100.0, 1.0);
+    assert(goes(PLAIN, 5.0, 5.0, 15.0, 15.0, "0 2 3"), "round a dear polygon");
+    # rust src/mesh.rs: find_path_filtered_excludes_poly
+    row(0);
+    raasta_nav_query_filter_new(filter);
+    assert(goes(FILTERED, 5.0, 5.0, 25.0, 5.0, "0 1 2"), "a filter that allows all");
+    assert_eq(raasta_nav_query_filter_exclude(filter, 1), RAASTA_ERR_NONE, "a filter without the middle one");
+    assert(goes(FILTERED, 5.0, 5.0, 25.0, 5.0, ""), "... leaves no path");
+    # rust src/mesh.rs: find_path_filtered_include_only
+    raasta_nav_query_filter_new(filter);
+    for (var k = 0; k < 3; k += 1) { words[k] = k; }
+    assert_eq(raasta_nav_query_filter_set_include_only(filter, &words, 2), RAASTA_ERR_NONE, "a filter of two");
+    assert(goes(FILTERED, 5.0, 5.0, 25.0, 5.0, ""), "... has not the third");
+    assert_eq(raasta_nav_query_filter_set_include_only(filter, &words, 3), RAASTA_ERR_NONE, "a filter of three");
+    assert(goes(FILTERED, 5.0, 5.0, 25.0, 5.0, "0 1 2"), "... has it");
+    # rust src/mesh.rs: find_path_with_links_teleport
+    apart(100.0);
+    raasta_off_mesh_link_registry_new(links);
+    assert(goes(PLAIN, 5.0, 5.0, 105.0, 5.0, ""), "without a link");
+    var id = join(0, 5.0, 5.0, 1, 105.0, 5.0, 1.0, 0);
+    assert(goes(LINKS, 5.0, 5.0, 105.0, 5.0, "0 1"), "over a link");
+    # rust src/mesh.rs: find_path_with_links_disabled
+    raasta_off_mesh_link_registry_set_enabled(links, id, 0);
+    assert(goes(LINKS, 5.0, 5.0, 105.0, 5.0, ""), "not over one that is closed");
+    raasta_off_mesh_link_registry_set_enabled(links, id, 1);
+    assert(goes(LINKS, 5.0, 5.0, 105.0, 5.0, "0 1"), "and again when it is open");
+    assert(goes(LINKS, 105.0, 5.0, 5.0, 5.0, ""), "it leads one way");
+    # rust src/mesh.rs: find_path_with_links_bidirectional
+    raasta_off_mesh_link_registry_new(links);
+    join(0, 5.0, 5.0, 1, 105.0, 5.0, 1.0, 1);
+    assert(goes(LINKS, 5.0, 5.0, 105.0, 5.0, "0 1"), "one that leads both ways, there");
+    assert(goes(LINKS, 105.0, 5.0, 5.0, 5.0, "1 0"), "... and back");
+    return 0;
+}
+
+# Those whose cheapest path is not the one that looks shortest.
+fn ported_cheapest() {
+    test_group("mesh.rs: the cheapest path");
+    # rust src/mesh.rs: astar_optimal_with_costs_below_one
+    detour(0.01);
+    assert(all_go(-1, 0.0, 0.0, 20.0, 0.0, "0 2 3 1 4"), "by way of two cheap ones");
+    text.len = 0;
+    var e = raasta_nav_mesh_to_json(mesh, &text) | raasta_nav_mesh_from_json(mesh, text.ptr, text.len, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a mesh that was written and read");
+    assert(goes(PLAIN, 0.0, 0.0, 20.0, 0.0, "0 2 3 1 4"), "... knows its least cost");
+    # rust src/mesh.rs: set_poly_cost_raises_min_cost_back
+    var one: f32 = 1.0;
+    raasta_nav_mesh_set_poly_cost(mesh, 2, one);
+    raasta_nav_mesh_set_poly_cost(mesh, 3, one);
+    var least: f64 = mesh.min_cost;
+    assert(least == 1.0, "the least cost is one again");
+    assert(goes(PLAIN, 0.0, 0.0, 20.0, 0.0, "0 1 4"), "straight on when they are not cheap");
+    # rust src/mesh.rs: astar_optimal_with_cheap_multiplier
+    var cheap: f32 = 0.01;
+    raasta_area_cost_multiplier_new(costs);
+    e = raasta_area_cost_multiplier_set(costs, 2, cheap) | raasta_area_cost_multiplier_set(costs, 3, cheap);
+    assert_eq(e, RAASTA_ERR_NONE, "factors");
+    assert(goes(COSTS, 0.0, 0.0, 20.0, 0.0, "0 2 3 1 4"), "cheap for this agent");
+    # rust src/mesh.rs: astar_optimal_with_cheap_offmesh_link
+    raasta_nav_mesh_new(mesh);
+    tiny(0.0, 0.0);
+    add(0, "1", 1.0, 0);
+    tiny(10.0, 0.0);
+    add(1, "02", 1.0, 0);
+    tiny(20.0, 0.0);
+    add(2, "1", 1.0, 0);
+    tiny(0.0, 50.0);
+    add(3, "", 1.0, 0);
+    raasta_off_mesh_link_registry_new(links);
+    join(0, 0.0, 0.0, 3, 0.0, 50.0, 1.0, 0);
+    join(3, 0.0, 50.0, 2, 20.0, 0.0, 1.0, 0);
+    assert(goes(LINKS, 0.0, 0.0, 20.0, 0.0, "0 3 2"), "over two links that cost next to nothing");
+    return 0;
+}
+
+# A point on a border is in each polygon there, and the cheapest begins or ends the path.
+fn borders() {
+    test_group("ends on a border");
+    row(0);
+    assert(all_go(-1, 10.0, 5.0, 25.0, 5.0, "1 2"), "it starts in the nearer of two");
+    assert(all_go(-1, 25.0, 5.0, 10.0, 5.0, "2 1"), "it ends in the nearer of two");
+    assert(all_go(-1, 10.0, 5.0, 20.0, 5.0, "1"), "the polygon that both are in");
+    assert(all_go(-1, 10.0, 5.0, 10.0, 6.0, "0"), "the first of the two that both are in");
+    var dear: f32 = 3.0;
+    raasta_nav_mesh_set_poly_cost(mesh, 0, dear);
+    assert(all_go(-1, 10.0, 5.0, 10.0, 6.0, "1"), "... or the cheaper");
+    # All four meet at (10, 10).
+    four(1.0, 1.0);
+    assert(all_go(-1, 10.0, 10.0, 15.0, 15.0, "3"), "the corner is in the goal's polygon");
+    assert(all_go(-1, 5.0, 5.0, 15.0, 15.0, "0 1 3"), "of two paths that cost the same, by the lower id");
+    # The start is on a border of 0 and 1, and the goal of 2 and 3.
+    var cheap: f32 = 0.5;
+    raasta_nav_mesh_set_poly_cost(mesh, 2, cheap);
+    raasta_nav_mesh_set_poly_cost(mesh, 0, cheap);
+    assert(all_go(-1, 10.0, 5.0, 10.0, 15.0, "0 2"), "both ends in the cheaper of two");
+    return 0;
+}
+
+# A polygon of infinite cost, or one that is no number, can be left, and not entered.
+fn closed() {
+    test_group("closed polygons");
+    row(0);
+    var costs_all: f32 = F64_INFINITY;
+    raasta_nav_mesh_set_poly_cost(mesh, 1, costs_all);
+    assert(all_go(PARTIAL, 5.0, 5.0, 25.0, 5.0, ""), "none leads through it");
+    assert(goes(PARTIAL, 5.0, 5.0, 25.0, 5.0, "0"), "nor does a partial path");
+    assert(all_go(PARTIAL, 5.0, 5.0, 15.0, 5.0, ""), "none leads into it");
+    assert(all_go(-1, 15.0, 5.0, 25.0, 5.0, "1 2"), "one leads out of it");
+    assert(all_go(-1, 12.0, 5.0, 18.0, 5.0, "1"), "and one stays in it");
+    assert(all_go(-1, 10.0, 5.0, 10.0, 6.0, "0"), "but not where there is another");
+    assert(all_go(-1, 5.0, 5.0, 10.0, 5.0, "0"), "whichever end it is");
+    apart(20.0);
+    raasta_off_mesh_link_registry_new(links);
+    join(0, 5.0, 5.0, 1, 25.0, 5.0, F64_INFINITY, 1);
+    assert(goes(LINKS, 5.0, 5.0, 25.0, 5.0, ""), "a link of infinite cost is closed too");
+    join(0, 5.0, 5.0, 1, 25.0, 5.0, 7.0, 1);
+    raasta_nav_mesh_set_poly_cost(mesh, 1, costs_all);
+    assert(goes(LINKS, 5.0, 5.0, 25.0, 5.0, ""), "and so is one that leads into a closed polygon");
+    assert(goes(LINKS, 25.0, 5.0, 5.0, 5.0, ""), "... or out of it, for the walk to it is in there");
+    # What costs less than nothing costs nothing.
+    four(1.0, 2.0);
+    var less: f32 = -5.0;
+    raasta_nav_mesh_set_poly_cost(mesh, 2, less);
+    assert(all_go(-1, 5.0, 5.0, 15.0, 15.0, "0 2 3"), "a cost below 0");
+    return 0;
+}
+
+# What the agent brings along that names no polygon, or several times the same.
+fn odd() {
+    test_group("odd agents and odd points");
+    four(1.0, 1.0);
+    var half: f32 = 0.5;
+    raasta_area_cost_multiplier_new(costs);
+    var e = raasta_area_cost_multiplier_set(costs, 4, half) | raasta_area_cost_multiplier_set(costs, 4294967295, half);
+    e = e | raasta_area_cost_multiplier_set(costs, 2, half);
+    assert(e == RAASTA_ERR_NONE && goes(COSTS, 5.0, 5.0, 15.0, 15.0, "0 2 3"), "factors of others too");
+    raasta_nav_query_filter_new(filter);
+    for (var k = 0; k < 6; k += 1) { words[k] = 5 - k; }
+    e = raasta_nav_query_filter_set_include_only(filter, &words, 6) | raasta_nav_query_filter_exclude(filter, 9);
+    e = e | raasta_nav_query_filter_exclude(filter, 1);
+    assert(e == RAASTA_ERR_NONE && goes(FILTERED, 5.0, 5.0, 15.0, 15.0, "0 2 3"), "a filter of others too");
+    assert(goes(FILTERED, 15.0, 5.0, 15.0, 15.0, ""), "it holds for where the path starts");
+    assert(goes(FILTERED, 15.0, 15.0, 15.0, 5.0, ""), "... and ends");
+    assert(goes(FILTERED, 15.0, 10.0, 15.0, 9.0, ""), "as if that polygon were not there");
+    assert(goes(FILTERED, 15.0, 10.0, 15.0, 11.0, "3"), "... nor on its border");
+    layers[0] = 7;
+    layers[1] = 0;
+    layers[2] = 0;
+    many = 3;
+    assert(goes(LAYERS, 5.0, 5.0, 15.0, 15.0, "0 1 3"), "a layer that no polygon is on, and one twice");
+    raasta_off_mesh_link_registry_new(links);
+    join(0, 5.0, 5.0, 9, 15.0, 15.0, 0.0, 1);
+    join(9, 5.0, 5.0, 0, 15.0, 15.0, 0.0, 1);
+    join(0, 5.0, 5.0, 0, 5.0, 5.0, 0.0, 1);
+    assert(goes(LINKS, 5.0, 5.0, 15.0, 15.0, "0 1 3"), "links to nowhere, and from a polygon to itself");
+    assert(all_go(-1, F64_NAN, 5.0, 15.0, 15.0, ""), "a start that is none");
+    assert(all_go(PARTIAL, 5.0, 5.0, 15.0, F64_INFINITY, ""), "a goal that is none");
+    assert(goes(PARTIAL, 5.0, 5.0, 15.0, F64_INFINITY, "0"), "... keeps a partial path where it starts");
+    assert(goes(PARTIAL, 5.0, 5.0, F64_NAN, 5.0, "0"), "... whichever it is");
+
+    # Ids far beyond the mesh name nothing either.
+    join(4294967295, 5.0, 5.0, 0, 15.0, 15.0, 0.0, 1);
+    join(0, 5.0, 5.0, 4294967295, 15.0, 15.0, 0.0, 1);
+    assert(goes(LINKS, 5.0, 5.0, 15.0, 15.0, "0 1 3"), "links from and to the last id there is");
+
+    # A link leads out of a polygon that the goal is in to another that it is in too: dear to walk in, and cheap.
+    apart(10.0);
+    var dear: f32 = 9.0;
+    raasta_nav_mesh_set_poly_cost(mesh, 0, dear);
+    box(0.0, 20.0, 10.0, 30.0);
+    add(2, "0", 1.0, 0);
+    raasta_off_mesh_link_registry_new(links);
+    join(0, 5.0, 5.0, 1, 15.0, 5.0, 0.0, 0);
+    assert(goes(LINKS, 5.0, 25.0, 10.0, 5.0, "2 0 1"), "over a link out of the first end that is found");
+    assert(goes(PLAIN, 5.0, 25.0, 10.0, 5.0, "2 0"), "... or without one, in that end");
+
+    # The middle of a polygon without area is where its corners are on average: here at (1, 5), between 0 and 3.
+    raasta_nav_mesh_new(mesh);
+    box(-1.0, 4.0, 1.0, 6.0);
+    add(0, "12", 1.0, 0);
+    corners = 0;
+    at(1.0, 0.0);
+    at(1.0, 10.0);
+    add(1, "03", 1.0, 0);
+    box(0.0, 6.0, 2.0, 8.0);
+    add(2, "03", 1.0, 0);
+    box(1.0, 4.0, 3.0, 6.0);
+    add(3, "12", 1.0, 0);
+    assert(goes(PLAIN, 0.0, 5.0, 2.0, 5.0, "0 1 3"), "by way of a line");
+
+    # The goal is inside the closed polygon that the path starts in, and on the border of an open one out of reach.
+    raasta_nav_mesh_new(mesh);
+    box(5.0, 5.0, 6.0, 6.0);
+    add(0, "", 1.0, 0);
+    box(0.0, 0.0, 10.0, 10.0);
+    add(1, "2", F64_INFINITY, 0);
+    box(5.125, 5.0, 6.0, 6.0);
+    add(2, "", 1.0, 0);
+    assert(goes(PLAIN, 2.0, 5.0, 5.0, 5.5, ""), "none leads into the open one");
+    assert(goes(PARTIAL, 2.0, 5.0, 5.0, 5.5, "1"), "it stays where the goal is");
+
+    # A polygon without corners is in no path: those on both sides are its neighbours.
+    row(0);
+    assert(goes(PLAIN, 5.0, 5.0, 25.0, 5.0, "0 1 2"), "a row");
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0);
+    add(0, "1", 1.0, 0);
+    corners = 0;
+    add(1, "02", 1.0, 0);
+    box(20.0, 0.0, 30.0, 10.0);
+    add(2, "1", 1.0, 0);
+    assert(all_go(PARTIAL, 5.0, 5.0, 25.0, 5.0, ""), "none leads through a polygon without corners");
+    assert(goes(PARTIAL, 5.0, 5.0, 25.0, 5.0, "0"), "nor to it");
+    return 0;
+}
+
+# 1 when `err` has the code `e` and that text. It is forgotten then.
+fn refused(err: *RaastaError, e, code, why: cstring): i64 {
+    var good = e == code && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    raasta_error_drop(err);
+    return good;
+}
+
+# What is refused, and what is left of a path that was there.
+fn refusals() {
+    test_group("what is refused");
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    row(0);
+    assert(goes(PLAIN, 5.0, 5.0, 25.0, 5.0, "0 1 2"), "a path that is there");
+    many = -1;
+    var e = seek(LAYERS, 5.0, 5.0, 25.0, 5.0, &err);
+    assert(refused(&err, e, RAASTA_ERR_INVALID_PARAMETER, "a count of layers below 0"), "fewer than no layers");
+    assert(path.len == 3 && load64(path.ptr + 8) == 1, "... leave the path as it was");
+    assert(goes(PLAIN, 5.0, 5.0, 25.0, 25.0, "") == 1 && path.len == 0, "one that is not found is forgotten");
+    return 0;
+}
+
+var given = 0;                     # blocks that the Allocator below handed out
+
+# Hands out a block of the freelist, and counts it.
+fn count_alloc(state, n): i64 {
+    given = given + 1;
+    return fl_alloc(n);
+}
+
+# Takes a block back.
+fn count_free(state, p): i64 { return fl_free(p); }
+
+# Looks for a path after `room` blocks, with nothing but a word in `path`. Returns the code, or -1 when a search that
+# failed changed the path.
+fn try(way, room): i64 {
+    var err: RaastaError;
+    raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
+    raasta_buf_drop(&path);
+    var word = 77;
+    if (_raasta_buf_append(&path, &word, 1, 8) != RAASTA_ERR_NONE) { return -1; }
+    fl_fail_after(room);
+    var e = seek(way, 100.0, 5.0, 795.0, 5.0, &err);           # on a border, so that there are two ends
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_NONE) { return e; }
+    if (path.len != 1 || load64(path.ptr) != 77) { return -1; }
+    if (refused(&err, e, RAASTA_ERR_OUT_OF_MEMORY, "a search over a mesh") == 0) { return -1; }
+    return e;
+}
+
+# Every allocation of every search is refused in turn; what a path holds is its Allocator's.
+fn memory() {
+    test_group("memory that runs out, and whose it is");
+    # Eighty squares in a row that only links join.
+    raasta_nav_mesh_new(mesh);
+    for (var k = 0; k < 80; k += 1) {
+        var x: f64 = 10.0 * f64_from(k);
+        box(x, 0.0, x + 10.0, 10.0);
+        add(k, "", 1.0, 0);
+    }
+    raasta_off_mesh_link_registry_new(links);
+    for (var i = 0; i < 79; i += 1) {
+        var u: f64 = 10.0 * f64_from(i) + 10.0;
+        join(i, u, 5.0, i + 1, u, 5.0, 0.0, 1);
+    }
+    raasta_nav_query_filter_new(filter);
+    layers[0] = 0;
+    many = 1;
+    raasta_area_cost_multiplier_new(costs);
+    var two: f32 = 2.0;
+    assert_eq(raasta_area_cost_multiplier_set(costs, 0, two), RAASTA_ERR_NONE, "a factor");
+    raasta_buf_drop(&path);
+    var live = fl_live_count();
+    for (var way = 0; way < WAYS; way += 1) {
+        var room = 0;
+        while (room < 60) {
+            var e = try(way, room);
+            if (e != RAASTA_ERR_OUT_OF_MEMORY) {
+                assert_eq(e, RAASTA_ERR_NONE, "a search without memory changes nothing");
+                break;
+            }
+            room = room + 1;
+        }
+        assert(room > 2 && room < 60, "there was too little memory at first");
+        raasta_buf_drop(&path);
+        assert_eq(fl_live_count(), live, "a search gives back what it takes");
+    }
+
+    # The path is its own Allocator's, and has room for just what it holds. What is there is used again.
+    var a = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    raasta_buf_init(&path, a);
+    assert(seek(LINKS, 5.0, 5.0, 95.0, 5.0, 0) == RAASTA_ERR_NONE && path.len == 10, "a path of ten");
+    assert(given == 1 && path.owner == a && path.cap == 80, "... has one block");
+    var block = path.ptr;
+    assert(seek(LINKS, 5.0, 5.0, 45.0, 5.0, 0) == RAASTA_ERR_NONE && path.len == 5, "a shorter one");
+    assert(given == 1 && path.ptr == block, "... needs no other");
+    raasta_buf_drop(&path);
+    assert_eq(fl_live_count(), live, "every block is given back");
+    raasta_buf_init(&path, 0);
+    return 0;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    var c: RaastaAreaCostMultiplier;
+    var f: RaastaNavQueryFilter;
+    var r: RaastaOffMeshLinkRegistry;
+    mesh = &m;
+    costs = &c;
+    filter = &f;
+    links = &r;
+    raasta_nav_mesh_init(mesh, 0);
+    raasta_area_cost_multiplier_init(costs, 0);
+    raasta_nav_query_filter_init(filter, 0);
+    raasta_off_mesh_link_registry_init(links, 0);
+    ported_paths();
+    ported_agents();
+    ported_cheapest();
+    borders();
+    closed();
+    odd();
+    refusals();
+    memory();
+    raasta_nav_mesh_drop(mesh);
+    raasta_area_cost_multiplier_drop(costs);
+    raasta_nav_query_filter_drop(filter);
+    raasta_off_mesh_link_registry_drop(links);
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&text);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

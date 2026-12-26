@@ -1,0 +1,237 @@
+# parity_mesh_search.cyr — the replay of the golden modules `offmesh` and `mesh_search`, for tests/parity.tcyr.
+# scripts/oracle/emit/offmesh.py and mesh_search.py say how a row is written. It needs tests/parity_mesh.cyr for meshes.
+
+# The f32 that the eight hexadecimal digits at `text` spell.
+#must_use
+fn _par_digits(text): f32 {
+    var w = 0;
+    for (var k = 0; k < 8; k += 1) { w = w << 4 | _par_digit(load8(text + k)); }
+    var x: f32 = load32(&w);
+    return x;
+}
+
+# The number that the text of `len` bytes at `text` has from the word at `at` on, which is moved behind it and the byte
+# that follows it.
+#must_use
+fn _par_number(text, len, at): i64 {
+    var i = load64(at);
+    var n = 0;
+    while (i < len && load8(text + i) >= 48 && load8(text + i) <= 57) {
+        n = 10 * n + load8(text + i) - 48;
+        i = i + 1;
+    }
+    store64(at, i + 1);
+    return n;
+}
+
+# Appends `text` to `out`, behind a blank unless it is the first.
+fn _par_put_word(out: *RaastaBuf, text: cstring): i64 {
+    var e = RAASTA_ERR_NONE;
+    if (out.len > 0) { e = _raasta_buf_cstr(out, " "); }
+    return e | _raasta_buf_cstr(out, text);
+}
+
+# OffMeshLinkRegistry: a document, and what is done to the registry.
+fn _par_registry(): i64 {
+    var r: RaastaOffMeshLinkRegistry;
+    var gave: RaastaBuf;
+    var text: RaastaBuf;
+    var from: RaastaBuf;
+    var size = 0;
+    raasta_off_mesh_link_registry_init(&r, 0);
+    raasta_buf_init(&gave, bump_allocator());
+    raasta_buf_init(&text, bump_allocator());
+    raasta_buf_init(&from, 0);
+    var doc = _par_in_text(0, &size);
+    if (_par_got_refusal(raasta_off_mesh_link_registry_from_json(&r, doc, size, 0)) == 1) { return 1; }
+    var steps = _par_in_text(1, &size);
+    var i = 0;
+    while (i < size) {
+        var way = load8(steps + i);
+        i = i + 1;
+        if (way == 43) {                       # `+`
+            var d: RaastaOffMeshLinkDesc;
+            d.start.x = _par_digits(steps + i);
+            d.start.y = _par_digits(steps + i + 8);
+            d.end.x = _par_digits(steps + i + 16);
+            d.end.y = _par_digits(steps + i + 24);
+            d.cost = _par_digits(steps + i + 32);
+            i = i + 41;
+            d.start_poly = _par_number(steps, size, &i);
+            d.end_poly = _par_number(steps, size, &i);
+            d.bidirectional = _par_number(steps, size, &i);
+            d.link_type = _par_number(steps, size, &i);
+            var id = 0 - 7;
+            var e = raasta_off_mesh_link_registry_add_link(&r, &d, &id, 0);
+            if (e == RAASTA_ERR_NONE) {
+                e = _par_put_word(&gave, "") | _raasta_buf_int(&gave, id);
+            } elif (e == RAASTA_ERR_INVALID_PARAMETER && id == 0 - 7) {
+                e = _par_put_word(&gave, "refused");
+            }
+            if (_par_got_refusal(e) == 1) { return 1; }
+            continue;
+        }
+        var k = _par_number(steps, size, &i);
+        if (way == 42) { raasta_off_mesh_link_registry_set_enabled(&r, k, 1); }        # `*`
+        if (way == 47) { raasta_off_mesh_link_registry_set_enabled(&r, k, 0); }        # `/`
+        if (way != 45) { continue; }                                                   # `-`
+        var gone: RaastaOffMeshLink;
+        if (raasta_off_mesh_link_registry_remove_link(&r, k, &gone) == 0) {
+            _par_put_word(&gave, "none");
+        } else {
+            _par_put_word(&gave, "");
+            if (_par_got_refusal(raasta_off_mesh_link_to_json(&gone, &gave)) == 1) { return 1; }
+        }
+    }
+    if (_par_got_refusal(raasta_off_mesh_link_registry_to_json(&r, &text)) == 1) { return 1; }
+    _par_got_bytes(115, text.ptr, text.len);
+    _par_got_bytes(115, gave.ptr, gave.len);
+    raasta_buf_init(&text, bump_allocator());
+    for (var p = 0; p < 6; p += 1) {
+        if (raasta_off_mesh_link_registry_links_from_poly(&r, p, &from) != RAASTA_ERR_NONE) { return 1; }
+        if (p > 0 && _raasta_buf_cstr(&text, ";") != RAASTA_ERR_NONE) { return 1; }
+        for (var j = 0; j < from.len; j += 1) {
+            var l: *RaastaOffMeshLink = _raasta_off_mesh_link_at(load64(from.ptr + 8 * j));
+            if (j > 0 && _raasta_buf_cstr(&text, ",") != RAASTA_ERR_NONE) { return 1; }
+            if (_raasta_buf_int(&text, l.id) != RAASTA_ERR_NONE) { return 1; }
+        }
+    }
+    _par_got_bytes(115, text.ptr, text.len);
+    raasta_buf_init(&text, bump_allocator());
+    for (var q = 0; q < 10; q += 1) {
+        var there: *RaastaOffMeshLink = raasta_off_mesh_link_registry_get_link(&r, q);
+        if (_raasta_buf_int(&text, there != 0 && there.id == q) != RAASTA_ERR_NONE) { return 1; }
+    }
+    _par_got_bytes(115, text.ptr, text.len);
+    raasta_buf_drop(&from);
+    raasta_off_mesh_link_registry_drop(&r);
+    return 1;
+}
+
+# A document of one of the links' types, for _par_through.
+fn _par_link_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
+    if (_par_eq(fp, fn_len, "serde_json::from_str<LinkType>") == 1) {
+        var kind = 0 - 1;
+        var e = raasta_link_type_from_json(&kind, p, n, 0);
+        if (e != RAASTA_ERR_NONE) { return e; }
+        return raasta_link_type_to_json(kind, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<OffMeshLink>") == 1) {
+        var l: RaastaOffMeshLink;
+        var e2 = raasta_off_mesh_link_from_json(&l, p, n, 0);
+        if (e2 != RAASTA_ERR_NONE) { return e2; }
+        return raasta_off_mesh_link_to_json(&l, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<OffMeshLinkDesc>") == 1) {
+        var d: RaastaOffMeshLinkDesc;
+        var e3 = raasta_off_mesh_link_desc_from_json(&d, p, n, 0);
+        if (e3 != RAASTA_ERR_NONE) { return e3; }
+        return raasta_off_mesh_link_desc_to_json(&d, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<OffMeshLinkRegistry>") == 1) {
+        var r: RaastaOffMeshLinkRegistry;
+        raasta_off_mesh_link_registry_init(&r, 0);
+        var e4 = raasta_off_mesh_link_registry_from_json(&r, p, n, 0);
+        if (e4 == RAASTA_ERR_NONE) { e4 = raasta_off_mesh_link_registry_to_json(&r, out); }
+        raasta_off_mesh_link_registry_drop(&r);
+        return e4;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<OffMeshLinkId>") == 1) {
+        var j: RaastaJson;
+        var id = _raasta_json_u32(&j, _raasta_json_open(&j, p, n, 0));
+        var e5 = _raasta_json_close(&j);
+        if (e5 != RAASTA_ERR_NONE) { return e5; }
+        return _raasta_buf_int(out, id);
+    }
+    return 0 - 1;
+}
+
+# Looks for the path of the row's function between the points `a` and `b`.
+fn _par_find(fp, n, m: *RaastaNavMesh, a: *HVec2f, b: *HVec2f, costs: *RaastaAreaCostMultiplier,
+  filter: *RaastaNavQueryFilter, links: *RaastaOffMeshLinkRegistry, layers: *RaastaBuf, path: *RaastaBuf): i64 {
+    if (_par_eq(fp, n, "NavMesh::find_path") == 1) { return raasta_nav_mesh_find_path(m, a, b, path, 0); }
+    if (_par_eq(fp, n, "NavMesh::find_path_partial") == 1) {
+        return raasta_nav_mesh_find_path_partial(m, a, b, path, 0);
+    }
+    if (_par_eq(fp, n, "NavMesh::find_path_with_costs") == 1) {
+        return raasta_nav_mesh_find_path_with_costs(m, a, b, costs, path, 0);
+    }
+    if (_par_eq(fp, n, "NavMesh::find_path_filtered") == 1) {
+        return raasta_nav_mesh_find_path_filtered(m, a, b, filter, path, 0);
+    }
+    if (_par_eq(fp, n, "NavMesh::find_path_with_links") == 1) {
+        return raasta_nav_mesh_find_path_with_links(m, a, b, links, path, 0);
+    }
+    return raasta_nav_mesh_find_path_on_layers(m, a, b, layers.ptr, layers.len, path, 0);
+}
+
+# NavMesh::find_path*: a mesh from its bytes, the ends of several paths, and what the agent brings along.
+fn _par_paths(fp, n): i64 {
+    var bytes: RaastaBuf;
+    var points: RaastaBuf;
+    var text: RaastaBuf;
+    var path: RaastaBuf;
+    var layers: RaastaBuf;
+    var m: RaastaNavMesh;
+    var costs: RaastaAreaCostMultiplier;
+    var filter: RaastaNavQueryFilter;
+    var links: RaastaOffMeshLinkRegistry;
+    raasta_buf_init(&bytes, 0);
+    raasta_buf_init(&points, 0);
+    raasta_buf_init(&text, bump_allocator());
+    raasta_buf_init(&path, 0);
+    raasta_buf_init(&layers, 0);
+    raasta_nav_mesh_init(&m, 0);
+    raasta_area_cost_multiplier_init(&costs, 0);
+    raasta_nav_query_filter_init(&filter, 0);
+    raasta_off_mesh_link_registry_init(&links, 0);
+    var len = _par_hex(0, &bytes);
+    var e = raasta_nav_mesh_from_bytes(&m, bytes.ptr, len, 0);
+    var many = _par_vectors(1, &points);
+    var size = 0;
+    if (_par_eq(fp, n, "NavMesh::find_path_with_costs") == 1) {
+        var doc = _par_in_text(2, &size);
+        e = e | raasta_area_cost_multiplier_from_json(&costs, doc, size, 0);
+    } elif (_par_eq(fp, n, "NavMesh::find_path_filtered") == 1) {
+        var doc2 = _par_in_text(2, &size);
+        e = e | raasta_nav_query_filter_from_json(&filter, doc2, size, 0);
+    } elif (_par_eq(fp, n, "NavMesh::find_path_with_links") == 1) {
+        var doc3 = _par_in_text(2, &size);
+        e = e | raasta_off_mesh_link_registry_from_json(&links, doc3, size, 0);
+    } elif (_par_eq(fp, n, "NavMesh::find_path_on_layers") == 1) {
+        var list = _par_in_text(2, &size);
+        var at = 0;
+        while (at < size && e == RAASTA_ERR_NONE) {
+            var layer = _par_number(list, size, &at);
+            e = _raasta_buf_append(&layers, &layer, 1, 8);
+        }
+    }
+    for (var k = 0; k < many / 2 && e == RAASTA_ERR_NONE; k += 1) {
+        var a: *HVec2f = _raasta_vec2_at(points.ptr + 16 * k);
+        var b: *HVec2f = _raasta_vec2_at(points.ptr + 16 * k + 8);
+        e = _par_find(fp, n, &m, a, b, &costs, &filter, &links, &layers, &path);
+        if (k > 0) { e = e | _raasta_buf_cstr(&text, ";"); }
+        if (path.len == 0) { e = e | _raasta_buf_cstr(&text, "-"); }
+        for (var i = 0; i < path.len; i += 1) {
+            if (i > 0) { e = e | _raasta_buf_cstr(&text, ","); }
+            e = e | _raasta_buf_int(&text, load64(path.ptr + 8 * i));
+        }
+    }
+    if (_par_got_refusal(e) == 0) { _par_got_bytes(115, text.ptr, text.len); }
+    raasta_buf_drop(&bytes);
+    raasta_buf_drop(&points);
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&layers);
+    raasta_nav_mesh_drop(&m);
+    raasta_area_cost_multiplier_drop(&costs);
+    raasta_nav_query_filter_drop(&filter);
+    raasta_off_mesh_link_registry_drop(&links);
+    return 1;
+}
+
+# offmesh and mesh_search: links, and paths over a mesh.
+fn _par_mesh_search(fp, n): i64 {
+    if (n >= 18 && memeq(fp, "NavMesh::find_path", 18) == 1) { return _par_paths(fp, n); }
+    if (_par_eq(fp, n, "OffMeshLinkRegistry") == 1) { return _par_registry(); }
+    return 0;
+}

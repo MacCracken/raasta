@@ -580,6 +580,36 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## The searches over a mesh, M4 part 3
+
+**The model was corrected first**, in three things that writing the twin brought up. The sweep `odd_inputs` asks for each of them now:
+
+- **A partial search met a polygon without corners** and stopped with an error. Such a polygon is in no path, and those on both sides of it are its neighbours still (ADR 005 row 134).
+- **Ids went on past the last `u32`.** After 4294967295 a link's id is 0 again.
+- **A document's second factor for a polygon counted.** The first one does, and the least over all of them bounds the search.
+
+A goal that is no number or lies at infinity keeps a partial path where it starts, as in 1.1.0.
+
+**The replay agreed the first time**: 1,211 rows of `offmesh` and 2,438 of `mesh_search`, at 0 ulp. 1,674 more were added to `mesh_search` after the first round of planted faults, and they agreed too.
+They are small boards on which many paths cost the same, and two ways that are each other's mirror image near 2^20, where f64 is finer on one side than on the other. A distance that is
+rounded in another order there breaks the tie, and the other way comes out.
+
+**Do the sweeps see a fault?** 53, one at a time, in the model: 32 are found. Golden rows see seventeen more. Four change nothing: a closed polygon looked at first, or opened again; a bound
+from polygons that all cost more than 1; and a least factor below 0, which is held to 0 a second time later on.
+
+**Planted faults: 227 of 241 are caught** in `offmesh`, `mesh_search` and in what `mesh` gained, by the golden rows, the suites and the fuzzer. An untouched copy passes. Of the fourteen that are left,
+thirteen change no answer: eight only cost time, two take another road to the same middle, two cover for each other (both at once are caught), and one looks for the nearest polygon from no start.
+**One is not tested**: a partial search that goes on after a block was refused. It shows only when one block is refused and the next one given, and the freelist's hook refuses all that follow.
+
+The first round caught 206 of 242. **Eighteen were gaps**: records made over memory that held something, and a registry that was emptied (three); a link's text (two); the order of sums (three);
+an end that waits for a cheaper one (three); links that are closed or lead from nowhere, and a polygon that is an end and has a link too (three); the estimate (two); the middle of a polygon without area;
+and a goal inside a polygon that is on another's border. **Four changed code that did nothing**, and it is gone: an end that waited was put on the open list a second time, where
+keeping the best so far is enough and needs no memory; and a distance was asked whether it is 0 before a division that tells it anyway.
+
+**Not timed for the record yet**: the host is busy, with a load of 14 to 25.
+
+**The gate** passed whole at the first run, on x86_64, PE (wine) and aarch64 (qemu), and its 46 planted faults are caught as they should be.
+
 ## The mesh, M4 part 2
 
 **Two things came out of writing the Cyrius twin, and went into the model first**:

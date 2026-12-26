@@ -10,7 +10,7 @@ import rustsrc as R
 
 # The module files whose part has landed, and "M9" for the integration tests, the doc tests and the examples.
 LANDED = ["error.rs", "logging.rs", "path.rs", "lib.rs", "grid.rs", "query.rs", "influence.rs", "dstar.rs", "incremental.rs",
-          "batch.rs", "hpa.rs", "triangulate.rs"]
+          "batch.rs", "hpa.rs", "triangulate.rs", "offmesh.rs"]
 
 ORDER = ["M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "held"]
 OF = {"M1": "error logging path lib", "M2": "grid query influence", "M3": "dstar incremental hpa batch",

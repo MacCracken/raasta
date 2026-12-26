@@ -4,7 +4,7 @@ The searches are one: `cheapest`, which `mesh3d`, `tiled` and `multilayer` share
 on each cost, and links. A heap entry is (f, index), the lower first (ADR 008). A cost replaces another only when it is less. What an
 agent's radius does is in `erode` and `pull`."""
 from heapq import heappop, heappush
-from math import inf, isnan
+from math import inf, isnan, nan
 
 from .plane import (area2, as_middle, between, centroid, corner, cross, distance, finite, gap2, holds, middle, nearer,
                     nearest_on_polygon, orient_sign, placed, turn, winding)
@@ -214,8 +214,8 @@ class LinkRegistry:
                 return None
             cost = 0.0
         self.links.append(Link(self.next_id, start, end, start_poly, end_poly, max(cost, 0.0), both))
-        self.next_id += 1
-        return self.next_id - 1
+        self.next_id = self.next_id + 1 & 2 ** 32 - 1            # as Rust's release build counts
+        return self.links[-1].id
 
     def remove(self, id):
         """The last link takes the place of the one that goes."""
@@ -416,7 +416,9 @@ class NavMesh:
 
     # A mesh in space has these three of its own.
     def _middle(self, i):
-        return middle(self.polys[i].vertices, self.rules)
+        """The middle of polygon i; none without corners, so that no path leads there, as none does to a corner that is not finite."""
+        verts = self.polys[i].vertices
+        return middle(verts, self.rules) if verts or not self.rules.finite_only else (nan,) * 4
 
     def _between(self, a, b):
         return between(a, b, self.rules.e)
@@ -492,9 +494,10 @@ class NavMesh:
         return self._search(start, goal)
 
     def find_path_with_costs(self, start, goal, multipliers):
-        """`multipliers`: {id: the agent's own factor}; 1 where none is given."""
-        least = min([1.0, *(m for m in multipliers.values() if not isnan(m))])
-        return self._search(start, goal, factor=lambda i: multipliers.get(self.polys[i].id, 1.0), least=max(least, 0.0))
+        """`multipliers`: {id: the agent's own factor}, or pairs of which the first for an id counts; 1 where none is given."""
+        pairs = list(multipliers.items() if isinstance(multipliers, dict) else multipliers)
+        least, first = min([1.0, *(m for _, m in pairs if not isnan(m))]), dict(reversed(pairs))
+        return self._search(start, goal, factor=lambda i: first.get(self.polys[i].id, 1.0), least=max(least, 0.0))
 
     def find_path_with_links(self, start, goal, links):
         return self._search(start, goal, links=links)
@@ -510,7 +513,8 @@ class NavMesh:
 
     def find_path_partial(self, start, goal):
         """`find_path`, or else the cheapest path to the polygon nearest the goal: of equals the cheapest to reach, then the lower
-        index. None only when no polygon holds the start."""
+        index. A goal that is not finite is near to nothing: then the path stays where it starts. None only when no polygon holds the
+        start."""
         rules, e = self.rules, self.rules.e
         first = self._ends(start, None, None)
         if not first:
@@ -520,8 +524,8 @@ class NavMesh:
             return path
         if any(self.get(i) is None for i in first):
             return None if rules.every_border else [self.polys[first[0]].id]
-        middles = [middle(p.vertices, rules) for p in self.polys]
-        far = {}
+        middles = [self._middle(i) for i in range(len(self.polys))]
+        far, aimed = {}, finite(goal) or not rules.finite_only
 
         def h(i):                                               # every polygon is visited, so only the order of a search needs it
             return 0.0 if rules.nearest_end else between(middles[i], as_middle(goal), e)
@@ -536,7 +540,7 @@ class NavMesh:
                 continue
             done.add(i)
             far[i] = nearest_on_polygon(goal, self.polys[i].vertices, rules) if rules.nearest_end else h(i)
-            if len(done) == 1 or (nearer(goal, far[i], far[end], rules) if rules.nearest_end else far[i] < far[end]):
+            if len(done) == 1 or aimed and (nearer(goal, far[i], far[end], rules) if rules.nearest_end else far[i] < far[end]):
                 end = i
             for j in self.polys[i].neighbors:
                 if self.get(j) and j not in done:

@@ -567,6 +567,7 @@ def odd_inputs(rng, rules, t):
     says("a closed start can be left", row(INF, 1.0, 1.0).find_path(here, far), [0, 1, 2])
     says("start and goal in one closed polygon", row(INF).find_path(here, here), [0])
     says("ids that are no index", row(1.0, 1.0, 1.0, ids=(5, 6, 7)).find_path(here, far), None)
+    mesh = row(1.0, 1.0, 1.0)
     links = model.LinkRegistry(rules)
     says("a link of NaN cost", links.add(here, far, 0, 2, NAN, True), None)
     apart = row(1.0, 1.0, 1.0)
@@ -574,7 +575,26 @@ def odd_inputs(rng, rules, t):
     apart.polys[0].neighbors = []
     says("a link of negative cost is free", (links.add(here, far, 0, 2, -4.0, False), apart.find_path_with_links(here, far, links)), (0, [0, 2]))
     says("one way only", apart.find_path_with_links(far, here, links), None)
-    mesh = row(1.0, 1.0, 1.0)
+    for k, (cost, start, end) in enumerate(((INF, here, far), (0.0, (NAN, .5), far), (0.0, here, (.5, INF)), (0.0, (-INF, INF), (NAN, NAN)))):
+        lost = model.LinkRegistry(rules)
+        says(f"a link that leads nowhere {k}", (lost.add(start, end, 0, 2, cost, True), apart.find_path_with_links(here, far, lost)), (0, None))
+    for costs in ((INF, 1.0, 1.0), (1.0, 1.0, INF)):            # the walk in a closed polygon cannot be made, though it has no length
+        shut, free = row(*costs), model.LinkRegistry(rules)
+        shut.polys[0].neighbors = []
+        says("a link at a closed polygon", (free.add(here, far, 0, 2, 0.0, True), shut.find_path_with_links(here, far, free)), (0, None))
+    last = model.LinkRegistry(rules)
+    last.next_id = 2 ** 32 - 1
+    says("ids after the last", [last.add(here, far, 0, 2, 1.0, False) for _ in range(3)], [2 ** 32 - 1, 0, 1])
+    says("a link taken out", (last.remove(0) is None, last.remove(0), [k.id for k in last.links]), (False, None, [2 ** 32 - 1, 1]))
+    for name, ring in [("no corners", [])] + [(f"a corner of {bad}", [(1.0, 0.0), (bad, 0.0), (2.0, 1.0), (1.0, 1.0)]) for bad in (NAN, INF, -INF)]:
+        gone = row(1.0, 1.0, 1.0)
+        gone.polys[1].vertices = ring
+        round_it = model.LinkRegistry(rules)
+        round_it.add(here, far, 0, 1, 0.0, True)
+        round_it.add(here, far, 1, 2, 0.0, True)
+        says(f"no way by {name}", [gone.find_path(here, far), gone.find_path_partial(here, far), gone.find_path_with_links(here, far, round_it)], [None, [0], None])
+    for bad in ((INF, .5), (-INF, .5), (NAN, .5), (.5, INF), (INF, INF), (NAN, NAN)):
+        says(f"to and from {bad}", [mesh.find_path(here, bad), mesh.find_path_partial(here, bad), mesh.find_path(bad, here), mesh.find_path_partial(bad, here)], [None, [0], None, None])
     says("a factor of NaN closes", mesh.find_path_with_costs(here, far, {1: NAN}), None)
     says("a factor below 0 is 0", mesh.find_path_with_costs(here, far, {1: -2.0}), [0, 1, 2])
     says("an empty list allows all", mesh.find_path_filtered(here, far, set(), set()), [0, 1, 2])

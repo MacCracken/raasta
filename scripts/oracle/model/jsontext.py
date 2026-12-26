@@ -44,7 +44,7 @@ VECTORS = {"Vec2": 2, "Vec3": 3}
 INTS = {"i32": (-2 ** 31, 2 ** 31 - 1), "u16": (0, 2 ** 16 - 1), "u32": (0, 2 ** 32 - 1), "u64": (0, 2 ** 64 - 1), "usize": (0, 2 ** 64 - 1)}
 # Costs that may be infinite (the grid's setter documents it, the others' accept it), and their type with that said; serde_json writes `null`.
 COSTS = {("NavGrid", "costs"): "Vec<cost>", ("NavVolume", "costs"): "Vec<cost>", ("NavPoly", "cost"): "cost",
-         ("AreaCostMultiplier", "multipliers"): "Vec<(NavPolyId,cost)>"}
+         ("OffMeshLink", "cost"): "cost", ("OffMeshLinkDesc", "cost"): "cost", ("AreaCostMultiplier", "multipliers"): "Vec<(NavPolyId,cost)>"}
 # Positions that add up: f64 in the port (D1), f32 in 1.x.
 WIDE = {("Agent", "position"), ("RvoAgent", "position")}
 

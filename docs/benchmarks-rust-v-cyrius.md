@@ -31,10 +31,10 @@ Figures are ns per call. "—" is a twin not yet landed, and "— ³" one that h
 | `theta_50x50_obstacles` | 121,440 | 208,497 |
 | `flow_field_20x20` | 21,078 | 60,808 |
 | `flow_field_50x50` | 168,580 | 459,495 |
-| `navmesh_path_10_polys` | 424 | — |
-| `navmesh_path_100_polys` | 2,537 | — |
-| `navmesh_path_500_polys` | 13,131 | — |
-| `navmesh_path_1000_polys` | 29,097 | — |
+| `navmesh_path_10_polys` | 424 | — ³ |
+| `navmesh_path_100_polys` | 2,537 | — ³ |
+| `navmesh_path_500_polys` | 13,131 | — ³ |
+| `navmesh_path_1000_polys` | 29,097 | — ³ |
 | `navmesh_bake_square` | 1,426 | — ³ |
 | `navmesh_bake_l_shape` | 2,486 | — ³ |
 | `triangulate_20gon` | 661 | — ³ |
@@ -57,8 +57,8 @@ Figures are ns per call. "—" is a twin not yet landed, and "— ³" one that h
 | `query_object_50x50` | 7,628 | 19,994 |
 | `dstar_compute_50x50` | 2,512,400 | 5,331,000 |
 | `dstar_replan_50x50` ¹ | 2,233,000 | 5,279,000 |
-| `navmesh_path_costs_100` | 2,682 | — |
-| `navmesh_path_filtered_100` | 3,477 | — |
+| `navmesh_path_costs_100` | 2,682 | — ³ |
+| `navmesh_path_filtered_100` | 3,477 | — ³ |
 | `navmesh_path_carved_100` | 2,871 | — |
 | `navmesh_to_bytes_100` | 1,648 | — ³ |
 | `navmesh_from_bytes_100` | 10,930 | — ³ |

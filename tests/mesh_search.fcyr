@@ -1,0 +1,515 @@
+# mesh_search.fcyr — random meshes searched for paths, under `cyrius fuzz --poison=ab --bounds`.
+#
+# A mesh is a board of squares with whole numbers for corners, scaled by a power of two, some of which are closed, cost
+# less than nothing, have another id than their place, or have no corners; some neighbours are missing or lead one way,
+# and links lead anywhere. The harness knows the least cost of each polygon from relaxing every way until nothing gets
+# cheaper, which needs no order, no estimate and no open list, and judges by that: whether there is a path, that it
+# holds together, and that none is cheaper. Memory that runs out changes nothing. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+
+const ROUNDS = 5000;
+const MOST = 36;                   # polygons
+const JOINED = 12;                 # links
+
+# What an agent brings along.
+enum Agent {
+    NOTHING = 0;
+    COSTS = 1;
+    FILTER = 2;
+    LINKS = 3;
+    LAYERS = 4;
+    PARTIAL = 5;
+    AGENTS = 6;
+}
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # searches that memory was refused to
+var whole = 0;                     # paths that were found
+var alone = 0;                     # of one polygon that both ends are in
+var none = 0;                      # that were not
+var short = 0;                     # partial ones
+var over = 0;                      # over a link
+
+var wide = 0;                      # squares in a row
+var n = 0;                         # and in all
+var scale: f64 = 1.0;
+var unit: f64[MOST];               # what each costs this agent
+var usable: i64[MOST];             # 1 when a path can have it, 0 when it is broken or not allowed
+var beside: i64[1296];             # 1 at MOST·i + j when j is a neighbour of i
+var both: i64[JOINED];             # a link's way
+var one: i64[JOINED];              # its polygons
+var other: i64[JOINED];
+var x1: i64[JOINED];               # and its ends
+var y1: i64[JOINED];
+var x2: i64[JOINED];
+var y2: i64[JOINED];
+var toll: f64[JOINED];
+var open: i64[JOINED];
+var joined = 0;
+var least: f64[MOST];              # what the cheapest way to each costs
+var starts: i64[MOST];             # 1 for those that hold the start
+var goals: i64[MOST];
+var walk: f64[MOST];               # what the walk from the start to a middle costs, where several hold it
+var home: f64[MOST];               # and to the goal
+
+var mesh: *RaastaNavMesh = 0;
+var costs: *RaastaAreaCostMultiplier = 0;
+var filter: *RaastaNavQueryFilter = 0;
+var links: *RaastaOffMeshLinkRegistry = 0;
+var layers: i64[3];
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Puts the point (x, y), whole numbers, at p.
+fn put(p: *HVec2f, x, y): i64 {
+    p.x = f64_from(x) * scale;
+    p.y = f64_from(y) * scale;
+    return 0;
+}
+
+# The distance from (x, y) to the middle of the square k.
+fn far(k, x, y): f64 {
+    var dx = 2 * (k % wide) + 1 - x;
+    var dy = 2 * (k / wide) + 1 - y;
+    return f64_sqrt(f64_from(dx * dx + dy * dy)) * scale;
+}
+
+# The least number that is at least `low` away from x's side: how far x is outside of 2k to 2k + 2.
+fn gap(x, k): i64 {
+    if (x < 2 * k) { return 2 * k - x; }
+    if (x > 2 * k + 2) { return x - 2 * k - 2; }
+    return 0;
+}
+
+# The square of the distance from (x, y) to the square k.
+fn away(k, x, y): i64 {
+    var dx = gap(x, k % wide);
+    var dy = gap(y, k / wide);
+    return dx * dx + dy * dy;
+}
+
+# A cost: often one, now and then none, less, or infinite.
+fn price(): f64 {
+    var way = below(12);
+    if (way == 0) { return F64_INFINITY; }
+    if (way == 1) { return -2.0; }
+    if (way == 2) { return F64_NAN; }
+    if (way == 3) { return 0.0; }
+    if (way < 7) { return 1.0; }
+    return f64_from(1 + below(8)) * 0.25;
+}
+
+# What a unit of distance costs at the cost c.
+fn counted(c: f64): f64 {
+    if (c != c) { return F64_INFINITY; }
+    if (c < 0.0) { return 0.0; }
+    return c;
+}
+
+# Makes the mesh a board, and notes what it is like for an agent that brings nothing along.
+fn board(): i64 {
+    raasta_nav_mesh_new(mesh);
+    wide = 1 + below(6);
+    n = wide * (1 + below(6));
+    scale = 1.0;
+    for (var s = below(30); s > 0; s -= 1) { scale = scale * 0.5; }
+    var plain = below(3);                                  # one mesh in three has nothing odd
+    for (var i = 0; i < n * MOST; i += 1) { beside[i] = 0; }
+    for (var k = 0; k < n; k += 1) {
+        var p: RaastaNavPoly;
+        var corner: i64[4];
+        var ids: i64[6];
+        var x = 2 * (k % wide);
+        var y = 2 * (k / wide);
+        var m = 0;
+        put(&corner, x, y);
+        put(&corner + 8, x + 2, y);
+        put(&corner + 16, x + 2, y + 2);
+        put(&corner + 24, x, y + 2);
+        if (k % wide > 0 && (plain == 0 || below(6) > 0)) {
+            ids[m] = k - 1;
+            m = m + 1;
+        }
+        if (k % wide < wide - 1 && (plain == 0 || below(6) > 0)) {
+            ids[m] = k + 1;
+            m = m + 1;
+        }
+        if (k >= wide && (plain == 0 || below(6) > 0)) {
+            ids[m] = k - wide;
+            m = m + 1;
+        }
+        if (k + wide < n && (plain == 0 || below(6) > 0)) {
+            ids[m] = k + wide;
+            m = m + 1;
+        }
+        if (plain > 0 && below(8) == 0) {
+            ids[m] = below(50);                            # one that is far, or not there, or itself
+            m = m + 1;
+        }
+        for (var j = 0; j < m; j += 1) {
+            if (ids[j] < n) { beside[MOST * k + ids[j]] = 1; }
+        }
+        raasta_nav_poly_init(&p, 0);
+        p.id = k;
+        p.layer = below(3);
+        var cost: f64 = 1.0;
+        if (plain > 0 || below(3) == 0) { cost = price(); }
+        p.cost = cost;
+        unit[k] = counted(cost);
+        usable[k] = 1;
+        var c = 4;
+        if (plain == 2 && below(12) == 0) {
+            usable[k] = 0;
+            if (below(2) == 0) { c = 0; } else { p.id = k + 1 + below(3); }
+        }
+        var e = raasta_nav_poly_set(&p, &corner, c, &ids, m) | raasta_nav_mesh_add_poly(mesh, &p, 0);
+        expect(e == RAASTA_ERR_NONE, "a polygon");
+        raasta_nav_poly_drop(&p);
+    }
+    return 0;
+}
+
+# Gives the agent what it brings along, and notes what the mesh is like then.
+fn equip(agent): i64 {
+    joined = 0;
+    if (agent == COSTS) {
+        raasta_area_cost_multiplier_new(costs);
+        for (var k = below(12); k > 0; k -= 1) {
+            var i = below(MOST + 4);
+            var factor: f64 = f64_from(1 + below(12)) * 0.25;
+            if (below(8) == 0) { factor = 0.0; }
+            if (below(8) == 0) { factor = F64_INFINITY; }
+            var f: f32 = factor;
+            expect(raasta_area_cost_multiplier_set(costs, i, f) == RAASTA_ERR_NONE, "a factor");
+            if (i < n) {
+                var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, i);
+                var cost: f64 = p.cost;
+                unit[i] = counted(cost * factor);
+            }
+        }
+    }
+    if (agent == FILTER) {
+        raasta_nav_query_filter_new(filter);
+        var ids: i64[MOST];
+        if (below(2) == 0) {
+            var m = 0;
+            for (var k = 0; k < n; k += 1) {
+                if (below(6) > 0) {
+                    ids[m] = k;
+                    m = m + 1;
+                } else {
+                    usable[k] = 0;
+                }
+            }
+            if (m == 0) {
+                for (var k = 0; k < n; k += 1) {           # none is no list: all are allowed but the broken
+                    var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, k);
+                    usable[k] = p.id == k && p.vertices.len > 0;
+                }
+            }
+            expect(raasta_nav_query_filter_set_include_only(filter, &ids, m) == RAASTA_ERR_NONE, "a list");
+        }
+        for (var k = below(6); k > 0; k -= 1) {
+            var i = below(MOST + 4);
+            expect(raasta_nav_query_filter_exclude(filter, i) == RAASTA_ERR_NONE, "one less");
+            if (i < n) { usable[i] = 0; }
+        }
+    }
+    if (agent == LAYERS) {
+        for (var k = 0; k < 3; k += 1) { layers[k] = below(4); }
+        for (var k = 0; k < n; k += 1) {
+            var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, k);
+            if (p.layer != layers[0] && p.layer != layers[1]) { usable[k] = 0; }
+        }
+    }
+    if (agent == LINKS) {
+        raasta_off_mesh_link_registry_new(links);
+        joined = below(JOINED + 1);
+        for (var k = 0; k < joined; k += 1) {
+            var d: RaastaOffMeshLinkDesc;
+            var p = &d;
+            var id = 0;
+            one[k] = below(n);
+            other[k] = below(n);
+            if (below(9) == 0) { other[k] = n + below(4); }
+            x1[k] = 2 * (one[k] % wide) + below(3);
+            y1[k] = 2 * (one[k] / wide) + below(3);
+            x2[k] = 2 * (other[k] % wide) + below(3);
+            y2[k] = 2 * (other[k] / wide) + below(3);
+            both[k] = below(2);
+            open[k] = below(6) > 0;
+            var cost: f64 = f64_from(below(6)) * 0.5 * scale;
+            if (below(12) == 0) { cost = F64_INFINITY; }
+            toll[k] = cost;
+            put(p + offsetof(RaastaOffMeshLinkDesc, start), x1[k], y1[k]);
+            put(p + offsetof(RaastaOffMeshLinkDesc, end), x2[k], y2[k]);
+            d.start_poly = one[k];
+            d.end_poly = other[k];
+            d.cost = cost;
+            d.bidirectional = both[k];
+            d.link_type = below(5);
+            expect(raasta_off_mesh_link_registry_add_link(links, &d, &id, 0) == RAASTA_ERR_NONE && id == k, "a link");
+            raasta_off_mesh_link_registry_set_enabled(links, k, open[k]);
+        }
+    }
+    return 0;
+}
+
+# What it costs to go from i to j at once, by a neighbour or by a link: infinity where there is no way.
+fn step(i, j): f64 {
+    var best: f64 = F64_INFINITY;
+    if (usable[i] == 0 || usable[j] == 0) { return best; }
+    var u: f64 = unit[j];
+    if (beside[MOST * i + j] == 1 && u < F64_INFINITY) {
+        best = far(i, 2 * (j % wide) + 1, 2 * (j / wide) + 1) * u;
+    }
+    for (var k = 0; k < joined; k += 1) {
+        if (open[k] == 0) { continue; }
+        if ((one[k] == i && other[k] == j) == 0 && (both[k] == 1 && one[k] == j && other[k] == i) == 0) { continue; }
+        var from: f64 = unit[one[k]];
+        var to: f64 = unit[other[k]];
+        if (from == F64_INFINITY || to == F64_INFINITY) { continue; }
+        var cost: f64 = far(one[k], x1[k], y1[k]) * from + toll[k] + far(other[k], x2[k], y2[k]) * to;
+        if (cost < best) { best = cost; }
+    }
+    return best;
+}
+
+# Marks at `ends` the polygons that the point (x, y) is in for a path, closed ones only when there are no others, and
+# puts what the walk to their middles costs at `walks`, where there are several. Returns how many there are.
+fn ends_of(x, y, ends, walks): i64 {
+    var all = 0;
+    var better = 0;
+    for (var k = 0; k < n; k += 1) {
+        var held = usable[k] == 1 && away(k, x, y) == 0;
+        store64(ends + 8 * k, held);
+        all = all + held;
+        better = better + (held == 1 && unit[k] < F64_INFINITY);
+    }
+    var count = all;
+    if (better > 0) { count = better; }
+    for (var k = 0; k < n; k += 1) {
+        var cost: f64 = 0.0;
+        if (load64(ends + 8 * k) == 1 && unit[k] == F64_INFINITY && better > 0) { store64(ends + 8 * k, 0); }
+        if (load64(ends + 8 * k) == 1 && count > 1 && unit[k] < F64_INFINITY) { cost = far(k, x, y) * unit[k]; }
+        store64(walks + 8 * k, load64(&cost));
+    }
+    return count;
+}
+
+# Works out what the cheapest way to each polygon costs.
+fn relax(): i64 {
+    for (var k = 0; k < n; k += 1) {
+        least[k] = F64_INFINITY;
+        if (starts[k] == 1) { least[k] = walk[k]; }
+    }
+    var again = 1;
+    while (again == 1) {
+        again = 0;
+        for (var i = 0; i < n; i += 1) {
+            var here: f64 = least[i];
+            if (here == F64_INFINITY) { continue; }
+            for (var j = 0; j < n; j += 1) {
+                var cost: f64 = here + step(i, j);
+                if (cost < least[j]) {
+                    least[j] = cost;
+                    again = 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+# 1 when a is no more than b, but for the rounding of a few additions.
+fn no_more(a: f64, b: f64): i64 { return a <= b + (b + scale) * 0.000000000001; }
+
+# What the path that was found costs up to its last polygon: infinity when it does not hold together.
+fn along(): f64 {
+    var i = load64(path.ptr);
+    if (i < 0 || i >= n || starts[i] == 0) { return F64_INFINITY; }
+    var cost: f64 = walk[i];
+    for (var k = 1; k < path.len; k += 1) {
+        var j = load64(path.ptr + 8 * k);
+        if (j < 0 || j >= n) { return F64_INFINITY; }
+        var next: f64 = step(i, j);
+        cost = cost + next;
+        if (beside[MOST * i + j] == 0) { over = over + 1; }
+        i = j;
+    }
+    return cost;
+}
+
+# Looks for a path as that agent does. Returns the code.
+fn seek(agent, a: *HVec2f, b: *HVec2f): i64 {
+    match agent {
+        COSTS => { return raasta_nav_mesh_find_path_with_costs(mesh, a, b, costs, &path, 0); }
+        FILTER => { return raasta_nav_mesh_find_path_filtered(mesh, a, b, filter, &path, 0); }
+        LINKS => { return raasta_nav_mesh_find_path_with_links(mesh, a, b, links, &path, 0); }
+        LAYERS => { return raasta_nav_mesh_find_path_on_layers(mesh, a, b, &layers, 2, &path, 0); }
+        PARTIAL => { return raasta_nav_mesh_find_path_partial(mesh, a, b, &path, 0); }
+        _ => { return raasta_nav_mesh_find_path(mesh, a, b, &path, 0); }
+    }
+    return -1;
+}
+
+# Judges the partial path that was found to (x, y), which no path leads to.
+fn partly(x, y): i64 {
+    var near = -1;
+    for (var k = 0; k < n; k += 1) {
+        if (least[k] == F64_INFINITY) { continue; }
+        if (near < 0 || away(k, x, y) < away(near, x, y)) { near = k; }
+        if (away(k, x, y) == away(near, x, y) && least[k] < least[near]) { near = k; }
+    }
+    if (near < 0) { return expect(path.len == 0, "no path from nowhere"); }
+    expect(path.len > 0, "there is a partial path");
+    if (path.len == 0) { return 0; }
+    short = short + 1;
+    var end = load64(path.ptr + 8 * path.len - 8);
+    var cost: f64 = along();
+    expect(cost < F64_INFINITY, "a partial path holds together");
+    if (cost == F64_INFINITY) { return 0; }
+    expect(away(end, x, y) == away(near, x, y), "... and ends as near as can be");
+    return expect(no_more(cost, least[near]), "... as cheaply as can be");
+}
+
+# Looks for a path between two random points, and judges it.
+fn search(agent): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    var x = below(2 * wide + 1);
+    var y = below(2 * (n / wide) + 1);
+    var u = below(2 * wide + 1);
+    var v = below(2 * (n / wide) + 1);
+    if (below(9) == 0) { u = u + 2 * wide + 1; }
+    put(&a, x, y);
+    put(&b, u, v);
+    var had = path.len;
+    var first = 0;
+    if (had > 0) { first = load64(path.ptr); }
+    if (below(4) == 0) { fl_fail_after(below(7)); }
+    var e = seek(agent, &a, &b);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(path.len == had, "a search without memory changes nothing");
+        if (had > 0) { expect(load64(path.ptr) == first, "... at all"); }
+        e = seek(agent, &a, &b);
+    }
+    expect(e == RAASTA_ERR_NONE, "a search");
+    ends_of(x, y, &starts, &walk);
+    ends_of(u, v, &goals, &home);
+    var common = -1;
+    for (var k = 0; k < n; k += 1) {
+        if (starts[k] == 1 && goals[k] == 1 && (common < 0 || unit[k] < unit[common])) { common = k; }
+    }
+    if (common >= 0) {
+        alone = alone + 1;
+        expect(path.len == 1, "a path of one polygon");
+        if (path.len == 1) { expect(load64(path.ptr) == common, "... the cheapest that both ends are in"); }
+        return 0;
+    }
+    relax();
+    var total: f64 = F64_INFINITY;
+    for (var k = 0; k < n; k += 1) {
+        if (goals[k] == 1 && least[k] + home[k] < total) { total = least[k] + home[k]; }
+    }
+    if (total == F64_INFINITY) {
+        if (agent == PARTIAL) { return partly(u, v); }
+        none = none + 1;
+        return expect(path.len == 0, "no path where there is none");
+    }
+    whole = whole + 1;
+    expect(path.len > 1, "a path where there is one");
+    if (path.len == 0) { return 0; }
+    var end = load64(path.ptr + 8 * path.len - 8);
+    var cost: f64 = along();
+    expect(cost < F64_INFINITY, "a path holds together");
+    if (cost == F64_INFINITY) { return 0; }
+    expect(goals[end] == 1, "... and ends at the goal");
+    return expect(no_more(cost + home[end], total), "... and none is cheaper");
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    var c: RaastaAreaCostMultiplier;
+    var f: RaastaNavQueryFilter;
+    var r: RaastaOffMeshLinkRegistry;
+    mesh = &m;
+    costs = &c;
+    filter = &f;
+    links = &r;
+    raasta_nav_mesh_init(mesh, 0);
+    raasta_area_cost_multiplier_init(costs, 0);
+    raasta_nav_query_filter_init(filter, 0);
+    raasta_off_mesh_link_registry_init(links, 0);
+    for (var i = 0; i < ROUNDS; i += 1) {
+        board();
+        equip(i % AGENTS);
+        for (var k = 0; k < 4; k += 1) { search(i % AGENTS); }
+    }
+    raasta_nav_mesh_drop(mesh);
+    raasta_area_cost_multiplier_drop(costs);
+    raasta_nav_query_filter_drop(filter);
+    raasta_off_mesh_link_registry_drop(links);
+    raasta_buf_drop(&path);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(whole > ROUNDS && none > ROUNDS / 2 && alone > ROUNDS / 4, "every kind of answer is among them");
+    expect(short > ROUNDS / 8 && over > ROUNDS / 20 && refusals > ROUNDS / 4, "... partial ones, and links");
+    if (bad > 0) {
+        print_num(whole);
+        println(" paths");
+        print_num(none);
+        println(" times none");
+        print_num(alone);
+        println(" of one");
+        print_num(short);
+        println(" partial");
+        print_num(over);
+        println(" links");
+        print_num(refusals);
+        println(" refusals");
+        return 1;
+    }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

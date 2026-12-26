@@ -352,8 +352,10 @@ fn raasta_nav_query_filter_clear(f: *RaastaNavQueryFilter): i64 {
 # ── the mesh ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 # What a query needs of a polygon's corners: the rectangle around them, which is `lo` beyond `hi` when there is no
-# corner or one is not finite, and the areas of the polygons up to this one, added in their order.
-struct RaastaPolyShape { lo: HVec2f; hi: HVec2f; upto: f64; }
+# corner or one is not finite; the areas of the polygons up to this one, added in their order; and the middle, as the
+# first corner and what lies between that and it, so that the distance of two middles does not depend on how far away
+# they lie. Where the rectangle is empty the middle is no number, and nothing is any distance from it.
+struct RaastaPolyShape { lo: HVec2f; hi: HVec2f; upto: f64; from: HVec2f; dx: f64; dy: f64; }
 
 # A mesh of convex polygons. The id of each should be its place among them, as raasta_nav_mesh_bake numbers them; one
 # with another id cannot be found by it, and no path leads through it.
@@ -499,7 +501,7 @@ fn _raasta_mesh_join(m: *RaastaNavMesh, corner, link, id, cost: f32, layer): i64
 }
 
 # Makes `s` the shape of the `n` corners at `points`, behind polygons whose areas add up to `upto`. The area is that of
-# a fan of triangles from the first corner.
+# a fan of triangles from the first corner, and the middle the centroid of the fan, as _raasta_poly_middle has it.
 fn _raasta_poly_shape(s: *RaastaPolyShape, points, n, upto: f64): i64 {
     s.upto = upto;
     if (n < 1 || _raasta_all_finite(points, n) == 0) {
@@ -507,6 +509,8 @@ fn _raasta_poly_shape(s: *RaastaPolyShape, points, n, upto: f64): i64 {
         s.lo.y = F32_INFINITY;
         s.hi.x = -F32_INFINITY;
         s.hi.y = -F32_INFINITY;
+        s.dx = F64_NAN;
+        s.dy = F64_NAN;
         return 0;
     }
     var o: *HVec2f = _raasta_vec2_at(points);
@@ -519,6 +523,8 @@ fn _raasta_poly_shape(s: *RaastaPolyShape, points, n, upto: f64): i64 {
     var ax: f64 = 0.0;
     var ay: f64 = 0.0;
     var total: f64 = 0.0;
+    var sum_x: f64 = 0.0;
+    var sum_y: f64 = 0.0;
     for (var k = 1; k < n; k += 1) {
         var at: *HVec2f = _raasta_vec2_at(points + k * sizeof(HVec2f));
         var x: f64 = at.x;
@@ -527,9 +533,21 @@ fn _raasta_poly_shape(s: *RaastaPolyShape, points, n, upto: f64): i64 {
         if (y < lo_y) { lo_y = y; } elif (y > hi_y) { hi_y = y; }
         x = x - ox;
         y = y - oy;
-        total = total + (ax * y - ay * x);
+        var w: f64 = ax * y - ay * x;
+        total = total + w;
+        sum_x = sum_x + w * (ax + x);
+        sum_y = sum_y + w * (ay + y);
         ax = x;
         ay = y;
+    }
+    s.from = *o;
+    if (total != 0.0) {
+        s.dx = sum_x / (3.0 * total);          # lit: a triangle's centroid is a third of the sum of its corners
+        s.dy = sum_y / (3.0 * total);          # lit: the same
+    } else {
+        var dx, dy = _raasta_poly_middle(points, n);
+        s.dx = dx;
+        s.dy = dy;
     }
     s.lo.x = lo_x;
     s.lo.y = lo_y;

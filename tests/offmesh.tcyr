@@ -1,0 +1,424 @@
+# offmesh.tcyr — off-mesh links and their registry: the tests of 1.1.0's offmesh.rs, and what the port adds, which is
+# refusals, ids that run out, and memory that is owned, can run out, and is given back. Values are parity.tcyr's, and
+# the paths over links mesh_search.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/offmesh.cyr"
+
+const TOO_MUCH = 4294967296;                               # the least number that is no u32
+const LAST = 4294967295;                                   # and the last that is one
+
+var links: *RaastaOffMeshLinkRegistry = 0;
+var desc: *RaastaOffMeshLinkDesc = 0;                      # what is added next
+var from: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };            # the links of a polygon
+var out: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };             # a document
+
+# Describes 1.1.0's link from (0, 0) to (10, 0), from polygon 0 to 1.
+fn describe(cost: f64, both, kind): i64 {
+    desc.start.x = 0.0;
+    desc.start.y = 0.0;
+    desc.end.x = 10.0;
+    desc.end.y = 0.0;
+    desc.start_poly = 0;
+    desc.end_poly = 1;
+    desc.cost = cost;
+    desc.bidirectional = both;
+    desc.link_type = kind;
+    return 0;
+}
+
+# Adds what is described, which has to go well, and returns its id.
+fn add(): i64 {
+    var id = -1;
+    assert_eq(raasta_off_mesh_link_registry_add_link(links, desc, &id, 0), RAASTA_ERR_NONE, "a link is added");
+    return id;
+}
+
+# How many links lead out of the polygon `id`.
+fn leaving(id): i64 {
+    if (raasta_off_mesh_link_registry_links_from_poly(links, id, &from) != RAASTA_ERR_NONE) { return -1; }
+    return from.len;
+}
+
+# The link `id`.
+fn link(id): *RaastaOffMeshLink { return raasta_off_mesh_link_registry_get_link(links, id); }
+
+# How many links there are.
+fn many(): i64 { return raasta_off_mesh_link_registry_link_count(links); }
+
+# The tests of offmesh.rs.
+fn ported() {
+    test_group("offmesh.rs");
+    # rust src/offmesh.rs: registry_add_remove
+    raasta_off_mesh_link_registry_new(links);
+    describe(5.0, 1, RAASTA_LINK_TYPE_JUMP);
+    var id = add();
+    assert(many() == 1 && link(id) != 0, "one is there");
+    var gone: RaastaOffMeshLink;
+    assert(raasta_off_mesh_link_registry_remove_link(links, id, &gone) == 1 && many() == 0, "and taken out");
+    # rust src/offmesh.rs: registry_enable_disable
+    raasta_off_mesh_link_registry_new(links);
+    describe(5.0, 0, RAASTA_LINK_TYPE_DOOR);
+    id = add();
+    var l: *RaastaOffMeshLink = link(id);
+    assert_eq(l.enabled, 1, "a link is enabled from the start");
+    raasta_off_mesh_link_registry_set_enabled(links, id, 0);
+    assert(l.enabled == 0 && leaving(0) == 0, "a door that is closed leads nowhere");
+    raasta_off_mesh_link_registry_set_enabled(links, id, 1);
+    assert_eq(leaving(0), 1, "one that is open does");
+    # rust src/offmesh.rs: bidirectional_links
+    raasta_off_mesh_link_registry_new(links);
+    describe(5.0, 1, RAASTA_LINK_TYPE_TELEPORT);
+    add();
+    assert(leaving(0) == 1 && leaving(1) == 1, "it leads out of both polygons");
+    # rust src/offmesh.rs: one_way_links
+    raasta_off_mesh_link_registry_new(links);
+    describe(5.0, 0, RAASTA_LINK_TYPE_JUMP);
+    add();
+    assert(leaving(0) == 1 && leaving(1) == 0, "it leads out of the first alone");
+    # rust src/offmesh.rs: link_serde_roundtrip
+    raasta_off_mesh_link_registry_new(links);
+    describe(2.5, 1, RAASTA_LINK_TYPE_LADDER);
+    add();
+    out.len = 0;
+    var e = raasta_off_mesh_link_registry_to_json(links, &out);
+    raasta_off_mesh_link_registry_new(links);
+    e = e | raasta_off_mesh_link_registry_from_json(links, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && many() == 1, "a registry is read as it was written");
+    # rust src/offmesh.rs: remove_nonexistent_link
+    raasta_off_mesh_link_registry_new(links);
+    assert_eq(raasta_off_mesh_link_registry_remove_link(links, 99, &gone), 0, "none to take out");
+    # rust src/offmesh.rs: cost_clamped_to_zero
+    describe(-5.0, 0, RAASTA_LINK_TYPE_CUSTOM);
+    l = link(add());
+    var cost: f64 = l.cost;
+    assert_eq(cost == 0.0, 1, "a cost below 0 is 0");
+    return 0;
+}
+
+# What a link is made of, and which is which when several come and go.
+fn registry() {
+    test_group("the registry");
+    raasta_off_mesh_link_registry_default(links);
+    links.next_id = 9;
+    raasta_off_mesh_link_registry_init(links, 0);
+    assert_eq(links.next_id, 0, "a new record starts at 0, whatever was there");
+    var p, n = raasta_off_mesh_link_registry_links(links);
+    assert(p == 0 && n == 0 && leaving(0) == 0 && link(0) == 0, "a new one is empty");
+    for (var k = 0; k < 4; k += 1) {
+        describe(f64_from(k), 7 * (k % 2), k);
+        desc.start.x = 1.5;
+        desc.end.y = f64_from(k) * 0.5;
+        desc.start_poly = k;
+        desc.end_poly = 3;
+        assert_eq(add(), k, "ids count from 0 on");
+    }
+    var same_p, same_n = raasta_off_mesh_link_registry_links(links);
+    assert(same_p == links.links.ptr && same_n == 4, "all of them");
+    var l: *RaastaOffMeshLink = link(3);
+    var x: f64 = l.start.x;
+    var y: f64 = l.end.y;
+    var far: f64 = l.end.x;
+    var cost: f64 = l.cost;
+    assert(x == 1.5 && y == 1.5 && far == 10.0 && cost == 3.0, "a link is as it was described");
+    assert(l.start_poly == 3 && l.end_poly == 3 && l.link_type == RAASTA_LINK_TYPE_DOOR, "... all of it");
+    assert_eq(l.bidirectional, 1, "whatever is not 0 is true");
+    assert_eq(leaving(3), 2, "those that start or end there, once each");
+    assert(load64(from.ptr) == link(1) && load64(from.ptr + 8) == link(3), "in their order, the registry's own");
+    assert_eq(leaving(2), 1, "one that ends elsewhere");
+    raasta_off_mesh_link_registry_set_enabled(links, 3, 0);
+    raasta_off_mesh_link_registry_set_enabled(links, 99, 0);
+    raasta_off_mesh_link_registry_set_enabled(links, 1, 5);
+    l = link(1);
+    assert(l.enabled == 1 && leaving(3) == 1, "one of the two is closed");
+
+    # The last one takes the place of the one that goes.
+    var spare: RaastaOffMeshLinkRegistry;
+    var gone: RaastaOffMeshLink;
+    gone.id = 77;
+    assert_eq(raasta_off_mesh_link_registry_remove_link(links, 9, &gone), 0, "no such link");
+    assert(gone.id == 77 && many() == 4, "... which changes nothing");
+    assert_eq(raasta_off_mesh_link_registry_remove_link(links, 0, &gone), 1, "the first is taken out");
+    assert(gone.id == 0 && gone.start_poly == 0 && many() == 3, "... and handed over");
+    l = _raasta_off_mesh_link(links, 0);
+    assert(l.id == 3 && l.enabled == 0 && link(0) == 0, "the last has its place");
+    assert_eq(raasta_off_mesh_link_registry_remove_link(links, 2, 0), 1, "one that nobody wants to see");
+    assert(many() == 2 && link(1) != 0 && link(3) != 0, "the others stay");
+    assert_eq(add(), 4, "an id is not given again");
+    assert_eq(raasta_off_mesh_link_registry_clone(&spare, links), RAASTA_ERR_NONE, "one more copy");
+    for (var j = 0; j < 5; j += 1) { raasta_off_mesh_link_registry_remove_link(&spare, j, 0); }
+    var none_p, none_n = raasta_off_mesh_link_registry_links(&spare);
+    assert(spare.links.ptr != 0 && none_p == 0 && none_n == 0, "all are gone, and only the room is left");
+    raasta_off_mesh_link_registry_drop(&spare);
+
+    # A copy is one of its own.
+    var other: RaastaOffMeshLinkRegistry;
+    assert_eq(raasta_off_mesh_link_registry_clone(&other, links), RAASTA_ERR_NONE, "a copy");
+    raasta_off_mesh_link_registry_drop(links);
+    assert(links.next_id == 0 && many() == 0, "one that is dropped starts again");
+    assert(other.next_id == 5 && raasta_off_mesh_link_registry_link_count(&other) == 3, "... and its copy goes on");
+    raasta_off_mesh_link_registry_drop(&other);
+
+    # Behind the last id comes the first.
+    links.next_id = LAST;
+    assert_eq(add(), LAST, "the last id");
+    assert_eq(add(), 0, "... and the first");
+    return 0;
+}
+
+# 1 when `err` has the code `e` and that text. It is forgotten then.
+fn refused(err: *RaastaError, e, code, why: cstring): i64 {
+    var good = e == code && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    raasta_error_drop(err);
+    return good;
+}
+
+# Adds what is described, which has to be refused, and leaves the registry and the id as they were.
+fn declined(): i64 {
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    var id = 55;
+    var had = many();
+    var next = links.next_id;
+    var e = raasta_off_mesh_link_registry_add_link(links, desc, &id, &err);
+    var why = "a link with a bad polygon, type or cost";
+    var good = refused(&err, e, RAASTA_ERR_INVALID_PARAMETER, why);
+    return good == 1 && id == 55 && many() == had && links.next_id == next;
+}
+
+# What is refused.
+fn refusals() {
+    test_group("what is refused");
+    raasta_off_mesh_link_registry_new(links);
+    describe(1.0, 0, RAASTA_LINK_TYPE_JUMP);
+    add();
+    for (var way = 0; way < 6; way += 1) {
+        describe(1.0, 0, RAASTA_LINK_TYPE_JUMP);
+        desc.start_poly = 0 - (way == 0) + TOO_MUCH * (way == 1);
+        desc.end_poly = 0 - (way == 2) + TOO_MUCH * (way == 3);
+        desc.link_type = 0 - (way == 4) + 5 * (way == 5);
+        assert_eq(declined(), 1, "a number that is no id or no type");
+        out.len = 3;
+        var e = raasta_off_mesh_link_desc_to_json(desc, &out);
+        assert(e == RAASTA_ERR_INVALID_PARAMETER && out.len == 3, "... has no document");
+    }
+    describe(F64_NAN, 0, RAASTA_LINK_TYPE_JUMP);
+    assert_eq(declined(), 1, "a cost that is no number");
+    describe(F64_INFINITY, 1, RAASTA_LINK_TYPE_CUSTOM);
+    desc.start_poly = LAST;
+    desc.end_poly = LAST;
+    assert_eq(add(), 1, "the largest numbers there are");
+    var l: RaastaOffMeshLink = *link(1);
+    for (var way2 = 0; way2 < 4; way2 += 1) {
+        l.id = 0 - (way2 == 0) + TOO_MUCH * (way2 == 1);
+        l.link_type = 0 - (way2 == 2) + 5 * (way2 == 3);
+        out.len = 3;
+        var e2 = raasta_off_mesh_link_to_json(&l, &out);
+        assert(e2 == RAASTA_ERR_INVALID_PARAMETER && out.len == 3, "a link with a bad id or type has none either");
+    }
+    var held: *RaastaOffMeshLink = link(1);
+    held.end_poly = -4;
+    out.len = 3;
+    var e3 = raasta_off_mesh_link_registry_to_json(links, &out);
+    assert(e3 == RAASTA_ERR_INVALID_PARAMETER && out.len == 3, "nor has a registry with one");
+    return 0;
+}
+
+# 1 when the document `doc` is refused as a registry, a link, a description or a type, which `kind` says, for that
+# reason.
+fn unread(kind, doc: cstring, why: cstring): i64 {
+    var err: RaastaError;
+    var l: RaastaOffMeshLink;
+    raasta_error_init(&err, 0);
+    l.id = 55;
+    var had = many();
+    var next = desc.end_poly;
+    var type = 55;
+    var n = strlen(doc);
+    var e = RAASTA_ERR_NONE;
+    if (kind == 0) { e = raasta_off_mesh_link_registry_from_json(links, doc, n, &err); }
+    if (kind == 1) { e = raasta_off_mesh_link_from_json(&l, doc, n, &err); }
+    if (kind == 2) { e = raasta_off_mesh_link_desc_from_json(desc, doc, n, &err); }
+    if (kind == 3) { e = raasta_link_type_from_json(&type, doc, n, &err); }
+    var kept = l.id == 55 && many() == had && desc.end_poly == next && type == 55;
+    return refused(&err, e, RAASTA_ERR_DESERIALIZE, why) & kept;
+}
+
+# Documents, and what is said of those that are none.
+fn documents() {
+    test_group("documents");
+    raasta_off_mesh_link_registry_new(links);
+    describe(2.5, 1, RAASTA_LINK_TYPE_DOOR);
+    add();
+    assert_eq(unread(0, "{\"next_id\":1}", "links: missing"), 1, "a registry without links");
+    assert_eq(unread(0, "{\"links\":[]}", "next_id: missing"), 1, "... without its next id");
+    assert_eq(unread(0, "{\"links\":7,\"next_id\":1}", "links: expected an array"), 1, "... with something else");
+    var short = "[[[0,[1,2],[3,4],0,1,1,true,\"Jump\",true],[1,[1,2],[3,4],0,1,1,true,\"Jump\"]],2]";
+    assert_eq(unread(0, short, "enabled: missing"), 1, "... whose second link is short");
+    assert_eq(unread(1, "[0,[1,2],[3],0,1,1,true,\"Jump\",true]", "end: expected an array of its length"), 1, "an end");
+    assert_eq(unread(1, "[0,[1,2],[3,4],0,1,1,1,\"Jump\",true]", "bidirectional: expected true or false"), 1, "a way");
+    var full = "[0,[1,2],[3,4],0,1,1,true,{\"Jump\":1},true]";
+    assert_eq(unread(1, full, "link_type: the variant has no fields"), 1, "a type with a field, in a link");
+    assert_eq(unread(2, "[[1,2],[3,4],0,1,1,true,\"jump\"]", "link_type: no variant has that name"), 1, "a type");
+    assert_eq(unread(2, "[[1,2],[3,4],0,-1,1,true,\"Jump\"]", "end_poly: expected a 32-bit count"), 1, "a polygon");
+    assert_eq(unread(3, "{\"Jump\":1}", "the variant has no fields"), 1, "a type with a field");
+
+    # Row 24: a cost that is infinite is written as `null`, and read again. What is written goes behind what is there.
+    var l: *RaastaOffMeshLink = link(0);
+    l.cost = F64_INFINITY;
+    l.enabled = 9;
+    out.len = 0;
+    var e = _raasta_buf_cstr(&out, "[") | raasta_off_mesh_link_registry_to_json(links, &out);
+    var want = "[{\"links\":[{\"id\":0,\"start\":[0.0,0.0],\"end\":[10.0,0.0],\"start_poly\":0,\"end_poly\":1," +
+        "\"cost\":null,\"bidirectional\":true,\"link_type\":\"Door\",\"enabled\":true}],\"next_id\":1}";
+    assert(e == RAASTA_ERR_NONE && out.len == strlen(want) && memeq(out.ptr, want, out.len) == 1, "a document");
+    e = raasta_off_mesh_link_registry_from_json(links, out.ptr + 1, out.len - 1, 0);
+    l = link(0);
+    var cost: f64 = l.cost;
+    assert(e == RAASTA_ERR_NONE && cost == F64_INFINITY && links.next_id == 1, "a closed link stays closed");
+    assert(raasta_link_type_eq(l.link_type, RAASTA_LINK_TYPE_DOOR) == 1, "its type is the same");
+    assert(raasta_link_type_eq(l.link_type, RAASTA_LINK_TYPE_JUMP) == 0, "... and not another");
+    assert(streq(raasta_link_type_name(5), "Unknown") == 1 && streq(raasta_link_type_name(-1), "Unknown") == 1, "none");
+    return 0;
+}
+
+var given = 0;                     # blocks that the Allocator below handed out
+
+# Hands out a block of the freelist, and counts it.
+fn count_alloc(state, n): i64 {
+    given = given + 1;
+    return fl_alloc(n);
+}
+
+# Takes a block back.
+fn count_free(state, p): i64 { return fl_free(p); }
+
+# The k-th of the calls that can run out of memory, after `room` blocks. Returns its code, or -1 when a call that failed
+# changed something.
+fn try(k, room): i64 {
+    var err: RaastaError;
+    var other: RaastaOffMeshLinkRegistry;
+    var text: RaastaBuf;
+    raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
+    raasta_buf_init(&text, 0);
+    var first = RAASTA_ERR_NONE;
+    if (k < 6) { first = _raasta_buf_cstr(&text, "["); }       # what is written goes behind it, or nothing does
+    var had = text.len;
+    raasta_off_mesh_link_registry_init(&other, 0);
+    other.next_id = 9;                                         # as in a new record that nobody has touched
+    raasta_off_mesh_link_registry_new(links);
+    raasta_buf_drop(&from);
+    describe(2.5, 1, RAASTA_LINK_TYPE_DOOR);
+    for (var i = 0; i < 4; i += 1) { add(); }                  # as many as the first block has room for
+    var id = 55;
+    var e = RAASTA_ERR_NONE;
+    var good = 1;
+    fl_fail_after(room);
+    if (k == 0) {
+        e = raasta_off_mesh_link_registry_add_link(links, desc, &id, &err);
+        good = (e == RAASTA_ERR_NONE) == (id == 4 && many() == 5 && links.next_id == 5);
+    }
+    if (k == 1) {
+        e = raasta_off_mesh_link_registry_clone(&other, links);
+        good = (e == RAASTA_ERR_NONE) == (other.links.len == 4 && other.next_id == 4);
+        if (e != RAASTA_ERR_NONE && (other.links.ptr != 0 || other.next_id != 0)) { good = 0; }
+    }
+    if (k == 2) {
+        e = raasta_off_mesh_link_registry_links_from_poly(links, 1, &from);
+        good = (e == RAASTA_ERR_NONE) == (from.len == 4);
+    }
+    if (k == 3) { e = raasta_off_mesh_link_registry_to_json(links, &text); }
+    if (k == 4) { e = raasta_off_mesh_link_to_json(link(3), &text); }
+    if (k == 5) { e = raasta_off_mesh_link_desc_to_json(desc, &text); }
+    if (k == 6) { e = raasta_link_type_to_json(3, &text); }
+    if (k >= 3 && k < 7) { good = text.len >= had && (e == RAASTA_ERR_NONE) == (text.len > had); }
+    good = good & (first == RAASTA_ERR_NONE);
+    if (k == 7) {
+        var doc = "[[[7,[1,2],[3,4],0,1,1,true,\"Jump\",true]],9]";
+        e = raasta_off_mesh_link_registry_from_json(links, doc, strlen(doc), &err);
+        good = (e == RAASTA_ERR_NONE) == (many() == 1 && links.next_id == 9);
+        if (e != RAASTA_ERR_NONE && (many() != 4 || links.next_id != 4)) { good = 0; }
+    }
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY && (k == 0 || k == 7) && err.code != e) { good = 0; }
+    raasta_off_mesh_link_registry_drop(&other);
+    raasta_buf_drop(&text);
+    if (good == 0 || (e != RAASTA_ERR_NONE && e != RAASTA_ERR_OUT_OF_MEMORY)) { return -1; }
+    return e;
+}
+
+# Every allocation of every call is refused in turn; and what a registry holds is its Allocator's.
+fn memory() {
+    test_group("memory that runs out, and whose it is");
+    raasta_off_mesh_link_registry_drop(links);
+    raasta_buf_drop(&from);
+    var live = fl_live_count();
+    for (var k = 0; k < 8; k += 1) {
+        var room = 0;
+        while (room < 60) {
+            var e = try(k, room);
+            if (e != RAASTA_ERR_OUT_OF_MEMORY) {
+                assert_eq(e, RAASTA_ERR_NONE, "a call without memory changes nothing");
+                break;
+            }
+            room = room + 1;
+        }
+        assert(room > 0 && room < 60, "there was too little memory at first");
+    }
+    raasta_off_mesh_link_registry_drop(links);
+    raasta_buf_drop(&from);
+    assert_eq(fl_live_count(), live, "every block is given back");
+
+    var a = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    var r: RaastaOffMeshLinkRegistry;
+    var other: RaastaOffMeshLinkRegistry;
+    var id = 0;
+    raasta_off_mesh_link_registry_init(&r, a);
+    describe(2.5, 1, RAASTA_LINK_TYPE_DOOR);
+    var e2 = raasta_off_mesh_link_registry_add_link(&r, desc, &id, 0) | raasta_off_mesh_link_registry_clone(&other, &r);
+    assert(e2 == RAASTA_ERR_NONE && given == 2 && other.links.owner == a, "one block, and a copy has its own");
+    out.len = 0;
+    e2 = raasta_off_mesh_link_registry_to_json(&r, &out);
+    e2 = e2 | raasta_off_mesh_link_registry_from_json(&other, out.ptr, out.len, 0);
+    assert(e2 == RAASTA_ERR_NONE && given == 3 && other.links.owner == a, "... and one that is read");
+    raasta_off_mesh_link_registry_drop(&r);
+    raasta_off_mesh_link_registry_new(&other);
+    assert(r.links.owner == a && other.links.owner == a && other.next_id == 0, "a drop keeps the Allocator");
+    raasta_buf_drop(&out);
+    return 0;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var r: RaastaOffMeshLinkRegistry;
+    var d: RaastaOffMeshLinkDesc;
+    links = &r;
+    desc = &d;
+    raasta_off_mesh_link_registry_init(links, 0);
+    ported();
+    registry();
+    refusals();
+    documents();
+    memory();
+    raasta_off_mesh_link_registry_drop(links);
+    raasta_buf_drop(&from);
+    raasta_buf_drop(&out);
+    assert_eq(fl_live_count(), live, "every block is given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var r = main();
+if (r > 0) { r = 1; }
+sys_exit_group(r);
