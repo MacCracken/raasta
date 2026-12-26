@@ -43,6 +43,7 @@ from emit import mesh_erode as emit_mesh_erode  # noqa: E402
 from emit import mesh_search as emit_mesh_search  # noqa: E402
 from emit import offmesh as emit_offmesh  # noqa: E402
 from emit import smooth as emit_smooth  # noqa: E402
+from emit import tiled as emit_tiled  # noqa: E402
 from emit import triangulate as emit_triangulate  # noqa: E402
 from model import num as N  # noqa: E402
 from model.erode import COS_STEP  # noqa: E402
@@ -222,7 +223,7 @@ COMMITTED = {"src/constants.cyr": constants_file, "tests/parity_const.cyr": pari
 MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit, emit_logging.emit, emit_grid.emit,
            emit_search.emit, emit_query.emit, emit_influence.emit, emit_dstar.emit, emit_incremental.emit, emit_batch.emit, emit_hpa.emit,
            emit_triangulate.emit, emit_mesh.emit, emit_offmesh.emit, emit_mesh_search.emit, emit_mesh_carve.emit,
-           emit_mesh_erode.emit, emit_smooth.emit, emit_corridor.emit, emit_mesh3d.emit)
+           emit_mesh_erode.emit, emit_smooth.emit, emit_corridor.emit, emit_mesh3d.emit, emit_tiled.emit)
 
 
 def committed():

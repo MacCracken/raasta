@@ -1,0 +1,1335 @@
+# tiled.cyr — a navigation mesh in tiles, for a world that is loaded a piece at a time: tiles that come and go, what
+# joins them, paths over all of them, and the world's documents.
+# spec: tiled.rs
+#
+# Each tile has a mesh in coordinates of its own, from 0 to the tile's size, and is itself counted by whole numbers.
+# Nothing is moved to world coordinates before it is returned (ADR 005 row 69): a position goes into its tile's, by one
+# rounding, and what lies between two tiles is a number of whole ones. So a world is as good far from 0 as it is there.
+#
+# Polygons of tiles beside each other are joined where a side of each lies on their border, or within a twentieth of a
+# tile of it, and the two sides meet over some length along it. What is thinner than that along a border is passed over
+# by the polygon behind it, even where its cost is infinite. Ground may reach over its tile's border, but is not found
+# more than a tile away from there.
+
+# ── tiles and their polygons ────────────────────────────────────────────────────────────────────────────────────────
+
+# Which tile it is, counted along x and y; the tile (0, 0) begins at the world's origin.
+struct RaastaTileCoord { x: i32; y: i32; }
+
+# A polygon of the world: its tile, and its id there.
+struct RaastaGlobalPolyId { tile: RaastaTileCoord; local; }
+
+# A tile: its mesh, in its own coordinates, and where its lower left corner is in the world. The searches do not need
+# `origin`, which an f32 may not hold exactly; they count tiles.
+#
+# Call raasta_nav_tile_init on a new record before anything else, and raasta_nav_tile_drop when done with it.
+struct RaastaNavTile { mesh: RaastaNavMesh; origin: HVec2f; }
+
+# Writes the tile (x, y) to `out`. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a coordinate that is no i32.
+#must_use
+fn raasta_tile_coord_new(out: *RaastaTileCoord, x, y): i64 {
+    if (x < _RAASTA_I32_MIN || x > _RAASTA_I32_MAX || y < _RAASTA_I32_MIN || y > _RAASTA_I32_MAX) {
+        return RAASTA_ERR_INVALID_PARAMETER;
+    }
+    out.x = x;
+    out.y = y;
+    return RAASTA_ERR_NONE;
+}
+
+# 1 when the two are the same tile: Rust's `==`.
+#must_use
+fn raasta_tile_coord_eq(a: *RaastaTileCoord, b: *RaastaTileCoord): i64 {
+    return a.x == b.x && a.y == b.y;
+}
+
+# 1 when the two are the same polygon: Rust's `==`.
+#must_use
+fn raasta_global_poly_id_eq(a: *RaastaGlobalPolyId, b: *RaastaGlobalPolyId): i64 {
+    return a.tile.x == b.tile.x && a.tile.y == b.tile.y && a.local == b.local;
+}
+
+# The mesh of `t`.
+#must_use
+#inline
+fn _raasta_nav_tile_mesh(t: *RaastaNavTile): *RaastaNavMesh {
+    var p = t;
+    return p + offsetof(RaastaNavTile, mesh);
+}
+
+# Makes `t` a tile at the world's origin with a mesh without polygons, its memory to come from the Allocator `owner` (0:
+# the freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_nav_tile_init(t: *RaastaNavTile, owner): i64 {
+    t.origin.x = 0.0;
+    t.origin.y = 0.0;
+    return raasta_nav_mesh_init(_raasta_nav_tile_mesh(t), owner);
+}
+
+# Frees what `t` holds and leaves it as raasta_nav_tile_init does, with the same owner. It is not for a world's own.
+fn raasta_nav_tile_drop(t: *RaastaNavTile): i64 {
+    var owner = t.mesh.polys.owner;
+    raasta_nav_mesh_drop(_raasta_nav_tile_mesh(t));
+    return raasta_nav_tile_init(t, owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_nav_tile_init does.
+#must_use
+fn raasta_nav_tile_clone(dst: *RaastaNavTile, src: *RaastaNavTile): i64 {
+    raasta_nav_tile_init(dst, src.mesh.polys.owner);
+    var e = raasta_nav_mesh_clone(_raasta_nav_tile_mesh(dst), _raasta_nav_tile_mesh(src));
+    if (e == RAASTA_ERR_NONE) { dst.origin = src.origin; }
+    return e;
+}
+
+# ── the world ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A tile in its place. The polygons of a world are counted through all its tiles, in their order; `first` is the number
+# of the tile's first one.
+struct RaastaTilePlace { at: RaastaTileCoord; first; tile: RaastaNavTile; }
+
+# Two polygons that are joined over a border: `from` is in the tile to the left or below, and `cost` how far their
+# middles are apart. The searches take that distance anew, in f64.
+struct RaastaTileJoin { from: RaastaGlobalPolyId; to: RaastaGlobalPolyId; cost: f32; }
+
+# A world in tiles of `tile_size`. `tiles` has a RaastaTilePlace for each that is loaded, by its x and then its y, and
+# `joins` a RaastaTileJoin for each pair that is joined, in the order that raasta_tiled_nav_mesh_rebuild_connections
+# gives them, or that of the document they come from.
+#
+# The rest follows from these: there are `count` polygons, whose least cost is `least`. `nodes` has a word for each, its
+# tile's place in the upper half, and in the lower its first link; `links` has a word for either end of each pair, the
+# number of the polygon at the other end in the upper half, and in the lower the next link of the same polygon. A link
+# is its place in `links` and 1 more, so that 0 is none. Those of a polygon are in the order of `joins`.
+#
+# Call raasta_tiled_nav_mesh_init on a new record before anything else, and raasta_tiled_nav_mesh_drop when done with
+# it.
+struct RaastaTiledNavMesh {
+    tile_size: f32;
+    least: f32;
+    count;
+    tiles: RaastaBuf;
+    joins: RaastaBuf;
+    nodes: RaastaBuf;
+    links: RaastaBuf;
+}
+
+# The lower half of a word of `nodes` or `links`, and the most polygons or links that it can count.
+const _RAASTA_TILED_LOW = 4294967295;
+
+# The address p as a tile in its place.
+#must_use
+#inline
+fn _raasta_tile_place_at(p): *RaastaTilePlace { return p; }
+
+# The address p as a pair that is joined.
+#must_use
+#inline
+fn _raasta_tile_join_at(p): *RaastaTileJoin { return p; }
+
+# The address p as a tile.
+#must_use
+#inline
+fn _raasta_nav_tile_at(p): *RaastaNavTile { return p; }
+
+# The address p as a polygon of the world.
+#must_use
+#inline
+fn _raasta_global_at(p): *RaastaGlobalPolyId { return p; }
+
+# The buffer of `t` at `offset`.
+#must_use
+#inline
+fn _raasta_tiled_buf(t: *RaastaTiledNavMesh, offset): *RaastaBuf {
+    var p = t;
+    return p + offset;
+}
+
+# The tile at place k.
+#must_use
+#inline
+fn _raasta_tiled_place(t: *RaastaTiledNavMesh, k): *RaastaTilePlace {
+    return _raasta_tile_place_at(t.tiles.ptr + k * sizeof(RaastaTilePlace));
+}
+
+# What the tile at place k holds.
+#must_use
+#inline
+fn _raasta_tiled_tile(t: *RaastaTiledNavMesh, k): *RaastaNavTile {
+    return _raasta_nav_tile_at(t.tiles.ptr + k * sizeof(RaastaTilePlace) + offsetof(RaastaTilePlace, tile));
+}
+
+# The mesh of the tile at place k.
+#must_use
+#inline
+fn _raasta_tiled_mesh(t: *RaastaTiledNavMesh, k): *RaastaNavMesh {
+    return _raasta_nav_tile_mesh(_raasta_tiled_tile(t, k));
+}
+
+# The k-th pair that is joined.
+#must_use
+#inline
+fn _raasta_tiled_join(t: *RaastaTiledNavMesh, k): *RaastaTileJoin {
+    return _raasta_tile_join_at(t.joins.ptr + k * sizeof(RaastaTileJoin));
+}
+
+# Makes `t` a world without tiles, of size 1, its memory to come from the Allocator `owner` (0: the freelist). It frees
+# nothing. Returns RAASTA_ERR_NONE.
+fn raasta_tiled_nav_mesh_init(t: *RaastaTiledNavMesh, owner): i64 {
+    t.tile_size = 1.0;                         # lit: any size will do until raasta_tiled_nav_mesh_new gives one
+    t.least = F32_INFINITY;
+    t.count = 0;
+    raasta_buf_init(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, tiles)), owner);
+    raasta_buf_init(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, joins)), owner);
+    raasta_buf_init(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, nodes)), owner);
+    return raasta_buf_init(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, links)), owner);
+}
+
+# Frees what `t` holds and leaves it as raasta_tiled_nav_mesh_init does, with the same owner.
+fn raasta_tiled_nav_mesh_drop(t: *RaastaTiledNavMesh): i64 {
+    for (var k = 0; k < t.tiles.len; k += 1) { raasta_nav_mesh_drop(_raasta_tiled_mesh(t, k)); }
+    raasta_buf_drop(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, tiles)));
+    raasta_buf_drop(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, joins)));
+    raasta_buf_drop(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, nodes)));
+    raasta_buf_drop(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, links)));
+    return raasta_tiled_nav_mesh_init(t, t.tiles.owner);
+}
+
+# Copies the buffer of `src` at `offset`, whose elements have `esize` bytes, to that of `dst`.
+#must_use
+fn _raasta_tiled_copy(dst: *RaastaTiledNavMesh, src: *RaastaTiledNavMesh, offset, esize): i64 {
+    return _raasta_buf_clone(_raasta_tiled_buf(dst, offset), _raasta_tiled_buf(src, offset), esize);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_tiled_nav_mesh_init does.
+#must_use
+fn raasta_tiled_nav_mesh_clone(dst: *RaastaTiledNavMesh, src: *RaastaTiledNavMesh): i64 {
+    var e = _raasta_tiled_copy(dst, src, offsetof(RaastaTiledNavMesh, tiles), sizeof(RaastaTilePlace));
+    e = e | _raasta_tiled_copy(dst, src, offsetof(RaastaTiledNavMesh, joins), sizeof(RaastaTileJoin));
+    e = e | _raasta_tiled_copy(dst, src, offsetof(RaastaTiledNavMesh, nodes), 8);
+    e = e | _raasta_tiled_copy(dst, src, offsetof(RaastaTiledNavMesh, links), 8);
+    dst.tiles.len = 0;                         # each counts from when its mesh is its own
+    for (var k = 0; k < src.tiles.len && e == RAASTA_ERR_NONE; k += 1) {
+        e = raasta_nav_mesh_clone(_raasta_tiled_mesh(dst, k), _raasta_tiled_mesh(src, k));
+        dst.tiles.len = k + 1;
+    }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_tiled_nav_mesh_drop(dst);
+        return e;
+    }
+    dst.tile_size = src.tile_size;
+    dst.least = src.least;
+    dst.count = src.count;
+    return e;
+}
+
+# Whether `size` is one that tiles can have: finite and above 0.
+#must_use
+fn _raasta_tile_size_fits(size: f32): i64 {
+    var wide: f64 = size;
+    return wide > 0.0 && wide < F64_INFINITY;
+}
+
+# Makes `t` a world without tiles, whose tiles will have sides of `tile_size`, in place of what it was.
+# RAASTA_ERR_INVALID_PARAMETER for a size that is not finite and above 0 leaves `t` as it was.
+#must_use
+fn raasta_tiled_nav_mesh_new(t: *RaastaTiledNavMesh, tile_size: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::tiled::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (_raasta_tile_size_fits(tile_size) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    raasta_tiled_nav_mesh_drop(t);
+    t.tile_size = tile_size;
+    return RAASTA_ERR_NONE;
+}
+
+# How long a tile's side is.
+#must_use
+fn raasta_tiled_nav_mesh_tile_size(t: *RaastaTiledNavMesh): f32 { return t.tile_size; }
+
+# How many tiles are loaded.
+#must_use
+fn raasta_tiled_nav_mesh_tile_count(t: *RaastaTiledNavMesh): i64 { return t.tiles.len; }
+
+# ── places ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Writes the tile that the position `pos` is in to `out`, loaded or not; one on the border of two is in the later one,
+# and one past the i32s in the last there is. Returns 1, or 0 with `out` as it was for a position that is not finite.
+#must_use
+fn raasta_tiled_nav_mesh_world_to_tile(t: *RaastaTiledNavMesh, pos: *HVec2f, out: *RaastaTileCoord): i64 {
+    if (_raasta_all_finite(pos, 1) == 0) { return 0; }
+    var x: f64 = pos.x;
+    var y: f64 = pos.y;
+    var size: f64 = t.tile_size;
+    out.x = _raasta_cell_along(x, size);
+    out.y = _raasta_cell_along(y, size);
+    return 1;
+}
+
+# x along one side of the world in the coordinates of the k-th tile there. Rounding never moves it onto the tile's far
+# border: it stays on its side of that.
+#must_use
+fn _raasta_tile_local(x: f64, k, size: f64): f64 {
+    var at: f64 = f64_fma(-f64_from(k), size, x);
+    if (at != size) { return at; }
+    var past: f64 = f64_fma(-(f64_from(k) + 1.0), size, x);                    # lit: the next tile's border
+    var bits = load64(&at);
+    if (past > 0.0) { bits = bits + 1; }
+    if (past < 0.0) { bits = bits - 1; }
+    var beside: f64 = load64(&bits);
+    return beside;
+}
+
+# k·size as the nearest f32. It can need 55 bits: an f64 that something was cut from gets an odd last bit, so that it
+# does not look as if it lay in the middle between two f32s.
+#must_use
+fn _raasta_tile_origin(k, size: f64): f32 {
+    var many: f64 = f64_from(k);
+    var x: f64 = many * size;
+    var rest: f64 = f64_fma(many, size, -x);
+    var bits = load64(&x);
+    if (rest != 0.0 && (bits & 1) == 0) {
+        # Away from 0 the bits go up: that is where the rest leads when it has the sign of x.
+        if ((rest > 0.0) == (x > 0.0)) { bits = bits + 1; } else { bits = bits - 1; }
+    }
+    var odd: f64 = load64(&bits);
+    var once: f32 = odd;
+    return once;
+}
+
+# The place of the first tile that does not come before (x, y).
+#must_use
+fn _raasta_tiled_slot(t: *RaastaTiledNavMesh, x, y): i64 {
+    var low = 0;
+    var high = t.tiles.len;
+    while (low < high) {
+        var k = (low + high) / 2;
+        var p: *RaastaTilePlace = _raasta_tiled_place(t, k);
+        if (p.at.x < x || (p.at.x == x && p.at.y < y)) { low = k + 1; } else { high = k; }
+    }
+    return low;
+}
+
+# Whether the tile at place k, which there may not be, is (x, y).
+#must_use
+#inline
+fn _raasta_tiled_is(t: *RaastaTiledNavMesh, k, x, y): i64 {
+    if (k >= t.tiles.len) { return 0; }
+    var p: *RaastaTilePlace = _raasta_tiled_place(t, k);
+    return p.at.x == x && p.at.y == y;
+}
+
+# The place of the tile (x, y), or -1 when it is not loaded.
+#must_use
+fn _raasta_tiled_find(t: *RaastaTiledNavMesh, x, y): i64 {
+    var k = _raasta_tiled_slot(t, x, y);
+    if (_raasta_tiled_is(t, k, x, y) == 1) { return k; }
+    return -1;
+}
+
+# 1 when the tile `coord` is loaded.
+#must_use
+fn raasta_tiled_nav_mesh_has_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileCoord): i64 {
+    return _raasta_tiled_find(t, coord.x, coord.y) >= 0;
+}
+
+# The tile `coord`, or 0 when it is not loaded. It is the world's own, to be read and not changed, and holds until a
+# tile is loaded, unloaded or baked again, or the world is dropped.
+#must_use
+fn raasta_tiled_nav_mesh_get_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileCoord): *RaastaNavTile {
+    var k = _raasta_tiled_find(t, coord.x, coord.y);
+    if (k < 0) { return 0; }
+    return _raasta_tiled_tile(t, k);
+}
+
+# ── what follows from the tiles and the joins ───────────────────────────────────────────────────────────────────────
+
+# Counts the polygons through all tiles, and finds the least of their costs. Returns how many there are.
+fn _raasta_tiled_number(t: *RaastaTiledNavMesh): i64 {
+    var many = 0;
+    t.least = F32_INFINITY;
+    for (var k = 0; k < t.tiles.len; k += 1) {
+        var p: *RaastaTilePlace = _raasta_tiled_place(t, k);
+        var m: *RaastaNavMesh = _raasta_tiled_mesh(t, k);
+        p.first = many;
+        many = many + m.polys.len;
+        var cost: f64 = m.min_cost;
+        var least: f64 = t.least;
+        if (cost < least) { t.least = m.min_cost; }
+    }
+    t.count = many;
+    return many;
+}
+
+# Makes room for `nodes` and `links` where there are so many polygons and joins. RAASTA_ERR_OUT_OF_MEMORY leaves what
+# they hold.
+#must_use
+fn _raasta_tiled_index_room(t: *RaastaTiledNavMesh, polys, joins): i64 {
+    if (polys > _RAASTA_TILED_LOW || 2 * joins > _RAASTA_TILED_LOW) { return RAASTA_ERR_OUT_OF_MEMORY; }
+    var e = _raasta_buf_reserve(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, nodes)), polys, 8);
+    return e | _raasta_buf_reserve(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, links)), 2 * joins, 8);
+}
+
+# The number of the polygon `id`, or -1 when there is none that a path can go to. Its tile is looked for at the place
+# `near` first.
+#must_use
+fn _raasta_tiled_node(t: *RaastaTiledNavMesh, id: *RaastaGlobalPolyId, near): i64 {
+    var k = near;
+    if (_raasta_tiled_is(t, k, id.tile.x, id.tile.y) == 0) { k = _raasta_tiled_find(t, id.tile.x, id.tile.y); }
+    if (k < 0) { return -1; }
+    if (_raasta_mesh_get(_raasta_tiled_mesh(t, k), id.local) == 0) { return -1; }
+    var p: *RaastaTilePlace = _raasta_tiled_place(t, k);
+    return p.first + id.local;
+}
+
+# The place of the tile that has the polygon g.
+#must_use
+#inline
+fn _raasta_tiled_tile_of(t: *RaastaTiledNavMesh, g): i64 { return load64(t.nodes.ptr + 8 * g) >> 32; }
+
+# Both ends of the k-th pair as numbers, or (-1, -1) when a path cannot go over it. `from` and `to` are the places where
+# their tiles are looked for first.
+#must_use
+fn _raasta_tiled_pair(t: *RaastaTiledNavMesh, k, from, to): (i64, i64) {
+    var p = t.joins.ptr + k * sizeof(RaastaTileJoin);
+    var a = _raasta_tiled_node(t, _raasta_global_at(p + offsetof(RaastaTileJoin, from)), from);
+    if (a < 0) { return (-1, -1); }
+    var b = _raasta_tiled_node(t, _raasta_global_at(p + offsetof(RaastaTileJoin, to)), to);
+    if (b < 0) { return (-1, -1); }
+    return (a, b);
+}
+
+# Makes `nodes` and `links`, for which there is room, anew from the tiles, which are numbered, and the joins.
+fn _raasta_tiled_index(t: *RaastaTiledNavMesh): i64 {
+    for (var k = 0; k < t.tiles.len; k += 1) {
+        var p: *RaastaTilePlace = _raasta_tiled_place(t, k);
+        _raasta_fill_words(t.nodes.ptr + 8 * p.first, k << 32, p.tile.mesh.polys.len);
+    }
+    # Each link goes in front of the others of its polygon, the last pair first: so they are in the order of the pairs.
+    var from = 0;
+    var to = 0;
+    for (var i = t.joins.len - 1; i >= 0; i -= 1) {
+        var a, b = _raasta_tiled_pair(t, i, from, to);
+        if (a < 0) { continue; }
+        from = _raasta_tiled_tile_of(t, a);
+        to = _raasta_tiled_tile_of(t, b);
+        _raasta_tiled_link(t, 2 * i + 1, a, b);
+        _raasta_tiled_link(t, 2 * i + 2, b, a);
+    }
+    t.nodes.len = t.count;
+    t.links.len = 2 * t.joins.len;
+    return 0;
+}
+
+# Makes `link` the first link of the polygon g, to the polygon `other`.
+fn _raasta_tiled_link(t: *RaastaTiledNavMesh, link, g, other): i64 {
+    var held = load64(t.nodes.ptr + 8 * g);
+    store64(t.links.ptr + 8 * link - 8, other << 32 | (held & _RAASTA_TILED_LOW));
+    store64(t.nodes.ptr + 8 * g, (held >> 32 << 32) | link);
+    return 0;
+}
+
+# ── joining ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# How far the middle of the polygon i of the tile `p` is from that of the polygon j of the tile `q`. The whole tiles
+# between are taken from the farther one first, so that for two close to one border the distance is as good as in one
+# tile.
+#must_use
+fn _raasta_tiles_apart(size: f64, p: *RaastaTilePlace, i, q: *RaastaTilePlace, j): f64 {
+    var a: *RaastaPolyShape = _raasta_poly_shape_at(p.tile.mesh.shapes.ptr + i * sizeof(RaastaPolyShape));
+    var b: *RaastaPolyShape = _raasta_poly_shape_at(q.tile.mesh.shapes.ptr + j * sizeof(RaastaPolyShape));
+    var ax: f64 = a.from.x;
+    var ay: f64 = a.from.y;
+    var bx: f64 = b.from.x;
+    var by: f64 = b.from.y;
+    var along = p.at.x - q.at.x;
+    var up = p.at.y - q.at.y;
+    if (along > 0) { bx = bx - f64_from(along) * size; }
+    if (along < 0) { ax = ax - f64_from(-along) * size; }
+    if (up > 0) { by = by - f64_from(up) * size; }
+    if (up < 0) { ay = ay - f64_from(-up) * size; }
+    var x: f64 = (ax - bx) + (a.dx - b.dx);
+    var y: f64 = (ay - by) + (a.dy - b.dy);
+    return f64_sqrt(x * x + y * y);
+}
+
+# A side of the polygon `poly` on a tile's border, from `low` to `high` along that.
+struct RaastaTileSide { poly; low: f64; high: f64; }
+
+# The address p as a side on a border.
+#must_use
+#inline
+fn _raasta_tile_side_at(p): *RaastaTileSide { return p; }
+
+# Makes `out` the sides of the polygons of `m` on the border at `line`, which runs up where `up` is 0, and level where
+# it is 1: those with both ends within a twentieth of a tile of it. A polygon that no path can go over has none.
+#must_use
+fn _raasta_tile_sides(m: *RaastaNavMesh, size: f64, line: f64, up, out: *RaastaBuf): i64 {
+    out.len = 0;
+    for (var i = 0; i < m.polys.len; i += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, i);
+        if (p.id != i || _raasta_mesh_whole(m, i) == 0) { continue; }
+        var before = p.vertices.ptr + (p.vertices.len - 1) * sizeof(HVec2f);
+        for (var k = 0; k < p.vertices.len; k += 1) {
+            var here = p.vertices.ptr + k * sizeof(HVec2f);
+            if (_raasta_tile_borders(before, size, line, up) == 1 && _raasta_tile_borders(here, size, line, up) == 1) {
+                var a: f32 = load32(before + 4 - 4 * up);
+                var b: f32 = load32(here + 4 - 4 * up);
+                var low: f64 = a;
+                var high: f64 = b;
+                var side: RaastaTileSide;
+                side.poly = i;
+                side.low = _raasta_min(low, high);
+                side.high = _raasta_max(low, high);
+                var e = _raasta_buf_append(out, &side, 1, sizeof(RaastaTileSide));
+                if (e != RAASTA_ERR_NONE) { return e; }
+            }
+            before = here;
+        }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Whether the corner at `p` is within a twentieth of a tile of that border.
+#must_use
+#inline
+fn _raasta_tile_borders(p, size: f64, line: f64, up): i64 {
+    var c: f32 = load32(p + 4 * up);
+    var at: f64 = c;
+    return 20.0 * f64_abs(at - line) <= size;                  # lit: a twentieth of a tile, 1.1.0's 0.05
+}
+
+# The end of the sides in `b` that belong to the same polygon as the one at place i.
+#must_use
+fn _raasta_tile_group(b: *RaastaBuf, i): i64 {
+    var first: *RaastaTileSide = _raasta_tile_side_at(b.ptr + i * sizeof(RaastaTileSide));
+    var end = i + 1;
+    while (end < b.len) {
+        var s: *RaastaTileSide = _raasta_tile_side_at(b.ptr + end * sizeof(RaastaTileSide));
+        if (s.poly != first.poly) { break; }
+        end = end + 1;
+    }
+    return end;
+}
+
+# Whether one of the sides from i to before i_end in `one` meets one of those from j to before j_end in `two` over some
+# length.
+#must_use
+fn _raasta_tile_meet(one: *RaastaBuf, i, i_end, two: *RaastaBuf, j, j_end): i64 {
+    for (var a = i; a < i_end; a += 1) {
+        var s: *RaastaTileSide = _raasta_tile_side_at(one.ptr + a * sizeof(RaastaTileSide));
+        for (var b = j; b < j_end; b += 1) {
+            var r: *RaastaTileSide = _raasta_tile_side_at(two.ptr + b * sizeof(RaastaTileSide));
+            if (_raasta_max(s.low, r.low) < _raasta_min(s.high, r.high)) { return 1; }
+        }
+    }
+    return 0;
+}
+
+# What joining needs besides the world: the sides on either side of a border.
+struct RaastaTileSeam { one: RaastaBuf; two: RaastaBuf; }
+
+# The buffer of `s` at `offset`.
+#must_use
+#inline
+fn _raasta_tile_seam_buf(s: *RaastaTileSeam, offset): *RaastaBuf {
+    var p = s;
+    return p + offset;
+}
+
+# Makes `s` hold nothing.
+fn _raasta_tile_seam_init(s: *RaastaTileSeam): i64 {
+    raasta_buf_init(_raasta_tile_seam_buf(s, offsetof(RaastaTileSeam, one)), 0);
+    return raasta_buf_init(_raasta_tile_seam_buf(s, offsetof(RaastaTileSeam, two)), 0);
+}
+
+# Frees what `s` holds.
+fn _raasta_tile_seam_drop(s: *RaastaTileSeam): i64 {
+    raasta_buf_drop(_raasta_tile_seam_buf(s, offsetof(RaastaTileSeam, one)));
+    return raasta_buf_drop(_raasta_tile_seam_buf(s, offsetof(RaastaTileSeam, two)));
+}
+
+# Appends to `out` the pairs of the tile (x, y) and the one to its right, or for `up` 1 above it, when both are loaded:
+# by the polygon in the first, and then by that in the second.
+#must_use
+fn _raasta_tiled_seam(t: *RaastaTiledNavMesh, x, y, up, s: *RaastaTileSeam, out: *RaastaBuf): i64 {
+    var a = _raasta_tiled_find(t, x, y);
+    var b = _raasta_tiled_find(t, x + 1 - up, y + up);
+    if (a < 0 || b < 0) { return RAASTA_ERR_NONE; }
+    var one: *RaastaBuf = _raasta_tile_seam_buf(s, offsetof(RaastaTileSeam, one));
+    var two: *RaastaBuf = _raasta_tile_seam_buf(s, offsetof(RaastaTileSeam, two));
+    var size: f64 = t.tile_size;
+    var e = _raasta_tile_sides(_raasta_tiled_mesh(t, a), size, size, up, one);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tile_sides(_raasta_tiled_mesh(t, b), size, 0.0, up, two); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var p: *RaastaTilePlace = _raasta_tiled_place(t, a);
+    var q: *RaastaTilePlace = _raasta_tiled_place(t, b);
+    var i = 0;
+    while (i < one.len) {
+        var i_end = _raasta_tile_group(one, i);
+        var j = 0;
+        while (j < two.len) {
+            var j_end = _raasta_tile_group(two, j);
+            if (_raasta_tile_meet(one, i, i_end, two, j, j_end) == 1) {
+                var here: *RaastaTileSide = _raasta_tile_side_at(one.ptr + i * sizeof(RaastaTileSide));
+                var there: *RaastaTileSide = _raasta_tile_side_at(two.ptr + j * sizeof(RaastaTileSide));
+                var join: RaastaTileJoin;
+                join.from.tile = p.at;
+                join.from.local = here.poly;
+                join.to.tile = q.at;
+                join.to.local = there.poly;
+                join.cost = _raasta_tiles_apart(size, p, here.poly, q, there.poly);
+                e = _raasta_buf_append(out, &join, 1, sizeof(RaastaTileJoin));
+                if (e != RAASTA_ERR_NONE) { return e; }
+            }
+            j = j_end;
+        }
+        i = i_end;
+    }
+    return e;
+}
+
+# Whether the pair `a` comes before `b`: by its first tile, that to the right before the one above, and then by the
+# polygons.
+#must_use
+fn _raasta_tile_join_before(a: *RaastaTileJoin, b: *RaastaTileJoin): i64 {
+    if (a.from.tile.x != b.from.tile.x) { return a.from.tile.x < b.from.tile.x; }
+    if (a.from.tile.y != b.from.tile.y) { return a.from.tile.y < b.from.tile.y; }
+    var a_up = a.from.tile.x == a.to.tile.x;
+    var b_up = b.from.tile.x == b.to.tile.x;
+    if (a_up != b_up) { return a_up < b_up; }
+    if (a.from.local != b.from.local) { return a.from.local < b.from.local; }
+    return a.to.local < b.to.local;
+}
+
+# The end of the pairs in `b` that are in order from place i on.
+#must_use
+fn _raasta_tile_run(b: *RaastaBuf, i): i64 {
+    var end = i + 1;
+    while (end < b.len) {
+        var p = b.ptr + end * sizeof(RaastaTileJoin);
+        if (_raasta_tile_join_before(_raasta_tile_join_at(p), _raasta_tile_join_at(p - sizeof(RaastaTileJoin))) == 1) {
+            break;
+        }
+        end = end + 1;
+    }
+    return end;
+}
+
+# Puts the pairs in `b` in order, and leaves equal ones in the order they have. It merges what is in order already, two
+# runs at a time.
+#must_use
+fn _raasta_tile_joins_sort(b: *RaastaBuf): i64 {
+    if (b.len == 0 || _raasta_tile_run(b, 0) == b.len) { return RAASTA_ERR_NONE; }
+    var spare: RaastaBuf;
+    raasta_buf_init(&spare, b.owner);
+    var e = _raasta_buf_reserve(&spare, b.len, sizeof(RaastaTileJoin));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    while (_raasta_tile_run(b, 0) < b.len) {
+        var out = spare.ptr;
+        var i = 0;
+        while (i < b.len) {
+            var i_end = _raasta_tile_run(b, i);
+            var j = i_end;
+            var j_end = j;
+            if (j < b.len) { j_end = _raasta_tile_run(b, j); }
+            while (i < i_end || j < j_end) {
+                var a: *RaastaTileJoin = _raasta_tile_join_at(b.ptr + i * sizeof(RaastaTileJoin));
+                var c: *RaastaTileJoin = _raasta_tile_join_at(b.ptr + j * sizeof(RaastaTileJoin));
+                if (i == i_end || (j < j_end && _raasta_tile_join_before(c, a) == 1)) {
+                    *_raasta_tile_join_at(out) = *c;
+                    j = j + 1;
+                } else {
+                    *_raasta_tile_join_at(out) = *a;
+                    i = i + 1;
+                }
+                out = out + sizeof(RaastaTileJoin);
+            }
+            i = j_end;
+        }
+        spare.len = b.len;
+        var held: RaastaBuf = *b;
+        *b = spare;
+        spare = held;
+    }
+    return raasta_buf_drop(&spare);
+}
+
+# Whether the pair at `p` has a polygon of the tile (x, y).
+#must_use
+fn _raasta_tile_join_of(p: *RaastaTileJoin, x, y): i64 {
+    return (p.from.tile.x == x && p.from.tile.y == y) || (p.to.tile.x == x && p.to.tile.y == y);
+}
+
+# Appends the joins that have no polygon of the tile (x, y) to `out`, which has room for all of them; it may be the
+# empty list of the same block.
+fn _raasta_tiled_without(t: *RaastaTiledNavMesh, x, y, out: *RaastaBuf): i64 {
+    var many = t.joins.len;
+    var from = t.joins.ptr;
+    out.len = 0;
+    for (var k = 0; k < many; k += 1) {
+        var p: *RaastaTileJoin = _raasta_tile_join_at(from + k * sizeof(RaastaTileJoin));
+        if (_raasta_tile_join_of(p, x, y) == 1) { continue; }
+        *_raasta_tile_join_at(out.ptr + out.len * sizeof(RaastaTileJoin)) = *p;
+        out.len = out.len + 1;
+    }
+    return 0;
+}
+
+# Makes `out`, an empty list, the joins of a world whose tile (x, y) is new: the others that there are, and with
+# `afresh` that tile's own, all in their order.
+#must_use
+fn _raasta_tiled_rejoined(t: *RaastaTiledNavMesh, x, y, afresh, out: *RaastaBuf): i64 {
+    var e = _raasta_buf_reserve(out, t.joins.len, sizeof(RaastaTileJoin));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    _raasta_tiled_without(t, x, y, out);
+    if (afresh == 0) { return e; }
+    var s: RaastaTileSeam;
+    _raasta_tile_seam_init(&s);
+    e = _raasta_tiled_seam(t, x, y, 0, &s, out);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_seam(t, x - 1, y, 0, &s, out); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_seam(t, x, y, 1, &s, out); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_seam(t, x, y - 1, 1, &s, out); }
+    _raasta_tile_seam_drop(&s);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tile_joins_sort(out); }
+    return e;
+}
+
+# Puts `joins` in the place of the world's, unless `e` says that making them has failed or there is no room for what
+# follows from them. Then they are dropped, and the world keeps its own.
+#must_use
+fn _raasta_tiled_take(t: *RaastaTiledNavMesh, e, joins: *RaastaBuf): i64 {
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_index_room(t, t.count, joins.len); }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(joins);
+        return e;
+    }
+    raasta_buf_drop(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, joins)));
+    t.joins = *joins;
+    _raasta_tiled_index(t);
+    return e;
+}
+
+# Joins all tiles afresh where their ground meets, as the head of this file says: by the tile, the one to its right
+# before the one above it, and then by the polygons. A polygon with a corner that is not finite, or whose id is not its
+# place, is joined to nothing, for no path leads over it. RAASTA_ERR_OUT_OF_MEMORY leaves the joins as they were.
+#must_use
+fn raasta_tiled_nav_mesh_rebuild_connections(t: *RaastaTiledNavMesh, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::tiled::rebuild_connections");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var joins: RaastaBuf;
+    var s: RaastaTileSeam;
+    raasta_buf_init(&joins, t.joins.owner);
+    _raasta_tile_seam_init(&s);
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < t.tiles.len && e == RAASTA_ERR_NONE; k += 1) {
+        var p: *RaastaTilePlace = _raasta_tiled_place(t, k);
+        e = _raasta_tiled_seam(t, p.at.x, p.at.y, 0, &s, &joins);
+        if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_seam(t, p.at.x, p.at.y, 1, &s, &joins); }
+    }
+    _raasta_tile_seam_drop(&s);
+    e = _raasta_tiled_take(t, e, &joins);
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the joins of a world"); }
+    return e;
+}
+
+# Joins the tile `coord` afresh to the four beside it. What is joined then, and in which order, is as if all had been
+# joined at once by raasta_tiled_nav_mesh_rebuild_connections. RAASTA_ERR_OUT_OF_MEMORY leaves the joins as they were.
+#must_use
+fn raasta_tiled_nav_mesh_rebuild_tile_connections(t: *RaastaTiledNavMesh, coord: *RaastaTileCoord,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::tiled::rebuild_tile_connections");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var joins: RaastaBuf;
+    raasta_buf_init(&joins, t.joins.owner);
+    var e = _raasta_tiled_rejoined(t, coord.x, coord.y, 1, &joins);
+    e = _raasta_tiled_take(t, e, &joins);
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the joins of a tile"); }
+    return e;
+}
+
+# ── tiles that come and go ──────────────────────────────────────────────────────────────────────────────────────────
+
+# Takes the tile at place k out of the list, without freeing its mesh.
+fn _raasta_tiled_cut(t: *RaastaTiledNavMesh, k): i64 {
+    var p = t.tiles.ptr + k * sizeof(RaastaTilePlace);
+    memmove(p, p + sizeof(RaastaTilePlace), (t.tiles.len - k - 1) * sizeof(RaastaTilePlace));
+    t.tiles.len = t.tiles.len - 1;
+    return _raasta_tiled_number(t);
+}
+
+# Puts the mesh `m` in the place of the tile (x, y), and with `afresh` joins it to those beside it. The mesh is the
+# world's then, and `m` what the tile held before. A code leaves both as they were.
+#must_use
+fn _raasta_tiled_put(t: *RaastaTiledNavMesh, x, y, m: *RaastaNavMesh, afresh): i64 {
+    var tiles: *RaastaBuf = _raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, tiles));
+    var k = _raasta_tiled_slot(t, x, y);
+    var had = _raasta_tiled_is(t, k, x, y);
+    var e = _raasta_buf_reserve(tiles, t.tiles.len + 1, sizeof(RaastaTilePlace));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var p: *RaastaTilePlace = _raasta_tiled_place(t, k);
+    if (had == 0) {
+        var from = t.tiles.ptr + k * sizeof(RaastaTilePlace);
+        memmove(from + sizeof(RaastaTilePlace), from, (t.tiles.len - k) * sizeof(RaastaTilePlace));
+        t.tiles.len = t.tiles.len + 1;
+        p.at.x = x;
+        p.at.y = y;
+        raasta_nav_tile_init(_raasta_tiled_tile(t, k), t.tiles.owner);
+        var size: f64 = t.tile_size;
+        p.tile.origin.x = _raasta_tile_origin(x, size);
+        p.tile.origin.y = _raasta_tile_origin(y, size);
+    }
+    var held: RaastaNavMesh = p.tile.mesh;
+    p.tile.mesh = *m;
+    _raasta_tiled_number(t);
+    var joins: RaastaBuf;
+    raasta_buf_init(&joins, t.joins.owner);
+    e = _raasta_tiled_rejoined(t, x, y, afresh, &joins);
+    e = _raasta_tiled_take(t, e, &joins);
+    if (e == RAASTA_ERR_NONE) {
+        *m = held;
+        return e;
+    }
+    p.tile.mesh = held;
+    if (had == 0) { _raasta_tiled_cut(t, k); } else { _raasta_tiled_number(t); }
+    return e;
+}
+
+# Makes a copy of `mesh`, which stays the caller's, the tile `coord`; it may be the mesh of one of the world's own
+# tiles. Its coordinates are the tile's own, from 0 to the tile's size. What was joined to the tile that was there
+# before is let go, and nothing is joined to the new one until raasta_tiled_nav_mesh_rebuild_connections, or
+# raasta_tiled_nav_mesh_rebuild_tile_connections for it. RAASTA_ERR_OUT_OF_MEMORY leaves the world as it was.
+#must_use
+fn raasta_tiled_nav_mesh_load_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileCoord, mesh: *RaastaNavMesh,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::tiled::load_tile");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var own: RaastaNavMesh;
+    var e = _raasta_mesh_clone_to(&own, mesh, t.tiles.owner);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_put(t, coord.x, coord.y, &own, 0); }
+    raasta_nav_mesh_drop(&own);                # what was there before, or the copy when it could not be put there
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a tile"); }
+    return e;
+}
+
+# Bakes the outline of the `n` HVec2f corners at `boundary`, in the tile's own coordinates, as raasta_nav_mesh_bake
+# does, makes it the tile `coord`, and joins that to the four beside it. RAASTA_ERR_INVALID_PARAMETER for an outline
+# that raasta_nav_mesh_bake refuses, and RAASTA_ERR_OUT_OF_MEMORY, leave the world as it was.
+#must_use
+fn raasta_tiled_nav_mesh_rebake_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileCoord, boundary, n,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::tiled::rebake_tile");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var own: RaastaNavMesh;
+    raasta_nav_mesh_init(&own, t.tiles.owner);
+    var e = raasta_nav_mesh_bake(&own, boundary, n, err);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    e = _raasta_tiled_put(t, coord.x, coord.y, &own, 1);
+    raasta_nav_mesh_drop(&own);
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a tile"); }
+    return e;
+}
+
+# Takes the tile `coord` out of the world, with what was joined to it. Returns 1, or 0 when it is not loaded.
+fn raasta_tiled_nav_mesh_unload_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileCoord): i64 {
+    var x = coord.x;
+    var y = coord.y;
+    var k = _raasta_tiled_find(t, x, y);
+    if (k < 0) { return 0; }
+    raasta_nav_mesh_drop(_raasta_tiled_mesh(t, k));
+    _raasta_tiled_cut(t, k);
+    _raasta_tiled_without(t, x, y, _raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, joins)));
+    _raasta_tiled_index(t);                    # for which there is room, as there is less of all of it
+    return 1;
+}
+
+# ── paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A search over the world `t`, whose polygons it counts by their numbers. `seen` has a byte for each tile, 1 once its
+# polygons are ready to be reached: so a search touches the tiles that it comes to, however many there are. With
+# `across` it goes from tile to tile, and else it stays in each.
+struct RaastaTiledSearch { s: RaastaMeshSearch; t; seen: RaastaBuf; across; }
+
+# The address p as a world.
+#must_use
+#inline
+fn _raasta_tiled_at(p): *RaastaTiledNavMesh { return p; }
+
+# The address p as a search over a world.
+#must_use
+#inline
+fn _raasta_tiled_search_at(p): *RaastaTiledSearch { return p; }
+
+# The search inside `q`.
+#must_use
+#inline
+fn _raasta_tiled_search_s(q: *RaastaTiledSearch): *RaastaMeshSearch {
+    var p = q;
+    return p + offsetof(RaastaTiledSearch, s);
+}
+
+# The bytes of `q` for the tiles.
+#must_use
+#inline
+fn _raasta_tiled_search_seen(q: *RaastaTiledSearch): *RaastaBuf {
+    var p = q;
+    return p + offsetof(RaastaTiledSearch, seen);
+}
+
+# The distance between the middles of the polygons i and j of the world that `q` searches.
+#must_use
+fn _raasta_tiled_apart(q: *RaastaTiledSearch, i, j): f64 {
+    var t: *RaastaTiledNavMesh = _raasta_tiled_at(q.t);
+    var a: *RaastaTilePlace = _raasta_tiled_place(t, _raasta_tiled_tile_of(t, i));
+    var b: *RaastaTilePlace = _raasta_tiled_place(t, _raasta_tiled_tile_of(t, j));
+    var size: f64 = t.tile_size;
+    return _raasta_tiles_apart(size, a, i - a.first, b, j - b.first);
+}
+
+# Makes the polygons of the tile at place k ready to be reached, unless they are.
+fn _raasta_tiled_touch(q: *RaastaTiledSearch, k): i64 {
+    if (load8(q.seen.ptr + k) == 1) { return 0; }
+    store8(q.seen.ptr + k, 1);
+    var p: *RaastaTilePlace = _raasta_tiled_place(_raasta_tiled_at(q.t), k);
+    var many = p.tile.mesh.polys.len;
+    _raasta_fill_words(q.s.q.cost.ptr + 8 * p.first, load64(&F64_INFINITY), many);
+    if (many > 0) { memset(q.s.q.closed.ptr + p.first, 0, many); }
+    return 0;
+}
+
+# Looks at the ways that lead on from the polygon g: to its neighbours, in their order, and with `across` over the
+# borders of its tile, in the order of the joins.
+#must_use
+fn _raasta_tiled_ways(s: *RaastaMeshSearch, g): i64 {
+    var q: *RaastaTiledSearch = _raasta_tiled_search_at(s.of);
+    var t: *RaastaTiledNavMesh = _raasta_tiled_at(q.t);
+    var at: *RaastaTilePlace = _raasta_tiled_place(t, _raasta_tiled_tile_of(t, g));
+    var m: *RaastaNavMesh = _raasta_tiled_mesh(t, _raasta_tiled_tile_of(t, g));
+    var p: *RaastaNavPoly = _raasta_mesh_poly(m, g - at.first);
+    var here: f64 = load64(s.q.cost.ptr + 8 * g);
+    for (var k = 0; k < p.neighbors.len; k += 1) {
+        var j = load64(p.neighbors.ptr + 8 * k);
+        if (_raasta_mesh_get(m, j) == 0) { continue; }
+        if (_raasta_ways_closed(s, at.first + j) == 1) { continue; }
+        var far: f64 = _raasta_mesh_apart(m, g - at.first, j) * _raasta_mesh_unit(s, m, j);
+        var e = _raasta_ways_reach(s, at.first + j, g, here + far);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    if (q.across == 0) { return RAASTA_ERR_NONE; }
+    var link = load64(t.nodes.ptr + 8 * g) & _RAASTA_TILED_LOW;
+    while (link != 0) {
+        var held = load64(t.links.ptr + 8 * link - 8);
+        var to = held >> 32;
+        var other = _raasta_tiled_tile_of(t, to);
+        link = held & _RAASTA_TILED_LOW;
+        _raasta_tiled_touch(q, other);
+        if (_raasta_ways_closed(s, to) == 1) { continue; }
+        var there: *RaastaTilePlace = _raasta_tiled_place(t, other);
+        var unit: f64 = _raasta_mesh_unit(s, _raasta_tiled_mesh(t, other), to - there.first);
+        var over: f64 = _raasta_tiled_apart(q, g, to) * unit;
+        var e2 = _raasta_ways_reach(s, to, g, here + over);
+        if (e2 != RAASTA_ERR_NONE) { return e2; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Appends to the ends of `q` the polygons that a path may begin or end in for the position `p`: those of its own tile
+# that hold it, and unless one holds it inside, those of the eight about it too, whose ground may reach over their
+# borders. Of these the ones of infinite cost only when there are no others.
+#must_use
+fn _raasta_tiled_ends(q: *RaastaTiledSearch, p: *HVec2f): i64 {
+    if (_raasta_all_finite(p, 1) == 0) { return RAASTA_ERR_NONE; }
+    var t: *RaastaTiledNavMesh = _raasta_tiled_at(q.t);
+    var s: *RaastaMeshSearch = _raasta_tiled_search_s(q);
+    var first = s.ends.len;
+    var x: f64 = p.x;
+    var y: f64 = p.y;
+    var size: f64 = t.tile_size;
+    var along = _raasta_cell_along(x, size);
+    var up = _raasta_cell_along(y, size);
+    var e, inside = _raasta_tiled_held(q, along, up, x, y);
+    for (var k = 0; k < 9 && e == RAASTA_ERR_NONE && inside == 0; k += 1) {
+        if (k == 4) { continue; }              # the position's own tile
+        e = _raasta_tiled_held(q, along + k / 3 - 1, up + k % 3 - 1, x, y);
+    }
+    if (e == RAASTA_ERR_NONE) { _raasta_mesh_search_open(s, first); }
+    return e;
+}
+
+# Appends the polygons of the tile (along, up) that hold the position (x, y), as _raasta_mesh_search_held does; none
+# when it is not loaded.
+#must_use
+fn _raasta_tiled_held(q: *RaastaTiledSearch, along, up, x: f64, y: f64): (i64, i64) {
+    var t: *RaastaTiledNavMesh = _raasta_tiled_at(q.t);
+    var k = _raasta_tiled_find(t, along, up);
+    if (k < 0) { return (RAASTA_ERR_NONE, 0); }
+    var p: *RaastaTilePlace = _raasta_tiled_place(t, k);
+    var size: f64 = t.tile_size;
+    var here_x: f64 = _raasta_tile_local(x, along, size);
+    var here_y: f64 = _raasta_tile_local(y, up, size);
+    var s: *RaastaMeshSearch = _raasta_tiled_search_s(q);
+    var e, inside = _raasta_mesh_search_held(s, _raasta_tiled_mesh(t, k), here_x, here_y, p.first);
+    return (e, inside);
+}
+
+# Makes `walk` of the ends from place `first` to before `last`, which hold the position `p`, what the walk costs.
+fn _raasta_tiled_walks(q: *RaastaTiledSearch, first, last, p: *HVec2f): i64 {
+    var t: *RaastaTiledNavMesh = _raasta_tiled_at(q.t);
+    var size: f64 = t.tile_size;
+    var x: f64 = p.x;
+    var y: f64 = p.y;
+    for (var i = first; i < last; i += 1) {
+        var end: *RaastaMeshEnd = _raasta_mesh_end(_raasta_tiled_search_s(q), i);
+        var far: f64 = 0.0;
+        if (last - first > 1 && end.walk < F64_INFINITY) {
+            var k = _raasta_tiled_tile_of(t, end.at);
+            var at: *RaastaTilePlace = _raasta_tiled_place(t, k);
+            var here_x: f64 = _raasta_tile_local(x, at.at.x, size);
+            var here_y: f64 = _raasta_tile_local(y, at.at.y, size);
+            far = _raasta_mesh_from_at(_raasta_tiled_mesh(t, k), end.at - at.first, here_x, here_y) * end.walk;
+        }
+        end.walk = far;
+    }
+    return 0;
+}
+
+# Makes `scale` what the cheapest polygon costs in the tiles that hold both the start and the goal, or 1 when that is
+# less. Returns whether there is such a tile.
+fn _raasta_tiled_shared(q: *RaastaTiledSearch): i64 {
+    var t: *RaastaTiledNavMesh = _raasta_tiled_at(q.t);
+    var s: *RaastaMeshSearch = _raasta_tiled_search_s(q);
+    var some = 0;
+    var least: f64 = 1.0;                      # lit: a normal cost
+    for (var i = 0; i < s.starts; i += 1) {
+        var a: *RaastaMeshEnd = _raasta_mesh_end(s, i);
+        var k = _raasta_tiled_tile_of(t, a.at);
+        for (var j = s.starts; j < s.ends.len; j += 1) {
+            var b: *RaastaMeshEnd = _raasta_mesh_end(s, j);
+            if (_raasta_tiled_tile_of(t, b.at) != k) { continue; }
+            var m: *RaastaNavMesh = _raasta_tiled_mesh(t, k);
+            var cost: f64 = m.min_cost;
+            least = _raasta_min(least, cost);
+            some = 1;
+        }
+    }
+    s.scale = _raasta_max(least, 0.0);
+    return some;
+}
+
+# Searches from the ends that are known: from tile to tile with `across`, and else in each by itself. Nothing is on the
+# open list, neither at first nor after a search that found no path.
+#must_use
+fn _raasta_tiled_go(q: *RaastaTiledSearch, across): i64 {
+    var t: *RaastaTiledNavMesh = _raasta_tiled_at(q.t);
+    var s: *RaastaMeshSearch = _raasta_tiled_search_s(q);
+    q.across = across;
+    memset(q.seen.ptr, 0, t.tiles.len);
+    for (var i = 0; i < s.ends.len; i += 1) {
+        var end: *RaastaMeshEnd = _raasta_mesh_end(s, i);
+        _raasta_tiled_touch(q, _raasta_tiled_tile_of(t, end.at));
+    }
+    return _raasta_ways_go(s);
+}
+
+# Looks for the cheapest path from `start` to `goal`.
+#must_use
+fn _raasta_tiled_run(q: *RaastaTiledSearch, start: *HVec2f, goal: *HVec2f): i64 {
+    var t: *RaastaTiledNavMesh = _raasta_tiled_at(q.t);
+    var s: *RaastaMeshSearch = _raasta_tiled_search_s(q);
+    s.found = -1;
+    s.alone = 0;
+    s.of = q;
+    s.far = &_raasta_tiled_apart;
+    s.ways = &_raasta_tiled_ways;
+    var e = _raasta_tiled_ends(q, start);
+    s.starts = s.ends.len;
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_ends(q, goal); }
+    if (e != RAASTA_ERR_NONE || s.starts == 0 || s.starts == s.ends.len) { return e; }
+    var both = _raasta_mesh_search_both(s);
+    if (both >= 0) {
+        s.found = both;
+        s.alone = 1;
+        return e;
+    }
+    _raasta_tiled_walks(q, 0, s.starts, start);
+    _raasta_tiled_walks(q, s.starts, s.ends.len, goal);
+    e = _raasta_search_room(_raasta_mesh_search_q(s), t.count);
+    e = e | _raasta_buf_reserve(_raasta_tiled_search_seen(q), t.tiles.len, 1);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    if (_raasta_tiled_shared(q) == 1) {
+        e = _raasta_tiled_go(q, 0);
+        if (e != RAASTA_ERR_NONE || s.found >= 0) { return e; }
+    }
+    var least: f64 = t.least;
+    s.scale = _raasta_clamp(least, 0.0, 1.0);  # lit: no unit of distance is taken to cost more than normal
+    return _raasta_tiled_go(q, 1);
+}
+
+# Makes `path`, a buffer of HVec2f records, a cheapest way from `start` to `goal`, both positions in the world, as the
+# middles of its polygons. It costs the distances between them, each times the cost of the polygon entered.
+#
+# A tile that holds both positions is searched by itself first, and all tiles only when it has no way: so where it has
+# one, that is taken though there may be a cheaper through the tiles beside it. A position on a border is in each
+# polygon that it touches, on either side; where that leaves a choice, it is the one that is cheapest.
+#
+# The path has no point when there is none, or no polygon that holds one of the two. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `path` as it was.
+#must_use
+fn raasta_tiled_nav_mesh_find_path(t: *RaastaTiledNavMesh, start: *HVec2f, goal: *HVec2f, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::tiled::find_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var e = _raasta_tiled_polygons(t, start, goal, path, err);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var size: f64 = t.tile_size;
+    for (var i = 0; i < path.len; i += 1) {
+        var g = load64(path.ptr + 8 * i);      # a number and a point have eight bytes each
+        var p: *RaastaTilePlace = _raasta_tiled_place(t, _raasta_tiled_tile_of(t, g));
+        var s: *RaastaPolyShape = _raasta_mesh_shape(_raasta_tiled_mesh(t, _raasta_tiled_tile_of(t, g)), g - p.first);
+        var x: f64 = s.from.x;
+        var y: f64 = s.from.y;
+        var out: *HVec2f = _raasta_vec2_at(path.ptr + 8 * i);
+        out.x = f64_from(p.at.x) * size + x + s.dx;
+        out.y = f64_from(p.at.y) * size + y + s.dy;
+    }
+    return e;
+}
+
+# raasta_tiled_nav_mesh_find_path with the numbers of the polygons, a word for each.
+#must_use
+fn _raasta_tiled_polygons(t: *RaastaTiledNavMesh, start: *HVec2f, goal: *HVec2f, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    var q: RaastaTiledSearch;
+    q.t = t;
+    _raasta_mesh_search_init(_raasta_tiled_search_s(&q));
+    raasta_buf_init(_raasta_tiled_search_seen(&q), 0);
+    var e = _raasta_tiled_run(&q, start, goal);
+    raasta_buf_drop(_raasta_tiled_search_seen(&q));
+    return _raasta_mesh_search_end(_raasta_tiled_search_s(&q), e, path, err);
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the tile's coordinates as serde writes them.
+#must_use
+fn raasta_tile_coord_to_json(c: *RaastaTileCoord, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "x") | _raasta_buf_int(out, c.x);
+    e = e | _raasta_json_put_key(out, "y") | _raasta_buf_int(out, c.y) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# The node `v` as a tile's coordinates, at `out`. What is there after a read that failed is of no use.
+fn _raasta_json_tile_coord(r: *RaastaJson, v, out: *RaastaTileCoord): i64 {
+    var at = _raasta_json_struct(r, v, 2);
+    out.x = _raasta_json_i32(r, _raasta_json_field(r, at, 0, "x"));
+    out.y = _raasta_json_i32(r, _raasta_json_field(r, at, 1, "y"));
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `TileCoord`.
+#must_use
+fn raasta_tile_coord_from_json(out: *RaastaTileCoord, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var c: RaastaTileCoord;
+    _raasta_json_tile_coord(&r, _raasta_json_open(&r, p, n, err), &c);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = c; }
+    return e;
+}
+
+# Appends the polygon's id as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a `local` that is
+# no u32.
+#must_use
+fn raasta_global_poly_id_to_json(g: *RaastaGlobalPolyId, out: *RaastaBuf): i64 {
+    if (_raasta_is_u32(g.local) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var at = g;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "tile");
+    e = e | raasta_tile_coord_to_json(at + offsetof(RaastaGlobalPolyId, tile), out);
+    e = e | _raasta_json_put_key(out, "local") | _raasta_buf_int(out, g.local) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# The node `v` as a polygon of the world, at `out`. What is there after a read that failed is of no use.
+fn _raasta_json_global_poly_id(r: *RaastaJson, v, out: *RaastaGlobalPolyId): i64 {
+    var at = _raasta_json_struct(r, v, 2);
+    var p = out;
+    _raasta_json_tile_coord(r, _raasta_json_field(r, at, 0, "tile"), p + offsetof(RaastaGlobalPolyId, tile));
+    out.local = _raasta_json_u32(r, _raasta_json_field(r, at, 1, "local"));
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `GlobalPolyId`.
+#must_use
+fn raasta_global_poly_id_from_json(out: *RaastaGlobalPolyId, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var g: RaastaGlobalPolyId;
+    _raasta_json_global_poly_id(&r, _raasta_json_open(&r, p, n, err), &g);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = g; }
+    return e;
+}
+
+# Appends the tile as serde writes it.
+#must_use
+fn raasta_nav_tile_to_json(t: *RaastaNavTile, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var at = t;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "mesh");
+    e = e | raasta_nav_mesh_to_json(_raasta_nav_tile_mesh(t), out) | _raasta_json_put_key(out, "origin");
+    e = e | _raasta_json_put_f32s(out, at + offsetof(RaastaNavTile, origin), 2) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Gives `t`, which is new, what the node `v` says. What it holds after a read that failed has to be dropped.
+fn _raasta_json_nav_tile(r: *RaastaJson, v, t: *RaastaNavTile): i64 {
+    var at = _raasta_json_struct(r, v, 2);
+    var mesh = _raasta_json_struct(r, _raasta_json_field(r, at, 0, "mesh"), 1);
+    var p = t;
+    _raasta_json_polys(r, _raasta_json_field(r, mesh, 0, "polys"), _raasta_nav_tile_mesh(t));
+    return _raasta_json_f32s(r, _raasta_json_field(r, at, 1, "origin"), p + offsetof(RaastaNavTile, origin), 2);
+}
+
+# Reads the `n` bytes at `p` as serde reads a `NavTile`, into the tile at `out`, in place of what it was. A cost that is
+# `null` is infinity.
+#must_use
+fn raasta_nav_tile_from_json(out: *RaastaNavTile, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var made: RaastaNavTile;
+    raasta_nav_tile_init(&made, out.mesh.polys.owner);
+    _raasta_json_nav_tile(&r, _raasta_json_open(&r, p, n, err), &made);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_tile_drop(&made);
+        return e;
+    }
+    raasta_nav_tile_drop(out);
+    *out = made;
+    return e;
+}
+
+# Appends the pair as serde writes it.
+#must_use
+fn _raasta_tile_join_to_json(j: *RaastaTileJoin, out: *RaastaBuf): i64 {
+    var p = j;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "from");
+    e = e | raasta_global_poly_id_to_json(p + offsetof(RaastaTileJoin, from), out) | _raasta_json_put_key(out, "to");
+    e = e | raasta_global_poly_id_to_json(p + offsetof(RaastaTileJoin, to), out) | _raasta_json_put_key(out, "cost");
+    return e | _raasta_json_put_f32(out, j.cost) | _raasta_buf_cstr(out, "}");
+}
+
+# Appends the world as serde writes it: its tiles by x and then y, and the joins in their order.
+#must_use
+fn raasta_tiled_nav_mesh_to_json(t: *RaastaTiledNavMesh, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "tile_size");
+    e = e | _raasta_json_put_f32(out, t.tile_size) | _raasta_json_put_key(out, "tiles") | _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < t.tiles.len && e == RAASTA_ERR_NONE; k += 1) {
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        var at = t.tiles.ptr + k * sizeof(RaastaTilePlace);
+        e = e | _raasta_buf_cstr(out, "[") | raasta_tile_coord_to_json(at + offsetof(RaastaTilePlace, at), out);
+        e = e | _raasta_buf_cstr(out, ",") | raasta_nav_tile_to_json(_raasta_tiled_tile(t, k), out);
+        e = e | _raasta_buf_cstr(out, "]");
+    }
+    e = e | _raasta_buf_cstr(out, "]") | _raasta_json_put_key(out, "connections") | _raasta_buf_cstr(out, "[");
+    for (var i = 0; i < t.joins.len && e == RAASTA_ERR_NONE; i += 1) {
+        if (i > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | _raasta_tile_join_to_json(_raasta_tiled_join(t, i), out);
+    }
+    e = e | _raasta_buf_cstr(out, "]}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Gives `t`, which is new, the tiles of the array node `v`: pairs of coordinates and a tile, of which the last counts
+# where there are several for one.
+fn _raasta_json_tiles(r: *RaastaJson, v, t: *RaastaTiledNavMesh): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    var tiles: *RaastaBuf = _raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, tiles));
+    if (_raasta_buf_reserve(tiles, n, sizeof(RaastaTilePlace)) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    for (var i = 0; i < n && r.code == RAASTA_ERR_NONE; i += 1) {
+        r.name = "tiles";
+        var pair = bayan_json_v_arr_get(v, i);
+        if (bayan_json_v_is_arr(pair) == 0 || bayan_json_v_arr_len(pair) != 2) {
+            return _raasta_json_not(r, pair, "expected an array of a tile's coordinates and a tile");
+        }
+        var c: RaastaTileCoord;
+        _raasta_json_tile_coord(r, bayan_json_v_arr_get(pair, 0), &c);
+        var k = _raasta_tiled_slot(t, c.x, c.y);
+        if (_raasta_tiled_is(t, k, c.x, c.y) == 1) {
+            raasta_nav_mesh_drop(_raasta_tiled_mesh(t, k));
+        } else {
+            var from = t.tiles.ptr + k * sizeof(RaastaTilePlace);
+            memmove(from + sizeof(RaastaTilePlace), from, (t.tiles.len - k) * sizeof(RaastaTilePlace));
+            t.tiles.len = t.tiles.len + 1;
+        }
+        var p: *RaastaTilePlace = _raasta_tiled_place(t, k);
+        p.at = c;
+        raasta_nav_tile_init(_raasta_tiled_tile(t, k), t.tiles.owner);
+        _raasta_json_nav_tile(r, bayan_json_v_arr_get(pair, 1), _raasta_tiled_tile(t, k));
+    }
+    return 0;
+}
+
+# Gives `t`, which is new, the joins of the array node `v`.
+fn _raasta_json_joins(r: *RaastaJson, v, t: *RaastaTiledNavMesh): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    var joins: *RaastaBuf = _raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, joins));
+    if (_raasta_buf_reserve(joins, n, sizeof(RaastaTileJoin)) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    for (var i = 0; i < n && r.code == RAASTA_ERR_NONE; i += 1) {
+        r.name = "connections";
+        var at = _raasta_json_struct(r, bayan_json_v_arr_get(v, i), 3);
+        var p = joins.ptr + i * sizeof(RaastaTileJoin);
+        var j: *RaastaTileJoin = _raasta_tile_join_at(p);
+        _raasta_json_global_poly_id(r, _raasta_json_field(r, at, 0, "from"), p + offsetof(RaastaTileJoin, from));
+        _raasta_json_global_poly_id(r, _raasta_json_field(r, at, 1, "to"), p + offsetof(RaastaTileJoin, to));
+        j.cost = _raasta_json_cost(r, _raasta_json_field(r, at, 2, "cost"));
+        joins.len = i + 1;
+    }
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `TiledNavMesh`, into the world at `out`, in place of what it was. A cost
+# that is `null` is infinity. A tile size that is not finite and above 0 is refused, which 1.1.0 takes.
+#must_use
+fn raasta_tiled_nav_mesh_from_json(out: *RaastaTiledNavMesh, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var made: RaastaTiledNavMesh;
+    raasta_tiled_nav_mesh_init(&made, out.tiles.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    made.tile_size = _raasta_json_f32(&r, _raasta_json_field(&r, v, 0, "tile_size"));
+    if (r.code == RAASTA_ERR_NONE && _raasta_tile_size_fits(made.tile_size) == 0) {
+        _raasta_json_refuse(&r, "the size of a tile must be finite and positive");
+    }
+    _raasta_json_tiles(&r, _raasta_json_field(&r, v, 1, "tiles"), &made);
+    _raasta_json_joins(&r, _raasta_json_field(&r, v, 2, "connections"), &made);
+    if (r.code == RAASTA_ERR_NONE) {
+        var room = _raasta_tiled_index_room(&made, _raasta_tiled_number(&made), made.joins.len);
+        if (room != RAASTA_ERR_NONE) { _raasta_json_no_room(&r); }
+    }
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_tiled_nav_mesh_drop(&made);
+        return e;
+    }
+    _raasta_tiled_index(&made);
+    raasta_tiled_nav_mesh_drop(out);
+    *out = made;
+    return e;
+}

@@ -1,0 +1,263 @@
+# parity_tiled.cyr — the replay of the golden module `tiled`, for tests/parity.tcyr. scripts/oracle/emit/tiled.py says
+# how a row is written. It needs tests/parity_mesh_search.cyr for numbers.
+#
+# Ways are asked of three worlds: the one that the script made, a copy of it, and one that is read from its document.
+
+# A step of a script: its bytes from `at` to before `end`, behind its letter.
+struct ParStep { at; end; }
+
+# The whole number, of either sign, that the step has next, which is passed over with the byte behind it.
+fn _par_signed(s: *ParStep): i64 {
+    var minus = s.at < s.end && load8(s.at) == 45;
+    var text = s.at + minus;
+    var i = 0;
+    var n = _par_number(text, s.end - text, &i);
+    s.at = text + i;
+    if (minus == 1) { return -n; }
+    return n;
+}
+
+# The tile that the step has next.
+fn _par_tile(s: *ParStep, out: *RaastaTileCoord): i64 {
+    var x = _par_signed(s);
+    var y = _par_signed(s);
+    return raasta_tile_coord_new(out, x, y);
+}
+
+# The f32s that the rest of the step spells, in `out`. Returns how many there are.
+fn _par_step_f32s(s: *ParStep, out: *RaastaBuf): i64 {
+    var n = 0;
+    if (s.end > s.at) { n = (s.end - s.at) / 8; }
+    if (_raasta_buf_reserve(out, n + 1, 4) != RAASTA_ERR_NONE) { return 0; }
+    for (var k = 0; k < n; k += 1) {
+        var x: f32 = _par_digits(s.at + 8 * k);
+        store32(out.ptr + 4 * k, load32(&x));
+    }
+    return n;
+}
+
+# The bytes that the rest of the step spells, in `out`.
+fn _par_step_bytes(s: *ParStep, out: *RaastaBuf): i64 {
+    var n = (s.end - s.at) / 2;
+    if (_raasta_buf_reserve(out, n + 1, 1) != RAASTA_ERR_NONE) { return 0; }
+    for (var i = 0; i < n; i += 1) {
+        store8(out.ptr + i, _par_digit(load8(s.at + 2 * i)) << 4 | _par_digit(load8(s.at + 2 * i + 1)));
+    }
+    return n;
+}
+
+# Appends one end of a pair: its tile and its polygon.
+fn _par_put_end(out: *RaastaBuf, g: *RaastaGlobalPolyId): i64 {
+    var e = _raasta_buf_int(out, g.tile.x) | _raasta_buf_cstr(out, "/") | _raasta_buf_int(out, g.tile.y);
+    return e | _raasta_buf_cstr(out, "/") | _raasta_buf_int(out, g.local);
+}
+
+# Appends the pairs that are joined, or `-` when there is none.
+fn _par_put_joins(out: *RaastaBuf, t: *RaastaTiledNavMesh): i64 {
+    if (t.joins.len == 0) { return _raasta_buf_cstr(out, "-"); }
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < t.joins.len; k += 1) {
+        var j: *RaastaTileJoin = _raasta_tiled_join(t, k);
+        var p = j;
+        if (k > 0) { e = e | _raasta_buf_cstr(out, ","); }
+        e = e | _par_put_end(out, p + offsetof(RaastaTileJoin, from)) | _raasta_buf_cstr(out, ">");
+        e = e | _par_put_end(out, p + offsetof(RaastaTileJoin, to)) | _raasta_buf_cstr(out, ":");
+        _par_put_h(out, j.cost);
+    }
+    return e;
+}
+
+# Appends the ways between the pairs of points among the `n` f32s at `ask`, with `;` between them.
+fn _par_put_ways(out: *RaastaBuf, t: *RaastaTiledNavMesh, ask, n): i64 {
+    var path: RaastaBuf;
+    var e = RAASTA_ERR_NONE;
+    raasta_buf_init(&path, 0);
+    for (var k = 0; k + 3 < n; k += 4) {
+        if (k > 0) { e = e | _raasta_buf_cstr(out, ";"); }
+        var a: *HVec2f = _raasta_vec2_at(ask + 4 * k);
+        e = e | raasta_tiled_nav_mesh_find_path(t, a, _raasta_vec2_at(ask + 4 * k + 8), &path, 0);
+        if (path.len == 0) { e = e | _raasta_buf_cstr(out, "-"); }
+        for (var i = 0; i < 2 * path.len; i += 1) {
+            var x: f32 = load32(path.ptr + 4 * i);
+            _par_put_h(out, x);
+        }
+    }
+    raasta_buf_drop(&path);
+    return e;
+}
+
+# _par_put_ways for `t`, and for its copy and the one that its document gives, if that can be read. Where one of them
+# has other ways it says so.
+fn _par_put_all_ways(out: *RaastaBuf, t: *RaastaTiledNavMesh, ask, n): i64 {
+    var from = out.len;
+    var e = _par_put_ways(out, t, ask, n);
+    var size = out.len - from;
+    for (var way = 0; way < 2; way += 1) {
+        var other: RaastaTiledNavMesh;
+        var text: RaastaBuf;
+        raasta_buf_init(&text, 0);
+        var there = RAASTA_ERR_NONE;
+        if (way == 0) {
+            there = raasta_tiled_nav_mesh_clone(&other, t);
+        } else {
+            raasta_tiled_nav_mesh_init(&other, 0);
+            there = raasta_tiled_nav_mesh_to_json(t, &text);
+            there = there | raasta_tiled_nav_mesh_from_json(&other, text.ptr, text.len, 0);
+        }
+        text.len = 0;
+        if (there == RAASTA_ERR_NONE) {
+            e = e | _par_put_ways(&text, &other, ask, n);
+            var same = text.len == size;
+            if (same == 1) { same = memeq(text.ptr, out.ptr + from, size); }
+            if (same == 0) { e = e | _raasta_buf_cstr(out, "!another"); }
+        }
+        raasta_buf_drop(&text);
+        raasta_tiled_nav_mesh_drop(&other);
+    }
+    return e;
+}
+
+# Does one step to `t`, and appends what it gave to `gave`.
+fn _par_world_step(t: *RaastaTiledNavMesh, way, s: *ParStep, held: *RaastaBuf, gave: *RaastaBuf): i64 {
+    var c: RaastaTileCoord;
+    var m: RaastaNavMesh;
+    var e = RAASTA_ERR_NONE;
+    if (way == 80) {                           # `P`
+        var many = _par_step_f32s(s, held);
+        return _par_put_all_ways(gave, t, held.ptr, many);
+    }
+    if (way == 65) {                           # `A`
+        e = raasta_tiled_nav_mesh_rebuild_connections(t, 0);
+        return e | _par_put_joins(gave, t);
+    }
+    if (way == 68) {                           # `D`
+        e = raasta_tiled_nav_mesh_from_json(t, s.at, s.end - s.at, 0);
+        return e | _par_put_joins(gave, t);
+    }
+    e = _par_tile(s, &c);
+    if (way == 85) { return e | _raasta_buf_int(gave, raasta_tiled_nav_mesh_unload_tile(t, &c)); }            # `U`
+    if (way == 84) {                           # `T`
+        e = e | raasta_tiled_nav_mesh_rebuild_tile_connections(t, &c, 0);
+        return e | _par_put_joins(gave, t);
+    }
+    if (way == 71) {                           # `G`
+        var there = raasta_tiled_nav_mesh_get_tile(t, &c);
+        var tile: *RaastaNavTile = _raasta_nav_tile_at(there);
+        if ((there != 0) != raasta_tiled_nav_mesh_has_tile(t, &c)) { return RAASTA_ERR_INVALID_PARAMETER; }
+        if (there == 0) { return e | _raasta_buf_cstr(gave, "-"); }
+        _par_put_h(gave, tile.origin.x);
+        _par_put_h(gave, tile.origin.y);
+        return e | _raasta_buf_cstr(gave, ":") | _raasta_buf_int(gave, tile.mesh.polys.len);
+    }
+    if (way == 66) {                           # `B`
+        var n = _par_step_f32s(s, held);
+        var baked = raasta_tiled_nav_mesh_rebake_tile(t, &c, held.ptr, n / 2, 0);
+        if (baked == RAASTA_ERR_INVALID_PARAMETER) { return e | _raasta_buf_cstr(gave, "!"); }
+        return e | baked | _raasta_buf_int(gave, raasta_tiled_nav_mesh_tile_count(t));
+    }
+    raasta_nav_mesh_init(&m, 0);               # `L`
+    var size = _par_step_bytes(s, held);
+    e = e | raasta_nav_mesh_from_bytes(&m, held.ptr, size, 0) | raasta_tiled_nav_mesh_load_tile(t, &c, &m, 0);
+    raasta_nav_mesh_drop(&m);
+    return e | _raasta_buf_int(gave, raasta_tiled_nav_mesh_tile_count(t));
+}
+
+# TiledNavMesh: the size of a tile and a script.
+fn _par_world(): i64 {
+    var t: RaastaTiledNavMesh;
+    var held: RaastaBuf;
+    var gave: RaastaBuf;
+    var text: RaastaBuf;
+    var len = 0;
+    raasta_tiled_nav_mesh_init(&t, 0);
+    raasta_buf_init(&held, 0);
+    raasta_buf_init(&gave, bump_allocator());
+    raasta_buf_init(&text, bump_allocator());
+    var tile_size: f32 = load32(&_par_in_val);
+    var e = raasta_tiled_nav_mesh_new(&t, tile_size);
+    var script = _par_in_text(1, &len);
+    var i = 0;
+    while (i < len && e == RAASTA_ERR_NONE) {
+        var s: ParStep;
+        s.at = script + i + 1;
+        s.end = s.at;
+        while (s.end < script + len && load8(s.end) != 32) { s.end = s.end + 1; }
+        var way = load8(script + i);
+        i = s.end + 1 - script;
+        if (gave.len > 0) { e = _raasta_buf_cstr(&gave, " "); }
+        e = e | _par_world_step(&t, way, &s, &held, &gave);
+    }
+    e = e | raasta_tiled_nav_mesh_to_json(&t, &text);
+    if (_par_got_refusal(e) == 0) {
+        _par_got_bytes(115, gave.ptr, gave.len);
+        _par_got_bytes(115, text.ptr, text.len);
+    }
+    raasta_buf_drop(&held);
+    raasta_tiled_nav_mesh_drop(&t);
+    return 1;
+}
+
+# TiledNavMesh::world_to_tile: the size of a tile, and positions.
+fn _par_tiles(): i64 {
+    var t: RaastaTiledNavMesh;
+    var points: RaastaBuf;
+    var text: RaastaBuf;
+    raasta_tiled_nav_mesh_init(&t, 0);
+    raasta_buf_init(&points, 0);
+    raasta_buf_init(&text, bump_allocator());
+    var tile_size: f32 = load32(&_par_in_val);
+    var e = raasta_tiled_nav_mesh_new(&t, tile_size);
+    var n = _par_f32s(1, &points) / 2;
+    for (var k = 0; k < n; k += 1) {
+        var c: RaastaTileCoord;
+        if (k > 0) { e = e | _raasta_buf_cstr(&text, ";"); }
+        if (raasta_tiled_nav_mesh_world_to_tile(&t, _raasta_vec2_at(points.ptr + 8 * k), &c) == 0) {
+            e = e | _raasta_buf_cstr(&text, "-");
+            continue;
+        }
+        e = e | _raasta_buf_int(&text, c.x) | _raasta_buf_cstr(&text, ",") | _raasta_buf_int(&text, c.y);
+    }
+    if (_par_got_refusal(e) == 0) { _par_got_bytes(115, text.ptr, text.len); }
+    raasta_buf_drop(&points);
+    raasta_tiled_nav_mesh_drop(&t);
+    return 1;
+}
+
+# A document of one of the four types of tiled.rs, for _par_through; -1 for another.
+fn _par_tiled_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
+    var e = RAASTA_ERR_NONE;
+    if (_par_eq(fp, fn_len, "serde_json::from_str<TileCoord>") == 1) {
+        var c: RaastaTileCoord;
+        e = raasta_tile_coord_from_json(&c, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_tile_coord_to_json(&c, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<GlobalPolyId>") == 1) {
+        var g: RaastaGlobalPolyId;
+        e = raasta_global_poly_id_from_json(&g, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_global_poly_id_to_json(&g, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<NavTile>") == 1) {
+        var tile: RaastaNavTile;
+        raasta_nav_tile_init(&tile, 0);
+        e = raasta_nav_tile_from_json(&tile, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_nav_tile_to_json(&tile, out); }
+        raasta_nav_tile_drop(&tile);
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<TiledNavMesh>") == 0) { return -1; }
+    var t: RaastaTiledNavMesh;
+    raasta_tiled_nav_mesh_init(&t, 0);
+    e = raasta_tiled_nav_mesh_from_json(&t, p, n, 0);
+    if (e == RAASTA_ERR_NONE) { e = raasta_tiled_nav_mesh_to_json(&t, out); }
+    raasta_tiled_nav_mesh_drop(&t);
+    return e;
+}
+
+# tiled: worlds in tiles.
+fn _par_tiled(fp, n): i64 {
+    if (_par_eq(fp, n, "TiledNavMesh") == 1) { return _par_world(); }
+    if (_par_eq(fp, n, "TiledNavMesh::world_to_tile") == 1) { return _par_tiles(); }
+    return 0;
+}

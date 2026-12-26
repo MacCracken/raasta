@@ -1,0 +1,708 @@
+# tiled.fcyr — random worlds in tiles that are loaded, unloaded, baked and joined, under `cyrius fuzz --poison=ab
+# --bounds`.
+#
+# A tile is eight by eight and holds up to nine rectangles, whose corners are whole numbers, scaled by a power of two;
+# some end short of the tile's border, and some reach over it. So whole numbers know what is joined, where a point is,
+# and where the middles are. What is joined is kept beside the world in a table; the cheapest way to every polygon is
+# worked out by going over all of them until nothing changes. Documents that were damaged are refused or read, and
+# memory that runs out changes nothing. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/tiled.cyr"
+
+const ROUNDS = 700;
+const TILES = 9;                   # places for tiles, three by three
+const CELLS = 9;                   # polygons of a tile
+const MOST = 81;                   # TILES times CELLS
+const PAIRS = 6561;                # MOST times MOST
+const SIDE = 8;                    # of a tile
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # calls that memory was refused to
+var whole = 0;                     # paths of more than one polygon
+var near = 0;                      # of these the ones that a tile had by itself
+var none = 0;                      # searches without a path
+var alone = 0;                     # paths of one polygon
+var pairs = 0;                     # pairs that were joined
+var read = 0;                      # damaged documents that could be read
+var broken = 0;                    # and those that could not
+
+var from_x = 0;                    # the first tile's coordinates
+var from_y = 0;
+var scale: f64 = 1.0;
+var loaded: i64[TILES];
+var many: i64[TILES];              # how many polygons a tile has
+var x0: i64[MOST];                 # a polygon goes from (x0, y0) to (x1, y1) in its tile
+var y0: i64[MOST];
+var x1: i64[MOST];
+var y1: i64[MOST];
+var unit: f64[MOST];               # what a unit of distance costs in it
+var usable: i64[MOST];             # whether its id is its place
+var tables = 0;                    # a byte for each pair of polygons, twice: for is_beside, and for is_joined
+var numbers: i64[MOST];            # the polygon that the world counts so
+
+var starts: i64[MOST];             # whether a polygon holds the start, and the goal
+var goals: i64[MOST];
+var walk: f64[MOST];
+var home: f64[MOST];
+var least: f64[MOST];              # what the cheapest way to it costs
+
+var world: *RaastaTiledNavMesh = 0;
+var other: *RaastaTiledNavMesh = 0;
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var line: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var before: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var after: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Lets memory run out at some point of the next call, one time in three. The world's document is kept for then.
+fn starve(): i64 {
+    if (below(3) != 0) { return 0; }
+    before.len = 0;
+    expect(raasta_tiled_nav_mesh_to_json(world, &before) == RAASTA_ERR_NONE, "a document");
+    fl_fail_after(below(12));
+    return 0;
+}
+
+# Memory is back. 1 when the call with the code `e` had too little and has to be made again; then the world has to be
+# as it was.
+fn again(e): i64 {
+    fl_fail_after(0 - 1);
+    if (e != RAASTA_ERR_OUT_OF_MEMORY) { return 0; }
+    refusals = refusals + 1;
+    after.len = 0;
+    expect(raasta_tiled_nav_mesh_to_json(world, &after) == RAASTA_ERR_NONE, "a document");
+    var same = before.len == after.len;
+    if (same == 1) { same = memeq(before.ptr, after.ptr, before.len); }
+    expect(same, "a call without memory changes nothing");
+    return 1;
+}
+
+# Puts the point (x, y), counted in halves from the first tile's corner, at p.
+fn put(p: *HVec2f, x, y): i64 {
+    p.x = f64_from(2 * SIDE * from_x + x) * 0.5 * scale;
+    p.y = f64_from(2 * SIDE * from_y + y) * 0.5 * scale;
+    return 0;
+}
+
+# Puts the corner (x, y) of a tile at p.
+fn corner(p: *HVec2f, x, y): i64 {
+    p.x = f64_from(x) * scale;
+    p.y = f64_from(y) * scale;
+    return 0;
+}
+
+# A cost: often one, now and then none, less, or infinite.
+fn price(): f64 {
+    var way = below(12);
+    if (way == 0) { return F64_INFINITY; }
+    if (way == 1) { return -2.0; }
+    if (way == 2) { return F64_NAN; }
+    if (way == 3) { return 0.0; }
+    if (way < 7) { return 1.0; }
+    return f64_from(1 + below(8)) * 0.25;
+}
+
+# What a unit of distance costs at the cost c.
+fn counted(c: f64): f64 {
+    if (c != c) { return F64_INFINITY; }
+    if (c < 0.0) { return 0.0; }
+    return c;
+}
+
+# Whether the polygon j is a neighbour of i in their tile.
+fn is_beside(i, j): i64 { return load8(tables + MOST * i + j); }
+
+# Whether i and j, which is the higher number, are joined over a border.
+fn is_joined(i, j): i64 { return load8(tables + PAIRS + MOST * i + j); }
+
+# Notes whether j is a neighbour of i.
+fn set_beside(i, j, on): i64 { return store8(tables + MOST * i + j, on); }
+
+# Notes whether i and j are joined.
+fn set_joined(i, j, on): i64 { return store8(tables + PAIRS + MOST * i + j, on); }
+
+# Forgets what the tile s is joined to.
+fn part(s): i64 {
+    for (var i = 0; i < MOST; i += 1) {
+        for (var j = s * CELLS; j < s * CELLS + CELLS; j += 1) {
+            set_joined(i, j, 0);
+            set_joined(j, i, 0);
+        }
+    }
+    return 0;
+}
+
+# Whether the polygons i and j meet over the border between their tiles, i to the left or below.
+fn meets(i, j): i64 {
+    var s = i / CELLS;
+    var r = j / CELLS;
+    if (loaded[s] == 0 || loaded[r] == 0 || i % CELLS >= many[s] || j % CELLS >= many[r]) { return 0; }
+    if (usable[i] == 0 || usable[j] == 0) { return 0; }
+    if (r == s + 3) {                          # to the right
+        if (x1[i] != SIDE || x0[j] != 0) { return 0; }
+        return y0[i] < y1[j] && y0[j] < y1[i];
+    }
+    if (r == s + 1 && s % 3 < 2) {             # above
+        if (y1[i] != SIDE || y0[j] != 0) { return 0; }
+        return x0[i] < x1[j] && x0[j] < x1[i];
+    }
+    return 0;
+}
+
+# Notes what is joined when the tile s is joined afresh, or all for -1.
+fn weld(s): i64 {
+    for (var i = 0; i < MOST; i += 1) {
+        for (var j = i + 1; j < MOST; j += 1) {
+            if (s < 0 || i / CELLS == s || j / CELLS == s) { set_joined(i, j, meets(i, j)); }
+        }
+    }
+    return 0;
+}
+
+# A place where the ground of a tile may be cut, or end: on its border, or one short of it, or one over it.
+fn cuts(at): i64 {
+    var few = 1 + below(3);
+    var first = 0;
+    var last = SIDE;
+    if (below(5) == 0) { first = 1 - 2 * below(2); }
+    if (below(5) == 0) { last = SIDE + 1 - 2 * below(2); }
+    store64(at, first);
+    for (var k = 1; k < few; k += 1) { store64(at + 8 * k, 3 * k - below(2)); }
+    store64(at + 8 * few, last);
+    return few;
+}
+
+# Makes `m` a new mesh for the tile s, and notes it.
+fn make(s, m: *RaastaNavMesh): i64 {
+    var xs: i64[5];
+    var ys: i64[5];
+    var ids: i64[CELLS];
+    var w = cuts(&xs);
+    var h = cuts(&ys);
+    var n = 0;
+    for (var c = 0; c < w * h; c += 1) {
+        ids[c] = -1;
+        if (below(8) == 0 && n > 0) { continue; }
+        var i = s * CELLS + n;
+        x0[i] = xs[c % w];
+        x1[i] = xs[c % w + 1];
+        y0[i] = ys[c / w];
+        y1[i] = ys[c / w + 1];
+        usable[i] = below(25) != 0;
+        ids[c] = n;
+        n = n + 1;
+    }
+    many[s] = n;
+    for (var a = 0; a < CELLS; a += 1) {
+        for (var b = 0; b < MOST; b += 1) { set_beside(s * CELLS + a, b, 0); }
+    }
+    for (var c = 0; c < w * h; c += 1) {
+        if (ids[c] < 0) { continue; }
+        var p: RaastaNavPoly;
+        var points: i64[4];
+        var list: i64[5];
+        var links = 0;
+        var i = s * CELLS + ids[c];
+        for (var k = 0; k < 4; k += 1) {
+            var to = c + (k == 0) - (k == 1) + w * (k == 2) - w * (k == 3);
+            if ((k == 0 && c % w == w - 1) || (k == 1 && c % w == 0) || to < 0 || to >= w * h) { continue; }
+            if (ids[to] < 0 || below(12) == 0) { continue; }
+            list[links] = ids[to];
+            links = links + 1;
+            set_beside(i, s * CELLS + ids[to], 1);
+        }
+        if (below(12) == 0) {                  # one that is none
+            list[links] = n + below(3);
+            links = links + 1;
+        }
+        corner(&points, x0[i], y0[i]);
+        corner(&points + 8, x1[i], y0[i]);
+        corner(&points + 16, x1[i], y1[i]);
+        corner(&points + 24, x0[i], y1[i]);
+        raasta_nav_poly_init(&p, 0);
+        p.id = ids[c];
+        if (usable[i] == 0) { p.id = below(n + 3); }
+        if (p.id == ids[c]) { usable[i] = 1; }
+        var cost: f32 = price();
+        p.cost = cost;
+        var held: f64 = cost;
+        unit[i] = counted(held);
+        var e = raasta_nav_poly_set(&p, &points, 4, &list, links) | raasta_nav_mesh_add_poly(m, &p, 0);
+        expect(e == RAASTA_ERR_NONE, "a polygon");
+        raasta_nav_poly_drop(&p);
+    }
+    return 0;
+}
+
+# The coordinates of the tile s.
+fn named(s, c: *RaastaTileCoord): i64 {
+    expect(raasta_tile_coord_new(c, from_x + s / 3, from_y + s % 3) == RAASTA_ERR_NONE, "a tile's coordinates");
+    return 0;
+}
+
+# Loads a tile, bakes one, or takes one out.
+fn change(s): i64 {
+    var c: RaastaTileCoord;
+    named(s, &c);
+    var way = below(8);
+    var e = RAASTA_ERR_NONE;
+    if (way == 0) {
+        starve();                              # which must not matter
+        var gone = raasta_tiled_nav_mesh_unload_tile(world, &c);
+        fl_fail_after(0 - 1);
+        expect(gone == loaded[s], "a tile is unloaded when it is there");
+        loaded[s] = 0;
+        many[s] = 0;
+        return part(s);
+    }
+    if (way == 1) {
+        var points: i64[4];
+        var high = SIDE - 3 * below(2);
+        corner(&points, 0, 0);
+        corner(&points + 8, SIDE, 0);
+        corner(&points + 16, SIDE, high);
+        corner(&points + 24, 0, high);
+        starve();
+        e = raasta_tiled_nav_mesh_rebake_tile(world, &c, &points, 4, 0);
+        if (again(e) == 1) { e = raasta_tiled_nav_mesh_rebake_tile(world, &c, &points, 4, 0); }
+        expect(e == RAASTA_ERR_NONE, "a tile is baked");
+        var i = s * CELLS;
+        x0[i] = 0;
+        y0[i] = 0;
+        x1[i] = SIDE;
+        y1[i] = high;
+        unit[i] = 1.0;
+        usable[i] = 1;
+        many[s] = 1;
+        loaded[s] = 1;
+        for (var b = 0; b < MOST; b += 1) { set_beside(i, b, 0); }
+        part(s);
+        return weld(s);
+    }
+    var m: RaastaNavMesh;
+    raasta_nav_mesh_init(&m, 0);
+    make(s, &m);
+    starve();
+    e = raasta_tiled_nav_mesh_load_tile(world, &c, &m, 0);
+    if (again(e) == 1) { e = raasta_tiled_nav_mesh_load_tile(world, &c, &m, 0); }
+    expect(e == RAASTA_ERR_NONE && raasta_tiled_nav_mesh_has_tile(world, &c) == 1, "a tile is loaded");
+    raasta_nav_mesh_drop(&m);
+    loaded[s] = 1;
+    part(s);
+    if (way < 5) { join(s); }
+    return 0;
+}
+
+# Joins the tile s afresh, or all for -1.
+fn join(s): i64 {
+    var c: RaastaTileCoord;
+    var e = RAASTA_ERR_NONE;
+    if (s >= 0) { named(s, &c); }
+    starve();
+    for (var turn = 0; turn < 2; turn += 1) {
+        if (s < 0) { e = raasta_tiled_nav_mesh_rebuild_connections(world, 0); }
+        else { e = raasta_tiled_nav_mesh_rebuild_tile_connections(world, &c, 0); }
+        if (again(e) == 0) { break; }
+    }
+    expect(e == RAASTA_ERR_NONE, "tiles are joined");
+    return weld(s);
+}
+
+# Numbers the polygons as the world does. Returns how many there are.
+fn count(): i64 {
+    var n = 0;
+    for (var s = 0; s < TILES; s += 1) {
+        for (var i = 0; i < many[s]; i += 1) {
+            numbers[n] = s * CELLS + i;
+            n = n + 1;
+        }
+    }
+    expect(n == world.count, "how many polygons there are");
+    return n;
+}
+
+# Holds the world's joins to the table: each once, in their order, and at its distance.
+fn seams(): i64 {
+    var known = 0;
+    for (var k = 0; k < PAIRS; k += 1) { known = known + load8(tables + PAIRS + k); }
+    expect(world.joins.len == known, "as many pairs as there are");
+    pairs = pairs + known;
+    var last = -1;
+    for (var k = 0; k < world.joins.len; k += 1) {
+        var p: *RaastaTileJoin = _raasta_tiled_join(world, k);
+        var s = 3 * (p.from.tile.x - from_x) + p.from.tile.y - from_y;
+        var r = 3 * (p.to.tile.x - from_x) + p.to.tile.y - from_y;
+        var i = s * CELLS + p.from.local;
+        var j = r * CELLS + p.to.local;
+        if (s < 0 || r < 0 || i >= MOST || j >= MOST) { return expect(0, "a pair of polygons that there are"); }
+        expect(is_joined(i, j), "a pair that meets");
+        var place = ((s * 2 + (r == s + 1)) * CELLS + p.from.local) * CELLS + p.to.local;
+        expect(place > last, "... in its place");
+        last = place;
+        var cost: f64 = p.cost;
+        expect(f64_abs(cost - far(i, j)) <= far(i, j) * 0.0000001, "... at its distance");
+    }
+    return 0;
+}
+
+# The middle of the polygon i along x or y, counted in halves from the first tile's corner.
+fn middle_x(i): i64 { return 2 * SIDE * (i / CELLS / 3) + x0[i] + x1[i]; }
+
+# As middle_x along y.
+fn middle_y(i): i64 { return 2 * SIDE * (i / CELLS % 3) + y0[i] + y1[i]; }
+
+# How far (x, y), counted in halves, is from the middle of the polygon i.
+fn away(i, x, y): f64 {
+    var a: f64 = f64_from(middle_x(i) - x) * 0.5 * scale;
+    var b: f64 = f64_from(middle_y(i) - y) * 0.5 * scale;
+    return f64_sqrt(a * a + b * b);
+}
+
+# How far the middles of i and j are apart.
+fn far(i, j): f64 { return away(i, middle_x(j), middle_y(j)); }
+
+# What it costs to go from i to j at once, over a border only with `across`: infinity where there is no way.
+fn step(i, j, across): f64 {
+    var u: f64 = unit[j];
+    if (usable[i] == 0 || usable[j] == 0 || u == F64_INFINITY) { return F64_INFINITY; }
+    var over = is_joined(i, j) == 1 || is_joined(j, i) == 1;
+    if (is_beside(i, j) == 1 || (across == 1 && over == 1)) { return far(i, j) * u; }
+    return F64_INFINITY;
+}
+
+# Marks at `ends` the polygons that a path may begin or end in for (x, y), and puts what the walk to their middles
+# costs at `walks`, where there are several.
+fn ends_of(x, y, ends, walks): i64 {
+    var own_x = (x + 32 * SIDE) / (2 * SIDE) - 16;
+    var own_y = (y + 32 * SIDE) / (2 * SIDE) - 16;
+    var inside = 0;
+    for (var turn = 0; turn < 2; turn += 1) {                  # the point's own tile first
+        for (var i = 0; i < MOST; i += 1) {
+            var s = i / CELLS;
+            var own = s / 3 == own_x && s % 3 == own_y;
+            if (turn == 0) { store64(ends + 8 * i, 0); }
+            if (own == turn || inside == 1 || i % CELLS >= many[s] || usable[i] == 0) { continue; }
+            var u = x - 2 * SIDE * (s / 3);
+            var v = y - 2 * SIDE * (s % 3);
+            if (u < 2 * x0[i] || u > 2 * x1[i] || v < 2 * y0[i] || v > 2 * y1[i]) { continue; }
+            store64(ends + 8 * i, 1);
+            if (own == 1 && u > 2 * x0[i] && u < 2 * x1[i] && v > 2 * y0[i] && v < 2 * y1[i]) { inside = 1; }
+        }
+    }
+    var all = 0;
+    var better = 0;
+    for (var i = 0; i < MOST; i += 1) {
+        var held = load64(ends + 8 * i);
+        all = all + held;
+        better = better + (held == 1 && unit[i] < F64_INFINITY);
+    }
+    var some = all;
+    if (better > 0) { some = better; }
+    for (var i = 0; i < MOST; i += 1) {
+        var cost: f64 = 0.0;
+        if (load64(ends + 8 * i) == 1 && unit[i] == F64_INFINITY && better > 0) { store64(ends + 8 * i, 0); }
+        if (load64(ends + 8 * i) == 1 && some > 1 && unit[i] < F64_INFINITY) { cost = away(i, x, y) * unit[i]; }
+        store64(walks + 8 * i, load64(&cost));
+    }
+    return some;
+}
+
+# Works out what the cheapest way to each polygon costs, and returns what the cheapest path does.
+fn relax(across): f64 {
+    for (var k = 0; k < MOST; k += 1) {
+        least[k] = F64_INFINITY;
+        if (starts[k] == 1) { least[k] = walk[k]; }
+    }
+    var more = 1;
+    while (more == 1) {
+        more = 0;
+        for (var i = 0; i < MOST; i += 1) {
+            var here: f64 = least[i];
+            if (here == F64_INFINITY) { continue; }
+            for (var j = 0; j < MOST; j += 1) {
+                if (is_beside(i, j) + is_joined(i, j) + is_joined(j, i) == 0) { continue; }
+                var cost: f64 = here + step(i, j, across);
+                if (cost < least[j]) {
+                    least[j] = cost;
+                    more = 1;
+                }
+            }
+        }
+    }
+    var total: f64 = F64_INFINITY;
+    for (var k = 0; k < MOST; k += 1) {
+        if (goals[k] == 1 && least[k] + home[k] < total) { total = least[k] + home[k]; }
+    }
+    return total;
+}
+
+# A point, at x and y: on the ground of a tile, or anywhere, counted in halves from the first tile's corner.
+fn anywhere(x, y): i64 {
+    var i = numbers[below(world.count)];
+    var u = middle_x(i) + below(3) * (x1[i] - x0[i]) - (x1[i] - x0[i]);
+    var v = middle_y(i) + below(3) * (y1[i] - y0[i]) - (y1[i] - y0[i]);
+    if (below(3) == 0) {
+        u = u + below(5) - 2;
+        v = v + below(5) - 2;
+    }
+    if (below(12) == 0) { u = below(8 * SIDE) - SIDE; }
+    store64(x, u);
+    store64(y, v);
+    return 0;
+}
+
+# Looks for a path between two points, and judges it.
+fn search(): i64 {
+    if (world.count == 0) { return 0; }
+    var a: HVec2f;
+    var b: HVec2f;
+    var x = 0;
+    var y = 0;
+    anywhere(&x, &y);
+    put(&a, x, y);
+    ends_of(x, y, &starts, &walk);
+    var c: RaastaTileCoord;
+    var there = raasta_tiled_nav_mesh_world_to_tile(world, &a, &c);
+    var own_x = (x + 32 * SIDE) / (2 * SIDE) - 16;
+    var own_y = (y + 32 * SIDE) / (2 * SIDE) - 16;
+    expect(there == 1 && c.x == from_x + own_x && c.y == from_y + own_y, "the tile that a point is in");
+    anywhere(&x, &y);
+    put(&b, x, y);
+    ends_of(x, y, &goals, &home);
+    var had = path.len;
+    starve();
+    var e = _raasta_tiled_polygons(world, &a, &b, &path, 0);
+    if (again(e) == 1) {
+        expect(path.len == had, "a search without memory leaves the path");
+        e = _raasta_tiled_polygons(world, &a, &b, &path, 0);
+    }
+    expect(e == RAASTA_ERR_NONE, "a search");
+    e = raasta_tiled_nav_mesh_find_path(world, &a, &b, &line, 0);
+    expect(e == RAASTA_ERR_NONE && line.len == path.len, "... and its middles");
+    for (var k = 0; k < path.len; k += 1) {
+        var i = numbers[load64(path.ptr + 8 * k)];
+        var p: *HVec2f = _raasta_vec2_at(line.ptr + 8 * k);
+        var q: HVec2f;
+        put(&q, middle_x(i), middle_y(i));
+        expect(p.x == q.x && p.y == q.y, "the middle of a polygon");
+    }
+    var common = -1;
+    var together = 0;
+    for (var i = 0; i < MOST; i += 1) {
+        if (starts[i] == 1 && goals[i] == 1 && (common < 0 || unit[i] < unit[common])) { common = i; }
+        for (var j = i / CELLS * CELLS; j < i / CELLS * CELLS + CELLS; j += 1) {
+            if (starts[i] == 1 && goals[j] == 1) { together = 1; }
+        }
+    }
+    if (common >= 0) {
+        alone = alone + 1;
+        if (path.len != 1) { return expect(0, "a path of one polygon"); }
+        return expect(numbers[load64(path.ptr)] == common, "... the cheapest that both ends are in");
+    }
+    var total: f64 = F64_INFINITY;
+    var across = 0;
+    if (together == 1) { total = relax(0); }
+    if (total == F64_INFINITY) {
+        across = 1;
+        total = relax(1);
+    }
+    if (total == F64_INFINITY) {
+        none = none + 1;
+        return expect(path.len == 0, "no path where there is none");
+    }
+    whole = whole + 1;
+    near = near + 1 - across;
+    if (path.len < 2) { return expect(0, "a path where there is one"); }
+    var at = numbers[load64(path.ptr)];
+    if (starts[at] == 0) { return expect(0, "a path that begins at the start"); }
+    var cost: f64 = walk[at];
+    for (var k = 1; k < path.len; k += 1) {
+        var to = numbers[load64(path.ptr + 8 * k)];
+        cost = cost + step(at, to, across);
+        at = to;
+    }
+    expect(goals[at] == 1 && cost < F64_INFINITY, "... holds together, and ends at the goal");
+    return expect(cost + home[at] <= total + (total + scale) * 0.000000000001, "... and none is cheaper");
+}
+
+# Whether the two worlds have the same document.
+fn same(a: *RaastaTiledNavMesh, b: *RaastaTiledNavMesh): i64 {
+    before.len = 0;
+    after.len = 0;
+    if (raasta_tiled_nav_mesh_to_json(a, &before) != RAASTA_ERR_NONE) { return 0; }
+    if (raasta_tiled_nav_mesh_to_json(b, &after) != RAASTA_ERR_NONE) { return 0; }
+    return before.len == after.len && memeq(before.ptr, after.ptr, before.len) == 1;
+}
+
+# Changes, drops or doubles a few bytes of `b`.
+fn damage(b: *RaastaBuf): i64 {
+    for (var more = 1 + below(3); more > 0 && b.len > 1; more -= 1) {
+        var i = below(b.len);
+        var way = below(4);
+        if (way == 0) {
+            store8(b.ptr + i, load8("[]{},:\"-0123456789.eE+nul " + below(26)));
+        } elif (way == 1) {
+            for (var k = i; k + 1 < b.len; k += 1) { store8(b.ptr + k, load8(b.ptr + k + 1)); }
+            b.len = b.len - 1;
+        } else {
+            store8(b.ptr + i, load8(b.ptr + below(b.len)));
+        }
+    }
+    return 0;
+}
+
+# Writes the world, reads it, and reads it once more with bytes that were changed.
+fn documents(): i64 {
+    var file: RaastaBuf;
+    raasta_buf_init(&file, 0);
+    expect(raasta_tiled_nav_mesh_to_json(world, &file) == RAASTA_ERR_NONE, "a document");
+    raasta_tiled_nav_mesh_drop(other);
+    if (below(3) == 0) { fl_fail_after(below(12)); }
+    var e = raasta_tiled_nav_mesh_from_json(other, file.ptr, file.len, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(other.tiles.len == 0 && other.tiles.ptr == 0, "a document that is read without memory changes nothing");
+        e = raasta_tiled_nav_mesh_from_json(other, file.ptr, file.len, 0);
+    }
+    expect(e == RAASTA_ERR_NONE && same(world, other) == 1, "a document is read as it was written");
+    damage(&file);
+    e = raasta_tiled_nav_mesh_from_json(other, file.ptr, file.len, 0);
+    if (e == RAASTA_ERR_NONE) {
+        read = read + 1;
+        var kept: RaastaTiledNavMesh;
+        expect(raasta_tiled_nav_mesh_clone(&kept, other) == RAASTA_ERR_NONE, "a copy");
+        expect(same(&kept, other), "... is the same");
+        any(&kept);
+        raasta_tiled_nav_mesh_drop(&kept);
+    } else {
+        broken = broken + 1;
+        expect(e == RAASTA_ERR_DESERIALIZE && same(world, other) == 1, "what cannot be read changes nothing");
+    }
+    raasta_buf_drop(&file);
+    return 0;
+}
+
+# Asks and changes a world that may hold any numbers. Only that every call ends well is known.
+fn any(t: *RaastaTiledNavMesh): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    var c: RaastaTileCoord;
+    put(&a, below(6 * SIDE), below(6 * SIDE));
+    put(&b, below(6 * SIDE), below(6 * SIDE));
+    named(below(TILES), &c);
+    expect(raasta_tiled_nav_mesh_find_path(t, &a, &b, &line, 0) == RAASTA_ERR_NONE, "a search of any world");
+    expect(raasta_tiled_nav_mesh_rebuild_tile_connections(t, &c, 0) == RAASTA_ERR_NONE, "one that is joined");
+    raasta_tiled_nav_mesh_unload_tile(t, &c);
+    expect(raasta_tiled_nav_mesh_rebuild_connections(t, 0) == RAASTA_ERR_NONE, "... all of it");
+    expect(raasta_tiled_nav_mesh_find_path(t, &b, &a, &line, 0) == RAASTA_ERR_NONE, "a search of it then");
+    return 0;
+}
+
+# Begins a new world: of another size, and at another place.
+fn begin(): i64 {
+    scale = 1.0;
+    for (var k = below(30); k > 0; k -= 1) { scale = scale * 0.5; }
+    if (below(3) == 0) { scale = 65536.0; }
+    from_x = below(7) - 3;
+    from_y = below(7) - 3;
+    if (below(3) == 0) { from_x = below(1000000) - 500000; }
+    var size: f32 = f64_from(SIDE) * scale;
+    expect(raasta_tiled_nav_mesh_new(world, size) == RAASTA_ERR_NONE, "a new world");
+    for (var s = 0; s < TILES; s += 1) {
+        loaded[s] = 0;
+        many[s] = 0;
+    }
+    memset(tables, 0, 2 * PAIRS);
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    tables = alloc(2 * PAIRS);
+    if (tables == 0) { return 1; }
+    var live = fl_live_count();
+    var a: RaastaTiledNavMesh;
+    var b: RaastaTiledNavMesh;
+    world = &a;
+    other = &b;
+    raasta_tiled_nav_mesh_init(world, 0);
+    raasta_tiled_nav_mesh_init(other, 0);
+    for (var i = 0; i < ROUNDS; i += 1) {
+        begin();
+        for (var k = 0; k < TILES; k += 1) { change((k * 5 + i) % TILES); }
+        if (below(3) != 0) { join(-1); }
+        for (var turn = 0; turn < 3; turn += 1) {
+            count();
+            seams();
+            for (var k = 0; k < 3; k += 1) { search(); }
+            change(below(TILES));
+            if (below(3) == 0) { join(below(TILES)); }
+        }
+        documents();
+    }
+    raasta_tiled_nav_mesh_drop(world);
+    raasta_tiled_nav_mesh_drop(other);
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&line);
+    raasta_buf_drop(&before);
+    raasta_buf_drop(&after);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(whole > ROUNDS && near > ROUNDS / 8 && none > ROUNDS / 4 && alone > ROUNDS / 4, "every kind of path");
+    expect(pairs > 8 * ROUNDS && refusals > ROUNDS && read > ROUNDS / 20 && broken > ROUNDS / 4, "... of world");
+    if (bad > 0) {
+        var counts: i64[8];
+        counts[0] = whole;
+        counts[1] = near;
+        counts[2] = none;
+        counts[3] = alone;
+        counts[4] = pairs;
+        counts[5] = refusals;
+        counts[6] = read;
+        counts[7] = broken;
+        for (var k = 0; k < 8; k += 1) {
+            print_num(counts[k]);
+            println(" whole, near, none, alone, pairs, refusals, read or broken, in this order");
+        }
+        return 1;
+    }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

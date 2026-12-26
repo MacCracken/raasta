@@ -1,0 +1,1054 @@
+# tiled.tcyr — the navigation mesh in tiles: 1.1.0's tests of tiled.rs, and what the port adds, which is refusals, joins
+# that a document brings, and memory that is owned, can run out, and is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/tiled.cyr"
+
+const MOST = 400;                  # polygons of a random world
+
+var world: *RaastaTiledNavMesh = 0;
+var piece: *RaastaNavMesh = 0;                             # a tile that is being made
+var coord: *RaastaTileCoord = 0;                           # the last tile that was named
+var out: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };             # a document
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };            # the last path
+var outline: i64[16];                                      # HVec2f records
+
+# Makes `p` the point (x, y).
+fn put(p: *HVec2f, x: f64, y: f64): i64 {
+    p.x = x;
+    p.y = y;
+    return 0;
+}
+
+# The tile (x, y), one at a time.
+fn tile(x, y): *RaastaTileCoord {
+    assert_eq(raasta_tile_coord_new(coord, x, y), RAASTA_ERR_NONE, "a tile's coordinates");
+    return coord;
+}
+
+# Adds the rectangle from (x, y) to (u, v) to the piece as the polygon `id`, with the neighbours a and b, of which one
+# below 0 is none.
+fn room(id, x: f64, y: f64, u: f64, v: f64, cost: f64, a, b): i64 {
+    var p: RaastaNavPoly;
+    var beside: i64[2];
+    var n = 0;
+    put(&outline, x, y);
+    put(&outline + 8, u, y);
+    put(&outline + 16, u, v);
+    put(&outline + 24, x, v);
+    if (a >= 0) {
+        beside[0] = a;
+        n = 1;
+    }
+    if (b >= 0) {
+        beside[n] = b;
+        n = n + 1;
+    }
+    raasta_nav_poly_init(&p, 0);
+    p.id = id;
+    p.cost = cost;
+    var e = raasta_nav_poly_set(&p, &outline, 4, &beside, n) | raasta_nav_mesh_add_poly(piece, &p, 0);
+    raasta_nav_poly_drop(&p);
+    return assert_eq(e, RAASTA_ERR_NONE, "a polygon");
+}
+
+# Makes the piece nothing but the rectangle from (x, y) to (u, v).
+fn only(x: f64, y: f64, u: f64, v: f64): i64 {
+    raasta_nav_mesh_new(piece);
+    return room(0, x, y, u, v, 1.0, -1, -1);
+}
+
+# Makes the piece 1.1.0's whole tile.
+fn full(): i64 { return only(0.0, 0.0, 10.0, 10.0); }
+
+# Makes the world one without tiles, of size 10.
+fn fresh(): i64 {
+    var ten: f32 = 10.0;
+    return assert_eq(raasta_tiled_nav_mesh_new(world, ten), RAASTA_ERR_NONE, "a new world");
+}
+
+# Makes the piece the tile (x, y).
+fn load(x, y): i64 {
+    return assert_eq(raasta_tiled_nav_mesh_load_tile(world, tile(x, y), piece, 0), RAASTA_ERR_NONE, "a tile");
+}
+
+# Joins all tiles.
+fn join(): i64 {
+    return assert_eq(raasta_tiled_nav_mesh_rebuild_connections(world, 0), RAASTA_ERR_NONE, "joined");
+}
+
+# Looks for a path from (x, y) to (u, v), which has to go well, and returns how many polygons it has.
+fn way(x: f64, y: f64, u: f64, v: f64): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, x, y);
+    put(&b, u, v);
+    assert_eq(raasta_tiled_nav_mesh_find_path(world, &a, &b, &path, 0), RAASTA_ERR_NONE, "a search");
+    return path.len;
+}
+
+# 1 when the k-th point of the path is (x, y), as near as an f32 can be.
+fn at(k, x: f64, y: f64): i64 {
+    if (k >= path.len) { return 0; }
+    var p: *HVec2f = _raasta_vec2_at(path.ptr + 8 * k);
+    var a: f64 = p.x;
+    var b: f64 = p.y;
+    return f64_abs(a - x) < 0.0001 && f64_abs(b - y) < 0.0001;
+}
+
+# 1 when (x, y) is in the tile (a, b).
+fn in_tile(x: f64, y: f64, a, b): i64 {
+    var p: HVec2f;
+    var c: RaastaTileCoord;
+    put(&p, x, y);
+    return raasta_tiled_nav_mesh_world_to_tile(world, &p, &c) == 1 && raasta_tile_coord_eq(&c, tile(a, b)) == 1;
+}
+
+# How many polygons the tile (x, y) has, -1 when it is not loaded.
+fn polys(x, y): i64 {
+    var there: *RaastaNavTile = raasta_tiled_nav_mesh_get_tile(world, tile(x, y));
+    if (there == 0) { return -1; }
+    return raasta_nav_mesh_poly_count(_raasta_nav_tile_mesh(there));
+}
+
+# Makes the first four points of the outline the corners of a whole tile.
+fn whole(): i64 {
+    put(&outline, 0.0, 0.0);
+    put(&outline + 8, 10.0, 0.0);
+    put(&outline + 16, 10.0, 10.0);
+    return put(&outline + 24, 0.0, 10.0);
+}
+
+# tiled.rs, tiles.
+fn ported_tiles() {
+    test_group("1.1.0's tests of tiles");
+    # rust src/tiled.rs: tiled_basic
+    fresh();
+    full();
+    load(0, 0);
+    assert_eq(raasta_tiled_nav_mesh_tile_count(world), 1, "one tile");
+    assert_eq(raasta_tiled_nav_mesh_has_tile(world, tile(0, 0)), 1, "... at the origin");
+    # rust src/tiled.rs: tiled_same_tile_path
+    assert_eq(way(2.0, 2.0, 8.0, 8.0), 1, "a path in it");
+    # rust src/tiled.rs: tiled_no_path_unloaded_tile
+    assert_eq(way(5.0, 5.0, 25.0, 5.0), 0, "none to where no tile is");
+    # rust src/tiled.rs: tiled_serde_roundtrip
+    out.len = 0;
+    var e = raasta_tiled_nav_mesh_to_json(world, &out) | raasta_tiled_nav_mesh_from_json(world, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && raasta_tiled_nav_mesh_tile_count(world) == 1, "through a document");
+    # rust src/tiled.rs: tiled_unload
+    assert_eq(raasta_tiled_nav_mesh_unload_tile(world, tile(0, 0)), 1, "it is unloaded");
+    assert_eq(raasta_tiled_nav_mesh_has_tile(world, tile(0, 0)), 0, "... and gone");
+    assert_eq(raasta_tiled_nav_mesh_tile_count(world), 0, "... and none is left");
+    # rust src/tiled.rs: tiled_unload_nonexistent
+    assert_eq(raasta_tiled_nav_mesh_unload_tile(world, tile(0, 0)), 0, "nothing is unloaded twice");
+    # rust src/tiled.rs: tiled_world_to_tile
+    assert(in_tile(5.0, 5.0, 0, 0) == 1 && in_tile(15.0, 5.0, 1, 0) == 1, "the first tile and the next");
+    assert(in_tile(-5.0, -5.0, -1, -1) == 1, "the one before both");
+    # rust src/tiled.rs: tile_coord_new
+    var c: RaastaTileCoord;
+    assert(raasta_tile_coord_new(&c, 3, -2) == RAASTA_ERR_NONE && c.x == 3 && c.y == -2, "a tile's coordinates");
+    var size: f64 = raasta_tiled_nav_mesh_tile_size(world);
+    assert(size == 10.0, "how large they are");
+    return 0;
+}
+
+# tiled.rs, baking and joining.
+fn ported_joins() {
+    test_group("1.1.0's tests of what is joined");
+    # rust src/tiled.rs: rebake_tile
+    fresh();
+    full();
+    load(0, 0);
+    assert_eq(polys(0, 0), 1, "a square");
+    put(&outline, 0.0, 0.0);
+    put(&outline + 8, 10.0, 0.0);
+    put(&outline + 16, 5.0, 10.0);
+    var e = raasta_tiled_nav_mesh_rebake_tile(world, tile(0, 0), &outline, 3, 0);
+    assert(e == RAASTA_ERR_NONE && polys(0, 0) == 1, "a triangle in its place");
+    assert(way(1.0, 9.0, 5.0, 5.0) == 0 && way(5.0, 1.0, 5.0, 5.0) == 1, "... which is what paths go over");
+    # rust src/tiled.rs: tiled_cross_tile_path
+    fresh();
+    load(0, 0);
+    load(1, 0);
+    assert_eq(way(5.0, 5.0, 15.0, 5.0), 0, "two tiles that are not joined");
+    join();
+    assert(way(5.0, 5.0, 15.0, 5.0) == 2 && at(0, 5.0, 5.0) == 1 && at(1, 15.0, 5.0) == 1, "... and that are");
+    # rust src/tiled.rs: rebuild_tile_connections_local
+    whole();
+    e = raasta_tiled_nav_mesh_rebake_tile(world, tile(0, 0), &outline, 4, 0);
+    assert(e == RAASTA_ERR_NONE && way(5.0, 5.0, 15.0, 5.0) == 2, "one is baked again, and joined");
+    # rust src/tiled.rs: tiled_connects_partial_border_overlap_without_shared_vertices
+    fresh();
+    full();
+    load(1, 0);
+    only(0.0, 2.0, 10.0, 8.0);
+    load(0, 0);
+    join();
+    assert_eq(way(5.0, 5.0, 15.0, 5.0), 2, "a part of the border");
+    # rust src/tiled.rs: tiled_does_not_connect_polys_touching_at_a_corner
+    only(0.0, 0.0, 10.0, 5.0);
+    load(0, 0);
+    only(0.0, 5.0, 10.0, 10.0);
+    load(1, 0);
+    join();
+    assert(world.joins.len == 0 && way(5.0, 2.0, 15.0, 8.0) == 0, "a corner is no border");
+    # rust src/tiled.rs: tiled_load_tile_replacement_drops_stale_connections
+    fresh();
+    full();
+    load(0, 0);
+    load(1, 0);
+    join();
+    assert_eq(world.joins.len, 1, "joined");
+    only(1.0, 1.0, 4.0, 4.0);
+    load(0, 0);
+    assert(world.joins.len == 0 && way(2.0, 2.0, 15.0, 5.0) == 0, "a new tile is joined to nothing");
+    return 0;
+}
+
+# tiled.rs, paths and what they cost.
+fn ported_paths() {
+    test_group("1.1.0's tests of paths over tiles");
+    # rust src/tiled.rs: tiled_same_tile_falls_back_to_cross_tile_route
+    fresh();
+    full();
+    load(1, 0);
+    raasta_nav_mesh_new(piece);
+    room(0, 0.0, 0.0, 10.0, 4.0, 1.0, -1, -1);
+    room(1, 0.0, 6.0, 10.0, 10.0, 1.0, -1, -1);
+    load(0, 0);
+    join();
+    assert_eq(way(5.0, 2.0, 5.0, 8.0), 3, "round through the next tile");
+    assert(at(0, 5.0, 2.0) == 1 && at(1, 15.0, 5.0) == 1 && at(2, 5.0, 8.0) == 1, "... by the middles");
+    # A tile that has a way by itself keeps to it, though the one round is cheaper: also to its first polygon.
+    raasta_nav_mesh_new(piece);
+    room(0, 0.0, 0.0, 10.0, 4.0, 1.0, 2, -1);
+    room(1, 0.0, 6.0, 10.0, 10.0, 1.0, 2, -1);
+    room(2, 0.0, 4.0, 9.0, 6.0, 100.0, 0, 1);
+    load(0, 0);
+    join();
+    assert(way(5.0, 8.0, 5.0, 2.0) == 3 && at(1, 4.5, 5.0) == 1, "over the dear strip to the first polygon");
+    assert(way(5.0, 2.0, 5.0, 8.0) == 3 && at(1, 4.5, 5.0) == 1, "... and back");
+    # rust src/tiled.rs: tiled_cross_tile_respects_poly_cost
+    fresh();
+    full();
+    load(0, 0);
+    load(2, 0);
+    raasta_nav_mesh_new(piece);
+    room(0, 0.0, 4.0, 10.0, 10.0, 100.0, 1, -1);
+    room(1, 0.0, 0.0, 10.0, 4.0, 1.0, 0, -1);
+    load(1, 0);
+    join();
+    assert(way(5.0, 5.0, 25.0, 5.0) == 3 && at(1, 15.0, 2.0) == 1, "not over the dear strip");
+    # rust src/tiled.rs: tiled_cross_tile_cheap_polys_stay_optimal
+    fresh();
+    raasta_nav_mesh_new(piece);
+    room(0, 2.0, 0.0, 10.0, 2.0, 1.0, 1, -1);
+    room(1, 0.0, 0.0, 2.0, 10.0, 0.01, 0, 2);
+    room(2, 2.0, 8.0, 10.0, 10.0, 0.01, 1, -1);
+    load(0, 0);
+    raasta_nav_mesh_new(piece);
+    room(0, 0.0, 0.0, 10.0, 2.0, 0.75, 1, -1);
+    room(1, 0.0, 2.0, 10.0, 10.0, 1.0, 0, -1);
+    load(1, 0);
+    join();
+    assert_eq(way(6.0, 1.0, 15.0, 6.0), 4, "up the cheap column");
+    assert(at(0, 6.0, 1.0) == 1 && at(1, 1.0, 5.0) == 1, "... first the start strip and the column");
+    assert(at(2, 6.0, 9.0) == 1 && at(3, 15.0, 6.0) == 1, "... and then the top and the goal");
+    # rust src/tiled.rs: tiled_deserialized_mesh_rebuilds_its_query_index
+    fresh();
+    full();
+    for (var x = 0; x < 3; x += 1) { load(x, 0); }
+    join();
+    assert_eq(way(5.0, 5.0, 25.0, 5.0), 3, "over three tiles");
+    out.len = 0;
+    var e = raasta_tiled_nav_mesh_to_json(world, &out) | raasta_tiled_nav_mesh_from_json(world, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && way(5.0, 5.0, 25.0, 5.0) == 3, "... and over those of its document");
+    return 0;
+}
+
+# tiled.rs, tiles at the ends of the i32s, and tiles in any order.
+fn ported_order() {
+    test_group("1.1.0's tests of far tiles and of order");
+    # rust src/tiled.rs: tiled_extreme_tile_coords_do_not_overflow
+    fresh();
+    full();
+    var last = 2147483647;
+    var first = -2147483648;
+    var far: f64 = 1000000000000000000000000000000.0;
+    assert_eq(in_tile(far, -far, last, first), 1, "far out");
+    load(last, first);
+    load(first, last);
+    join();
+    var e = raasta_tiled_nav_mesh_rebuild_tile_connections(world, tile(last, first), 0);
+    e = e | raasta_tiled_nav_mesh_rebuild_tile_connections(world, tile(first, last), 0);
+    whole();
+    e = e | raasta_tiled_nav_mesh_rebake_tile(world, tile(last, first), &outline, 4, 0);
+    assert(e == RAASTA_ERR_NONE && raasta_tiled_nav_mesh_tile_count(world) == 2, "the last tiles there are");
+    assert_eq(world.joins.len, 0, "... have none beside them");
+    # rust src/tiled.rs: tiled_results_independent_of_hash_order
+    var held: RaastaBuf;
+    raasta_buf_init(&held, 0);
+    for (var turn = 0; turn < 12; turn += 1) {
+        fresh();
+        full();
+        for (var i = 0; i < 6; i += 1) {
+            var k = (i * (1 + 4 * (turn % 2)) + turn) % 6;
+            load(k % 3, k / 3);
+        }
+        join();
+        out.len = 0;
+        e = raasta_tiled_nav_mesh_to_json(world, &out);
+        assert(e == RAASTA_ERR_NONE && way(5.0, 5.0, 25.0, 15.0) == 4, "a path over tiles in some order");
+        if (turn == 0) {
+            e = _raasta_buf_append(&held, out.ptr, out.len, 1) | _raasta_buf_append(&held, path.ptr, path.len, 8);
+            held.len = out.len;
+        }
+        var same = held.len == out.len && memeq(held.ptr, out.ptr, out.len) == 1;
+        assert(e == RAASTA_ERR_NONE && same == 1, "... is one world");
+        if (turn > 0) { assert(at(1, 15.0, 5.0) + at(1, 5.0, 15.0) == 1, "... with one path"); }
+    }
+    raasta_buf_drop(&held);
+    return 0;
+}
+
+var seed = 0x5eed;
+var unit: f64[MOST];                                       # what a unit of distance costs in a polygon
+var least: f64[MOST];                                      # what the cheapest way to it costs
+var along: i64[MOST];                                      # which square it is, along x and up
+var up: i64[MOST];
+var cells: i64[320];                                       # the polygon of each square, or -1
+
+# The next number of 1.1.0's row, below n.
+fn next(n): i64 {
+    seed = (seed * 1664525 + 1013904223) & 4294967295;
+    return (seed >> 8) % n;
+}
+
+# Makes the piece 1.1.0's random tile: up to four by four squares with holes, each of some cost.
+fn holes(): i64 {
+    var ids: i64[16];
+    var n = 0;
+    for (var k = 0; k < 16; k += 1) {
+        ids[k] = -1;
+        if (next(10) < 8) {
+            ids[k] = n;
+            n = n + 1;
+        }
+    }
+    raasta_nav_mesh_new(piece);
+    for (var c = 0; c < 16; c += 1) {
+        if (ids[c] < 0) { continue; }
+        var p: RaastaNavPoly;
+        var beside: i64[4];
+        var m = 0;
+        var i = c % 4;
+        var j = c / 4;
+        if (i > 0 && ids[c - 1] >= 0) { beside[m] = ids[c - 1]; m = m + 1; }
+        if (i < 3 && ids[c + 1] >= 0) { beside[m] = ids[c + 1]; m = m + 1; }
+        if (j > 0 && ids[c - 4] >= 0) { beside[m] = ids[c - 4]; m = m + 1; }
+        if (j < 3 && ids[c + 4] >= 0) { beside[m] = ids[c + 4]; m = m + 1; }
+        var x: f64 = 2.5 * f64_from(i);
+        var y: f64 = 2.5 * f64_from(j);
+        put(&outline, x, y);
+        put(&outline + 8, x + 2.5, y);
+        put(&outline + 16, x + 2.5, y + 2.5);
+        put(&outline + 24, x, y + 2.5);
+        raasta_nav_poly_init(&p, 0);
+        p.id = ids[c];
+        p.cost = 0.3 + f64_from(next(30)) / 10.0;
+        var e = raasta_nav_poly_set(&p, &outline, 4, &beside, m) | raasta_nav_mesh_add_poly(piece, &p, 0);
+        assert_eq(e, RAASTA_ERR_NONE, "a square of a tile");
+        raasta_nav_poly_drop(&p);
+    }
+    return 0;
+}
+
+# The square of the random world that is `i` squares of 2.5 along and `j` up: its polygon, or -1.
+fn square(i, j): i64 {
+    if (i < 0 || i >= 20 || j < 0 || j >= 16) { return -1; }
+    return cells[16 * i + j];
+}
+
+# Notes the middle, the square and the cost of every polygon of the world. Returns how many there are.
+fn known(): i64 {
+    for (var c = 0; c < 320; c += 1) { cells[c] = -1; }
+    for (var g = 0; g < world.count; g += 1) {
+        var k = _raasta_tiled_tile_of(world, g);
+        var p: *RaastaTilePlace = _raasta_tiled_place(world, k);
+        var q: *RaastaNavPoly = _raasta_mesh_poly(_raasta_tiled_mesh(world, k), g - p.first);
+        var corner: *HVec2f = _raasta_vec2_at(q.vertices.ptr);                 # the lower left one
+        var x: f64 = corner.x;
+        var y: f64 = corner.y;
+        along[g] = 4 * p.at.x + f64_to(x / 2.5);
+        up[g] = 4 * p.at.y + f64_to(y / 2.5);
+        cells[16 * along[g] + up[g]] = g;
+        unit[g] = q.cost;
+    }
+    return world.count;
+}
+
+# The middle of the polygon g along x.
+fn x_of(g): f64 { return 2.5 * f64_from(along[g]) + 1.25; }
+
+# And along y.
+fn y_of(g): f64 { return 2.5 * f64_from(up[g]) + 1.25; }
+
+# The polygon on the side `k` of the polygon g, or -1.
+fn beside(g, k): i64 {
+    return square(along[g] + (k == 0) - (k == 1), up[g] + (k == 2) - (k == 3));
+}
+
+# Holds a path that starts and ends in the middles of polygons to the least cost that trying every step finds.
+fn judged(from, to): i64 {
+    for (var g = 0; g < world.count; g += 1) { least[g] = F64_INFINITY; }
+    least[from] = 0.0;
+    var more = 1;
+    while (more == 1) {
+        more = 0;
+        for (var i = 0; i < world.count; i += 1) {
+            if (least[i] == F64_INFINITY) { continue; }
+            for (var k = 0; k < 4; k += 1) {
+                var j = beside(i, k);
+                if (j < 0) { continue; }
+                var cost: f64 = least[i] + 2.5 * unit[j];
+                if (cost < least[j] - 0.000000001) {
+                    least[j] = cost;
+                    more = 1;
+                }
+            }
+        }
+    }
+    if (path.len == 0) { return least[to] == F64_INFINITY; }
+    var here = from;
+    var paid: f64 = 0.0;
+    for (var k = 0; k < path.len; k += 1) {
+        var p: *HVec2f = _raasta_vec2_at(path.ptr + 8 * k);
+        var x: f64 = p.x;
+        var y: f64 = p.y;
+        var g2 = square(f64_to(x / 2.5), f64_to(y / 2.5));
+        if (g2 < 0 || (k == 0 && g2 != from)) { return 0; }
+        if (x != x_of(g2) || y != y_of(g2)) { return 0; }
+        if (k > 0) {
+            var next_to = 0;
+            for (var way = 0; way < 4; way += 1) { next_to = next_to + (beside(here, way) == g2); }
+            if (next_to != 1) { return 0; }
+            paid = paid + 2.5 * unit[g2];
+        }
+        here = g2;
+    }
+    return here == to && f64_abs(paid - least[to]) < 0.000001;
+}
+
+# tiled.rs, the search against one that knows the whole world.
+fn ported_worlds() {
+    test_group("1.1.0's test of random worlds");
+    # rust src/tiled.rs: tiled_search_matches_global_graph_search
+    var found = 0;
+    var good = 1;
+    for (var trial = 0; trial < 6; trial += 1) {
+        fresh();
+        for (var k = 0; k < 20; k += 1) {
+            if (next(10) < 9) {
+                holes();
+                load(k % 5, k / 5);
+            }
+        }
+        join();
+        for (var edit = 0; edit < 3; edit += 1) {
+            var x = next(5);
+            var y = next(4);
+            if (edit == 1) { raasta_tiled_nav_mesh_unload_tile(world, tile(x, y)); }
+            if (edit == 2) {
+                holes();
+                load(x, y);
+                var e = raasta_tiled_nav_mesh_rebuild_tile_connections(world, tile(x, y), 0);
+                assert_eq(e, RAASTA_ERR_NONE, "a tile is joined");
+            }
+            var n = known();
+            for (var turn = 0; turn < 25; turn += 1) {
+                var a = next(n);
+                var b = next(n);
+                if (_raasta_tiled_tile_of(world, a) == _raasta_tiled_tile_of(world, b)) { continue; }
+                found = found + (way(x_of(a), y_of(a), x_of(b), y_of(b)) > 0);
+                good = good & judged(a, b);
+            }
+        }
+    }
+    assert(good == 1 && found > 100, "each path is a cheapest one");
+    return 0;
+}
+
+# 1 when `err` has the code `e` and that text. It is forgotten then.
+fn refused(err: *RaastaError, e, code, why: cstring): i64 {
+    var good = e == code && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    if (good == 0) {
+        str_print(str_new(err.msg.ptr, err.msg.len));
+        println("");
+    }
+    raasta_error_drop(err);
+    return good;
+}
+
+# 1 when the two worlds have the same document and the same joins.
+fn same_world(a: *RaastaTiledNavMesh, b: *RaastaTiledNavMesh): i64 {
+    var one: RaastaBuf;
+    var two: RaastaBuf;
+    raasta_buf_init(&one, 0);
+    raasta_buf_init(&two, 0);
+    var e = raasta_tiled_nav_mesh_to_json(a, &one) | raasta_tiled_nav_mesh_to_json(b, &two);
+    var same = e == RAASTA_ERR_NONE && one.len == two.len && memeq(one.ptr, two.ptr, one.len) == 1;
+    var cost: f64 = a.least;
+    var other: f64 = b.least;
+    same = same && a.count == b.count && cost == other && a.nodes.len == b.nodes.len && a.links.len == b.links.len;
+    if (same == 1 && a.count > 0) { same = memeq(a.nodes.ptr, b.nodes.ptr, 8 * a.count) == 1; }
+    for (var k = 0; k < a.tiles.len && same == 1; k += 1) {
+        var p: *RaastaTilePlace = _raasta_tiled_place(a, k);
+        var q: *RaastaTilePlace = _raasta_tiled_place(b, k);
+        same = p.first == q.first;
+    }
+    raasta_buf_drop(&one);
+    raasta_buf_drop(&two);
+    return same;
+}
+
+# What is refused, with the world as it was.
+fn refusals() {
+    test_group("what is refused");
+    var err: RaastaError;
+    var kept: RaastaTiledNavMesh;
+    var c: RaastaTileCoord;
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    raasta_error_init(&err, 0);
+    fresh();
+    full();
+    load(0, 0);
+    load(1, 0);
+    join();
+    assert_eq(raasta_tiled_nav_mesh_clone(&kept, world), RAASTA_ERR_NONE, "a copy");
+    for (var k = 0; k < 6; k += 1) {
+        var size: f32 = 0.0;
+        if (k == 1) { size = -1.0; }
+        if (k == 2) { size = F32_NAN; }
+        if (k == 3) { size = F32_INFINITY; }
+        if (k == 4) { size = -F32_INFINITY; }
+        if (k == 5) { size = -0.0; }
+        assert_eq(raasta_tiled_nav_mesh_new(world, size), bad, "a size that is none");
+    }
+    var least_size: f32 = 0.000000000000000000000000000000000000000000001;
+    var small: RaastaTiledNavMesh;
+    raasta_tiled_nav_mesh_init(&small, 0);
+    assert_eq(raasta_tiled_nav_mesh_new(&small, least_size), RAASTA_ERR_NONE, "the least f32 is one");
+    c.x = 4;
+    c.y = 5;
+    assert_eq(raasta_tile_coord_new(&c, 2147483648, 0) & raasta_tile_coord_new(&c, 0, -2147483649), bad, "no i32s");
+    assert_eq(raasta_tile_coord_new(&c, -2147483649, 0) & raasta_tile_coord_new(&c, 0, 2147483648), bad, "... at all");
+    assert(c.x == 4 && c.y == 5, "... leave what was there");
+    put(&outline, 0.0, 0.0);
+    put(&outline + 8, 2.0, 2.0);
+    put(&outline + 16, 2.0, 0.0);
+    put(&outline + 24, 0.0, 2.0);
+    var e = raasta_tiled_nav_mesh_rebake_tile(world, tile(0, 0), &outline, 4, &err);
+    assert_eq(refused(&err, e, bad, "an outline that touches or crosses itself"), 1, "a bow");
+    e = raasta_tiled_nav_mesh_rebake_tile(world, tile(5, 5), &outline, -1, &err);
+    assert_eq(refused(&err, e, bad, "a count of vertices below 0"), 1, "fewer than no corners");
+    put(&outline, F64_NAN, 0.0);
+    e = raasta_tiled_nav_mesh_rebake_tile(world, tile(5, 5), &outline, 4, &err);
+    assert_eq(refused(&err, e, bad, "a vertex that is not finite"), 1, "a NaN");
+    assert(same_world(world, &kept) == 1 && polys(5, 5) == -1, "the world is as it was");
+    raasta_tiled_nav_mesh_drop(&kept);
+
+    # A position that is nowhere is in no tile, and has no path.
+    for (var k = 0; k < 6; k += 1) {
+        var p: HVec2f;
+        put(&p, 5.0, 5.0);
+        var bits = 2139095040 + 4194304 * (k / 4);
+        if (k / 2 == 1) { bits = 4286578688; }
+        store32(&p + 4 * (k % 2), bits);
+        c.x = 7;
+        assert(raasta_tiled_nav_mesh_world_to_tile(world, &p, &c) == 0 && c.x == 7, "in no tile");
+        var q: HVec2f;
+        put(&q, 5.0, 5.0);
+        e = raasta_tiled_nav_mesh_find_path(world, &p, &q, &path, 0);
+        assert(e == RAASTA_ERR_NONE && path.len == 0, "no path from it");
+        e = raasta_tiled_nav_mesh_find_path(world, &q, &p, &path, 0);
+        assert(e == RAASTA_ERR_NONE && path.len == 0, "... or to it");
+    }
+    return 0;
+}
+
+# 1 when the document `doc` is refused as a world, or as what `kind` says, for that reason.
+fn unread(kind, doc: cstring, why: cstring): i64 {
+    var err: RaastaError;
+    var there: RaastaNavTile;
+    var c: RaastaTileCoord;
+    var g: RaastaGlobalPolyId;
+    raasta_error_init(&err, 0);
+    raasta_nav_tile_init(&there, 0);
+    c.x = 7;
+    g.local = 7;
+    var had = world.tiles.len;
+    var n = strlen(doc);
+    var e = RAASTA_ERR_NONE;
+    if (kind == 0) { e = raasta_tiled_nav_mesh_from_json(world, doc, n, &err); }
+    if (kind == 1) { e = raasta_nav_tile_from_json(&there, doc, n, &err); }
+    if (kind == 2) { e = raasta_tile_coord_from_json(&c, doc, n, &err); }
+    if (kind == 3) { e = raasta_global_poly_id_from_json(&g, doc, n, &err); }
+    var kept = world.tiles.len == had && there.mesh.polys.len == 0 && c.x == 7 && g.local == 7;
+    return refused(&err, e, RAASTA_ERR_DESERIALIZE, why) & kept;
+}
+
+# Documents that are none, and what is said of them; and what is written.
+fn documents() {
+    test_group("documents");
+    fresh();
+    full();
+    load(0, 0);
+    var size = "tile_size: the size of a tile must be finite and positive";
+    assert_eq(unread(0, "{}", "tile_size: missing"), 1, "a world without anything");
+    assert_eq(unread(0, "[0,[],[]]", size), 1, "tiles of size 0");
+    assert_eq(unread(0, "[1e39,[],[]]", size), 1, "... and without an end");
+    assert_eq(unread(0, "[1,[]]", "connections: missing"), 1, "no joins");
+    assert_eq(unread(0, "[1,{},[]]", "tiles: expected an array"), 1, "tiles that are no list");
+    var pair = "tiles: expected an array of a tile's coordinates and a tile";
+    assert_eq(unread(0, "[1,[[[0,0]]],[]]", pair), 1, "a tile without its mesh");
+    assert_eq(unread(0, "[1,[[[0,0],[[[]],[0,0]]],7],[]]", pair), 1, "... and one behind a good one that is none");
+    assert_eq(unread(0, "[1,[[[0,0],[[[]],[0,0]]],[[1,0],[[7],[0,0]]]],[]]", "polys: expected an array"), 1, "a mesh");
+    assert_eq(unread(0, "[1,[],7]", "connections: expected an array"), 1, "joins that are no list");
+    assert_eq(unread(0, "[1,[],[[[[0,0],0],[[0,0],-1],1]]]", "local: expected a 32-bit count"), 1, "a polygon");
+    assert_eq(unread(0, "[1,[],[[[[0,0],0],[[0,0],1]]]]", "cost: missing"), 1, "a join without its cost");
+    var none = "connections: expected an object with the type's fields";
+    assert_eq(unread(0, "[1,[],[[[[0,0],0],[[0,0],1],1],7]]", none), 1, "a join behind a good one that is none");
+    var twice = "[1,[[[0,0],[[[[7,[[0,0]],[1],1,0]]],[0,0]]],[[0,0],[[[[8,[],[],1,0]]],[3,4]]]],[]]";
+    var read_e = raasta_tiled_nav_mesh_from_json(world, twice, strlen(twice), 0);
+    var held: *RaastaNavTile = raasta_tiled_nav_mesh_get_tile(world, tile(0, 0));
+    var last: *RaastaNavPoly = _raasta_mesh_poly(_raasta_nav_tile_mesh(held), 0);
+    assert(read_e == RAASTA_ERR_NONE && world.tiles.len == 1 && last.id == 8, "of one tile twice the last counts");
+    assert_eq(unread(1, "{\"mesh\":[[]]}", "origin: missing"), 1, "a tile without its corner");
+    assert_eq(unread(1, "[[[]],[0]]", "origin: expected an array of its length"), 1, "... with half of it");
+    assert_eq(unread(1, "[[[7]],[0,0]]", "polys: expected an object with the type's fields"), 1, "a polygon");
+    assert_eq(unread(2, "[0]", "y: missing"), 1, "half a tile's coordinates");
+    assert_eq(unread(3, "[[0,0]]", "local: missing"), 1, "a polygon without its id");
+
+    var g: RaastaGlobalPolyId;
+    g.tile = *tile(3, -4);
+    g.local = -1;
+    out.len = 3;
+    assert(raasta_global_poly_id_to_json(&g, &out) == RAASTA_ERR_INVALID_PARAMETER && out.len == 3, "an id below 0");
+    g.local = 4294967295;
+    out.len = 0;
+    var e = raasta_global_poly_id_to_json(&g, &out);
+    var text = "{\"tile\":{\"x\":3,\"y\":-4},\"local\":4294967295}";
+    assert(e == RAASTA_ERR_NONE && out.len == strlen(text) && memeq(out.ptr, text, out.len) == 1, "a polygon's id");
+    var h: RaastaGlobalPolyId;
+    e = raasta_global_poly_id_from_json(&h, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && raasta_global_poly_id_eq(&g, &h) == 1, "... is read again");
+    h.local = 1;
+    assert_eq(raasta_global_poly_id_eq(&g, &h), 0, "another polygon");
+    h = g;
+    h.tile.x = 1;
+    assert_eq(raasta_global_poly_id_eq(&g, &h), 0, "another tile");
+    h = g;
+    h.tile.y = 1;
+    assert_eq(raasta_global_poly_id_eq(&g, &h), 0, "... and above");
+    var c: RaastaTileCoord = g.tile;
+    c.y = 4;
+    assert(raasta_tile_coord_eq(tile(3, 4), &c) == 1 && raasta_tile_coord_eq(tile(3, 5), &c) == 0, "tiles by both");
+    assert_eq(raasta_tile_coord_eq(tile(2, 4), &c), 0, "... numbers");
+
+    # Joins that a document brings stay as they are until their tiles are joined afresh.
+    var foreign = "[10,[[[1,0],[[[[0,[[0,0],[10,0],[10,10],[0,10]],[],1,0]]],[10,0]]],"
+        + "[[0,0],[[[[0,[[0,0],[10,0],[10,10],[0,10]],[],1,0]]],[0,0]]]],"
+        + "[[[[5,5],0],[[0,0],0],1],[[[0,0],0],[[1,0],7],1],[[[1,0],0],[[0,0],0],null]]]";
+    e = raasta_tiled_nav_mesh_from_json(world, foreign, strlen(foreign), 0);
+    assert(e == RAASTA_ERR_NONE && world.tiles.len == 2 && world.joins.len == 3, "joins that lead nowhere, and one");
+    assert(way(5.0, 5.0, 15.0, 5.0) == 2 && way(15.0, 5.0, 5.0, 5.0) == 2, "... which can be gone over");
+    out.len = 0;
+    e = _raasta_buf_cstr(&out, "[") | raasta_tiled_nav_mesh_to_json(world, &out);
+    assert(e == RAASTA_ERR_NONE && load8(out.ptr) == 91 && load8(out.ptr + 1) == 123, "what is written goes behind");
+    e = raasta_tiled_nav_mesh_rebuild_tile_connections(world, tile(1, 0), 0);
+    assert(e == RAASTA_ERR_NONE && world.joins.len == 2, "a tile is joined once, and to nothing else");
+    assert_eq(raasta_tiled_nav_mesh_unload_tile(world, tile(0, 0)), 1, "a tile goes");
+    assert(world.joins.len == 0 && raasta_tiled_nav_mesh_has_tile(world, tile(1, 0)) == 1, "... with all its joins");
+    return 0;
+}
+
+# Tiles that are the world's own, and what a tile keeps to itself.
+fn places() {
+    test_group("tiles and their places");
+    raasta_tiled_nav_mesh_drop(world);
+    var size: f64 = raasta_tiled_nav_mesh_tile_size(world);
+    var nothing: f64 = world.least;
+    assert(size == 1.0 && raasta_tiled_nav_mesh_tile_count(world) == 0, "a world that was dropped");
+    assert(nothing == F64_INFINITY && world.count == 0, "... has no polygon and no cost");
+    var new: RaastaTiledNavMesh;
+    new.least = 7.0;
+    raasta_tiled_nav_mesh_init(&new, 0);
+    nothing = new.least;
+    assert(nothing == F64_INFINITY, "... as a new one");
+    fresh();
+    full();
+    for (var k = 0; k < 25; k += 1) { load((k * 7) % 25 / 5 - 2, (k * 7) % 25 % 5 - 2); }
+    var good = 1;
+    for (var k = 1; k < 25; k += 1) {
+        var p: *RaastaTilePlace = _raasta_tiled_place(world, k - 1);
+        var q: *RaastaTilePlace = _raasta_tiled_place(world, k);
+        good = good && (p.at.x < q.at.x || (p.at.x == q.at.x && p.at.y < q.at.y)) && q.first == k;
+        var x: f64 = q.tile.origin.x;
+        var y: f64 = q.tile.origin.y;
+        good = good && x == 10.0 * f64_from(q.at.x) && y == 10.0 * f64_from(q.at.y);
+    }
+    assert(good == 1 && raasta_tiled_nav_mesh_tile_count(world) == 25, "tiles by x and then y");
+    # One of the world's own meshes, while its tiles move.
+    raasta_nav_mesh_new(piece);
+    room(0, 0.0, 0.0, 10.0, 3.0, 2.0, 1, -1);
+    room(1, 0.0, 3.0, 10.0, 10.0, 0.5, 0, -1);
+    load(2, 2);
+    for (var k = 0; k < 40; k += 1) {
+        var own: *RaastaNavTile = raasta_tiled_nav_mesh_get_tile(world, tile(2, 2));
+        var e = raasta_tiled_nav_mesh_load_tile(world, tile(-3 - k, 0), _raasta_nav_tile_mesh(own), 0);
+        assert(e == RAASTA_ERR_NONE && polys(-3 - k, 0) == 2, "a copy of another tile");
+    }
+    var least_cost: f64 = world.least;
+    assert(world.count == 26 + 80 && least_cost == 0.5, "polygons, and the least cost");
+    raasta_nav_mesh_new(piece);
+    room(0, 0.0, 0.0, 10.0, 3.0, 0.25, -1, -1);
+    load(9, 9);
+    least_cost = world.least;
+    assert(least_cost == 0.25, "a cheaper tile comes");
+    raasta_tiled_nav_mesh_unload_tile(world, tile(9, 9));
+    least_cost = world.least;
+    assert(least_cost == 0.5, "... and goes");
+    # A copied tile lives on its own.
+    var copy: RaastaNavTile;
+    var e2 = raasta_nav_tile_clone(&copy, raasta_tiled_nav_mesh_get_tile(world, tile(2, 2)));
+    raasta_tiled_nav_mesh_drop(world);
+    var ox: f64 = copy.origin.x;
+    assert(e2 == RAASTA_ERR_NONE && copy.mesh.polys.len == 2 && ox == 20.0, "a tile without its world");
+    out.len = 0;
+    e2 = raasta_nav_tile_to_json(&copy, &out);
+    raasta_nav_tile_drop(&copy);
+    ox = copy.origin.x;
+    assert(e2 == RAASTA_ERR_NONE && copy.mesh.polys.len == 0 && ox == 0.0, "... until it is dropped");
+    e2 = raasta_nav_tile_from_json(&copy, out.ptr, out.len, 0);
+    ox = copy.origin.x;
+    assert(e2 == RAASTA_ERR_NONE && copy.mesh.polys.len == 2 && ox == 20.0, "... and read again");
+    raasta_nav_tile_drop(&copy);
+    return 0;
+}
+
+# The k-th pair of the sort's list: from the tile (x, y) to the right or for `up` above, between the polygons i and j.
+fn pair(b: *RaastaBuf, k, x, y, up, i, j): i64 {
+    var p: *RaastaTileJoin = _raasta_tile_join_at(b.ptr + k * sizeof(RaastaTileJoin));
+    p.from.tile.x = x;
+    p.from.tile.y = y;
+    p.from.local = i;
+    p.to.tile.x = x + 1 - up;
+    p.to.tile.y = y + up;
+    p.to.local = j;
+    p.cost = f64_from(k);
+    b.len = k + 1;
+    return 0;
+}
+
+# Pairs in every kind of disorder are put in order, and equal ones keep theirs.
+fn sorted() {
+    test_group("the order of the joins");
+    var b: RaastaBuf;
+    raasta_buf_init(&b, 0);
+    for (var turn = 0; turn < 60; turn += 1) {
+        var n = 1 + next(40);
+        b.len = 0;                             # what is sorted has a block of no more than its size
+        assert_eq(_raasta_buf_reserve(&b, 64, sizeof(RaastaTileJoin)), RAASTA_ERR_NONE, "room for pairs");
+        for (var k = 0; k < n; k += 1) {
+            var way = turn % 4;
+            if (way == 0) { pair(&b, k, next(3) - 1, next(3) - 1, next(2), next(3), next(3)); }
+            if (way == 1) { pair(&b, k, 0 - k, 0, 0, 0, 0); }                 # all the other way round
+            if (way == 2) { pair(&b, k, (k * 7) % 5, k % 2, 0, 0, k % 3); }
+            if (way == 3) { pair(&b, k, 0, 0, 0, 0, 0); }
+        }
+        var e = _raasta_tile_joins_sort(&b);
+        var good = e == RAASTA_ERR_NONE && b.len == n;
+        for (var k = 1; k < n; k += 1) {
+            var p: *RaastaTileJoin = _raasta_tile_join_at(b.ptr + (k - 1) * sizeof(RaastaTileJoin));
+            var q: *RaastaTileJoin = _raasta_tile_join_at(b.ptr + k * sizeof(RaastaTileJoin));
+            good = good && _raasta_tile_join_before(q, p) == 0;
+            var one: f64 = p.cost;
+            var two: f64 = q.cost;
+            if (_raasta_tile_join_before(p, q) == 0) { good = good && one < two; }
+        }
+        assert_eq(good, 1, "in order");
+    }
+    raasta_buf_drop(&b);
+    return 0;
+}
+
+# Rounding does not move a position onto the far border of its tile, nor over it; and corners are rounded once.
+fn borders() {
+    test_group("beside the borders of tiles");
+    var size: f64 = 10.0;
+    var a: f64 = _raasta_tile_local(-0.000000000000000000000000000001, -1, size);
+    assert(a < 10.0 && a > 9.99, "a hair left of a border");
+    a = _raasta_tile_local(0.0, -1, size);
+    assert(a == 10.0, "on it, as the tile before has it");
+    a = _raasta_tile_local(0.000000000000000000000000000001, -1, size);
+    assert(a > 10.0 && a < 10.01, "a hair right of it");
+    a = _raasta_tile_local(25.0, 2, size);
+    assert(a == 5.0, "in the middle of a tile");
+    var s: f64 = 25.953298568725586;
+    var x: f64 = _raasta_tile_origin(1599828013, s);
+    assert(x == 41520812032.0, "all but between two f32s");
+    x = _raasta_tile_origin(-1599828013, s);
+    assert(x == -41520812032.0, "... on the other side of 0");
+    x = _raasta_tile_origin(0, s);
+    assert(x == 0.0, "the first tile's");
+    return 0;
+}
+
+var given = 0;                     # blocks that the Allocator below handed out
+
+# Hands out a block of the freelist, and counts it.
+fn count_alloc(state, n): i64 {
+    given = given + 1;
+    return fl_alloc(n);
+}
+
+# Takes a block back.
+fn count_free(state, p): i64 { return fl_free(p); }
+
+# The k-th of the calls that can run out of memory, on a world that holds something. Each leaves it as it was, or a new
+# record empty: 1 when it did, or went well. The code is put at `code`.
+fn try(k, allowed, code): i64 {
+    var err: RaastaError;
+    var t: RaastaTiledNavMesh;
+    var t2: RaastaTiledNavMesh;
+    var there: RaastaNavTile;
+    var text: RaastaBuf;
+    var a: HVec2f;
+    var b: HVec2f;
+    var c: RaastaTileCoord;
+    raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
+    there.origin.x = 7.0;
+    there.origin.y = 7.0;
+    raasta_nav_tile_init(&there, 0);
+    var ox: f64 = there.origin.x;
+    var oy: f64 = there.origin.y;
+    assert(ox == 0.0 && oy == 0.0, "a new tile is at the origin");
+    if (k == 12) {                             # a new record may hold anything
+        there.origin.x = 7.0;
+        there.origin.y = 7.0;
+    }
+    raasta_tiled_nav_mesh_init(&t2, 0);
+    raasta_buf_init(&text, 0);
+    put(&a, 5.0, 5.0);
+    put(&b, 15.0, 15.0);
+    c.x = 0;
+    c.y = 0;
+    if (k == 2 || k == 4) { c.x = 5; }
+    var e = raasta_tiled_nav_mesh_clone(&t, world);
+    if (k == 10) {                             # joins in disorder, so that they are sorted
+        var p: *RaastaTileJoin = _raasta_tiled_join(&t, 0);
+        var q: *RaastaTileJoin = _raasta_tiled_join(&t, 1);
+        var held: RaastaTileJoin = *p;
+        *p = *q;
+        *q = held;
+        c.x = 9;
+    }
+    out.len = 0;
+    if (k == 6) { e = e | raasta_tiled_nav_mesh_to_json(world, &out); }
+    if (k == 7) { e = e | raasta_nav_tile_to_json(raasta_tiled_nav_mesh_get_tile(world, &c), &out); }
+    if (k == 11) { e = e | _raasta_buf_append(&text, &a, 1, 8); }
+    else {                                     # a block that has room for the first two bytes, and no more
+        e = e | _raasta_buf_cstr(&text, "[");
+        while (text.len < text.cap - 2) { e = e | _raasta_buf_cstr(&text, "."); }
+    }
+    var had = text.len;
+    whole();
+    assert_eq(e, RAASTA_ERR_NONE, "what is there before");
+    fl_fail_after(allowed);
+    if (k == 0) { e = raasta_tiled_nav_mesh_clone(&t2, &t); }
+    if (k == 1 || k == 2) { e = raasta_tiled_nav_mesh_load_tile(&t, &c, piece, &err); }
+    if (k == 3 || k == 4) { e = raasta_tiled_nav_mesh_rebake_tile(&t, &c, &outline, 4, &err); }
+    if (k == 5) { e = raasta_tiled_nav_mesh_rebuild_connections(&t, &err); }
+    if (k == 6) { e = raasta_tiled_nav_mesh_from_json(&t2, out.ptr, out.len, &err); }
+    if (k == 7) { e = raasta_nav_tile_from_json(&there, out.ptr, out.len, &err); }
+    if (k == 8) { e = raasta_tiled_nav_mesh_to_json(&t, &text); }
+    if (k == 9) { e = raasta_nav_tile_to_json(raasta_tiled_nav_mesh_get_tile(&t, &c), &text); }
+    if (k == 10) { e = raasta_tiled_nav_mesh_rebuild_tile_connections(&t, &c, &err); }
+    if (k == 11) { e = raasta_tiled_nav_mesh_find_path(&t, &a, &b, &text, &err); }
+    if (k == 12) { e = raasta_nav_tile_clone(&there, raasta_tiled_nav_mesh_get_tile(&t, &c)); }
+    if (k == 13) { e = raasta_tile_coord_to_json(&c, &text); }
+    if (k == 14) { e = raasta_global_poly_id_to_json(_raasta_global_at(t.joins.ptr), &text); }
+    fl_fail_after(0 - 1);
+    var good = 1;
+    if (e != RAASTA_ERR_NONE) {
+        good = e == RAASTA_ERR_OUT_OF_MEMORY && t2.tiles.ptr == 0 && t2.links.ptr == 0 && t2.count == 0;
+        good = good && text.len == had && there.mesh.polys.ptr == 0 && there.mesh.links.ptr == 0;
+        ox = there.origin.x;
+        oy = there.origin.y;
+        good = good && ox == 0.0 && oy == 0.0;
+        if (k != 10) { good = good && same_world(world, &t) == 1; }
+        if ((k > 0 && k < 8) || k == 10 || k == 11) { good = good && err.code == e && err.msg.len > 0; }
+        if (k == 11) { good = good && load64(text.ptr) == load64(&a); }
+        if (k == 10) { good = good && t.joins.len == world.joins.len && t.tiles.len == world.tiles.len; }
+    } else {
+        if (k == 0 || k == 6) { good = same_world(world, &t2); }
+        if (k == 1) { good = t.tiles.len == 4 && t.joins.len == 2; }
+        if (k == 2) { good = t.tiles.len == 5 && t.joins.len == 4; }
+        if (k == 3) { good = t.tiles.len == 4 && t.joins.len == 4; }
+        if (k == 4) { good = t.tiles.len == 5 && t.joins.len == 4; }
+        if (k == 5 || k == 10) { good = same_world(world, &t); }
+        if (k == 7 || k == 12) { good = there.mesh.polys.len == 1; }
+        if (k == 8 || k == 9 || k > 12) { good = text.len > had; }
+        if (k == 11) { good = text.len == 3; }
+    }
+    store64(code, e);
+    raasta_tiled_nav_mesh_drop(&t);
+    raasta_tiled_nav_mesh_drop(&t2);
+    raasta_nav_tile_drop(&there);
+    raasta_buf_drop(&text);
+    return good;
+}
+
+# What a world holds is its Allocator's `a`, whichever way it came to it, and what it held before is given back.
+fn owners(a) {
+    test_group("whose memory it is");
+    var t: RaastaTiledNavMesh;
+    var other: RaastaTiledNavMesh;
+    var there: RaastaNavTile;
+    var ten: f32 = 10.0;
+    raasta_tiled_nav_mesh_init(&t, a);
+    raasta_nav_tile_init(&there, a);
+    full();
+    var e = raasta_tiled_nav_mesh_new(&t, ten);
+    whole();
+    for (var k = 0; k < 2; k += 1) {                           # the second time each has something already
+        e = e | raasta_tiled_nav_mesh_load_tile(&t, tile(0, 0), piece, 0);
+        e = e | raasta_tiled_nav_mesh_rebake_tile(&t, tile(1, 0), &outline, 4, 0);
+        for (var x = 0; x < 2; x += 1) {
+            var held: *RaastaNavTile = raasta_tiled_nav_mesh_get_tile(&t, tile(x, 0));
+            var p: *RaastaNavPoly = raasta_nav_mesh_get_poly(_raasta_nav_tile_mesh(held), 0);
+            assert(held.mesh.polys.owner == a && held.mesh.links.owner == a, "a tile's mesh");
+            assert(p.vertices.owner == a && p.neighbors.owner == a, "... and its polygons");
+        }
+        assert(t.tiles.owner == a && t.joins.owner == a && t.nodes.owner == a && t.links.owner == a, "a world's lists");
+        e = e | raasta_tiled_nav_mesh_rebuild_connections(&t, 0);
+        assert(e == RAASTA_ERR_NONE && t.joins.owner == a && t.joins.len == 1, "joins that are new");
+        out.len = 0;
+        e = raasta_tiled_nav_mesh_to_json(&t, &out) | raasta_tiled_nav_mesh_from_json(&t, out.ptr, out.len, 0);
+        var first: *RaastaNavTile = raasta_tiled_nav_mesh_get_tile(&t, tile(0, 0));
+        assert(e == RAASTA_ERR_NONE && t.tiles.owner == a && first.mesh.points.owner == a, "a world that is read");
+        out.len = 0;
+        e = raasta_nav_tile_to_json(first, &out) | raasta_nav_tile_from_json(&there, out.ptr, out.len, 0);
+        assert(e == RAASTA_ERR_NONE && there.mesh.polys.owner == a && there.mesh.polys.len == 1, "a tile that is read");
+    }
+    e = raasta_tiled_nav_mesh_clone(&other, &t);
+    assert(e == RAASTA_ERR_NONE && other.tiles.owner == a && other.nodes.owner == a, "a copy's");
+    raasta_tiled_nav_mesh_drop(&t);
+    raasta_tiled_nav_mesh_drop(&other);
+    raasta_nav_tile_drop(&there);
+    assert(t.tiles.owner == a && t.links.owner == a && there.mesh.polys.owner == a, "... and is kept");
+    return 0;
+}
+
+# Every allocation of every call is refused in turn.
+fn memory() {
+    test_group("memory that runs out");
+    fresh();
+    full();
+    for (var k = 0; k < 4; k += 1) { load(k % 2, k / 2); }
+    join();
+    out.len = 0;
+    assert_eq(_raasta_buf_reserve(&out, 8192, 1), RAASTA_ERR_NONE, "room for a document");
+    var live = fl_live_count();
+    for (var k = 0; k < 15; k += 1) {
+        var good = 1;
+        var refusals = 0;
+        for (var allowed = 0; allowed < 90; allowed += 1) {
+            var code = 0;
+            good = good & try(k, allowed, &code);
+            if (code == RAASTA_ERR_NONE) { break; }
+            refusals = refusals + 1;
+        }
+        assert(good == 1 && refusals > 0 && refusals < 90, "a call without memory changes nothing");
+    }
+    assert_eq(fl_live_count(), live, "every block is given back");
+    var a = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    owners(a);
+    assert(given > 0 && fl_live_count() == live, "nothing of what was replaced is left");
+    # Nothing is asked for when a tile goes.
+    fl_fail_after(0);
+    var gone = raasta_tiled_nav_mesh_unload_tile(world, tile(0, 1));
+    fl_fail_after(0 - 1);
+    assert(gone == 1 && world.joins.len == 2 && way(5.0, 5.0, 15.0, 15.0) == 3, "a tile goes without any memory");
+    assert_eq(way(5.0, 5.0, 5.0, 15.0), 0, "... and with it the way there");
+    return 0;
+}
+
+# A world whose counts are past what its index can hold has no room for more, however much memory there is.
+fn most() {
+    test_group("the most that a world holds");
+    var full_count = 4294967295;
+    var t: RaastaTiledNavMesh;
+    raasta_tiled_nav_mesh_init(&t, 0);
+    t.nodes.cap = 1000 * full_count;                           # bytes that are not there: so no block has to grow
+    t.links.cap = 1000 * full_count;
+    assert_eq(_raasta_tiled_index_room(&t, full_count, 0), RAASTA_ERR_NONE, "as many polygons as there can be");
+    assert_eq(_raasta_tiled_index_room(&t, full_count + 1, 0), RAASTA_ERR_OUT_OF_MEMORY, "one more");
+    assert_eq(_raasta_tiled_index_room(&t, 0, full_count / 2), RAASTA_ERR_NONE, "as many joins");
+    assert_eq(_raasta_tiled_index_room(&t, 0, full_count / 2 + 1), RAASTA_ERR_OUT_OF_MEMORY, "one more");
+    return 0;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var t: RaastaTiledNavMesh;
+    var m: RaastaNavMesh;
+    var c: RaastaTileCoord;
+    world = &t;
+    piece = &m;
+    coord = &c;
+    raasta_tiled_nav_mesh_init(world, 0);
+    raasta_nav_mesh_init(piece, 0);
+    ported_tiles();
+    ported_joins();
+    ported_paths();
+    ported_order();
+    ported_worlds();
+    refusals();
+    documents();
+    places();
+    sorted();
+    borders();
+    most();
+    memory();
+    raasta_tiled_nav_mesh_drop(world);
+    raasta_nav_mesh_drop(piece);
+    raasta_buf_drop(&out);
+    raasta_buf_drop(&path);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

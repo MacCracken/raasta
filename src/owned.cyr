@@ -104,9 +104,15 @@ fn _raasta_buf_display(b: *RaastaBuf, x: f32): i64 {
 # RAASTA_ERR_OUT_OF_MEMORY leaves `dst` empty.
 #must_use
 fn _raasta_buf_clone(dst: *RaastaBuf, src: *RaastaBuf, esize): i64 {
-    raasta_buf_init(dst, src.owner);
+    return _raasta_buf_clone_to(dst, src, esize, src.owner);
+}
+
+# _raasta_buf_clone with memory from the Allocator `owner`.
+#must_use
+fn _raasta_buf_clone_to(dst: *RaastaBuf, src: *RaastaBuf, esize, owner): i64 {
+    raasta_buf_init(dst, owner);
     if (src.len == 0) { return RAASTA_ERR_NONE; }
-    var p = alloc_via(_raasta_buf_owner(src), src.len * esize);
+    var p = alloc_via(_raasta_buf_owner(dst), src.len * esize);
     if (p == 0) { return RAASTA_ERR_OUT_OF_MEMORY; }
     memcpy(p, src.ptr, src.len * esize);
     dst.ptr = p;

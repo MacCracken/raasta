@@ -1,0 +1,171 @@
+# tiled.bcyr — the twins of 1.1.0's benches of paths over tiles: across a small world, and a short hop in a large one,
+# whose tiles have sixteen squares each.
+#
+# A call frees the path it finds, as Rust's does. The times in docs/benchmarks-rust-v-cyrius.md hold the loop itself
+# too, whose own time is printed last. A path of another length fails the harness. What is timed besides, for which
+# 1.1.0 has no bench: a tile that is loaded into the large world, and joined to those beside it.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/tiled.cyr"
+
+enum What {
+    WAY = 0;
+    LOAD = 1;
+    JOIN = 2;
+    NOTHING = 3;
+}
+
+const CELLS = 4;
+
+var bad = 0;
+var count = 0;                     # a digest of the answers
+var world: *RaastaTiledNavMesh = 0;
+var piece: *RaastaNavMesh = 0;     # what every tile holds
+var middle: *RaastaTileCoord = 0;  # the tile that is loaded again
+var start: *HVec2f = 0;
+var goal: *HVec2f = 0;
+
+# Puts the point (x, y) at p.
+fn put(p: *HVec2f, x: f64, y: f64): i64 {
+    p.x = x;
+    p.y = y;
+    return 0;
+}
+
+# Makes the mesh of a tile: squares of 2.5, each beside up to four others.
+fn squares(): i64 {
+    var e = RAASTA_ERR_NONE;
+    for (var id = 0; id < CELLS * CELLS; id += 1) {
+        var corners: i64[4];
+        var beside: i64[4];
+        var i = id % CELLS;
+        var j = id / CELLS;
+        var x: f64 = 2.5 * f64_from(i);
+        var y: f64 = 2.5 * f64_from(j);
+        var m = 0;
+        put(&corners, x, y);
+        put(&corners + 8, x + 2.5, y);
+        put(&corners + 16, x + 2.5, y + 2.5);
+        put(&corners + 24, x, y + 2.5);
+        for (var k = 0; k < 4; k += 1) {
+            var before = (k == 0 && i > 0) || (k == 2 && j > 0);
+            var behind = (k == 1 && i + 1 < CELLS) || (k == 3 && j + 1 < CELLS);
+            if (before == 0 && behind == 0) { continue; }
+            beside[m] = id - (k == 0) + (k == 1) - CELLS * (k == 2) + CELLS * (k == 3);
+            m = m + 1;
+        }
+        var p: RaastaNavPoly;
+        raasta_nav_poly_init(&p, 0);
+        p.id = id;
+        e = e | raasta_nav_poly_set(&p, &corners, 4, &beside, m) | raasta_nav_mesh_add_poly(piece, &p, 0);
+        raasta_nav_poly_drop(&p);
+    }
+    if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
+    return 0;
+}
+
+# Makes the world one of `tiles` by `tiles`.
+fn build(tiles): i64 {
+    var ten: f32 = 10.0;
+    var e = raasta_tiled_nav_mesh_new(world, ten);
+    for (var k = 0; k < tiles * tiles; k += 1) {
+        var c: RaastaTileCoord;
+        e = e | raasta_tile_coord_new(&c, k / tiles, k % tiles);
+        e = e | raasta_tiled_nav_mesh_load_tile(world, &c, piece, 0);
+    }
+    e = e | raasta_tiled_nav_mesh_rebuild_connections(world, 0);
+    if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
+    return 0;
+}
+
+# One call.
+fn call(what): i64 {
+    var path: RaastaBuf;
+    var e = RAASTA_ERR_NONE;
+    raasta_buf_init(&path, 0);
+    match what {
+        WAY => { e = raasta_tiled_nav_mesh_find_path(world, start, goal, &path, 0); }
+        LOAD => { e = raasta_tiled_nav_mesh_load_tile(world, middle, piece, 0); }
+        JOIN => { e = raasta_tiled_nav_mesh_rebuild_tile_connections(world, middle, 0); }
+        _ => { count = count + 0; }
+    }
+    count = count + path.len;
+    raasta_buf_drop(&path);
+    if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
+    return 0;
+}
+
+# Times calls that count `each`, in windows of `n`. The least window is the figure to take, for other work on the host
+# only ever adds to one.
+fn time_calls(name: cstring, what, windows, n, each): i64 {
+    count = 0;
+    var b = bench_new(name);
+    for (var w = 0; w < windows; w += 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n; i += 1) { call(what); }
+        bench_batch_stop(b, n);
+    }
+    if (count != windows * n * each) {
+        bad = bad + 1;
+        print_num(count / (windows * n));
+        println(" is what a call counts");
+    }
+    return bench_report(b);
+}
+
+# Times the twins.
+fn main(): i64 {
+    alloc_init();
+    var t: RaastaTiledNavMesh;
+    var m: RaastaNavMesh;
+    var c: RaastaTileCoord;
+    var a: HVec2f;
+    var b: HVec2f;
+    world = &t;
+    piece = &m;
+    middle = &c;
+    start = &a;
+    goal = &b;
+    raasta_tiled_nav_mesh_init(world, 0);
+    raasta_nav_mesh_init(piece, 0);
+    squares();
+
+    build(8);
+    put(start, 1.0, 1.0);
+    put(goal, 79.0, 79.0);
+    # rust benches/benchmarks.rs: tiled_path_8x8_tiles_long
+    time_calls("tiled_path_8x8_tiles_long", WAY, 200, 10, 63);
+    build(32);
+    put(start, 151.0, 155.0);
+    put(goal, 168.0, 155.0);
+    # rust benches/benchmarks.rs: tiled_path_32x32_tiles_short
+    time_calls("tiled_path_32x32_tiles_short", WAY, 200, 500, 8);
+    if (raasta_tile_coord_new(middle, 16, 16) != RAASTA_ERR_NONE) { bad = bad + 1; }
+    time_calls("a tile loaded into 32x32", LOAD, 100, 10, 0);
+    time_calls("a tile joined in 32x32", JOIN, 100, 10, 0);
+    time_calls("the loop", NOTHING, 200, 5000, 0);
+    raasta_tiled_nav_mesh_drop(world);
+    raasta_nav_mesh_drop(piece);
+    if (bad > 0) {
+        println("a call gave another answer than it should");
+        return 1;
+    }
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

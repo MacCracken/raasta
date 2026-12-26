@@ -5,7 +5,7 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**436 of 744 tests, 41 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**457 of 744 tests, 43 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
@@ -13,7 +13,7 @@
 | M2 | 156 of 156 | 22 of 22 |  |
 | M3 | 77 of 77 | 4 of 4 |  |
 | M4 | 160 of 160 | 15 of 15 |  |
-| M5 | 29 of 62 | 0 of 2 |  |
+| M5 | 50 of 62 | 2 of 2 |  |
 | M6 | 0 of 72 | 0 of 3 |  |
 | M7 | 0 of 145 | 0 of 9 |  |
 | M8 | 0 of 32 |  |  |
@@ -700,27 +700,27 @@
 | `src/steer3d.rs` | `steer_3d_serde_roundtrip` | M7 | — |
 | `src/steer3d.rs` | `steer_output_3d_speed` | M7 | — |
 | `src/steer3d.rs` | `steer_output_3d_serde_roundtrip` | M7 | — |
-| `src/tiled.rs` | `tiled_basic` | M5 | — |
-| `src/tiled.rs` | `tiled_world_to_tile` | M5 | — |
-| `src/tiled.rs` | `tiled_same_tile_path` | M5 | — |
-| `src/tiled.rs` | `tiled_unload` | M5 | — |
-| `src/tiled.rs` | `tiled_unload_nonexistent` | M5 | — |
-| `src/tiled.rs` | `tiled_cross_tile_path` | M5 | — |
-| `src/tiled.rs` | `tiled_no_path_unloaded_tile` | M5 | — |
-| `src/tiled.rs` | `tiled_serde_roundtrip` | M5 | — |
-| `src/tiled.rs` | `tile_coord_new` | M5 | — |
-| `src/tiled.rs` | `rebake_tile` | M5 | — |
-| `src/tiled.rs` | `rebuild_tile_connections_local` | M5 | — |
-| `src/tiled.rs` | `tiled_connects_partial_border_overlap_without_shared_vertices` | M5 | — |
-| `src/tiled.rs` | `tiled_does_not_connect_polys_touching_at_a_corner` | M5 | — |
-| `src/tiled.rs` | `tiled_same_tile_falls_back_to_cross_tile_route` | M5 | — |
-| `src/tiled.rs` | `tiled_cross_tile_respects_poly_cost` | M5 | — |
-| `src/tiled.rs` | `tiled_cross_tile_cheap_polys_stay_optimal` | M5 | — |
-| `src/tiled.rs` | `tiled_load_tile_replacement_drops_stale_connections` | M5 | — |
-| `src/tiled.rs` | `tiled_extreme_tile_coords_do_not_overflow` | M5 | — |
-| `src/tiled.rs` | `tiled_results_independent_of_hash_order` | M5 | — |
-| `src/tiled.rs` | `tiled_search_matches_global_graph_search` | M5 | — |
-| `src/tiled.rs` | `tiled_deserialized_mesh_rebuilds_its_query_index` | M5 | — |
+| `src/tiled.rs` | `tiled_basic` | M5 | `tests/tiled.tcyr:139` |
+| `src/tiled.rs` | `tiled_world_to_tile` | M5 | `tests/tiled.tcyr:159` |
+| `src/tiled.rs` | `tiled_same_tile_path` | M5 | `tests/tiled.tcyr:145` |
+| `src/tiled.rs` | `tiled_unload` | M5 | `tests/tiled.tcyr:153` |
+| `src/tiled.rs` | `tiled_unload_nonexistent` | M5 | `tests/tiled.tcyr:157` |
+| `src/tiled.rs` | `tiled_cross_tile_path` | M5 | `tests/tiled.tcyr:184` |
+| `src/tiled.rs` | `tiled_no_path_unloaded_tile` | M5 | `tests/tiled.tcyr:147` |
+| `src/tiled.rs` | `tiled_serde_roundtrip` | M5 | `tests/tiled.tcyr:149` |
+| `src/tiled.rs` | `tile_coord_new` | M5 | `tests/tiled.tcyr:162` |
+| `src/tiled.rs` | `rebake_tile` | M5 | `tests/tiled.tcyr:173` |
+| `src/tiled.rs` | `rebuild_tile_connections_local` | M5 | `tests/tiled.tcyr:191` |
+| `src/tiled.rs` | `tiled_connects_partial_border_overlap_without_shared_vertices` | M5 | `tests/tiled.tcyr:195` |
+| `src/tiled.rs` | `tiled_does_not_connect_polys_touching_at_a_corner` | M5 | `tests/tiled.tcyr:203` |
+| `src/tiled.rs` | `tiled_same_tile_falls_back_to_cross_tile_route` | M5 | `tests/tiled.tcyr:226` |
+| `src/tiled.rs` | `tiled_cross_tile_respects_poly_cost` | M5 | `tests/tiled.tcyr:246` |
+| `src/tiled.rs` | `tiled_cross_tile_cheap_polys_stay_optimal` | M5 | `tests/tiled.tcyr:257` |
+| `src/tiled.rs` | `tiled_load_tile_replacement_drops_stale_connections` | M5 | `tests/tiled.tcyr:210` |
+| `src/tiled.rs` | `tiled_extreme_tile_coords_do_not_overflow` | M5 | `tests/tiled.tcyr:287` |
+| `src/tiled.rs` | `tiled_results_independent_of_hash_order` | M5 | `tests/tiled.tcyr:303` |
+| `src/tiled.rs` | `tiled_search_matches_global_graph_search` | M5 | `tests/tiled.tcyr:460` |
+| `src/tiled.rs` | `tiled_deserialized_mesh_rebuilds_its_query_index` | M5 | `tests/tiled.tcyr:272` |
 | `src/triangulate.rs` | `triangle_passthrough` | M4 | `tests/triangulate.tcyr:144` |
 | `src/triangulate.rs` | `square_two_triangles` | M4 | `tests/triangulate.tcyr:150` |
 | `src/triangulate.rs` | `pentagon` | M4 | `tests/triangulate.tcyr:153` |
@@ -818,8 +818,8 @@
 | `benches/benchmarks.rs` | `collider_nav_20x20` | M6 | — |
 | `benches/benchmarks.rs` | `heightfield_bake_20x20` | M6 | — |
 | `benches/benchmarks.rs` | `heightfield_bake_obstacles` | M6 | — |
-| `benches/benchmarks.rs` | `tiled_path_8x8_tiles_long` | M5 | — |
-| `benches/benchmarks.rs` | `tiled_path_32x32_tiles_short` | M5 | — |
+| `benches/benchmarks.rs` | `tiled_path_8x8_tiles_long` | M5 | `tests/tiled.bcyr:150` |
+| `benches/benchmarks.rs` | `tiled_path_32x32_tiles_short` | M5 | `tests/tiled.bcyr:155` |
 | `benches/benchmarks.rs` | `partial_path_50x50_blocked` | M2 | `tests/grid.bcyr:156` |
 | `examples/basic.rs` | `main` | M9 | — |
 | `examples/navmesh.rs` | `main` | M9 | — |

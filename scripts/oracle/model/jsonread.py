@@ -291,6 +291,9 @@ class Reader:
             return None
         if m := re.fullmatch(r"Vec<(.+)>", ty):
             return self.seq((), m[1])
+        if (m := re.fullmatch(r"HashMap<(\w+),(\w+)>", ty)) and m[1] in J.STRUCTS:       # deserialize_tile_map: pairs, of which the last for a key counts
+            held = {tuple(k): v for k, v in self.seq((), f"({m[1]},{m[2]})")}
+            return [[list(k), held[k]] for k in sorted(held)]
         return self.seq(J.items(ty, None))                   # a vector, an array or a tuple; a ValueError for a type without a reader
 
 
@@ -325,7 +328,14 @@ def path_corridor(_, value):
     return [polys, position, goal, min(current, max(len(polys) - 1, 0))]
 
 
-CHECKS = {"NavGrid": nav_grid, "InfluenceMap": influence_map, "PathCorridor": path_corridor}
+def tiled_nav_mesh(r, value):
+    """1.1.0 takes any size. With one that is not above 0 no position is in a tile, and the port refuses it."""
+    if not (math.isfinite(value[0]) and value[0] > 0.0):
+        r.mapped.add("a tile size that is not finite and above 0")
+    return value
+
+
+CHECKS = {"TiledNavMesh": tiled_nav_mesh, "NavGrid": nav_grid, "InfluenceMap": influence_map, "PathCorridor": path_corridor}
 
 
 def read(ty, doc):
@@ -352,6 +362,9 @@ def self_checks():
                           ("NavGrid", b'[2,1,1,[18446744073709551615],[0,null],false]',
                            '{"width":2,"height":1,"cell_size":1.0,"walkable":[18446744073709551615],"costs":[1.1920929e-7,null],"allow_diagonal":false}'),
                           ("PathCorridor", b"[[3,4],[1,2],[3,4],7]", '{"polys":[3,4],"position":[1.0,2.0],"goal":[3.0,4.0],"current_idx":1}'),
+                          ("TiledNavMesh", b'[5,[[[1,0],[[[]],[5,0]]],[[0,7],[[[]],[1,2]]],[[1,0],[[[]],[3,4]]]],[[[[0,7],1],[[9,9],2],null]]]',
+                           '{"tile_size":5.0,"tiles":[[{"x":0,"y":7},{"mesh":{"polys":[]},"origin":[1.0,2.0]}],[{"x":1,"y":0},{"mesh":{"polys":[]},"origin":[3.0,4.0]}]],'
+                           '"connections":[{"from":{"tile":{"x":0,"y":7},"local":1},"to":{"tile":{"x":9,"y":9},"local":2},"cost":null}]}'),
                           ("InfluenceMap", b"[1,2,1e39,[1,-2]]", '{"width":1,"height":2,"cell_size":3.4028235e+38,"values":[1.0,-2.0]}')):
         v, *_ = read(ty, doc)
         assert J.text(ty, v)[0] == want, (ty, doc, v)

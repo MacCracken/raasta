@@ -43,7 +43,8 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M4 part 4: `mesh_carve` and `mesh_erode`: obstacles, paths round them, and the mesh for an agent with a radius | done 2026-12-25 |
 | M4 part 5: `smooth`, `smooth_round` and `corridor`: strings, for a point and for a radius, and path corridors; and the close of M4 | done 2026-12-26 |
 | M5 part 1: `mesh3d`: the mesh in space, its queries, paths and formats | done 2026-12-26 |
-| M5 parts 2 and 3: `tiled`, `multilayer`; M6–M9 | — |
+| M5 part 2: `tiled`: the mesh in tiles, what is joined, its paths and documents | done 2026-12-26 |
+| M5 part 3: `multilayer`; M6–M9 | — |
 
 The split of M0 to M4 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
 written** (plan §5).
@@ -475,6 +476,19 @@ written** (plan §5).
 - **Speed**: 1.1.0 has nothing to compare with. On the busy host `find_poly_at` takes 0.055 ms on 1,024 polygons, and a path from corner to corner 0.52 ms; the flat mesh takes 0.014 and 0.35.
 - **Planted faults**: 886 of 945, and the other 59 change no answer that any row shows. In the model the sweeps find 152 of 183, golden rows six more, and 25 change nothing. In the gate 46 of 46, and it passed whole at the first run. See [`port-parity.md`](port-parity.md).
 
+### M5 part 2, 2026-12-26
+
+- **`tiled`**: a world in tiles that come and go: loaded, unloaded, baked again; joined over their borders, one by one or all at once; in which tile a position is; paths over all of them; and 1.1.0's JSON.
+- **How it is kept**: the tiles by their place, and the polygons counted through all of them. A search makes the memory of a tile ready when it comes to it, so a short path costs the same in a world of
+  any size, as 1.1.0 has it. A tile that is loaded, joined or unloaded goes over all polygons and joins once.
+- **Nothing is half done**: a change that fails leaves the world as it was, also a tile that is baked again. Unloading needs no memory.
+- **Two small differences** are new (ADR 005 rows 145 and 146): how answers and refusals come out, and a polygon that no path can go over is joined to nothing. No new choice came up.
+- **The model was corrected first** in three things: middles of polygons without corners, joins of polygons that are nowhere or have another's id, and a tile's stored origin, which was rounded twice. The sweeps ask for all three.
+- **Golden rows**: `tiled` with 914, most of them scripts of many steps; 50,712 in twenty-six modules. All sweeps: 600,458 cases, 0 wrong; without any one of the 77 repairs the truth objects.
+- **All 21 of `tiled.rs`'s tests** are ported, and its two bench twins. The suite `tiled.tcyr`, and a nineteenth fuzzer.
+- **Speed**: not in the record yet, as the host is busy (load 8 to 25). There the long path across 64 tiles took 0.23 ms, where 1.1.0 took 0.32, and the short one among 1,024 tiles 0.010 ms, where 1.1.0 took 0.0035.
+- **Planted faults**: 673 of 721, and the other 48 change no answer. In the model the sweeps find 114 of 142, golden rows two more, and 26 change nothing. In the gate 46 of 46. See [`port-parity.md`](port-parity.md).
+
 ## Open questions
 
 - **For M8**: sakshi keeps one stack of spans for the whole process, so `parallel`'s workers must open none.
@@ -495,12 +509,12 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch`, `hpa`, `plane`, `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `mesh_erode`, `smooth`, `smooth_round`, `corridor`, `mesh3d` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch`, `hpa`, `plane`, `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `mesh_erode`, `smooth`, `smooth_round`, `corridor`, `mesh3d`, `tiled` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Twenty-five suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (49,248 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523), `hpa.tcyr` (211), `triangulate.tcyr` (104), `mesh.tcyr` (479), `offmesh.tcyr` (207), `mesh_search.tcyr` (361), `mesh_carve.tcyr` (281), `mesh_erode.tcyr` (165), `smooth.tcyr` (192), `corridor.tcyr` (214), `mesh3d.tcyr` (516) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+Twenty-six suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (50,162 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523), `hpa.tcyr` (211), `triangulate.tcyr` (104), `mesh.tcyr` (479), `offmesh.tcyr` (207), `mesh_search.tcyr` (361), `mesh_carve.tcyr` (281), `mesh_erode.tcyr` (165), `smooth.tcyr` (192), `corridor.tcyr` (214), `mesh3d.tcyr` (516), `tiled.tcyr` (3,312) and `logging.tcyr` (550 golden rows and 44 assertions). `raasta.fcyr` fuzzes the foundation with memory that
 runs out, `json.fcyr` damages 105,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition. `grid_theta.fcyr` does the same for sight, legs and the paths at any angle over 4,000 more. `grid_flow.fcyr` holds the fields over 6,000 grids to least costs found by trying every step, and `influence.fcyr` keeps 3,000 maps
 beside a plain list of their values. `dstar.fcyr` changes 3,000 grids under an agent that moves, and holds each path and step to a plain solver. `batch.fcyr` runs 900 rounds of searches and batches over maps that change,
 with memory that runs out, and holds each answer to a plain solver. `hpa.fcyr` asks for paths over 1,300 graphs while their maps change, and holds each to what can be walked now. `triangulate.fcyr` cuts 12,000 outlines, simple and tangled, and joins
@@ -509,10 +523,10 @@ heaps of triangles, with memory that runs out, and holds the areas and the conve
 and holds each to the least costs that it finds by trying every step until none gets cheaper. `mesh_carve.fcyr` puts obstacles over 3,000 meshes and takes them out again, and holds what they block to
 whole numbers and each path to one that a filter gives. `mesh_erode.fcyr` erodes 1,200 plans of rooms, and measures how far what is left is from every wall, and whether each step that was there still is. `smooth.fcyr` pulls strings through 12,000 random sleeves and as many heaps of portals of any bits, and judges in whole numbers
 that a point's string is the shortest, and that an agent's keeps the distance that it tells. `corridor.fcyr` moves, pushes and turns agents on 1,200 boards of squares whose doors open and close, and holds every corridor to be a chain, and every string to keep off the walls.
-`mesh3d.fcyr` asks 4,000 grounds of level tiles, ramps and walls, on one floor or two, for points, heights, random points and paths, judges them in whole numbers and by trying every step, and writes, damages and reads each.
-`raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr`, `hpa.bcyr`, `triangulate.bcyr`, `mesh.bcyr`, `mesh_search.bcyr`, `mesh_carve.bcyr`, `mesh_erode.bcyr` and `smooth.bcyr` hold the bench twins.
+`mesh3d.fcyr` asks 4,000 grounds of level tiles, ramps and walls, on one floor or two, for points, heights, random points and paths, judges them in whole numbers and by trying every step, and writes, damages and reads each. `tiled.fcyr` changes 700 worlds of nine tiles, with memory that runs out, keeps a table of what is joined beside them, and holds every path to the cheapest.
+`raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr`, `hpa.bcyr`, `triangulate.bcyr`, `mesh.bcyr`, `mesh_search.bcyr`, `mesh_carve.bcyr`, `mesh_erode.bcyr`, `smooth.bcyr` and `tiled.bcyr` hold the bench twins.
 
-The Rust test ledger stands at 436 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 41 have their twins.
+The Rust test ledger stands at 457 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 43 have their twins.
 
 ## Dependencies
 
@@ -529,12 +543,12 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M5 part 2: `tiled`, and then part 3: `multilayer`, and the close of M5 (plan §7), each on the maintainer's word.
+M5 part 3: `multilayer`, and the close of M5 (plan §7), on the maintainer's word.
 
-**For parts 2 and 3**: a path must not lead through a polygon without corners (ADR 005 row 134). The model's `tiled` and `multilayer` have middles of their own, which do
-not know that yet; `mesh3d`'s does. Both can search with `_raasta_ways_run` in `mesh_search`, which asks the mesh for the ways that lead on. Floors above each other are
+**For part 3**: a path must not lead through a polygon without corners (ADR 005 row 134). The model's `multilayer` has middles of its own, which do
+not know that yet; those of `mesh3d` and `tiled` do. It can search with `_raasta_ways_run` in `mesh_search`, which asks the mesh for the ways that lead on. Floors above each other are
 `multilayer`'s: `RaastaPathCorridor` works on one mesh, whose polygons are taken to lie side by side (row 142).
 
 **Backlog, not for 2.0.0**: `raasta_path_corridor_smooth_path` works out the walls of the whole mesh on each call. A caller with many agents would want to do that once for a mesh.
 
-**On a quiet host**: seventeen bench twins, marked "— ³" in [`benchmarks-rust-v-cyrius.md`](../benchmarks-rust-v-cyrius.md).
+**On a quiet host**: nineteen bench twins, marked "— ³" in [`benchmarks-rust-v-cyrius.md`](../benchmarks-rust-v-cyrius.md).

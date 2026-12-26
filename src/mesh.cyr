@@ -416,27 +416,37 @@ fn raasta_nav_mesh_drop(m: *RaastaNavMesh): i64 {
     return raasta_nav_mesh_init(m, m.polys.owner);
 }
 
-# Copies the buffer of `src` at `offset`, whose elements have `esize` bytes, to that of `dst`.
+# Copies the buffer of `src` at `offset`, whose elements have `esize` bytes, to that of `dst`, with memory from `owner`.
 #must_use
-fn _raasta_mesh_copy(dst: *RaastaNavMesh, src: *RaastaNavMesh, offset, esize): i64 {
-    return _raasta_buf_clone(_raasta_mesh_buf(dst, offset), _raasta_mesh_buf(src, offset), esize);
+fn _raasta_mesh_copy(dst: *RaastaNavMesh, src: *RaastaNavMesh, offset, esize, owner): i64 {
+    return _raasta_buf_clone_to(_raasta_mesh_buf(dst, offset), _raasta_mesh_buf(src, offset), esize, owner);
 }
 
 # Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
 # `dst` as raasta_nav_mesh_init does.
 #must_use
 fn raasta_nav_mesh_clone(dst: *RaastaNavMesh, src: *RaastaNavMesh): i64 {
-    raasta_nav_mesh_init(dst, src.polys.owner);
-    var e = _raasta_mesh_copy(dst, src, offsetof(RaastaNavMesh, polys), sizeof(RaastaNavPoly));
-    e = e | _raasta_mesh_copy(dst, src, offsetof(RaastaNavMesh, shapes), sizeof(RaastaPolyShape));
-    e = e | _raasta_mesh_copy(dst, src, offsetof(RaastaNavMesh, points), sizeof(HVec2f));
-    e = e | _raasta_mesh_copy(dst, src, offsetof(RaastaNavMesh, links), 8);
+    return _raasta_mesh_clone_to(dst, src, src.polys.owner);
+}
+
+# raasta_nav_mesh_clone with memory from the Allocator `owner`.
+#must_use
+fn _raasta_mesh_clone_to(dst: *RaastaNavMesh, src: *RaastaNavMesh, owner): i64 {
+    var e = _raasta_mesh_copy(dst, src, offsetof(RaastaNavMesh, polys), sizeof(RaastaNavPoly), owner);
+    e = e | _raasta_mesh_copy(dst, src, offsetof(RaastaNavMesh, shapes), sizeof(RaastaPolyShape), owner);
+    e = e | _raasta_mesh_copy(dst, src, offsetof(RaastaNavMesh, points), sizeof(HVec2f), owner);
+    e = e | _raasta_mesh_copy(dst, src, offsetof(RaastaNavMesh, links), 8, owner);
     if (e != RAASTA_ERR_NONE) {
         raasta_nav_mesh_drop(dst);
         return e;
     }
     dst.min_cost = src.min_cost;
     _raasta_mesh_views(dst);
+    for (var k = 0; k < dst.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(dst, k);
+        p.vertices.owner = owner;
+        p.neighbors.owner = owner;
+    }
     return e;
 }
 

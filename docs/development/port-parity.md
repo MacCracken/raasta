@@ -582,6 +582,38 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Meshes in tiles, M5 part 2
+
+**The model was corrected first**, in three things that P4's sweeps had not asked about:
+
+- **What is joined.** A polygon with a corner that is no number was joined to the next tile, at a cost that is none, and one whose id is another's lent that one its border: a path went from a polygon in the middle of a tile straight into the next.
+  Neither is joined now (ADR 005 row 146).
+- **Polygons without corners** had their middle at the tile's corner, and paths led through them, as in the flat mesh before M4 (row 134).
+- **The origin that a tile stores** is k·size, which can need 55 bits. Rounded to an f64 and then to an f32, it is wrong where the f64 lies in the middle between two f32s and the product does not. A random tile never shows it; tiles made for it do, 910 of 5,600.
+  An f64 that something was cut from gets an odd last bit now, which keeps the second rounding right.
+
+The first replay agreed on 909 of 913 rows. The other four were outlines that cannot be baked: the port refuses them and keeps the tile, as was noted for M5 above, and the model had baked them to nothing.
+
+**The fuzzer found nothing**, with its own seed and 46 others: 700 worlds each, whose tiles are loaded, unloaded, baked and joined at random, with memory that runs out. It keeps a table of what is joined beside the world, and holds each path to the cheapest that going over all
+polygons finds, in the tile that has both ends first. Neither did other golden rows: twelve other seeds of the generators, 10,152 rows, all alike.
+
+**The index was made twice.** A first form counted each polygon's links and then laid them side by side, in two passes over all joins. The second chains them in one pass, which makes loading a tile into a world of 1,024 tiles about 1.7 times as fast. 1.1.0 has no bench for that.
+
+**Planted faults: 673 of 721 are caught** in `tiled` and in what `mesh_search`, `mesh` and `owned` gained, by the golden rows, the suites and the fuzzers: every simple change of every line. An untouched copy passes. The 48 that are left change no answer:
+
+- fifteen move a tie, or a test against 0 where 0 gives the same, and eight add an offset of 0 the other way;
+- fourteen take away a quick look before an exact one, or a hint where to look first;
+- six take away a trace span, which only the build with `RAASTA_LOGGING` shows, and three go on after an error that is reported anyway;
+- two change a bound of the search that stays one.
+
+The first round left 60 of 724. **Nine were gaps**, and are closed: a way in one tile that ends at the world's first polygon, though a cheaper one goes round; the least cost when a cheap tile goes; where a new or a failed copy of a tile lies; text that is cut off when memory runs out; a tile that a document has twice,
+whose first mesh was not given back; and the name in a refusal. Three lines did nothing, and are gone.
+
+**Do the sweeps see a fault?** 142, made in the same way in the model: 114 are found by a share of each sweep, and golden rows see two more. Twenty-six change nothing: branches that only 1.1.0's own rules reach, ties, and the order in which the tiles about a position are asked.
+
+**The gate** objected once at the first run: every step passed on x86_64, PE (wine) and aarch64 (qemu), but the compiler warned that the new fuzzer keeps 197 KB of static data, and the gate takes no warning. Its tables come from allocated memory now, and the
+group that runs the fuzzers, with its planted faults, was run again and passed. 600,458 sweep cases with 0 wrong, each of the 77 repairs needed, and 46 of 46 planted faults caught.
+
 ## Meshes in space, M5 part 1
 
 **The model was corrected first**, as for the flat mesh in M4: no path leads through a polygon without corners or with one that is not finite, and random numbers are held to 0 to 1 (ADR 005 rows 129, 130

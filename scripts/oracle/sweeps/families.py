@@ -468,6 +468,11 @@ def tile_places(rng, rules, t):
         k = tuple(k)
         want = tuple(nearest32(c * q(size)) for c in k)
         t.add("origin", wrong="" if tiles.origin(k) == want else f"{tiles.origin(k)}, not {want}", says=f"{k} size {size}")
+        s, off = rng.randrange(2 ** 23 + 1, 2 ** 24, 2), rng.choice((1, -1))    # one part in 2⁵⁵ beside the middle of two f32s, which a product in f64 is on
+        j = (2 ** 30 + off) * pow(s, -1, 2 ** 31) % 2 ** 31
+        s, j = s * 2.0 ** rng.randint(-24, -18), (j, -j)
+        got, want = TiledNavMesh(s, rules).origin(j), tuple(nearest32(c * q(s)) for c in j)
+        t.add("origin, all but between two f32s", wrong="" if got == want else f"{got}, not {want}", says=f"{j} size {s}")
         m = tuple(c + rng.choice((-1, 0, 1, rng.randint(-4, 4))) for c in k)     # thin ground on both sides of a border, or tiles away from it
         one, two = ([(M.f32(size * a), M.f32(size * b)) for a, b in ((x, y), (x + w, y), (x + w, y + w), (x, y + w))]
                     for x, y, w in ((*(rng.choice((0, 1e-12, 1 - 1e-6, .3)) for _ in "xy"), rng.choice((1e-6, .4))) for _ in "ab"))
@@ -692,6 +697,9 @@ def odd_families(rng, rules, t):
     two = TiledNavMesh(10.0, rules)
     two.load_tile((0, 0), tile_of(full))
     two.load_tile((1, 0), tile_of(full))
+    two.rebuild_connections()
+    held = [list(two.joins), dict(two.tiles)]
+    says("an outline that is refused leaves its tile", [two.rebake_tile((0, 0), [(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)]), two.joins, two.tiles], [False, *held])
     for _ in range(3):
         two.rebuild_tile_connections((1, 0))
     says("joined afresh, and once", [j[:2] for j in two.joins], [(((0, 0), 0), ((1, 0), 0))])
@@ -719,6 +727,23 @@ def odd_families(rng, rules, t):
         named.tiles[x, 0].polys[0].id = k
     named.rebuild_connections()
     says("ids that are no index, in tiles", [named.find_polygons((x, 5.0), (25.0, 5.0)) for x in (5.0, 15.0)], [None, [((1, 0), 0), ((2, 0), 0)]])
+    halves = [(0.0, 0.0, 5.0, 10.0, (), 1.0), (5.0, 0.0, 10.0, 10.0, (), 1.0)]
+    alias = TiledNavMesh(10.0, rules)
+    alias.load_tile((0, 0), tile_of(*halves))
+    alias.load_tile((1, 0), tile_of(full))
+    alias.tiles[0, 0].polys[1].id = 0                           # the one at the border says that it is the other
+    alias.rebuild_connections()
+    says("by the id of another", [alias.joins, alias.find_polygons((1.0, 5.0), (15.0, 5.0))], [[], None])
+    for name, ring in (("no corners", []), ("a corner that is nowhere", [(5.0, 0.0), (10.0, 0.0), (10.0, 10.0), (NAN, 10.0)]), ("a corner without end", [(5.0, INF), (10.0, 0.0), (10.0, 10.0)])):
+        torn = TiledNavMesh(10.0, rules)
+        torn.load_tile((0, 0), tile_of((0.0, 0.0, 5.0, 10.0, (1,), 1.0)))
+        torn.tiles[0, 0].add_poly(NavPoly(1, ring, [0]))
+        torn.load_tile((1, 0), tile_of(full))
+        torn.rebuild_connections()
+        says(f"nothing joined to a polygon with {name}", torn.joins, [])
+        torn.tiles[0, 0].add_poly(NavPoly(2, [(0.0, 20.0), (5.0, 20.0), (5.0, 25.0)], [1]))
+        torn.tiles[0, 0].polys[1].neighbors = [0, 2]
+        says(f"no way in a tile by a polygon with {name}", torn.find_polygons((1.0, 5.0), (4.9, 21.0)), None)
     top = TiledNavMesh(10.0, rules)
     for k in ((2 ** 31 - 1, 0), (-2 ** 31, 0)):
         top.load_tile(k, tile_of(full))
@@ -768,6 +793,6 @@ for rule, names in {
     "area_centroid": "space_paths", "zero_tests": "in_space space_chances layer_paths", "every_border": "space_paths", "cost_checked": "odd_families",
     "finite_only": "odd_families", "chances_held": "odd_families", "on_the_mesh": "space_chances", "noise_room": "space_chances", "exact_border": "tile_paths",
     "foot_on_plane": "in_space", "stands_over": "in_space odd_families", "tile_frames": "tile_places tile_paths tile_ties",
-    "tile_borders": "tile_paths odd_families", "joins_in_order": "tile_paths", "closed_landing": "layer_paths odd_families",
+    "tile_borders": "tile_paths odd_families", "joined_in_place": "odd_families", "joins_in_order": "tile_paths", "closed_landing": "layer_paths odd_families",
 }.items():
     needs(rule, names)

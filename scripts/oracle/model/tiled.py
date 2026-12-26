@@ -3,12 +3,23 @@
 A tile is (x, y) and a polygon (tile, id); both are ordered by their numbers, and so are the heap's ties. Nothing is moved to world
 coordinates before it is returned: a position goes into the coordinates of a tile, and the distance of two centroids is taken from their
 offsets and the number of tiles between. The size of a tile is a finite f32 above 0."""
-from math import floor, fma, inf, isnan, nextafter
+from math import floor, fma, inf, nextafter
 
 from .grid import cell_along, to_i32
-from .mesh import NavMesh, cheapest
-from .plane import as_middle, between, centroid, distance, edge_overlap, finite, middle
+from .mesh import NavMesh, cheapest, triangulate
+from .plane import as_middle, between, distance, edge_overlap, finite
 from .rules import M, PORT
+
+
+def product32(k, size):
+    """k·size as the nearest f32. It can need 55 bits: an f64 that something was cut from gets an odd last bit, so that it does not look as
+    if it lay in the middle of two f32s."""
+    x = k * size
+    rest = fma(float(k), size, -x)
+    if rest != 0.0 and M.bits(x) & 1 == 0:
+        x = nextafter(x, inf if rest > 0.0 else -inf)
+    return M.f32(x)
+
 
 RIGHT, TOP = 0, 1                                               # the border between a tile and the next along x, and along y
 
@@ -32,7 +43,7 @@ class TiledNavMesh:
         """The corner of a tile in the world, as it is stored."""
         if not self.rules.tile_frames:
             return tuple(self.rules.e(M.f32(float(k)) * self.size) for k in tile)
-        return tuple(M.f32(k * self.size) for k in tile)
+        return tuple(product32(k, self.size) for k in tile)
 
     def local(self, p, tile):
         """A position in the tile's own coordinates. Rounding never moves one onto the tile's far border: it stays on its side."""
@@ -81,8 +92,12 @@ class TiledNavMesh:
         return True
 
     def rebake_tile(self, tile, outline):
+        """Whether the outline could be baked. One that is refused leaves everything as it was."""
+        if triangulate(outline, self.rules) is None:
+            return False
         self.load_tile(tile, NavMesh.bake(outline, self.rules))
         self.rebuild_tile_connections(tile)
+        return True
 
     def _let_go(self, tile):
         self.joins = [j for j in self.joins if tile not in (j[0][0], j[1][0])]
@@ -112,13 +127,16 @@ class TiledNavMesh:
             for j, there in two:
                 if any(self._meet(s, r, border) for s in here for r in there):
                     p, r = self.tiles[a].polys[i], self.tiles[b].polys[j]
-                    self.joins.append(((a, p.id), (b, r.id), M.f32(self._apart((a, middle(p.vertices, self.rules)), (b, middle(r.vertices, self.rules))))))
+                    self.joins.append(((a, p.id), (b, r.id), M.f32(self._apart((a, self.tiles[a]._middle(i)), (b, self.tiles[b]._middle(j))))))
 
     def _sides(self, tile, border, line):
         """[(polygon, [its sides on a border])]: both ends within a twentieth of a tile of it. A side is (low, high) along the border."""
         e, out = self.rules.e, []
         near = e(self.size * e(0.05))
+        whole = self.tiles[tile]._whole()
         for i, poly in enumerate(self.tiles[tile].polys):
+            if self.rules.joined_in_place and (poly.id != i or poly not in whole):
+                continue
             v, found = poly.vertices, []
             on = [20.0 * abs(p[border] - line) <= self.size if self.rules.f64 else e(abs(e(p[border] - line))) < near for p in v]
             for k in range(len(v)):
@@ -162,7 +180,7 @@ class TiledNavMesh:
 
     def waypoint(self, u):
         (tile, i), e = u, self.rules.e
-        x, y, dx, dy = middle(self.tiles[tile].polys[i].vertices, self.rules)
+        x, y, dx, dy = self.tiles[tile]._middle(i)
         if not self.rules.tile_frames:
             return tuple(M.f32(e(e(c + d) + o)) for c, d, o in zip((x, y), (dx, dy), self.origin(tile)))
         return tuple(M.f32(k * self.size + c + d) for k, c, d in zip(tile, (x, y), (dx, dy)))
@@ -188,7 +206,7 @@ class TiledNavMesh:
 
         def at(u):
             if u not in middles:
-                middles[u] = u[0], middle(self.tiles[u[0]].polys[u[1]].vertices, self.rules)
+                middles[u] = u[0], self.tiles[u[0]]._middle(u[1])
             return middles[u]
 
         def walks(ends, p):
@@ -209,6 +227,6 @@ class TiledNavMesh:
                 if mesh.get(j):
                     yield (tile, j), e(self._apart(at(u), at((tile, j))) * mesh._weight(j, None))
             for v in beside.get(u, ()):
-                if self.tiles[v[0]].get(v[1]):
+                if v[0] in self.tiles and self.tiles[v[0]].get(v[1]):       # a document's joins may lead nowhere
                     yield v, e(self._apart(at(u), at(v)) * self._weight(v))
         return cheapest(walks(first, start), out, ways, h, ((inf,),), e)

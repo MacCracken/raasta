@@ -583,6 +583,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-26**: M5's second part is done: the mesh in tiles. It brought up no choice. Its differences from 1.1.0 are rows 145, how answers and refusals come out, and
+  146: a polygon that no path can go over is joined to nothing. The origin that a tile stores was rounded twice in P4's model; it is the nearest f32 now (row 69).
 - **2026-12-26**: M5's first part is done: the mesh in space. It brought up no choice. Its search is shared, in `mesh_search`, for the tiled and the
   layered mesh to use. Its fuzzer found random points a hair off the ground beside a side at zero, in the flat mesh too, which the truth had excused as the tips of needles
   (ADR 005 row 54, [`port-parity.md`](port-parity.md)). Its differences from 1.1.0 in how answers come out are row 144.

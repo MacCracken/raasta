@@ -65,6 +65,7 @@ class Rules:
     stands_over: bool = True        # a point straight above or below a polygon is on it too, wherever its foot falls (P4)
     tile_frames: bool = True        # M14, M19: positions and centroids stay in their tile's own coordinates; tiles are whole sizes apart
     tile_borders: bool = True       # M15: ground at the border of a tile is looked for from both sides
+    joined_in_place: bool = True    # only ground that a path can go over is joined across a border: whole, with its id its place (M5)
     joins_in_order: bool = True     # ADR 008: the pairs joined across borders are in order, whatever was loaded or built when
     closed_landing: bool = True     # a connection does not lead into a polygon of infinite cost (P4)
     # ── an agent's radius ──
