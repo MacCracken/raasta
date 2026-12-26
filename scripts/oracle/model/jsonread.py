@@ -319,7 +319,13 @@ def influence_map(r, value):
     return [width, height, min(size, F32_MAX), values]
 
 
-CHECKS = {"NavGrid": nav_grid, "InfluenceMap": influence_map}
+def path_corridor(_, value):
+    """`From<PathCorridorData>`: the agent is in the last polygon at most."""
+    polys, position, goal, current = value
+    return [polys, position, goal, min(current, max(len(polys) - 1, 0))]
+
+
+CHECKS = {"NavGrid": nav_grid, "InfluenceMap": influence_map, "PathCorridor": path_corridor}
 
 
 def read(ty, doc):
@@ -345,6 +351,7 @@ def self_checks():
                           ("GridPos", b"[-2147483648,7]", '{"x":-2147483648,"y":7}'),
                           ("NavGrid", b'[2,1,1,[18446744073709551615],[0,null],false]',
                            '{"width":2,"height":1,"cell_size":1.0,"walkable":[18446744073709551615],"costs":[1.1920929e-7,null],"allow_diagonal":false}'),
+                          ("PathCorridor", b"[[3,4],[1,2],[3,4],7]", '{"polys":[3,4],"position":[1.0,2.0],"goal":[3.0,4.0],"current_idx":1}'),
                           ("InfluenceMap", b"[1,2,1e39,[1,-2]]", '{"width":1,"height":2,"cell_size":3.4028235e+38,"values":[1.0,-2.0]}')):
         v, *_ = read(ty, doc)
         assert J.text(ty, v)[0] == want, (ty, doc, v)

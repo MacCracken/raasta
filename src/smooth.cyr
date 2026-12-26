@@ -1,0 +1,265 @@
+# smooth.cyr — shorter paths: waypoints left out where a path hardly turns, the portals between the polygons of a path,
+# and the shortest string through portals for an agent that is a point. smooth_round.cyr has the one for a radius.
+# spec: smooth.rs
+
+# A border that a path crosses, as one sees it walking from the first polygon into the second.
+struct RaastaPortal { left: HVec2f; right: HVec2f; }
+
+# The address p as a portal.
+#must_use
+#inline
+fn _raasta_portal_at(p): *RaastaPortal { return p; }
+
+# The left end of the portal `p`.
+#must_use
+#inline
+fn _raasta_portal_left(p: *RaastaPortal): *HVec2f {
+    var at = p;
+    return at + offsetof(RaastaPortal, left);
+}
+
+# The right end of the portal `p`.
+#must_use
+#inline
+fn _raasta_portal_right(p: *RaastaPortal): *HVec2f {
+    var at = p;
+    return at + offsetof(RaastaPortal, right);
+}
+
+# Appends the portal as serde writes it. A coordinate that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_portal_to_json(p: *RaastaPortal, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "left");
+    e = e | _raasta_json_put_f32s(out, _raasta_portal_left(p), 2);
+    e = e | _raasta_json_put_key(out, "right");
+    e = e | _raasta_json_put_f32s(out, _raasta_portal_right(p), 2) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `Portal`, into the record at `out`.
+#must_use
+fn raasta_portal_from_json(out: *RaastaPortal, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaPortal;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 0, "left"), _raasta_portal_left(&read), 2);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 1, "right"), _raasta_portal_right(&read), 2);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# ── waypoints ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `out`, a buffer of HVec2f, those of the `n` waypoints at `points` where the path turns: by more than about 15
+# degrees, as seen from the last one that is kept. The first and the last one stay. It looks at the waypoints alone, so
+# a path past an obstacle can come nearer to it. `points` may be what `out` holds.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a negative `n`, and RAASTA_ERR_OUT_OF_MEMORY, leave `out` as it was.
+#must_use
+fn raasta_funnel_smooth(points, n, out: *RaastaBuf, err: *RaastaError): i64 {
+    var e = _raasta_buf_reserve(out, n, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the waypoints of a smooth path"); }
+    out.len = n;
+    if (n < 3) {
+        for (var k = 0; k < n; k += 1) { store64(out.ptr + 8 * k, load64(points + 8 * k)); }
+        return e;
+    }
+    var kept = 1;
+    var from: *HVec2f = _raasta_vec2_at(points);
+    var at: *HVec2f = _raasta_vec2_at(points + sizeof(HVec2f));
+    var px: f64 = from.x;                      # the last one that is kept
+    var py: f64 = from.y;
+    var x: f64 = at.x;
+    var y: f64 = at.y;
+    store64(out.ptr, load64(points));
+    for (var i = 2; i < n; i += 1) {
+        var to: *HVec2f = _raasta_vec2_at(points + i * sizeof(HVec2f));
+        var nx: f64 = to.x;
+        var ny: f64 = to.y;
+        var ax: f64 = x - px;
+        var ay: f64 = y - py;
+        var bx: f64 = nx - x;
+        var by: f64 = ny - y;
+        var size: f64 = f64_sqrt(ax * ax + ay * ay) * f64_sqrt(bx * bx + by * by);
+        if (size > 0.0) {
+            if (f64_abs(ax * by - ay * bx) / size > 0.26 || (ax * bx + ay * by) / size < 0.0) {
+                store64(out.ptr + 8 * kept, load64(points + 8 * (i - 1)));
+                kept = kept + 1;
+                px = x;
+                py = y;
+            }
+        }
+        x = nx;
+        y = ny;
+    }
+    store64(out.ptr + 8 * kept, load64(points + 8 * (n - 1)));
+    out.len = kept + 1;
+    return e;
+}
+
+# ── portals ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `p` the whole of a border, whatever corners lie along it, from its parts in `parts`, as _raasta_border_parts
+# finds them for a polygon that is wound the way `way`. There is one part at least.
+fn _raasta_portal_over(p: *RaastaPortal, parts: *RaastaBuf, way): i64 {
+    var one: *RaastaBorder = _raasta_border_at(parts.ptr);
+    var first: *HVec2f = _raasta_border_a(one);
+    var last: *HVec2f = _raasta_border_b(one);
+    var dx: f64 = _raasta_along(last, 0) - _raasta_along(first, 0);
+    var dy: f64 = _raasta_along(last, 1) - _raasta_along(first, 1);
+    var turn = f64_abs(dx) < f64_abs(dy);
+    if (_raasta_along(last, turn) <= _raasta_along(first, turn)) { turn = turn + 2; }
+    for (var k = 1; k < parts.len; k += 1) {
+        var more: *RaastaBorder = _raasta_border_at(parts.ptr + k * sizeof(RaastaBorder));
+        var a: *HVec2f = _raasta_border_a(more);
+        var b: *HVec2f = _raasta_border_b(more);
+        if (_raasta_along(a, turn) < _raasta_along(first, turn)) { first = a; }
+        if (_raasta_along(b, turn) > _raasta_along(last, turn)) { last = b; }
+    }
+    if (way > 0) {
+        p.left = *last;
+        p.right = *first;
+    } else {
+        p.left = *first;
+        p.right = *last;
+    }
+    return 0;
+}
+
+# The way that the polygon `id` of `m` is wound, as _raasta_poly_way has it; 0 also when there is none, or a corner is
+# not finite.
+#must_use
+fn _raasta_portal_way(m: *RaastaNavMesh, id): i64 {
+    var p: *RaastaNavPoly = _raasta_mesh_get(m, id);
+    if (p == 0) { return 0; }
+    if (_raasta_all_finite(p.vertices.ptr, p.vertices.len) == 0) { return 0; }
+    return _raasta_poly_way(p.vertices.ptr, p.vertices.len);
+}
+
+# Makes `portals`, which is empty, those of raasta_extract_portals, with `parts` for its work.
+#must_use
+fn _raasta_portals_find(m: *RaastaNavMesh, path, n, start: *HVec2f, goal: *HVec2f, portals: *RaastaBuf,
+  parts: *RaastaBuf): i64 {
+    if (n == 0) { return RAASTA_ERR_NONE; }
+    var e = _raasta_buf_reserve(portals, n + 1, sizeof(RaastaPortal));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var p: *RaastaPortal = _raasta_portal_at(portals.ptr);
+    p.left = *start;
+    p.right = *start;
+    var way = 0;
+    if (n > 1) { way = _raasta_portal_way(m, load64(path)); }
+    for (var k = 1; k < n; k += 1) {
+        var next = _raasta_portal_way(m, load64(path + 8 * k));
+        if (way == 0 || next == 0) { return e; }
+        var one: *RaastaNavPoly = _raasta_mesh_poly(m, load64(path + 8 * k - 8));
+        var two: *RaastaNavPoly = _raasta_mesh_poly(m, load64(path + 8 * k));
+        parts.len = 0;
+        e = _raasta_border_parts(one.vertices.ptr, one.vertices.len, two.vertices.ptr, two.vertices.len, way != next, 0,
+          parts);
+        if (e != RAASTA_ERR_NONE || parts.len == 0) { return e; }
+        _raasta_portal_over(_raasta_portal_at(portals.ptr + k * sizeof(RaastaPortal)), parts, way);
+        way = next;
+    }
+    p = _raasta_portal_at(portals.ptr + n * sizeof(RaastaPortal));
+    p.left = *goal;
+    p.right = *goal;
+    portals.len = n + 1;
+    return e;
+}
+
+# Makes `out`, a buffer of RaastaPortal, the borders that a path crosses, the ids of whose `n` polygons are the words at
+# `path`: first a portal of no width at `start`, then one between each two polygons, and last one of no width at `goal`.
+# There is none at all for an empty path, or when two polygons that follow each other have no border: neither has one
+# that is not in `m`, has no area, or has a corner that is not finite.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a negative `n`, and RAASTA_ERR_OUT_OF_MEMORY, leave `out` as it was.
+#must_use
+fn raasta_extract_portals(m: *RaastaNavMesh, path, n, start: *HVec2f, goal: *HVec2f, out: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::smooth::extract_portals");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a path of fewer than no polygons"); }
+    var made: RaastaBuf;
+    var parts: RaastaBuf;
+    raasta_buf_init(&made, out.owner);
+    raasta_buf_init(&parts, 0);
+    var e = _raasta_portals_find(m, path, n, start, goal, &made, &parts);
+    raasta_buf_drop(&parts);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&made);
+        return _raasta_fail(err, e, "the portals of a path");
+    }
+    raasta_buf_drop(out);
+    *out = made;
+    return e;
+}
+
+# ── a string ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `path`, a buffer of HVec2f, the shortest string through the `n` portals at `portals`, by Mononen's funnel: from
+# the first one's left end to the last one's, with the ends of others where it bends. There is none without portals, or
+# when one is not finite. RAASTA_ERR_OUT_OF_MEMORY leaves `path` as it was.
+#must_use
+fn _raasta_funnel(portals, n, path: *RaastaBuf): i64 {
+    var e = _raasta_buf_reserve(path, n + 1, sizeof(HVec2f));                 # each portal has one bend at most
+    if (e != RAASTA_ERR_NONE) { return e; }
+    path.len = 0;
+    if (n == 0 || _raasta_all_finite(portals, 2 * n) == 0) { return e; }
+    var from: *RaastaPortal = _raasta_portal_at(portals);
+    var apex: *HVec2f = _raasta_portal_left(from);
+    var left: *HVec2f = apex;
+    var right: *HVec2f = _raasta_portal_right(from);
+    var left_at = 0;
+    var right_at = 0;
+    _raasta_funnel_put(path, apex);
+    var i = 1;
+    while (i < n) {
+        var p: *RaastaPortal = _raasta_portal_at(portals + i * sizeof(RaastaPortal));
+        var l: *HVec2f = _raasta_portal_left(p);
+        var r: *HVec2f = _raasta_portal_right(p);
+        if (_raasta_turn(apex, right, r) >= 0) {                              # no wider on the right
+            if (_raasta_vec2_same(apex, right) == 0 && _raasta_turn(apex, left, r) >= 0) {
+                _raasta_funnel_put(path, left);                               # it has crossed the left: turn there
+                apex = left;
+                right = left;
+                right_at = left_at;
+                i = left_at + 1;
+                continue;
+            }
+            right = r;
+            right_at = i;
+        }
+        if (_raasta_turn(apex, left, l) <= 0) {
+            if (_raasta_vec2_same(apex, left) == 0 && _raasta_turn(apex, right, l) <= 0) {
+                _raasta_funnel_put(path, right);
+                apex = right;
+                left = right;
+                left_at = right_at;
+                i = right_at + 1;
+                continue;
+            }
+            left = l;
+            left_at = i;
+        }
+        i = i + 1;
+    }
+    var last: *RaastaPortal = _raasta_portal_at(portals + (n - 1) * sizeof(RaastaPortal));
+    _raasta_funnel_put(path, _raasta_portal_left(last));
+    return e;
+}
+
+# Appends `p` to `path`, which has room for it, unless it ends there.
+fn _raasta_funnel_put(path: *RaastaBuf, p: *HVec2f): i64 {
+    var at = path.ptr + path.len * sizeof(HVec2f);
+    if (path.len > 0) {
+        if (_raasta_vec2_same(_raasta_vec2_at(at - sizeof(HVec2f)), p) == 1) { return 0; }
+    }
+    *_raasta_vec2_at(at) = *p;
+    path.len = path.len + 1;
+    return 0;
+}

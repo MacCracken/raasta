@@ -1,0 +1,1380 @@
+# smooth_round.cyr — the shortest string for an agent with a radius (choice E3): the ends of the portals become circles
+# that it bends round, and it keeps the radius from every wall, or runs through the middle where there is less room.
+# spec: smooth.rs
+#
+# Mononen's funnel gives a first string, with the directions of tangents where it compared points. That is pulled taut
+# then: circles that it does not press on are left out, and those that it goes into are put in, also about the ends of
+# walls that lie beside the way. All of it is computed in f64 from the start as origin.
+
+# A circle that the string can bend round: about (x, y), of the radius `radius`. It is about an end of the gates from
+# `first` to `last`, on the left for a `side` of 1 and on the right for -1; or about the end of a wall beside the cell
+# `first`, and then `last` is one less; or it is the start, before gate 0, or the goal, of radius and side 0. `bend` is
+# the radius times the side. The `stops_len` records from `stops` on are the directions in which there is hardly more
+# room than the radius: there the string touches the circle itself.
+#
+# What is seen from its centre is mirrored for one on the right, so the string always turns left round it.
+struct RaastaPeg { x: f64; y: f64; radius: f64; bend: f64; side; first; last; stops; stops_len; }
+
+# A point that the string must keep away from, and how much room it leaves; or a direction, and how far it is turned.
+struct RaastaRoom { room: f64; x: f64; y: f64; }
+
+# The end of a wall, the last cell that was found to have it, and the last leg that was held against it.
+struct RaastaPost { x: f64; y: f64; cell; leg; }
+
+# A polygon that the string runs through, the walls within the radius of it, its borders with polygons that the way does
+# not go on to, and the ends of the walls: each the first place in its list and how many there are.
+struct RaastaCell { ring; walls; walls_len; opens; opens_len; posts; posts_len; }
+
+# What the string runs through: `n` gates, and where they are known, for a `known` of 1, the cells before, between and
+# behind them.
+#
+# `gates` has the left end and the right end of each, RaastaSpot records; `pegs` the circles, and `ends` which of them
+# is about either end of a gate; `stops` their directions; `way` the pegs that the string bends round, words; `sides`
+# is for the funnel; `near` and `turns` hold RaastaRoom records for one circle. `path` is the string, RaastaSpot
+# records, and `spans` the first cell and the last that each of its points is in.
+#
+# `cells` has a RaastaCell each, with `walls` and `opens`, RaastaWall records; `posts` places in `ends_at`, a RaastaPost
+# for each end of a wall; `work` is a table that finds them; `middle` is a way through, by a point inside each cell and
+# the middle of each gate. No wall's end is known more exactly than `hair`.
+#
+# (ox, oy) is where the start lies, and (gx, gy) the goal, both in the mesh's coordinates; `clear` is the distance that
+# the string keeps, `radius` when that is no less, and `leg` counts the legs that were held against posts.
+struct RaastaSleeve {
+    gates: RaastaBuf;
+    ends: RaastaBuf;
+    pegs: RaastaBuf;
+    stops: RaastaBuf;
+    way: RaastaBuf;
+    sides: RaastaBuf;
+    near: RaastaBuf;
+    turns: RaastaBuf;
+    path: RaastaBuf;
+    spans: RaastaBuf;
+    cells: RaastaBuf;
+    walls: RaastaBuf;
+    opens: RaastaBuf;
+    posts: RaastaBuf;
+    ends_at: RaastaBuf;
+    work: RaastaBuf;
+    middle: RaastaBuf;
+    ground: RaastaGround;
+    n;
+    known;
+    leg;
+    ox: f64;
+    oy: f64;
+    gx: f64;
+    gy: f64;
+    radius: f64;
+    hair: f64;
+    clear: f64;
+}
+
+const _RAASTA_SLEEVE_BUFS = 17;
+
+# A leg of the string: the straight part between two circles. It runs in the direction (ux, uy) from the point (x, y),
+# where it leaves the first, for `size`. (ax, ay) and (bx, by) are what lies between either circle's centre and the leg.
+struct RaastaLeg {
+    ux: f64;
+    uy: f64;
+    ax: f64;
+    ay: f64;
+    bx: f64;
+    by: f64;
+    x: f64;
+    y: f64;
+    size: f64;
+}
+
+# A list of pegs for the funnel: the words from `at` on, of which those from `head` to before `tail` are in it.
+struct RaastaSide { at; head; tail; }
+
+# What a line round a circle stands out by is less than this part of the radius: 1 / cos 11.25 degrees is 1.0196.
+const _RAASTA_LINE = 1.02;                                             # lit: a little more than that
+
+# 2^-26: of the radius, how deep a leg may go into a circle.
+const _RAASTA_LEG_TINY = 0.00000001490116119384765625;                # lit: 2⁻²⁶
+
+# The buffer of `s` at `offset`.
+#must_use
+#inline
+fn _raasta_sleeve_buf(s: *RaastaSleeve, offset): *RaastaBuf {
+    var p = s;
+    return p + offset;
+}
+
+# The ground of `s`.
+#must_use
+#inline
+fn _raasta_sleeve_ground(s: *RaastaSleeve): *RaastaGround {
+    var p = s;
+    return p + offsetof(RaastaSleeve, ground);
+}
+
+# The address p as a circle.
+#must_use
+#inline
+fn _raasta_peg_at(p): *RaastaPeg { return p; }
+
+# The circle at place k.
+#must_use
+#inline
+fn _raasta_sleeve_peg(s: *RaastaSleeve, k): *RaastaPeg { return _raasta_peg_at(s.pegs.ptr + k * sizeof(RaastaPeg)); }
+
+# The address p as a point and its room.
+#must_use
+#inline
+fn _raasta_room_at(p): *RaastaRoom { return p; }
+
+# The address p as the end of a wall.
+#must_use
+#inline
+fn _raasta_post_at(p): *RaastaPost { return p; }
+
+# The address p as a cell.
+#must_use
+#inline
+fn _raasta_cell_at(p): *RaastaCell { return p; }
+
+# The cell at place k.
+#must_use
+#inline
+fn _raasta_sleeve_cell(s: *RaastaSleeve, k): *RaastaCell {
+    return _raasta_cell_at(s.cells.ptr + k * sizeof(RaastaCell));
+}
+
+# The left end of the gate k for a `right` of 0, and its right end for 1.
+#must_use
+#inline
+fn _raasta_sleeve_gate(s: *RaastaSleeve, k, right): *RaastaSpot {
+    return _raasta_spot_at(s.gates.ptr + (2 * k + right) * sizeof(RaastaSpot));
+}
+
+# The length of (x, y).
+#must_use
+#inline
+fn _raasta_long(x: f64, y: f64): f64 { return f64_sqrt(x * x + y * y); }
+
+# The distance between the point (x, y) and the side from a to b.
+#must_use
+fn _raasta_spot_off(x: f64, y: f64, a: *RaastaSpot, b: *RaastaSpot): f64 {
+    var at_x, at_y = _raasta_nearest_on_side(x, y, a.x, a.y, b.x, b.y);
+    return _raasta_long(x - at_x, y - at_y);
+}
+
+# Makes `s` a sleeve that holds nothing.
+fn _raasta_sleeve_init(s: *RaastaSleeve): i64 {
+    for (var k = 0; k < _RAASTA_SLEEVE_BUFS; k += 1) {
+        raasta_buf_init(_raasta_sleeve_buf(s, k * sizeof(RaastaBuf)), 0);
+    }
+    s.leg = 0;
+    s.known = 0;
+    s.hair = 0.0;
+    return _raasta_ground_init(_raasta_sleeve_ground(s));
+}
+
+# Frees what `s` holds.
+fn _raasta_sleeve_drop(s: *RaastaSleeve): i64 {
+    for (var k = 0; k < _RAASTA_SLEEVE_BUFS; k += 1) {
+        raasta_buf_drop(_raasta_sleeve_buf(s, k * sizeof(RaastaBuf)));
+    }
+    return _raasta_ground_drop(_raasta_sleeve_ground(s));
+}
+
+# Makes `s` begin at `start` and end at `goal`, for a radius of `radius` at most.
+fn _raasta_sleeve_between(s: *RaastaSleeve, start: *HVec2f, goal: *HVec2f, radius: f64): i64 {
+    s.ox = start.x;
+    s.oy = start.y;
+    s.gx = goal.x;
+    s.gy = goal.y;
+    s.radius = radius;
+    s.n = 0;
+    s.gates.len = 0;
+    return 0;
+}
+
+# Adds a gate, whose ends `s` takes from the start as origin.
+#must_use
+fn _raasta_sleeve_add(s: *RaastaSleeve, p: *RaastaPortal): i64 {
+    var gates: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, gates));
+    var e = _raasta_buf_reserve(gates, gates.len + 2, sizeof(RaastaSpot));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var ax: f64 = p.left.x;
+    var ay: f64 = p.left.y;
+    var bx: f64 = p.right.x;
+    var by: f64 = p.right.y;
+    _raasta_spot_put(gates.ptr, gates.len, ax - s.ox, ay - s.oy);
+    _raasta_spot_put(gates.ptr, gates.len + 1, bx - s.ox, by - s.oy);
+    gates.len = gates.len + 2;
+    s.n = s.n + 1;
+    return e;
+}
+
+# ── circles ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Where the string that runs in the direction (ux, uy) touches the circle `c`, as seen from its centre.
+#must_use
+#inline
+fn _raasta_peg_touch(c: *RaastaPeg, ux: f64, uy: f64): (f64, f64) {
+    if (c.side < 0) { return (-uy, -ux); }
+    return (uy, -ux);
+}
+
+# Whether two circles have one centre.
+#must_use
+#inline
+fn _raasta_peg_on(a: *RaastaPeg, b: *RaastaPeg): i64 { return a.x == b.x && a.y == b.y; }
+
+# Whether two circles are one, on one side.
+#must_use
+#inline
+fn _raasta_peg_same(a: *RaastaPeg, b: *RaastaPeg): i64 { return a.x == b.x && a.y == b.y && a.bend == b.bend; }
+
+# The direction of the string from the circle a to the circle b; (0, 0) when they have one centre.
+#must_use
+fn _raasta_peg_way(a: *RaastaPeg, b: *RaastaPeg): (f64, f64) {
+    var dx: f64 = b.x - a.x;
+    var dy: f64 = b.y - a.y;
+    var size: f64 = _raasta_long(dx, dy);
+    if (size == 0.0) { return (0.0, 0.0); }
+    dx = dx / size;
+    dy = dy / size;
+    var sine: f64 = _raasta_min(_raasta_max((b.bend - a.bend) / size, -1.0), 1.0);           # lit: a sine's bounds
+    var cosine: f64 = f64_sqrt((1.0 - sine) * (1.0 + sine));                  # lit: the sides of a right triangle
+    return (dx * cosine + dy * sine, dy * cosine - dx * sine);
+}
+
+# The other end of the gate k, which the circle `c` is about one end of, as seen from its centre.
+#must_use
+fn _raasta_peg_gate(s: *RaastaSleeve, c: *RaastaPeg, k): (f64, f64) {
+    var other: *RaastaSpot = _raasta_sleeve_gate(s, k, c.side > 0);
+    var y: f64 = other.y - c.y;
+    if (c.side < 0) { y = -y; }
+    return (other.x - c.x, y);
+}
+
+# How many whole turns the string makes round b, coming in from a along (ux, uy) and going out to c along (vx, vy);
+# below 0 when it turns away from b. It turns with the gates that b is about an end of, and by half a turn at most
+# before the first and behind the last, for the cells there are convex. A gate that it has crossed when it comes to b,
+# or crosses after it has left, is as much as that behind.
+#must_use
+fn _raasta_peg_laps(s: *RaastaSleeve, a: *RaastaPeg, b: *RaastaPeg, c: *RaastaPeg, ux: f64, uy: f64, vx: f64,
+  vy: f64): i64 {
+    var px, py = _raasta_peg_touch(b, ux, uy);
+    var qx, qy = _raasta_peg_touch(b, vx, vy);
+    var many = b.last - b.first + 1;
+    var laps = 0;
+    var x: f64 = px;
+    var y: f64 = py;
+    for (var k = 0; k <= many; k += 1) {
+        var gx: f64 = qx;
+        var gy: f64 = qy;
+        if (k < many) { gx, gy = _raasta_peg_gate(s, b, b.first + k); }
+        var before: f64 = px * y - py * x;
+        var after: f64 = px * gy - py * gx;
+        var left: f64 = x * gy - y * gx;
+        var ahead: f64 = x * gx + y * gy;
+        if (ahead < 0.0) {
+            var back = 0;
+            if (many > 0 && k == 0) { back = a.first > b.first; }
+            if (many > 0 && k == many) { back = c.last < b.last; }
+            var turned: f64 = left;
+            if (back == 1) { turned = -left; }
+            # Half a turn, but for rounding; and gates never turn back.
+            if ((k > 0 && k < many) || turned >= ahead * _RAASTA_TURN_TINY) {
+                left = 1.0;                    # lit: to the left
+                if (back == 1) { left = -1.0; }                               # lit: to the right
+            }
+        }
+        if (before < 0.0 && after >= 0.0 && left > 0.0) { laps = laps + 1; }
+        if (after < 0.0 && before >= 0.0 && left < 0.0) { laps = laps - 1; }
+        x = gx;
+        y = gy;
+    }
+    return laps;
+}
+
+# Whether the string from a round b to c bends there: it turns to b's side, or with `whole` runs on straight only after
+# a whole turn.
+#must_use
+fn _raasta_peg_holds(s: *RaastaSleeve, a: *RaastaPeg, b: *RaastaPeg, c: *RaastaPeg, whole): i64 {
+    var ux, uy = _raasta_peg_way(a, b);
+    var vx, vy = _raasta_peg_way(b, c);
+    var least = whole == 1 && ux == vx && uy == vy;
+    return _raasta_peg_laps(s, a, b, c, ux, uy, vx, vy) >= least;
+}
+
+# Makes `l` the leg from the circle a to the circle b.
+fn _raasta_leg_between(l: *RaastaLeg, a: *RaastaPeg, b: *RaastaPeg): i64 {
+    var ux, uy = _raasta_peg_way(a, b);
+    l.ux = ux;
+    l.uy = uy;
+    l.ax = a.radius * uy;
+    l.ay = a.radius * -ux;
+    l.bx = b.radius * uy;
+    l.by = b.radius * -ux;
+    if (a.side < 0) {
+        l.ax = a.radius * -uy;
+        l.ay = a.radius * ux;
+    }
+    if (b.side < 0) {
+        l.bx = b.radius * -uy;
+        l.by = b.radius * ux;
+    }
+    l.x = a.x + l.ax;
+    l.y = a.y + l.ay;
+    l.size = ux * (b.x + l.bx - l.x) + uy * (b.y + l.by - l.y);
+    return 0;
+}
+
+# How far along the leg the point (x, y) is, and how far to its left.
+#must_use
+#inline
+fn _raasta_leg_seen(l: *RaastaLeg, x: f64, y: f64): (f64, f64) {
+    var dx: f64 = x - l.x;
+    var dy: f64 = y - l.y;
+    return (l.ux * dx + l.uy * dy, l.ux * dy - l.uy * dx);
+}
+
+# How far the leg `l` from a to b must give way to c, which it passes through its circle or on its wrong side; 0 when it
+# does not pass c, or passes it well.
+#must_use
+fn _raasta_leg_depth(l: *RaastaLeg, a: *RaastaPeg, b: *RaastaPeg, c: *RaastaPeg): f64 {
+    var ax: f64 = c.x - a.x - l.ax;
+    var ay: f64 = c.y - a.y - l.ay;
+    var bx: f64 = c.x - b.x - l.bx;
+    var by: f64 = c.y - b.y - l.by;
+    if ((ax * l.ux + ay * l.uy > 0.0 && bx * l.ux + by * l.uy < 0.0) == 0) { return 0.0; }
+    var off: f64 = l.ux * ay - l.uy * ax;
+    if (c.side < 0) { off = -off; }
+    return _raasta_max(c.radius - off, 0.0);
+}
+
+# ── how much room there is ──────────────────────────────────────────────────────────────────────────────────────────
+
+# Adds the point (x, y) to `near`, with the room `room`.
+#must_use
+fn _raasta_sleeve_near(s: *RaastaSleeve, room: f64, x: f64, y: f64): i64 {
+    var r: RaastaRoom;
+    r.room = room;
+    r.x = x;
+    r.y = y;
+    return _raasta_buf_append(_raasta_sleeve_buf(s, offsetof(RaastaSleeve, near)), &r, 1, sizeof(RaastaRoom));
+}
+
+# Adds (x, y) to `near` when it is in sight from `c`, between the directions to `left` and `right`, which are 0 where
+# all is, and leaves hardly more room than the radius: the part `share` of the way there.
+#must_use
+fn _raasta_scan_take(s: *RaastaSleeve, c: *RaastaSpot, x: f64, y: f64, share: f64, left: *RaastaSpot,
+  right: *RaastaSpot): i64 {
+    var room: f64 = _raasta_long(c.x - x, c.y - y) * share;
+    if ((room < s.radius * _RAASTA_LINE) == 0) { return RAASTA_ERR_NONE; }
+    if (left != 0) {
+        if (_raasta_side(c.x, c.y, left.x, left.y, x, y) > 0) { return RAASTA_ERR_NONE; }
+        if (_raasta_side(c.x, c.y, right.x, right.y, x, y) < 0) { return RAASTA_ERR_NONE; }
+    }
+    return _raasta_sleeve_near(s, room, x, y);
+}
+
+# Adds to `near` what is in sight of the end `c` of the gate m, from there on for a `step` of 1 and back for -1, where
+# only the portals are known: half the way to the sleeve's other side, and all of the way to the end (x, y) of the
+# string. `right` is 1 when c is a right end. The sleeve may overlap itself.
+#must_use
+fn _raasta_sleeve_scan(s: *RaastaSleeve, c: *RaastaSpot, right, m, step, x: f64, y: f64): i64 {
+    var most: f64 = 2.0 * _RAASTA_LINE * s.radius;
+    var l: *RaastaSpot = 0;
+    var r: *RaastaSpot = 0;
+    var before: *RaastaSpot = _raasta_sleeve_gate(s, m, 1 - right);
+    var e = _raasta_scan_take(s, c, before.x, before.y, 0.5, l, r);
+    for (var k = m + step; e == RAASTA_ERR_NONE; k += step) {
+        if (k < 0 || k >= s.n) { return _raasta_scan_take(s, c, x, y, 1.0, l, r); }           # lit: all of the way
+        var own: *RaastaSpot = _raasta_sleeve_gate(s, k, right);
+        var other: *RaastaSpot = _raasta_sleeve_gate(s, k, 1 - right);
+        var at_x, at_y = _raasta_nearest_on_side(c.x, c.y, before.x, before.y, other.x, other.y);
+        e = _raasta_scan_take(s, c, at_x, at_y, 0.5, l, r);
+        before = other;
+        if (_raasta_spot_same(own, c) == 1) { continue; }
+        if (_raasta_spot_off(c.x, c.y, own, other) >= most) { return e; }
+        var a: *RaastaSpot = _raasta_sleeve_gate(s, k, step < 0);             # its left end, as one walks
+        var b: *RaastaSpot = _raasta_sleeve_gate(s, k, step > 0);
+        if (l == 0) {
+            l = a;
+            r = b;
+        } else {
+            if (_raasta_side(c.x, c.y, l.x, l.y, a.x, a.y) < 0) { l = a; }
+            if (_raasta_side(c.x, c.y, r.x, r.y, b.x, b.y) > 0) { r = b; }
+        }
+        if (_raasta_side(c.x, c.y, l.x, l.y, r.x, r.y) >= 0) { return e; }
+    }
+    return e;
+}
+
+# How far an end (x, y) of the string is from the walls that it sees through the gates, where only these are known;
+# `most` at most. It lies before gate 0 for a `step` of 1, and behind the last one for -1.
+#must_use
+fn _raasta_sleeve_berth(s: *RaastaSleeve, x: f64, y: f64, step, most: f64): f64 {
+    var l: *RaastaSpot = 0;
+    var r: *RaastaSpot = 0;
+    var k = 0;
+    if (step < 0) { k = s.n - 1; }
+    while (k + step >= 0 && k + step < s.n) {
+        var a: *RaastaSpot = _raasta_sleeve_gate(s, k, step < 0);             # its left end, as one walks
+        var b: *RaastaSpot = _raasta_sleeve_gate(s, k, step > 0);
+        if (_raasta_spot_off(x, y, a, b) >= most) { return most; }
+        if (l == 0) {
+            l = a;
+            r = b;
+        } else {
+            if (_raasta_side(x, y, l.x, l.y, a.x, a.y) < 0) { l = a; }
+            if (_raasta_side(x, y, r.x, r.y, b.x, b.y) > 0) { r = b; }
+        }
+        if (_raasta_side(x, y, l.x, l.y, r.x, r.y) >= 0) { return most; }
+        k = k + step;
+        for (var i = 0; i < 2; i += 1) {
+            var from: *RaastaSpot = a;
+            if (i == 1) { from = b; }
+            var to: *RaastaSpot = _raasta_sleeve_gate(s, k, (step < 0) ^ i);
+            var u, v = _raasta_nearest_on_side(x, y, from.x, from.y, to.x, to.y);
+            if (_raasta_side(x, y, l.x, l.y, u, v) > 0 || _raasta_side(x, y, r.x, r.y, u, v) < 0) { continue; }
+            most = _raasta_min(most, _raasta_long(x - u, y - v));
+        }
+    }
+    return most;
+}
+
+# Adds (x, y) to `near` when it leaves hardly more room to the wall's end (wx, wy) than the radius, the part `share` of
+# the way there, is not in it yet, and the string goes between the two: it does when any other way through the sleeve
+# does, such as `middle` from the cell `low` to the cell `high`.
+#must_use
+fn _raasta_sleeve_take(s: *RaastaSleeve, wx: f64, wy: f64, x: f64, y: f64, share: f64, low, high): i64 {
+    var room: f64 = _raasta_long(wx - x, wy - y) * share;
+    if (room >= s.radius * _RAASTA_LINE) { return RAASTA_ERR_NONE; }
+    for (var i = 0; i < s.near.len; i += 1) {
+        var held: *RaastaRoom = _raasta_room_at(s.near.ptr + i * sizeof(RaastaRoom));
+        if (held.room == room && held.x == x && held.y == y) { return RAASTA_ERR_NONE; }
+    }
+    var odd = 0;
+    var from: *RaastaSpot = _raasta_spot_at(s.middle.ptr + 2 * low * sizeof(RaastaSpot));
+    var left = _raasta_side(wx, wy, x, y, from.x, from.y) > 0;
+    for (var k = 2 * low + 1; k <= 2 * high + 2; k += 1) {
+        var to: *RaastaSpot = _raasta_spot_at(s.middle.ptr + k * sizeof(RaastaSpot));
+        var next = _raasta_side(wx, wy, x, y, to.x, to.y) > 0;
+        if (left != next) {
+            var one = _raasta_side(from.x, from.y, to.x, to.y, wx, wy);
+            if (one * _raasta_side(from.x, from.y, to.x, to.y, x, y) <= 0) { odd = 1 - odd; }
+        }
+        from = to;
+        left = next;
+    }
+    if (odd == 0) { return RAASTA_ERR_NONE; }
+    return _raasta_sleeve_near(s, room, x, y);
+}
+
+# _raasta_sleeve_take for the points of the `n` RaastaWall records at `walls` that are nearest to (wx, wy).
+#must_use
+fn _raasta_sleeve_take_all(s: *RaastaSleeve, wx: f64, wy: f64, walls, n, share: f64, low, high): i64 {
+    for (var k = 0; k < n; k += 1) {
+        var w: *RaastaWall = _raasta_wall_at(walls + k * sizeof(RaastaWall));
+        var ax: f64 = w.a.x;
+        var ay: f64 = w.a.y;
+        var bx: f64 = w.b.x;
+        var by: f64 = w.b.y;
+        var x, y = _raasta_nearest_on_side(wx, wy, ax - s.ox, ay - s.oy, bx - s.ox, by - s.oy);
+        var e = _raasta_sleeve_take(s, wx, wy, x, y, share, low, high);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Whether the wall's end `post` is one of the cell k.
+#must_use
+fn _raasta_sleeve_has(s: *RaastaSleeve, k, post): i64 {
+    var c: *RaastaCell = _raasta_sleeve_cell(s, k);
+    for (var i = c.posts; i < c.posts + c.posts_len; i += 1) {
+        if (load64(s.posts.ptr + 8 * i) == post) { return 1; }
+    }
+    return 0;
+}
+
+# The distance between the point (x, y) and the gate k.
+#must_use
+fn _raasta_sleeve_off(s: *RaastaSleeve, x: f64, y: f64, k): f64 {
+    return _raasta_spot_off(x, y, _raasta_sleeve_gate(s, k, 0), _raasta_sleeve_gate(s, k, 1));
+}
+
+# Makes `near` what the string must pass on the other side of the wall's end `post`, which it passes between the cells
+# `low` and `high`: half the way to a wall, all of the way to an open border, and all of the way to the string's own
+# ends.
+#must_use
+fn _raasta_sleeve_opposite(s: *RaastaSleeve, post, low, high): i64 {
+    var w: *RaastaPost = _raasta_post_at(s.ends_at.ptr + post * sizeof(RaastaPost));
+    var x: f64 = w.x;
+    var y: f64 = w.y;
+    var most: f64 = 2.0 * _RAASTA_LINE * s.radius;
+    var gx: f64 = s.gx - s.ox;
+    var gy: f64 = s.gy - s.oy;
+    var e = RAASTA_ERR_NONE;
+    s.near.len = 0;
+    if (_raasta_sleeve_has(s, 0, post) == 1) { e = _raasta_sleeve_near(s, _raasta_long(x, y), 0.0, 0.0); }
+    if (_raasta_sleeve_has(s, s.n, post) == 1) { e = e | _raasta_sleeve_near(s, _raasta_long(x - gx, y - gy), gx, gy); }
+    while (low > 0) {
+        if (_raasta_sleeve_off(s, x, y, low - 1) >= most) { break; }
+        low = low - 1;
+    }
+    while (high < s.n) {
+        if (_raasta_sleeve_off(s, x, y, high) >= most) { break; }
+        high = high + 1;
+    }
+    for (var m = low; m <= high && e == RAASTA_ERR_NONE; m += 1) {
+        var c: *RaastaCell = _raasta_sleeve_cell(s, m);
+        e = _raasta_sleeve_take_all(s, x, y, s.walls.ptr + c.walls * sizeof(RaastaWall), c.walls_len, 0.5, low, high);
+        if (e != RAASTA_ERR_NONE) { return e; }
+        var opens = s.opens.ptr + c.opens * sizeof(RaastaWall);
+        e = _raasta_sleeve_take_all(s, x, y, opens, c.opens_len, 1.0, low, high);                      # lit: all of it
+    }
+    return e;
+}
+
+# The least room in `near`, or the radius.
+#must_use
+fn _raasta_sleeve_least(s: *RaastaSleeve): f64 {
+    var least: f64 = s.radius;
+    for (var k = 0; k < s.near.len; k += 1) {
+        var r: *RaastaRoom = _raasta_room_at(s.near.ptr + k * sizeof(RaastaRoom));
+        if (r.room < least) { least = r.room; }
+    }
+    return least;
+}
+
+# Makes the stops of `c` the directions to those points in `near` that leave hardly more room than its radius.
+#must_use
+fn _raasta_sleeve_stops(s: *RaastaSleeve, c: *RaastaPeg): i64 {
+    var stops: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, stops));
+    var e = _raasta_buf_reserve(stops, stops.len + s.near.len, sizeof(RaastaSpot));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    c.stops = stops.len;
+    for (var k = 0; k < s.near.len; k += 1) {
+        var r: *RaastaRoom = _raasta_room_at(s.near.ptr + k * sizeof(RaastaRoom));
+        if ((r.room > 0.0 && r.room < c.radius * _RAASTA_LINE) == 0) { continue; }
+        var y: f64 = r.y - c.y;
+        if (c.side < 0) { y = -y; }
+        _raasta_spot_put(stops.ptr, stops.len, r.x - c.x, y);
+        stops.len = stops.len + 1;
+    }
+    c.stops_len = stops.len - c.stops;
+    return e;
+}
+
+# ── the ground about it ─────────────────────────────────────────────────────────────────────────────────────────────
+
+# The place in `ends_at` of the wall's end (x, y), or -1. With `add` it is put there when it is not; there is room.
+fn _raasta_sleeve_post(s: *RaastaSleeve, x: f64, y: f64, add): i64 {
+    var i = _raasta_place_hash(x, y) & (s.work.len - 1);
+    while (load64(s.work.ptr + 8 * i) != 0) {
+        var held = load64(s.work.ptr + 8 * i) - 1;
+        var p: *RaastaPost = _raasta_post_at(s.ends_at.ptr + held * sizeof(RaastaPost));
+        if (p.x == x && p.y == y) { return held; }
+        i = (i + 1) & (s.work.len - 1);
+    }
+    if (add == 0) { return -1; }
+    var at = s.ends_at.len;
+    var made: *RaastaPost = _raasta_post_at(s.ends_at.ptr + at * sizeof(RaastaPost));
+    made.x = x;
+    made.y = y;
+    made.cell = -1;
+    made.leg = 0;
+    s.ends_at.len = at + 1;
+    store64(s.work.ptr + 8 * i, at + 1);
+    return at;
+}
+
+# Adds the wall's end `p` to those of the cell k, the last one that has any, unless it is there.
+fn _raasta_sleeve_post_in(s: *RaastaSleeve, k, p: *HVec2f): i64 {
+    var x: f64 = p.x;
+    var y: f64 = p.y;
+    var at = _raasta_sleeve_post(s, x - s.ox, y - s.oy, 1);
+    var post: *RaastaPost = _raasta_post_at(s.ends_at.ptr + at * sizeof(RaastaPost));
+    if (post.cell == k) { return 0; }
+    post.cell = k;
+    store64(s.posts.ptr + 8 * s.posts.len, at);
+    s.posts.len = s.posts.len + 1;
+    return 0;
+}
+
+# Finds the walls and the open borders of the cells, which are the polygons at `polys`: one more than there are gates.
+#must_use
+fn _raasta_sleeve_walls(s: *RaastaSleeve, polys): i64 {
+    var g: *RaastaGround = _raasta_sleeve_ground(s);
+    var cells: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, cells));
+    var walls: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, walls));
+    var opens: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, opens));
+    var work: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, work));
+    var many = g.rings.len;
+    var e = _raasta_buf_reserve(cells, s.n + 1, sizeof(RaastaCell)) | _raasta_buf_reserve(work, 2 * many, 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    _raasta_fill_words(work.ptr, 0, many);
+    for (var k = 0; k <= s.n; k += 1) {
+        var c: *RaastaCell = _raasta_sleeve_cell(s, k);
+        var i = load64(polys + 8 * k);
+        c.ring = i;
+        c.walls = walls.len;
+        e = _raasta_ground_near(g, i, s.radius, work.ptr, k + 1, work.ptr + 8 * many, walls);
+        if (e != RAASTA_ERR_NONE) { return e; }
+        c.walls_len = walls.len - c.walls;
+        c.opens = opens.len;
+        var r: *RaastaRing = _raasta_ground_ring(g, i);
+        for (var b = r.borders; b < r.borders + r.borders_len; b += 1) {
+            var p: *RaastaBorder = _raasta_border_at(g.borders.ptr + b * sizeof(RaastaBorder));
+            if (k > 0) { if (load64(polys + 8 * k - 8) == p.beside) { continue; } }
+            if (k < s.n) { if (load64(polys + 8 * k + 8) == p.beside) { continue; } }
+            e = _raasta_buf_append(opens, _raasta_border_a(p), 1, sizeof(RaastaWall));                 # both its ends
+            if (e != RAASTA_ERR_NONE) { return e; }
+        }
+        c.opens_len = opens.len - c.opens;
+    }
+    return e;
+}
+
+# Finds the ends of the walls of each cell, each once, and a way through the middle of it all.
+#must_use
+fn _raasta_sleeve_posts(s: *RaastaSleeve): i64 {
+    var g: *RaastaGround = _raasta_sleeve_ground(s);
+    var work: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, work));
+    var size = 16;
+    while (size < 4 * s.walls.len) { size = 2 * size; }
+    var e = _raasta_buf_reserve(work, size, 8);
+    e = e | _raasta_buf_reserve(_raasta_sleeve_buf(s, offsetof(RaastaSleeve, posts)), 2 * s.walls.len, 8);
+    var posts = offsetof(RaastaSleeve, ends_at);
+    e = e | _raasta_buf_reserve(_raasta_sleeve_buf(s, posts), 2 * s.walls.len, sizeof(RaastaPost));
+    var middle: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, middle));
+    e = e | _raasta_buf_reserve(middle, 2 * s.n + 3, sizeof(RaastaSpot));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    work.len = size;
+    _raasta_fill_words(work.ptr, 0, size);
+    _raasta_spot_put(middle.ptr, 0, 0.0, 0.0);
+    for (var k = 0; k <= s.n; k += 1) {
+        var c: *RaastaCell = _raasta_sleeve_cell(s, k);
+        c.posts = s.posts.len;
+        for (var i = c.walls; i < c.walls + c.walls_len; i += 1) {
+            var w: *RaastaWall = _raasta_wall_at(s.walls.ptr + i * sizeof(RaastaWall));
+            _raasta_sleeve_post_in(s, k, _raasta_wall_a(w));
+            _raasta_sleeve_post_in(s, k, _raasta_wall_b(w));
+        }
+        c.posts_len = s.posts.len - c.posts;
+        var r: *RaastaRing = _raasta_ground_ring(g, c.ring);
+        var x: f64 = 0.0;
+        var y: f64 = 0.0;
+        for (var j = 0; j < r.len; j += 1) {
+            var at: *HVec2f = _raasta_vec2_at(_raasta_ground_corners(g, r) + j * sizeof(HVec2f));
+            var dx: f64 = at.x;
+            var dy: f64 = at.y;
+            x = x + (dx - s.ox);
+            y = y + (dy - s.oy);
+        }
+        var n: f64 = f64_from(r.len);
+        _raasta_spot_put(middle.ptr, 2 * k + 1, x / n, y / n);
+        x = s.gx - s.ox;
+        y = s.gy - s.oy;
+        if (k < s.n) {
+            var a: *RaastaSpot = _raasta_sleeve_gate(s, k, 0);
+            var b: *RaastaSpot = _raasta_sleeve_gate(s, k, 1);
+            x = (a.x + b.x) / 2.0;
+            y = (a.y + b.y) / 2.0;
+        }
+        _raasta_spot_put(middle.ptr, 2 * k + 2, x, y);
+    }
+    return e;
+}
+
+# ── the string ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Adds the circle `c` to `pegs`. Returns the code and its place.
+#must_use
+fn _raasta_sleeve_put_peg(s: *RaastaSleeve, c: *RaastaPeg): (i64, i64) {
+    var pegs: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, pegs));
+    var e = _raasta_buf_append(pegs, c, 1, sizeof(RaastaPeg));
+    return (e, pegs.len - 1);
+}
+
+# Adds a point to `pegs`, the start or the goal, at the gate k. Returns the code and its place.
+#must_use
+fn _raasta_sleeve_put_end(s: *RaastaSleeve, x: f64, y: f64, k): (i64, i64) {
+    var c: RaastaPeg;
+    c.x = x;
+    c.y = y;
+    c.radius = 0.0;
+    c.bend = 0.0;
+    c.side = 0;
+    c.first = k;
+    c.last = k;
+    c.stops = 0;
+    c.stops_len = 0;
+    var e, at = _raasta_sleeve_put_peg(s, &c);
+    return (e, at);
+}
+
+# Makes a circle for the end of the gate m, the right one for a `right` of 1, and for the same end of the gates behind
+# it as long as that is at the same point. Its radius is that asked for, or less where the way is narrower. One that is
+# known to be the end of no wall has none. Returns the code and the last gate.
+#must_use
+fn _raasta_sleeve_end(s: *RaastaSleeve, m, right): (i64, i64) {
+    var at: *RaastaSpot = _raasta_sleeve_gate(s, m, right);
+    var last = m;
+    while (last + 1 < s.n) {
+        if (_raasta_spot_same(_raasta_sleeve_gate(s, last + 1, right), at) == 0) { break; }
+        last = last + 1;
+    }
+    var c: RaastaPeg;
+    c.x = at.x;
+    c.y = at.y;
+    c.side = 1 - 2 * right;
+    c.first = m;
+    c.last = last;
+    c.radius = 0.0;
+    var e = RAASTA_ERR_NONE;
+    s.near.len = 0;
+    if (s.known == 0) {
+        e = _raasta_sleeve_scan(s, at, right, m, 1, s.gx - s.ox, s.gy - s.oy);
+        if (e == RAASTA_ERR_NONE) { e = _raasta_sleeve_scan(s, at, right, m, -1, 0.0, 0.0); }
+        c.radius = _raasta_sleeve_least(s);
+        s.clear = _raasta_min(s.clear, c.radius);
+    } else {
+        var post = _raasta_sleeve_post(s, at.x, at.y, 0);
+        var some = 0;
+        for (var k = m; k <= last && post >= 0 && some == 0; k += 1) { some = _raasta_sleeve_has(s, k, post); }
+        if (some == 1) {
+            e = _raasta_sleeve_opposite(s, post, m, last + 1);
+            c.radius = _raasta_sleeve_least(s);
+        }
+    }
+    c.bend = f64_from(c.side) * c.radius;
+    if (e == RAASTA_ERR_NONE) { e = _raasta_sleeve_stops(s, &c); }
+    if (e != RAASTA_ERR_NONE) { return (e, last); }
+    var e2, k2 = _raasta_sleeve_put_peg(s, &c);
+    if (e2 != RAASTA_ERR_NONE) { return (e2, last); }
+    for (var g = m; g <= last; g += 1) { store64(s.ends.ptr + 8 * (2 * g + right), k2); }
+    return (e2, last);
+}
+
+# Bounds the circles on one side, the right for a `right` of 1, by those next to them, where only the gates are known:
+# an end does not see what the next one hides, and half the way there is less.
+fn _raasta_sleeve_level(s: *RaastaSleeve, right): i64 {
+    for (var i = 1; i < 2 * s.n - 1; i += 1) {
+        var k = i;                                         # from the first gate to the last, and back
+        var from = i - 1;
+        if (i >= s.n) {
+            k = 2 * s.n - 2 - i;
+            from = k + 1;
+        }
+        var c: *RaastaPeg = _raasta_sleeve_peg(s, load64(s.ends.ptr + 8 * (2 * from + right)));
+        var d: *RaastaPeg = _raasta_sleeve_peg(s, load64(s.ends.ptr + 8 * (2 * k + right)));
+        d.radius = _raasta_min(d.radius, c.radius + 0.5 * _raasta_long(c.x - d.x, c.y - d.y));
+        d.bend = f64_from(d.side) * d.radius;
+    }
+    return 0;
+}
+
+# Adds the circle c to the funnel, the next one on the side `mine`: `way` has those that the strings to both ends of the
+# last gate bend round together, the last of them the apex, and `mine` and `other` those that either bends round from
+# there on. It is a first string: a circle reaches beyond its gate, and so can still take a string off one that is
+# settled here, or bring it back to one that is dropped.
+fn _raasta_funnel_add(s: *RaastaSleeve, c, mine: *RaastaSide, other: *RaastaSide): i64 {
+    var peg: *RaastaPeg = _raasta_sleeve_peg(s, c);
+    while (mine.tail > mine.head) {
+        var last: *RaastaPeg = _raasta_sleeve_peg(s, load64(mine.at + 8 * mine.tail - 8));
+        if (_raasta_peg_same(last, peg) == 1) { return 0; }
+        var from = load64(s.way.ptr + 8 * s.way.len - 8);
+        if (mine.tail - mine.head > 1) { from = load64(mine.at + 8 * mine.tail - 16); }
+        if (_raasta_peg_holds(s, _raasta_sleeve_peg(s, from), last, peg, 0) == 1) {
+            store64(mine.at + 8 * mine.tail, c);
+            mine.tail = mine.tail + 1;
+            return 0;
+        }
+        mine.tail = mine.tail - 1;
+    }
+    while (1 == 1) {
+        var apex: *RaastaPeg = _raasta_sleeve_peg(s, load64(s.way.ptr + 8 * s.way.len - 8));
+        if (_raasta_peg_same(apex, peg) == 1) { break; }
+        var held = 0;
+        if (other.tail > other.head) {
+            var first: *RaastaPeg = _raasta_sleeve_peg(s, load64(other.at + 8 * other.head));
+            held = _raasta_peg_holds(s, apex, first, peg, 0);
+        }
+        if (held == 0) {
+            store64(mine.at + 8 * mine.tail, c);
+            mine.tail = mine.tail + 1;
+            return 0;
+        }
+        store64(s.way.ptr + 8 * s.way.len, load64(other.at + 8 * other.head));    # it bends round what holds the other
+        s.way.len = s.way.len + 1;
+        other.head = other.head + 1;
+    }
+    store64(s.way.ptr + 8 * s.way.len - 8, c);        # an end at the start's own point, or at that of the last bend
+    return 0;
+}
+
+# Makes `way` the first string: from the start by the ends of gates to the goal.
+#must_use
+fn _raasta_sleeve_funnel(s: *RaastaSleeve): i64 {
+    var many = s.n + 1;                        # each side has at most one for each gate, and the goal
+    var e = _raasta_buf_reserve(_raasta_sleeve_buf(s, offsetof(RaastaSleeve, way)), 2 * many + 1, 8);
+    e = e | _raasta_buf_reserve(_raasta_sleeve_buf(s, offsetof(RaastaSleeve, sides)), 2 * many, 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var e2, start = _raasta_sleeve_put_end(s, 0.0, 0.0, -1);
+    if (e2 != RAASTA_ERR_NONE) { return e2; }
+    var e3, goal = _raasta_sleeve_put_end(s, s.gx - s.ox, s.gy - s.oy, s.n);
+    if (e3 != RAASTA_ERR_NONE) { return e3; }
+    var left: RaastaSide;
+    var right: RaastaSide;
+    left.at = s.sides.ptr;
+    left.head = 0;
+    left.tail = 0;
+    right.at = s.sides.ptr + 8 * many;
+    right.head = 0;
+    right.tail = 0;
+    store64(s.way.ptr, start);
+    s.way.len = 1;
+    for (var m = 0; m < s.n; m += 1) {
+        _raasta_funnel_add(s, load64(s.ends.ptr + 16 * m), &left, &right);
+        _raasta_funnel_add(s, load64(s.ends.ptr + 16 * m + 8), &right, &left);
+    }
+    _raasta_funnel_add(s, goal, &left, &right);
+    var kept = 1;
+    var held = s.way.len;
+    for (var k = 1; k < held + left.tail - left.head; k += 1) {
+        var c = 0;
+        if (k < held) { c = load64(s.way.ptr + 8 * k); } else { c = load64(left.at + 8 * (left.head + k - held)); }
+        var last: *RaastaPeg = _raasta_sleeve_peg(s, load64(s.way.ptr + 8 * kept - 8));
+        if (_raasta_peg_same(_raasta_sleeve_peg(s, c), last) == 1) { continue; }
+        store64(s.way.ptr + 8 * kept, c);
+        kept = kept + 1;
+    }
+    s.way.len = kept;
+    return RAASTA_ERR_NONE;
+}
+
+# Whether the leg `l` has gone through the gate k where it passes the point (x, y), `along` it: it may run along the
+# gate's own line.
+#must_use
+fn _raasta_leg_through(s: *RaastaSleeve, l: *RaastaLeg, k, x: f64, y: f64, along: f64): i64 {
+    var p: *RaastaSpot = _raasta_sleeve_gate(s, k, 0);
+    var q: *RaastaSpot = _raasta_sleeve_gate(s, k, 1);
+    var ux: f64 = q.x - p.x;
+    var uy: f64 = q.y - p.y;
+    var far: f64 = (ux * (y - p.y) - uy * (x - p.x)) / _raasta_long(p.x - q.x, p.y - q.y);
+    if (f64_abs(far) > s.hair) { return far > 0.0; }
+    var one, off = _raasta_leg_seen(l, p.x, p.y);
+    var two, off2 = _raasta_leg_seen(l, q.x, q.y);
+    return _raasta_max(one, two) < along;
+}
+
+# Makes `c` a circle about the wall's end `post` for the leg `l`, which crosses the gates from `low` to `high`: the leg
+# has it on its left or on its right, beside the cell where it passes it. Returns the code and 1, or 0 when the leg
+# keeps the radius from it.
+#must_use
+fn _raasta_sleeve_beside(s: *RaastaSleeve, l: *RaastaLeg, post, low, high, c: *RaastaPeg): (i64, i64) {
+    var w: *RaastaPost = _raasta_post_at(s.ends_at.ptr + post * sizeof(RaastaPost));
+    var along, off = _raasta_leg_seen(l, w.x, w.y);
+    if ((along > 0.0 && along < l.size) == 0 || f64_abs(off) >= s.radius) { return (RAASTA_ERR_NONE, 0); }
+    var x: f64 = l.x + along * l.ux;
+    var y: f64 = l.y + along * l.uy;
+    var k = low;
+    while (k <= high) {
+        if (_raasta_leg_through(s, l, k, x, y, along) == 0) { break; }
+        k = k + 1;
+    }
+    if (f64_abs(off) <= s.hair) {
+        var g: *RaastaGround = _raasta_sleeve_ground(s);
+        var cell: *RaastaCell = _raasta_sleeve_cell(s, k);
+        var r: *RaastaRing = _raasta_ground_ring(g, cell.ring);
+        var left: f64 = -F64_INFINITY;
+        var right: f64 = F64_INFINITY;
+        for (var i = 0; i < r.len; i += 1) {
+            var at: *HVec2f = _raasta_vec2_at(_raasta_ground_corners(g, r) + i * sizeof(HVec2f));
+            var cx: f64 = at.x;
+            var cy: f64 = at.y;
+            var there, side = _raasta_leg_seen(l, cx - s.ox, cy - s.oy);
+            left = _raasta_max(left, side);
+            right = _raasta_min(right, side);
+        }
+        # It runs along a side of the cell, and the wall's end is on that side.
+        if (left <= s.hair || right >= -s.hair) { off = -left - right; }
+    }
+    c.x = w.x;
+    c.y = w.y;
+    c.side = -1;
+    if (off > 0.0) { c.side = 1; }
+    c.first = k;
+    c.last = k - 1;
+    var e = _raasta_sleeve_opposite(s, post, k, k);
+    c.radius = _raasta_sleeve_least(s);
+    c.bend = f64_from(c.side) * c.radius;
+    return (e, 1);
+}
+
+# The circle that the leg between the bends ka and kb goes deepest into, by more than `least`: about an end of a gate
+# that it crosses, or else about the end of a wall beside a cell on its way. Returns the code and its place in `pegs`,
+# -1 when the leg keeps off them all. A leg that misses a gate may have a wall's end on the wrong side, so the gates
+# come first.
+#must_use
+fn _raasta_sleeve_missed(s: *RaastaSleeve, ka, kb, least: f64): (i64, i64) {
+    var a: *RaastaPeg = _raasta_sleeve_peg(s, ka);
+    var b: *RaastaPeg = _raasta_sleeve_peg(s, kb);
+    var l: RaastaLeg;
+    _raasta_leg_between(&l, a, b);
+    var px, py = _raasta_peg_touch(a, l.ux, l.uy);
+    var qx, qy = _raasta_peg_touch(b, l.ux, l.uy);
+    var low = a.last + 1;
+    var high = b.first - 1;
+    while (low > a.first && a.first >= 0) {    # it leaves a before it crosses this gate of a
+        var gx, gy = _raasta_peg_gate(s, a, low - 1);
+        if ((px * gy - py * gx > 0.0) == 0) { break; }
+        low = low - 1;
+    }
+    while (high < b.last && b.last < s.n) {    # it has crossed this gate of b when it comes to b
+        var hx, hy = _raasta_peg_gate(s, b, high + 1);
+        if ((hx * qy - hy * qx > 0.0) == 0) { break; }
+        high = high + 1;
+    }
+    var worst = -1;
+    for (var m = 2 * low; m < 2 * high + 2; m += 1) {
+        var k = load64(s.ends.ptr + 8 * m);
+        var c: *RaastaPeg = _raasta_sleeve_peg(s, k);
+        if (_raasta_peg_on(c, a) == 1 || _raasta_peg_on(c, b) == 1) { continue; }
+        var deep: f64 = _raasta_leg_depth(&l, a, b, c);
+        if (deep > least) {
+            worst = k;
+            least = deep;
+        }
+    }
+    if (worst >= 0) { return (RAASTA_ERR_NONE, worst); }
+    if (s.known == 0) {                        # a circle reaches beyond its gate, into the cells on either side
+        for (var i = 0; i < 4; i += 1) {
+            var g = low - 1;
+            if (i > 1) { g = high + 1; }
+            if (g < 0 || g >= s.n) { continue; }
+            var j = load64(s.ends.ptr + 8 * (2 * g + i % 2));
+            var d: *RaastaPeg = _raasta_sleeve_peg(s, j);
+            if (_raasta_peg_on(d, a) == 1 || _raasta_peg_on(d, b) == 1) { continue; }
+            var into: f64 = _raasta_leg_depth(&l, a, b, d);
+            if (into > least) {
+                worst = j;
+                least = into;
+            }
+        }
+        return (RAASTA_ERR_NONE, worst);
+    }
+    var best: RaastaPeg;
+    var mark = s.stops.len;
+    var some = 0;
+    s.leg = s.leg + 1;
+    for (var t = low; t <= high + 1; t += 1) {
+        var cell: *RaastaCell = _raasta_sleeve_cell(s, t);
+        for (var i = cell.posts; i < cell.posts + cell.posts_len; i += 1) {
+            var at = load64(s.posts.ptr + 8 * i);
+            var post: *RaastaPost = _raasta_post_at(s.ends_at.ptr + at * sizeof(RaastaPost));
+            if (post.leg == s.leg) { continue; }
+            post.leg = s.leg;
+            if ((post.x == a.x && post.y == a.y) || (post.x == b.x && post.y == b.y)) { continue; }
+            var peg: RaastaPeg;
+            var e, near = _raasta_sleeve_beside(s, &l, at, low, high, &peg);
+            if (e != RAASTA_ERR_NONE) { return (e, -1); }
+            if (near == 0) { continue; }
+            var deeper: f64 = _raasta_leg_depth(&l, a, b, &peg);
+            if ((deeper > least) == 0) { continue; }
+            least = deeper;
+            s.stops.len = mark;                # those of the one before are not needed
+            e = _raasta_sleeve_stops(s, &peg);
+            if (e != RAASTA_ERR_NONE) { return (e, -1); }
+            best = peg;
+            some = 1;
+        }
+    }
+    if (some == 0) { return (RAASTA_ERR_NONE, -1); }
+    var e2, made = _raasta_sleeve_put_peg(s, &best);
+    return (e2, made);
+}
+
+# Pulls the string taut: a circle that it does not press on is left out of `way`, and one that a leg goes into is put
+# in, until every circle holds it and every leg keeps off them all.
+#must_use
+fn _raasta_sleeve_settle(s: *RaastaSleeve): i64 {
+    var way: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, way));
+    var rest = 4 * (s.n + s.posts.len);        # what is put in at most, lest rounding goes round in circles
+    var least: f64 = s.radius * _RAASTA_LEG_TINY;
+    var k = 0;
+    while (k + 1 < way.len) {
+        var ka = load64(way.ptr + 8 * k);
+        var kb = load64(way.ptr + 8 * k + 8);
+        var a: *RaastaPeg = _raasta_sleeve_peg(s, ka);
+        var b: *RaastaPeg = _raasta_sleeve_peg(s, kb);
+        var out = -1;
+        if (_raasta_peg_on(a, b) == 1) {       # a gate's end, met before as the end of a wall
+            out = k + 1;
+            if (k > 0 && a.last < a.first) { out = k; }
+        } elif (k > 0) {
+            var before: *RaastaPeg = _raasta_sleeve_peg(s, load64(way.ptr + 8 * k - 8));
+            if (_raasta_peg_holds(s, before, a, b, 1) == 0) { out = k; }
+        }
+        if (out >= 0) {
+            memmove(way.ptr + 8 * out, way.ptr + 8 * out + 8, 8 * (way.len - out - 1));
+            way.len = way.len - 1;
+            if (k > 0) { k = k - 1; }
+            continue;
+        }
+        if (rest > 0) {
+            var e, c = _raasta_sleeve_missed(s, ka, kb, least);
+            if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(way, way.len + 1, 8); }
+            if (e != RAASTA_ERR_NONE) { return e; }
+            if (c >= 0) {
+                memmove(way.ptr + 8 * k + 16, way.ptr + 8 * k + 8, 8 * (way.len - k - 1));
+                store64(way.ptr + 8 * k + 8, c);
+                way.len = way.len + 1;
+                rest = rest - 1;
+                continue;
+            }
+        }
+        k = k + 1;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Adds the point (x, y) to the string, which is in the cells from `first` to `last` there.
+#must_use
+fn _raasta_string_put(s: *RaastaSleeve, x: f64, y: f64, first, last): i64 {
+    var at: RaastaSpot;
+    at.x = x;
+    at.y = y;
+    var e = _raasta_buf_append(_raasta_sleeve_buf(s, offsetof(RaastaSleeve, path)), &at, 1, sizeof(RaastaSpot));
+    if (s.known == 0 || e != RAASTA_ERR_NONE) { return e; }
+    var spans: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, spans));
+    e = _raasta_buf_reserve(spans, spans.len + 2, 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    store64(spans.ptr + 8 * spans.len, first);
+    store64(spans.ptr + 8 * spans.len + 8, last);
+    spans.len = spans.len + 2;
+    return e;
+}
+
+# A number that grows with the angle from (px, py) counter-clockwise to (x, y), from 0 up to 4 for a whole turn.
+#must_use
+fn _raasta_angle(px: f64, py: f64, x: f64, y: f64): f64 {
+    var ahead: f64 = px * x + py * y;
+    var left: f64 = px * y - py * x;
+    var part: f64 = left / (f64_abs(ahead) + f64_abs(left));
+    if (ahead < 0.0) { return 2.0 - part; }
+    if (left >= 0.0) { return part; }
+    return 4.0 + part;                         # lit: a whole turn
+}
+
+# Adds the direction (x, y), seen from the centre of a circle, to `turns`, which has room, in the order of the angles
+# from (px, py). Of two that are equal the one that came first stays first.
+fn _raasta_string_turn(s: *RaastaSleeve, px: f64, py: f64, x: f64, y: f64): i64 {
+    var angle: f64 = _raasta_angle(px, py, x, y);
+    var at = s.turns.len;
+    while (at > 0) {
+        var before: *RaastaRoom = _raasta_room_at(s.turns.ptr + (at - 1) * sizeof(RaastaRoom));
+        if (before.room <= angle) { break; }
+        *_raasta_room_at(s.turns.ptr + at * sizeof(RaastaRoom)) = *before;
+        at = at - 1;
+    }
+    var t: *RaastaRoom = _raasta_room_at(s.turns.ptr + at * sizeof(RaastaRoom));
+    t.room = angle;
+    t.x = x;
+    t.y = y;
+    s.turns.len = s.turns.len + 1;
+    return 0;
+}
+
+# Adds the string's points round the circle c, where it comes in along (ux, uy) and goes out along (vx, vy) after `laps`
+# whole turns; none where it only touches. Its parts touch the circle also where there is hardly more room than it
+# takes.
+#must_use
+fn _raasta_string_bend(s: *RaastaSleeve, c: *RaastaPeg, ux: f64, uy: f64, vx: f64, vy: f64, laps): i64 {
+    if (c.radius == 0.0) { return _raasta_string_put(s, c.x + 0.0, c.y + 0.0, c.first, c.last + 1); }
+    var px, py = _raasta_peg_touch(c, ux, uy);
+    var qx, qy = _raasta_peg_touch(c, vx, vy);
+    s.turns.len = 0;
+    var turns: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, turns));
+    var e = _raasta_buf_reserve(turns, c.stops_len + 1, sizeof(RaastaRoom));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var i = c.stops; i < c.stops + c.stops_len; i += 1) {
+        var stop: *RaastaSpot = _raasta_spot_at(s.stops.ptr + i * sizeof(RaastaSpot));
+        var size: f64 = _raasta_long(stop.x, stop.y);
+        _raasta_string_turn(s, px, py, stop.x / size, stop.y / size);
+    }
+    _raasta_string_turn(s, px, py, -px, -py);
+    var most: f64 = _raasta_angle(px, py, qx, qy);
+    var arc[256];                              # _RAASTA_ARC_MOST corners
+    for (var lap = 0; lap <= laps; lap += 1) {
+        var x: f64 = px;
+        var y: f64 = py;
+        for (var k = 0; k <= turns.len; k += 1) {
+            var tx: f64 = px;
+            var ty: f64 = py;
+            if (k < turns.len) {
+                var t: *RaastaRoom = _raasta_room_at(turns.ptr + k * sizeof(RaastaRoom));
+                if (lap == laps && t.room >= most) { continue; }
+                tx = t.x;
+                ty = t.y;
+            } elif (lap == laps) {
+                tx = qx;
+                ty = qy;
+            }
+            if (x != tx || y != ty) {
+                var n = _raasta_arc(x, y, tx, ty, &arc);
+                for (var j = 0; j < n; j += 1) {
+                    var a: *RaastaSpot = _raasta_spot_at(&arc + j * sizeof(RaastaSpot));
+                    var ax: f64 = c.radius * a.x;
+                    var ay: f64 = c.radius * a.y;
+                    if (c.side < 0) { ay = -ay; }
+                    e = _raasta_string_put(s, c.x + ax, c.y + ay, c.first, c.last + 1);
+                    if (e != RAASTA_ERR_NONE) { return e; }
+                }
+            }
+            x = tx;
+            y = ty;
+        }
+    }
+    return e;
+}
+
+# The distance between the segments from a to b and from (cx, cy) to (dx, dy); 0 when they cross.
+#must_use
+fn _raasta_string_apart(a: *RaastaSpot, b: *RaastaSpot, cx: f64, cy: f64, dx: f64, dy: f64): f64 {
+    if (_raasta_spot_side(a, b, cx, cy) * _raasta_spot_side(a, b, dx, dy) < 0) {
+        if (_raasta_side(cx, cy, dx, dy, a.x, a.y) * _raasta_side(cx, cy, dx, dy, b.x, b.y) < 0) { return 0.0; }
+    }
+    var x, y = _raasta_nearest_on_side(a.x, a.y, cx, cy, dx, dy);
+    var least: f64 = _raasta_long(a.x - x, a.y - y);
+    x, y = _raasta_nearest_on_side(b.x, b.y, cx, cy, dx, dy);
+    least = _raasta_min(least, _raasta_long(b.x - x, b.y - y));
+    least = _raasta_min(least, _raasta_spot_off(cx, cy, a, b));
+    return _raasta_min(least, _raasta_spot_off(dx, dy, a, b));
+}
+
+# Where (x, y) lies to the line from a to b, as _raasta_side has it.
+#must_use
+#inline
+fn _raasta_spot_side(a: *RaastaSpot, b: *RaastaSpot, x: f64, y: f64): i64 {
+    return _raasta_side(a.x, a.y, b.x, b.y, x, y);
+}
+
+# Makes `clear` the distance that the string keeps from the walls of the cells it runs through, if it is less.
+fn _raasta_string_clear(s: *RaastaSleeve): i64 {
+    for (var k = 0; k + 1 < s.path.len; k += 1) {
+        var a: *RaastaSpot = _raasta_spot_at(s.path.ptr + k * sizeof(RaastaSpot));
+        var b: *RaastaSpot = _raasta_spot_at(s.path.ptr + (k + 1) * sizeof(RaastaSpot));
+        for (var i = load64(s.spans.ptr + 16 * k); i <= load64(s.spans.ptr + 16 * k + 24); i += 1) {
+            var cell: *RaastaCell = _raasta_sleeve_cell(s, i);
+            for (var j = cell.walls; j < cell.walls + cell.walls_len; j += 1) {
+                var w: *RaastaWall = _raasta_wall_at(s.walls.ptr + j * sizeof(RaastaWall));
+                var cx: f64 = w.a.x;
+                var cy: f64 = w.a.y;
+                var dx: f64 = w.b.x;
+                var dy: f64 = w.b.y;
+                var off: f64 = _raasta_string_apart(a, b, cx - s.ox, cy - s.oy, dx - s.ox, dy - s.oy);
+                s.clear = _raasta_min(s.clear, off);
+            }
+        }
+    }
+    return 0;
+}
+
+# Adds the string through `s` to `path`: its points in the mesh's coordinates, without its start when `path` has points
+# already, which end there. `clear` is the distance that it keeps then: with cells that from their walls, and else the
+# least radius of a circle, or that of an end of the string from the walls.
+#must_use
+fn _raasta_sleeve_pull(s: *RaastaSleeve): i64 {
+    s.pegs.len = 0;
+    s.stops.len = 0;
+    var e = _raasta_buf_reserve(_raasta_sleeve_buf(s, offsetof(RaastaSleeve, ends)), 2 * s.n, 8);
+    if (s.known == 0) {
+        s.clear = _raasta_sleeve_berth(s, 0.0, 0.0, 1, s.radius);
+        s.clear = _raasta_min(s.clear, _raasta_sleeve_berth(s, s.gx - s.ox, s.gy - s.oy, -1, s.radius));
+    }
+    for (var right = 0; right < 2; right += 1) {
+        for (var m = 0; m < s.n && e == RAASTA_ERR_NONE; m += 1) { e, m = _raasta_sleeve_end(s, m, right); }
+        if (s.known == 0 && e == RAASTA_ERR_NONE) { _raasta_sleeve_level(s, right); }
+    }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_sleeve_funnel(s); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_sleeve_settle(s); }
+    var from = s.path.len;
+    if (from == 0 && e == RAASTA_ERR_NONE) { e = _raasta_string_put(s, 0.0, 0.0, 0, 0); }
+    for (var k = 1; k + 1 < s.way.len && e == RAASTA_ERR_NONE; k += 1) {
+        var a: *RaastaPeg = _raasta_sleeve_peg(s, load64(s.way.ptr + 8 * k - 8));
+        var c: *RaastaPeg = _raasta_sleeve_peg(s, load64(s.way.ptr + 8 * k));
+        var b: *RaastaPeg = _raasta_sleeve_peg(s, load64(s.way.ptr + 8 * k + 8));
+        var ux, uy = _raasta_peg_way(a, c);
+        var vx, vy = _raasta_peg_way(c, b);
+        e = _raasta_string_bend(s, c, ux, uy, vx, vy, _raasta_peg_laps(s, a, c, b, ux, uy, vx, vy));
+    }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_string_put(s, s.gx - s.ox, s.gy - s.oy, s.n, s.n); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    if (s.known == 1) { _raasta_string_clear(s); }
+    for (var i = from; i < s.path.len; i += 1) {
+        var at: *RaastaSpot = _raasta_spot_at(s.path.ptr + i * sizeof(RaastaSpot));
+        at.x = at.x + s.ox;
+        at.y = at.y + s.oy;
+    }
+    if (from == 0) { _raasta_spot_put(s.path.ptr, 0, s.ox, s.oy); }           # its ends are as they were given
+    _raasta_spot_put(s.path.ptr, s.path.len - 1, s.gx, s.gy);
+    return e;
+}
+
+# Makes `path`, a buffer of HVec2f, the points of the string, each once where f32s cannot tell two apart.
+#must_use
+fn _raasta_sleeve_write(s: *RaastaSleeve, path: *RaastaBuf): i64 {
+    var e = _raasta_buf_reserve(path, s.path.len, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    path.len = 0;
+    for (var k = 0; k < s.path.len; k += 1) {
+        var at: *RaastaSpot = _raasta_spot_at(s.path.ptr + k * sizeof(RaastaSpot));
+        var p: HVec2f;
+        p.x = at.x;
+        p.y = at.y;
+        _raasta_funnel_put(path, &p);
+    }
+    return e;
+}
+
+# ── what a caller asks for ──────────────────────────────────────────────────────────────────────────────────────────
+
+# Adds the string through the `n` portals at `portals`, two at least, to the empty `s`, for an agent of the radius
+# `radius`. Returns the code; `clear` of `s` is then the distance that it keeps.
+#must_use
+fn _raasta_string_through(s: *RaastaSleeve, portals, n, radius: f64): i64 {
+    var lo_x: f64 = F64_INFINITY;
+    var lo_y: f64 = F64_INFINITY;
+    var hi_x: f64 = -F64_INFINITY;
+    var hi_y: f64 = -F64_INFINITY;
+    for (var i = 0; i < 2 * n; i += 1) {
+        var at: *HVec2f = _raasta_vec2_at(portals + i * sizeof(HVec2f));
+        var x: f64 = at.x;
+        var y: f64 = at.y;
+        lo_x = _raasta_min(lo_x, x);
+        lo_y = _raasta_min(lo_y, y);
+        hi_x = _raasta_max(hi_x, x);
+        hi_y = _raasta_max(hi_y, y);
+    }
+    var wide: f64 = _raasta_min(radius, hi_x - lo_x + (hi_y - lo_y));         # no gate has more room
+    var clear: f64 = radius;
+    var first: *HVec2f = _raasta_portal_left(_raasta_portal_at(portals));
+    _raasta_sleeve_between(s, first, first, wide);
+    for (var k = 1; k < n; k += 1) {
+        var p: *RaastaPortal = _raasta_portal_at(portals + k * sizeof(RaastaPortal));
+        var left: *HVec2f = _raasta_portal_left(p);
+        if (k < n - 1 && _raasta_vec2_same(left, _raasta_portal_right(p)) == 0) {
+            var e = _raasta_sleeve_add(s, p);
+            if (e != RAASTA_ERR_NONE) { return e; }
+            continue;
+        }
+        s.gx = left.x;                         # a portal without a width is passed at its point
+        s.gy = left.y;
+        var e2 = _raasta_sleeve_pull(s);
+        if (e2 != RAASTA_ERR_NONE) { return e2; }
+        if (s.clear < wide) { clear = _raasta_min(clear, s.clear); }
+        _raasta_sleeve_between(s, left, left, wide);
+    }
+    s.clear = clear;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `path`, a buffer of HVec2f, the shortest string through the `n` portals at `portals`, in their order, for an
+# agent of the radius `radius` (ADR 005 rows 60, 65 and 66): from the first one's left end to the last one's. It keeps
+# the radius from the ends of the portals, and from the lines from the ends of one to those of the next, which are taken
+# for walls, for nothing else is known of the ground. Where the way is narrower it runs through the middle. An arc round
+# an end is drawn in straight parts outside the circle. For a radius that is not above 0 the agent is a point.
+#
+# `clearance` is the address of an f32, or 0: the distance that the string keeps, which is the radius when there is room
+# for it, and 0 for a point. There is no string, and a clearance of 0, without portals, or when one is not finite.
+# `portals` must not lie in `path`.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a negative `n`, and RAASTA_ERR_OUT_OF_MEMORY, leave `path` and `clearance` as they
+# were.
+#must_use
+fn raasta_funnel_portals(portals, n, radius: f32, path: *RaastaBuf, clearance, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::smooth::funnel_portals");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "fewer than no portals"); }
+    var wide: f64 = radius;
+    var clear: f32 = 0.0;
+    var e = RAASTA_ERR_NONE;
+    if (n < 2 || (wide > 0.0) == 0 || _raasta_all_finite(portals, 2 * n) == 0) {
+        e = _raasta_funnel(portals, n, path);
+        if (e == RAASTA_ERR_NONE && path.len > 0 && wide > 0.0) { clear = radius; }
+    } else {
+        var s: RaastaSleeve;
+        _raasta_sleeve_init(&s);
+        e = _raasta_string_through(&s, portals, n, wide);
+        if (e == RAASTA_ERR_NONE) { e = _raasta_sleeve_write(&s, path); }
+        clear = s.clear;
+        _raasta_sleeve_drop(&s);
+    }
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a string through portals"); }
+    if (clearance != 0) { store32(clearance, load32(&clear)); }
+    return e;
+}
+
+# Adds the gates between the `n` polygons of the ground of `s` at `polys`, and measures how exact they are. Returns the
+# code and 1, or 0 when one has no ground, or two that follow each other have no border.
+#must_use
+fn _raasta_sleeve_gates(s: *RaastaSleeve, m: *RaastaNavMesh, polys, n): (i64, i64) {
+    var g: *RaastaGround = _raasta_sleeve_ground(s);
+    var parts: *RaastaBuf = _raasta_sleeve_buf(s, offsetof(RaastaSleeve, work));
+    var far: f64 = _raasta_max(f64_abs(s.ox), f64_abs(s.oy));
+    far = _raasta_max(far, _raasta_max(f64_abs(s.gx), f64_abs(s.gy)));
+    for (var k = 0; k < n; k += 1) {
+        var i = load64(polys + 8 * k);
+        if (_raasta_mesh_get(m, i) == 0) { return (RAASTA_ERR_NONE, 0); }
+        var r: *RaastaRing = _raasta_ground_ring(g, i);
+        if (r.len == 0) { return (RAASTA_ERR_NONE, 0); }
+        if (k == 0) { continue; }
+        var o: *RaastaRing = _raasta_ground_ring(g, load64(polys + 8 * k - 8));
+        parts.len = 0;
+        var one = _raasta_ground_corners(g, o);
+        var e = _raasta_border_parts(one, o.len, _raasta_ground_corners(g, r), r.len, 0, 0, parts);
+        if (e != RAASTA_ERR_NONE || parts.len == 0) { return (e, 0); }
+        var p: RaastaPortal;
+        _raasta_portal_over(&p, parts, 1);
+        far = _raasta_farthest(&p, 2, far);
+        e = _raasta_sleeve_add(s, &p);
+        if (e != RAASTA_ERR_NONE) { return (e, 0); }
+    }
+    s.hair = _raasta_max(g.hair, 2.0 * _RAASTA_F32_EPSILON * far);
+    return (RAASTA_ERR_NONE, 1);
+}
+
+# Makes `path`, a buffer of HVec2f, the shortest string from `start` to `goal`, both finite, through the `n` polygons of
+# `m` whose ids are at `polys`, that keeps `radius`, above 0, from the walls of the mesh; and the f32 at `clearance` the
+# distance that it keeps. Returns the code and 1, or 0 when there is none, for one of them has no ground, or two that
+# follow each other no border. Both are as they were then, and when memory ran out.
+#must_use
+fn _raasta_string_over(m: *RaastaNavMesh, polys, n, start: *HVec2f, goal: *HVec2f, radius: f64, path: *RaastaBuf,
+  clearance): (i64, i64) {
+    if (n == 0) { return (RAASTA_ERR_NONE, 0); }
+    var s: RaastaSleeve;
+    _raasta_sleeve_init(&s);
+    var g: *RaastaGround = _raasta_sleeve_ground(&s);
+    _raasta_sleeve_between(&s, start, goal, radius);
+    s.known = 1;
+    var some = 0;
+    var e = _raasta_ground_build(g, m);
+    if (e == RAASTA_ERR_NONE) { e, some = _raasta_sleeve_gates(&s, m, polys, n); }
+    if (e == RAASTA_ERR_NONE && some == 1) {
+        s.radius = _raasta_min(radius, g.across);
+        s.clear = s.radius;
+        e = _raasta_sleeve_walls(&s, polys);
+        if (e == RAASTA_ERR_NONE) { e = _raasta_sleeve_posts(&s); }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_sleeve_pull(&s); }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_sleeve_write(&s, path); }
+        # The walls are no more certain than that.
+        if (s.clear > 0.0 && s.radius - s.clear <= g.hair) { s.clear = s.radius; }
+        var clear: f32 = s.clear;
+        if (e == RAASTA_ERR_NONE) { store32(clearance, load32(&clear)); }
+    }
+    _raasta_sleeve_drop(&s);
+    return (e, some);
+}

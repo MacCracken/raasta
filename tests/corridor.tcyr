@@ -1,0 +1,551 @@
+# corridor.tcyr — path corridors: the tests of 1.1.0's corridor.rs, and what the port adds, which is loops that are cut
+# (ADR 005 rows 55 and 141), a goal that is kept when there is no way to a new one (row 56), floors above each other,
+# strings that mind the walls beside the corridor (row 62), refusals, and memory that can run out. Values are
+# parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh_erode.cyr"
+include "src/smooth.cyr"
+include "src/smooth_round.cyr"
+include "src/corridor.cyr"
+
+var mesh: *RaastaNavMesh = 0;
+var way: *RaastaPathCorridor = 0;
+var kept: f32 = 0.0;                                       # the clearance that the last string told
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# Puts (x, y) at p.
+fn put(p: *HVec2f, x: f64, y: f64): i64 {
+    p.x = x;
+    p.y = y;
+    return 0;
+}
+
+# Adds the rectangle from (x, y) to (u, v) to the mesh, beside the polygons that the digits of `beside` are.
+fn box(x: f64, y: f64, u: f64, v: f64, beside: cstring): i64 {
+    var corners: i64[4];
+    var words: i64[8];
+    var p: RaastaNavPoly;
+    put(&corners, x, y);
+    put(&corners + 8, u, y);
+    put(&corners + 16, u, v);
+    put(&corners + 24, x, v);
+    raasta_nav_poly_init(&p, 0);
+    p.id = mesh.polys.len;
+    var n = strlen(beside);
+    for (var k = 0; k < n; k += 1) { words[k] = load8(beside + k) - 48; }
+    var e = raasta_nav_poly_set(&p, &corners, 4, &words, n);
+    if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_add_poly(mesh, &p, 0); }
+    raasta_nav_poly_drop(&p);
+    assert_eq(e, RAASTA_ERR_NONE, "a polygon");
+    return 0;
+}
+
+# Makes the mesh three squares in a row, each 10 wide.
+fn three(): i64 {
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0, "1");
+    box(10.0, 0.0, 20.0, 10.0, "02");
+    return box(20.0, 0.0, 30.0, 10.0, "1");
+}
+
+# Makes the corridor that of the polygons that the digits of `polys` are, from (x, y) to (u, v). Returns the code.
+fn lay(polys: cstring, x: f64, y: f64, u: f64, v: f64): i64 {
+    var words: i64[16];
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, x, y);
+    put(&b, u, v);
+    var n = strlen(polys);
+    for (var k = 0; k < n; k += 1) { words[k] = load8(polys + k) - 48; }
+    return raasta_path_corridor_new(way, &words, n, &a, &b, 0);
+}
+
+# Makes the corridor the way from (x, y) to (u, v), when there is one. Returns whether there is.
+fn find(x: f64, y: f64, u: f64, v: f64): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    var found = -1;
+    put(&a, x, y);
+    put(&b, u, v);
+    assert_eq(raasta_path_corridor_find(way, mesh, &a, &b, &found, 0), RAASTA_ERR_NONE, "a search");
+    return found;
+}
+
+# Moves the agent to (x, y). Returns the place of its polygon.
+fn move(x: f64, y: f64): i64 {
+    var p: HVec2f;
+    put(&p, x, y);
+    assert_eq(raasta_path_corridor_move_position(way, mesh, &p), RAASTA_ERR_NONE, "a move");
+    return raasta_path_corridor_current_index(way);
+}
+
+# Plans the way anew as far as the place `rejoin`, or all of it when that is below 0. Returns whether there is one.
+fn replan(rejoin): i64 {
+    var found = -1;
+    var e = RAASTA_ERR_NONE;
+    if (rejoin < 0) { e = raasta_path_corridor_replan(way, mesh, &found, 0); }
+    else { e = raasta_path_corridor_replan_local(way, mesh, rejoin, &found, 0); }
+    assert_eq(e, RAASTA_ERR_NONE, "a new way");
+    return found;
+}
+
+# Gives the corridor the goal (x, y). Returns whether there is a way there.
+fn aim(x: f64, y: f64): i64 {
+    var p: HVec2f;
+    var found = -1;
+    put(&p, x, y);
+    assert_eq(raasta_path_corridor_set_goal(way, mesh, &p, &found, 0), RAASTA_ERR_NONE, "a goal");
+    return found;
+}
+
+# Whether the polygons of the corridor are the digits of `want`.
+fn runs(want: cstring): i64 {
+    var p, n = raasta_path_corridor_polys(way);
+    var same = n == strlen(want);
+    for (var k = 0; k < n && same == 1; k += 1) { same = load64(p + 8 * k) == load8(want + k) - 48; }
+    if (same == 1) { return 1; }
+    for (var i = 0; i < n; i += 1) { print_num(load64(p + 8 * i)); }
+    println(" are its polygons");
+    return 0;
+}
+
+# Whether the goal is (x, y).
+fn aims(x: f64, y: f64): i64 {
+    var p: HVec2f;
+    raasta_path_corridor_goal(way, &p);
+    var a: f64 = p.x;
+    var b: f64 = p.y;
+    return a == x && b == y;
+}
+
+# Makes `path` the string through the corridor, and `kept` its clearance. Returns how many points it has.
+fn string(radius: f64): i64 {
+    var r: f32 = radius;
+    assert_eq(raasta_path_corridor_smooth_path(way, mesh, r, &path, &kept, 0), RAASTA_ERR_NONE, "a string");
+    return path.len;
+}
+
+# Whether the point k of the path is (x, y).
+fn is(k, x: f64, y: f64): i64 {
+    if (k >= path.len) { return 0; }
+    var p: *HVec2f = _raasta_vec2_at(path.ptr + 8 * k);
+    var a: f64 = p.x;
+    var b: f64 = p.y;
+    return a == x && b == y;
+}
+
+# Whether the clearance is `want`.
+fn clear(want: f64): i64 {
+    var got: f64 = kept;
+    return got == want;
+}
+
+# The distance of the point (x, y) from the nearest leg of the path.
+fn off(x: f64, y: f64): f64 {
+    var least: f64 = F64_INFINITY;
+    for (var k = 1; k < path.len; k += 1) {
+        var p: *HVec2f = _raasta_vec2_at(path.ptr + 8 * k - 8);
+        var q: *HVec2f = _raasta_vec2_at(path.ptr + 8 * k);
+        var ax: f64 = p.x;
+        var ay: f64 = p.y;
+        var bx: f64 = q.x;
+        var by: f64 = q.y;
+        var u, v = _raasta_nearest_on_side(x, y, ax, ay, bx, by);
+        least = f64_min(least, f64_sqrt((x - u) * (x - u) + (y - v) * (y - v)));
+    }
+    return least;
+}
+
+# The tests of what a corridor is, and where the agent is in it.
+fn ported_places() {
+    test_group("corridor.rs: where the agent is");
+    three();
+    # rust src/corridor.rs: corridor_create
+    assert_eq(lay("012", 5.0, 5.0, 25.0, 5.0), RAASTA_ERR_NONE, "a corridor");
+    assert(runs("012") == 1 && raasta_path_corridor_current_index(way) == 0, "... begins in its first polygon");
+    assert_eq(raasta_path_corridor_is_at_end(way), 0, "... which is not the last");
+    # rust src/corridor.rs: corridor_empty
+    assert_eq(lay("", 0.0, 0.0, 1.0, 1.0), RAASTA_ERR_INVALID_PARAMETER, "one without polygons is refused");
+    assert_eq(runs("012"), 1, "... and the one before it stays");
+    # rust src/corridor.rs: corridor_find
+    assert(find(5.0, 5.0, 25.0, 5.0) == 1 && runs("012") == 1, "one that is found");
+    # rust src/corridor.rs: corridor_move_position
+    assert_eq(move(15.0, 5.0), 1, "into the middle one");
+    assert(move(25.0, 5.0) == 2 && raasta_path_corridor_is_at_end(way) == 1, "into the last");
+    # rust src/corridor.rs: corridor_move_backward
+    assert_eq(move(5.0, 5.0), 0, "and back to the first");
+    # rust src/corridor.rs: corridor_move_off_mesh
+    assert_eq(move(100.0, 100.0), 0, "off the mesh it stays where it was");
+    var p: HVec2f;
+    raasta_path_corridor_position(way, &p);
+    var x: f64 = p.x;
+    assert(x == 100.0, "... though the agent does not");
+    # rust src/corridor.rs: corridor_trim
+    lay("012", 15.0, 5.0, 25.0, 5.0);
+    move(15.0, 5.0);
+    raasta_path_corridor_trim_passed(way);
+    assert(runs("12") == 1 && raasta_path_corridor_current_index(way) == 0, "what lies behind is gone");
+    # rust src/corridor.rs: corridor_trim_at_zero
+    lay("01", 5.0, 5.0, 15.0, 5.0);
+    raasta_path_corridor_trim_passed(way);
+    assert(runs("01") == 1 && raasta_path_corridor_current_index(way) == 0, "with nothing behind all stays");
+    # rust src/corridor.rs: corridor_remaining
+    lay("012", 5.0, 5.0, 25.0, 5.0);
+    assert_eq(raasta_path_corridor_remaining_polys(way), 3, "three are left");
+    # rust src/corridor.rs: corridor_single_poly
+    lay("0", 5.0, 5.0, 8.0, 8.0);
+    assert_eq(raasta_path_corridor_is_at_end(way), 1, "one is the last");
+    assert_eq(raasta_path_corridor_remaining_polys(way), 1, "... and all that is left");
+    # rust src/corridor.rs: corridor_serde_roundtrip
+    var text: RaastaBuf;
+    raasta_buf_init(&text, 0);
+    lay("01", 5.0, 5.0, 15.0, 5.0);
+    assert_eq(raasta_path_corridor_to_json(way, &text), RAASTA_ERR_NONE, "it is written");
+    var want = "{\"polys\":[0,1],\"position\":[5.0,5.0],\"goal\":[15.0,5.0],\"current_idx\":0}";
+    assert(text.len == strlen(want) && memeq(text.ptr, want, text.len) == 1, "... as serde does");
+    lay("012", 0.0, 0.0, 0.0, 0.0);
+    assert_eq(raasta_path_corridor_from_json(way, text.ptr, text.len, 0), RAASTA_ERR_NONE, "... and read");
+    assert(runs("01") == 1 && aims(15.0, 5.0) == 1, "... as it was");
+    raasta_buf_drop(&text);
+    return 0;
+}
+
+# The tests of new ways and of strings.
+fn ported_ways() {
+    test_group("corridor.rs: new ways, and strings");
+    three();
+    # rust src/corridor.rs: corridor_replan
+    find(5.0, 5.0, 25.0, 5.0);
+    assert(replan(-1) == 1 && runs("012") == 1, "all of it anew");
+    # rust src/corridor.rs: corridor_replan_local
+    lay("012", 5.0, 5.0, 25.0, 5.0);
+    assert(replan(2) == 1 && runs("012") == 1, "as far as the last");
+    # rust src/corridor.rs: corridor_replan_local_at_current
+    assert(replan(0) == 1 && runs("012") == 1, "as far as it has come");
+    # rust src/corridor.rs: corridor_set_goal
+    assert(aim(15.0, 5.0) == 1 && runs("01") == 1 && aims(15.0, 5.0) == 1, "a nearer goal");
+    # rust src/corridor.rs: corridor_smooth_path_single_poly
+    lay("0", 5.0, 5.0, 8.0, 8.0);
+    assert(string(0.0) == 2 && is(0, 5.0, 5.0) == 1 && is(1, 8.0, 8.0) == 1, "inside one polygon");
+    # rust src/corridor.rs: corridor_smooth_path_multi_poly
+    find(5.0, 5.0, 25.0, 5.0);
+    assert(string(0.0) == 2 && is(0, 5.0, 5.0) == 1 && is(1, 25.0, 5.0) == 1, "straight through three");
+    # rust src/corridor.rs: corridor_smooth_path_with_radius
+    assert(string(0.5) == 2 && clear(0.5) == 1, "... with a radius");
+    # rust src/corridor.rs: deserialized_out_of_range_index_does_not_panic
+    var doc = "{\"polys\":[0],\"position\":[0.5,0.5],\"goal\":[0.5,0.5],\"current_idx\":5}";
+    assert_eq(raasta_path_corridor_from_json(way, doc, strlen(doc), 0), RAASTA_ERR_NONE, "a place past the last");
+    assert_eq(raasta_path_corridor_current_index(way), 0, "... is the last");
+    assert_eq(string(0.0), 1, "... with a string");
+    assert_eq(move(0.5, 0.5), 0, "... and moves");
+    raasta_path_corridor_trim_passed(way);
+    doc = "{\"polys\":[],\"position\":[0.0,0.0],\"goal\":[1.0,1.0],\"current_idx\":3}";
+    assert_eq(raasta_path_corridor_from_json(way, doc, strlen(doc), 0), RAASTA_ERR_NONE, "no polygons at all");
+    assert(string(0.0) == 1 && is(0, 0.0, 0.0) == 1, "... leave the agent where it is");
+    assert(string(1.0) == 1 && clear(0.0) == 1, "... whatever its radius");
+    raasta_path_corridor_trim_passed(way);
+    assert(raasta_path_corridor_is_at_end(way) == 1 && raasta_path_corridor_remaining_polys(way) == 0, "none is left");
+    assert(replan(2) == 1 && runs("0") == 1, "a new way is found all the same");
+    # rust src/corridor.rs: smooth_path_fallback_follows_centroids
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0, "");
+    box(20.0, 0.0, 30.0, 10.0, "");
+    lay("01", 1.0, 1.0, 29.0, 9.0);
+    assert(string(0.0) == 4 && is(1, 5.0, 5.0) == 1 && is(2, 25.0, 5.0) == 1, "over a gap by the middles");
+    assert(string(0.5) == 4 && clear(0.0) == 1, "... which keep no distance");
+    return 0;
+}
+
+# What a new way keeps of the old one.
+fn mended() {
+    test_group("ways that are mended");
+    # A board of three by three.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0, "13");
+    box(1.0, 0.0, 2.0, 1.0, "024");
+    box(2.0, 0.0, 3.0, 1.0, "15");
+    box(0.0, 1.0, 1.0, 2.0, "046");
+    box(1.0, 1.0, 2.0, 2.0, "1357");
+    box(2.0, 1.0, 3.0, 2.0, "248");
+    box(0.0, 2.0, 1.0, 3.0, "37");
+    box(1.0, 2.0, 2.0, 3.0, "468");
+    box(2.0, 2.0, 3.0, 3.0, "57");
+    lay("012587", 0.5, 0.5, 1.5, 2.5);
+    move(1.5, 1.5);                                        # pushed off the way, into the middle
+    assert(replan(1) == 1 && runs("412587") == 1, "back to the way");
+    var p, n = raasta_path_corridor_polys(way);
+    for (var i = 0; i < n; i += 1) {
+        for (var j = i + 1; j < n; j += 1) { assert(load64(p + 8 * i) != load64(p + 8 * j), "no polygon comes twice"); }
+    }
+    # The way there crosses the rest of the corridor, and goes on from there.
+    lay("0367852", 0.5, 0.5, 2.5, 0.5);
+    move(1.5, 1.5);
+    assert(replan(3) == 1 && runs("47852") == 1, "up to where it meets the rest");
+    lay("0367852", 0.5, 0.5, 2.5, 0.5);
+    move(2.5, 1.5);
+    assert(raasta_path_corridor_current_index(way) == 5 && replan(6) == 1, "the agent has come far");
+    assert_eq(runs("0367852"), 1, "... and what lies behind it stays");
+    lay("0125", 0.5, 0.5, 2.5, 1.5);
+    move(1.5, 0.5);
+    move(1.5, 1.5);                                        # off the way, from its second polygon
+    assert(replan(3) == 1 && runs("45") == 1, "what does not lead to the new way is gone");
+    assert(raasta_path_corridor_current_index(way) == 0 && move(0.5, 0.5) == 0, "... so nobody gets back into it");
+    lay("0125", 0.5, 0.5, 2.5, 1.5);
+    assert(replan(99) == 1 && raasta_path_corridor_current_index(way) == 0, "as far as past the last is to the last");
+
+    # Without a way there the corridor is as it was.
+    var shut: f32 = F32_INFINITY;
+    lay("012587", 0.5, 0.5, 1.5, 2.5);
+    raasta_nav_mesh_set_poly_cost(mesh, 7, shut);
+    assert(replan(-1) == 0 && runs("012587") == 1, "no way to the goal");
+    assert(replan(5) == 0 && runs("012587") == 1, "... nor as far as it");
+    assert(aim(1.5, 2.25) == 0 && aims(1.5, 2.5) == 1 && runs("012587") == 1, "a goal in a closed polygon");
+    assert(aim(9.0, 9.0) == 0 && aims(1.5, 2.5) == 1 && runs("012587") == 1, "one off the mesh");
+    assert(find(0.5, 0.5, 9.0, 9.0) == 0 && runs("012587") == 1, "... and a corridor to there");
+    assert(aim(F64_NAN, 1.0) == 0 && aims(1.5, 2.5) == 1, "one that is nowhere");
+
+    # Two floors: the middle of a room on the upper one is in the room below it too, which a search finds first.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0, "1");
+    box(1.0, 0.0, 2.0, 1.0, "02");
+    box(2.0, 0.0, 3.0, 1.0, "13");
+    box(1.0, 0.0, 2.0, 1.0, "24");
+    box(0.0, 0.0, 1.0, 1.0, "3");
+    lay("01234", 0.5, 0.5, 0.5, 0.5);
+    replan(3);
+    p, n = raasta_path_corridor_polys(way);
+    for (var k = 1; k < n; k += 1) {
+        var gap = load64(p + 8 * k) - load64(p + 8 * k - 8);
+        assert(gap == 1 || gap == -1, "polygons that follow each other are neighbours");
+    }
+    return 0;
+}
+
+# What a string through a corridor minds.
+fn strings() {
+    test_group("strings mind the walls");
+    # Four rooms round a point that is no wall: straight over it.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0, "12");
+    box(1.0, 0.0, 2.0, 1.0, "03");
+    box(0.0, 1.0, 1.0, 2.0, "03");
+    box(1.0, 1.0, 2.0, 2.0, "12");
+    lay("013", 0.5, 0.5, 1.5, 1.5);
+    assert(string(0.25) == 2 && clear(0.25) == 1, "straight over an open corner");
+    # Three rooms in an L: round the corner, which is one now.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0, "1");
+    box(10.0, 0.0, 20.0, 10.0, "02");
+    box(10.0, 10.0, 20.0, 20.0, "1");
+    lay("012", 5.0, 5.0, 12.0, 18.0);
+    assert(string(0.0) == 3 && is(1, 10.0, 10.0) == 1, "a point goes by the corner");
+    var n = string(1.0);
+    assert(n > 3 && clear(1.0) == 1, "an agent goes round it");
+    assert(off(10.0, 10.0) >= 0.9999 && off(10.0, 10.0) < 1.0001, "... at its radius");
+    string(100.0);
+    assert_eq(clear(2.0), 1, "the goal is 2 from a wall, so there is no more room");
+    # A wall that begins behind the open side of the corridor.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, -2.0, 2.0, 1.0, "13");
+    box(2.0, -2.0, 4.0, 1.0, "03");
+    box(0.0, 1.0, 1.875, 3.0, "3");
+    box(1.875, 1.0, 3.0, 3.0, "0124");
+    box(3.0, 1.0, 4.0, 3.0, "3");
+    lay("31", 2.375, 2.0, 3.25, 0.0);
+    string(0.75);
+    assert_eq(clear(0.5625), 1, "a wall behind the open side");
+    # Places that are none.
+    three();
+    lay("012", 5.0, 5.0, F64_INFINITY, 5.0);
+    assert(string(0.0) == 0 && string(0.5) == 0 && clear(0.0) == 1, "to nowhere");
+    lay("012", F64_NAN, 5.0, 25.0, 5.0);
+    assert(string(0.0) == 0 && string(0.5) == 0, "from nowhere");
+    lay("012", 5.0, 5.0, 25.0, 5.0);
+    assert(string(-1.0) == 2 && clear(0.0) == 1 && string(F64_NAN) == 2, "a radius that is none");
+    lay("072", 1.0, 1.0, 29.0, 9.0);
+    assert(string(0.5) == 4 && is(1, 5.0, 5.0) == 1 && is(2, 25.0, 5.0) == 1, "past a polygon that there is not");
+    return 0;
+}
+
+# 1 when `err` has the code `e` and that text. It is forgotten then.
+fn refused(err: *RaastaError, e, code, why: cstring): i64 {
+    var good = e == code && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    raasta_error_drop(err);
+    return good;
+}
+
+# Whether `c` is as raasta_path_corridor_init leaves it.
+fn blank(c: *RaastaPathCorridor): i64 {
+    var x: f64 = c.position.x;
+    var y: f64 = c.position.y;
+    var u: f64 = c.goal.x;
+    var v: f64 = c.goal.y;
+    return c.polys.ptr == 0 && c.polys.len == 0 && c.current_idx == 0 && x == 0.0 && y == 0.0 && u == 0.0 && v == 0.0;
+}
+
+# One call after `room` blocks. Returns the code, or -1 when a refusal has changed what was there.
+fn try(what, room): i64 {
+    var err: RaastaError;
+    var a: HVec2f;
+    var b: HVec2f;
+    var c: RaastaPathCorridor;
+    var out: RaastaBuf;
+    var told: f32 = 7.0;
+    var radius: f32 = 1.0;
+    var found = 7;
+    var words: i64[3];
+    var doc = "{\"polys\":[0,1],\"position\":[5.0,5.0],\"goal\":[15.0,5.0],\"current_idx\":0}";
+    raasta_error_init(&err, bump_allocator());             # so that its message is not refused too
+    raasta_buf_init(&out, 0);
+    raasta_path_corridor_init(&c, 0);
+    put(&a, 5.0, 5.0);
+    put(&b, 12.0, 18.0);
+    for (var k = 0; k < 3; k += 1) { words[k] = k; }
+    var e = raasta_path_corridor_new(&c, &words, 3, &a, &b, 0) | _raasta_buf_append(&out, &a, 1, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return -1; }
+    if (what == 5) { words[1] = 7; }                       # so that there is no string
+    var held = c.polys.ptr;
+    var kind = RAASTA_ERR_OUT_OF_MEMORY;
+    var copy: RaastaPathCorridor;
+    memset(&copy, 0xFF, sizeof(RaastaPathCorridor));       # memory that held something
+    raasta_path_corridor_init(&copy, 0);
+    if (what == 7) { memset(&copy, 0xFF, sizeof(RaastaPathCorridor)); }
+    fl_fail_after(room);
+    match what {
+        0 => { e = raasta_path_corridor_new(&c, &words, 3, &b, &a, &err); }
+        1 => { e = raasta_path_corridor_find(&c, mesh, &b, &a, &found, &err); }
+        2 => { e = raasta_path_corridor_replan_local(&c, mesh, 2, &found, &err); }
+        3 => { e = raasta_path_corridor_set_goal(&c, mesh, &a, &found, &err); }
+        4 => { e = raasta_path_corridor_smooth_path(&c, mesh, radius, &out, &told, &err); }
+        5 => {
+            radius = 0.0;
+            e = raasta_path_corridor_smooth_path(&c, mesh, radius, &out, &told, &err);
+        }
+        6 => { e = raasta_path_corridor_from_json(&c, doc, strlen(doc), &err); }
+        7 => { e = raasta_path_corridor_clone(&copy, &c); }
+        _ => { e = raasta_path_corridor_to_json(&c, &out); }
+    }
+    fl_fail_after(0 - 1);
+    var same = 1;
+    if (e != RAASTA_ERR_NONE) {
+        var x: f64 = c.goal.x;
+        var wide: f64 = told;
+        same = c.polys.ptr == held && c.polys.len == 3 && x == 12.0 && found == 7 && out.len == 1 && wide == 7.0;
+        if (what < 7) { same = same == 1 && err.code == kind; }
+        if (what == 7) { same = same == 1 && blank(&copy) == 1; }
+    }
+    raasta_path_corridor_drop(&copy);
+    raasta_path_corridor_drop(&c);
+    raasta_buf_drop(&out);
+    raasta_error_drop(&err);
+    if (same == 0) { return -1; }
+    return e;
+}
+
+# Refusals, every allocation refused in turn, and copies.
+fn memory() {
+    test_group("refusals, memory that runs out, and whose it is");
+    var err: RaastaError;
+    var a: HVec2f;
+    var words: i64[2];
+    raasta_error_init(&err, 0);
+    put(&a, 5.0, 5.0);
+    three();
+    lay("012", 5.0, 5.0, 25.0, 5.0);
+    words[0] = 0;
+    words[1] = 4294967296;
+    var e = raasta_path_corridor_new(way, &words, 2, &a, &a, &err);
+    assert_eq(refused(&err, e, RAASTA_ERR_INVALID_PARAMETER, "a polygon whose id is no u32"), 1, "an id past a u32");
+    words[1] = -1;
+    e = raasta_path_corridor_new(way, &words, 2, &a, &a, &err);
+    assert_eq(refused(&err, e, RAASTA_ERR_INVALID_PARAMETER, "a polygon whose id is no u32"), 1, "one below 0");
+    e = raasta_path_corridor_new(way, &words, -1, &a, &a, &err);
+    assert_eq(refused(&err, e, RAASTA_ERR_INVALID_PARAMETER, "a corridor without polygons"), 1, "a count below 0");
+    e = raasta_path_corridor_new(way, &words, 1 << 50, &a, &a, &err);
+    assert_eq(refused(&err, e, RAASTA_ERR_OUT_OF_MEMORY, "the polygons of a corridor"), 1, "more than there can be");
+    e = raasta_path_corridor_replan_local(way, mesh, -1, 0, &err);
+    assert_eq(refused(&err, e, RAASTA_ERR_INVALID_PARAMETER, "a negative place in a corridor"), 1, "a place below 0");
+    assert(runs("012") == 1 && aims(25.0, 5.0) == 1, "each leaves the corridor as it was");
+    assert_eq(raasta_path_corridor_replan(way, mesh, 0, 0), RAASTA_ERR_NONE, "nobody has to ask what was found");
+
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0, "1");
+    box(10.0, 0.0, 20.0, 10.0, "02");
+    box(10.0, 10.0, 20.0, 20.0, "1");
+    for (var what = 0; what < 9; what += 1) {
+        var live = fl_live_count();
+        var room = 0;
+        while (room < 200) {
+            e = try(what, room);
+            if (e != RAASTA_ERR_OUT_OF_MEMORY) { break; }
+            room = room + 1;
+        }
+        assert_eq(e, RAASTA_ERR_NONE, "a call without memory changes nothing");
+        assert(room > 0 && room < 200, "there was too little memory at first");
+        assert_eq(fl_live_count(), live, "every block is given back");
+    }
+
+    var copy: RaastaPathCorridor;
+    memset(&copy, 0xFF, sizeof(RaastaPathCorridor));
+    raasta_path_corridor_init(&copy, 0);
+    assert_eq(blank(&copy), 1, "a new corridor is empty, whatever its memory held");
+    lay("012", 5.0, 5.0, 12.0, 18.0);
+    var before = fl_live_count();
+    var doc = "{\"polys\":[0,1],\"position\":[5.0,5.0],\"goal\":[15.0,5.0],\"current_idx\":-1}";
+    assert_eq(raasta_path_corridor_from_json(way, doc, strlen(doc), 0), RAASTA_ERR_DESERIALIZE, "a place below 0");
+    assert(runs("012") == 1 && fl_live_count() == before, "... is refused, and what was read of it is given back");
+    move(15.0, 5.0);
+    assert_eq(raasta_path_corridor_clone(&copy, way), RAASTA_ERR_NONE, "a copy");
+    lay("0", 1.0, 1.0, 2.0, 2.0);
+    raasta_path_corridor_drop(way);
+    *way = copy;
+    assert(runs("012") == 1 && aims(12.0, 18.0) == 1 && raasta_path_corridor_current_index(way) == 1, "... is its own");
+    raasta_path_corridor_drop(way);
+    var p, n = raasta_path_corridor_polys(way);
+    assert(p == 0 && n == 0 && aims(0.0, 0.0) == 1, "a corridor that was dropped is empty");
+    return 0;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    var c: RaastaPathCorridor;
+    mesh = &m;
+    way = &c;
+    raasta_nav_mesh_init(mesh, 0);
+    raasta_path_corridor_init(way, 0);
+    ported_places();
+    ported_ways();
+    mended();
+    strings();
+    memory();
+    raasta_nav_mesh_drop(mesh);
+    raasta_path_corridor_drop(way);
+    raasta_buf_drop(&path);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

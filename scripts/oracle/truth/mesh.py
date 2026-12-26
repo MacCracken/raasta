@@ -436,6 +436,10 @@ def berth2(start, portals, goal, radius):
     for k, ends in enumerate(portals):
         for p in ends:
             out += [gap2(p, q) for q, between in ((start, portals[:k]), (goal, portals[k + 1:][::-1])) if passes(p, q, between[::-1])]
+    for k, _, a, b in sides(portals):                           # and its sides between their ends, which either can be nearer to
+        for q, between in ((start, portals[:k + 1]), (goal, portals[k + 1:][::-1])):
+            near = nearest_on_segment(q, a, b)
+            out += [gap2(q, near)] if passes(q, near, between) else []
     return min(out)
 
 

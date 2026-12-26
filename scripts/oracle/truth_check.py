@@ -1043,6 +1043,18 @@ def sleeve(rng, n, reach, apart=False):
             portals.append((left, right))
 
 
+def strait(rng, n, reach, apart=True):
+    """The same with parallel portals one behind the other, whose ends both move: they never overlap. They stand at the angle of a triangle of
+    3, 4 and 5, so that no point that `ringed` puts on a circle lies on a portal's line, where it would be through without going there."""
+    def put(x, y):
+        return F(3 * x - 4 * y, 5), F(4 * x + 3 * y, 5)
+    x, low, gates = 0, 0, []
+    for k in range(n + 2):
+        x, low = x + rng.randint(1, reach), low + rng.randint(-reach, reach)
+        gates.append((put(x, low + (rng.randint(1, reach) if 0 < k <= n else 0)), put(x, low)))
+    return gates[0][0], gates[1:-1], gates[-1][0]
+
+
 def no_shorter(points, portals):
     """A length no path through the portals can be shorter than. For any vectors y0, y1, … no longer than 1, a path x0, x1, … has
     the length Σ|x(k+1) − xk| ≥ Σ yk·(x(k+1) − xk) = y(last)·goal − y0·start + Σ (y(k−1) − yk)·xk, and each term of the last sum is
@@ -1178,16 +1190,34 @@ def false_strings(rng):
 @check(12)
 def berths(rng):
     """How much room the narrowest place of a sleeve leaves: a path among points on circles a little smaller comes through, and none
-    does with circles a little larger."""
+    does with circles a little larger. Neither the start nor the goal is nearer to a point of a wall that it sees within the cells, and
+    where one of them is what counts, such a point is that near. Every other sleeve has a wall on either side of its cells."""
+    # A start beside the end of a portal, √2 away; a goal beside a wall, 3/√2 away; and one behind a wall, which is nearer to it than the
+    # wall's end, at √5, but is not seen from there.
+    for start, *ends, goal, room2 in (((-1, 2), (0, 3), (0, -9), (9, 0), 2), ((5, -2), (13, 9), (13, 1), (17, 13), (17, 6), (18, 11), F(9, 2)), ((6, 4), (10, 14), (10, 8), (18, 22), (18, 13), (19, 11), 5)):
+        portals = [*zip(map(exact.point, ends[::2]), map(exact.point, ends[1::2]))]
+        assert mesh.berth2(exact.point(start), portals, exact.point(goal), 100) == room2
+        assert mesh.berth2(exact.point(goal), [(b, a) for a, b in portals[::-1]], exact.point(start), 100) == room2
     n = 0
-    while n < 4:
-        start, portals, goal = sleeve(rng, rng.randint(1, 4), 9, apart=True)
+    while n < 6:
+        start, portals, goal = (strait if n % 2 else sleeve)(rng, rng.randint(1, 4), 9, apart=True)
         room = math.sqrt(mesh.berth2(start, portals, goal, 100))
         assert mesh.berth2(start, portals, goal, F(room) / 2) == (F(room) / 2) ** 2
         ends = {p for ab in portals for p in ab}
         walls = [*((p, p) for p in ends), *((a, b) for _, _, a, b in mesh.sides(portals))]
+        if any(plane.gap2(p, plane.nearest_on_segment(p, *w)) < F(.999 * room) ** 2 for p in (start, goal) for w in walls):
+            continue                                            # it stands behind a wall, which `ringed` minds and a sleeve does not
         assert ringed(start, portals, goal, .97 * room, 1, walls=walls) < math.inf, (start, portals, goal, room)
-        near = min(math.sqrt(plane.gap2(p, e)) for p in (start, goal) for e in ends) < 1.04 * room
+        joined = [(start, start), *portals, (goal, goal)]
+        cells = [plane.ccw([*dict.fromkeys((a, b, d, c))]) for (a, b), (c, d) in zip(joined, joined[1:])]
+
+        def inside(p, q):
+            """Whether what lies between two points is in the cells."""
+            return all(any(plane.contains(c, tuple(u + F(k, 9) * (v - u) for u, v in zip(p, q))) for c in cells if len(c) > 2) for k in range(1, 9))
+        spots = [tuple(u + F(k, 24) * (v - u) for u, v in zip(a, b)) for a, b in walls for k in range(25 if a != b else 1)]
+        least = min(math.sqrt(plane.gap2(p, q)) for p in (start, goal) for q in [*spots, start] if q != start and inside(p, q))
+        assert room <= least * (1 + 1e-9), (start, portals, goal, room, least)
+        near = least < 1.04 * room
         assert near or ringed(start, portals, goal, 1.03 * room, -1, walls=walls) == math.inf, (start, portals, goal, room)
         n += 1
     return n
@@ -2094,6 +2124,8 @@ FAULTS = (
     ("mesh.py", "s = (sb - sa) * r / size\n", "s = (sb + sa) * r / size\n", "rounded"),
     ("mesh.py", "*(g / 4 for g, *_ in _narrow(portals, radius))", "*(g for g, *_ in _narrow(portals, radius))", "berths"),
     ("mesh.py", "out += [gap2(p, q) for q, between in", "out += [4 * gap2(p, q) for q, between in", "berths"),
+    ("mesh.py", "out += [gap2(q, near)] if passes(q, near, between) else []", "out += [4 * gap2(q, near)] if passes(q, near, between) else []", "berths"),
+    ("mesh.py", "out += [gap2(q, near)] if passes(q, near, between) else []", "out += [gap2(q, near)]", "berths"),
     ("mesh.py", "more.append((w, 1 if side > 0 else -1))", "more.append((w, 1))", "among"),
     ("mesh.py", "free = {p for p in ends if not any(on_segment(p, *w) for w in walls)}", "free = ()", "among"),
     ("mesh.py", "        if not near:\n            break", "        break", "among"),

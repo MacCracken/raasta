@@ -580,6 +580,47 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Strings and corridors, M4 part 5
+
+**The model was corrected first**, where writing the twin raised a question. A string from, to or through what is nowhere is none. A polygon without area has no border. A way that is planned anew as far as
+some polygon can end in another one on a floor below: then it is planned anew whole (ADR 005 rows 142 and 143). A sum that Python keeps more exactly than plain additions do is now made of plain additions.
+The first replay then agreed on 7,338 of 7,362 rows, every string among them. The other 24 were the reference reader of documents, which did not hold `current_idx` to the last polygon as 1.1.0 does.
+
+**The two new fuzzers found two faults of method**, in the port and its model alike, that no sweep had asked about. The second showed only with other seeds than the committed one:
+
+- **Sleeves with a wall on either side.** P4 judged `funnel_portals` on triangles in a row, where each cell has one wall. In cells with two, 30 of 24,000 strings told more clearance than they kept, and one of them kept less than a
+  hundredth of it: it all but touched a wall. Three things were missing. A string can have to go round the end of a later portal before that of an earlier one, so a leg is now held against the ends on both sides of its cells too. A
+  start or a goal can lie nearer to a wall than to its ends, which counts now. And an end that is hidden by the next one saw too much room, so that its circle could hold the next one's whole: it is now at most that
+  of the next one and half the way there. The truth asked for none of the three: `berth2` and the sweep's own measure take the walls between the ends too, and the new sweep `straits` has cells with two walls. Before, it
+  objected to 5 of 3,040; now it objects to none, nor to any of 144,000 more. `smooth_path` was right all along, as it knows the walls beside each cell.
+  The truth has a second method for its own answer (`berths`), which was made to agree on such cells first: 1,512 random ones, and three known by hand.
+- **Polygons behind the agent** (ADR 005 row 141). `replan_local` kept them when they no longer led to the new way, as 1.1.0 does. An agent that was pushed back into one of them had a corridor with a gap. The
+  sweep `pushed_back` asks for it now.
+
+Two other ways were tried for the first and dropped. One gave `funnel_portals` cells and walls as `smooth_path` has them: but a sleeve of bare portals can lie over itself, and then walls count that are near on the
+plane and not on the way (87 of 1,968). The other counted walls that an end does not see: where a sleeve winds about a point by more than a turn, some of those belong to another layer (2 of 2,053).
+
+**Other rows than the committed ones** were put to the port: ten other seeds of the same generators, 72,215 rows, and all agreed.
+
+**Planted faults: 1,435 of 1,582 are caught** in `smooth`, `smooth_round` and `corridor`, by the golden rows, the suites and the fuzzers. They were not chosen by hand this time: they are every simple change of every line, such as a line that is gone, a
+test that never holds, a comparison that lets a tie through or a sign. An untouched copy passes. The 147 that are left change no answer that any row shows:
+
+- sixty-five move a tie, or ask for a side or a direction of 0, which there is not;
+- eighteen go on after an error that is reported anyway, and nine take away a trace span, which only the build with `RAASTA_LOGGING` shows;
+- forty-five take away a quick look before an exact one, check again what is checked elsewhere, or set a field that is written later or never read;
+- ten could change an answer: how wide a hair is taken to be beside a string (eight), which side of half a turn a gate behind a corner lies on, and which of two circles that a leg cuts is put in first.
+
+The first round left 177 of 1,590. **25 were gaps**, and are closed: what an end of the string sees past portals that fold back, or behind a wall; portals that only the last ones have room for; strings walked in the other direction; an id that is one
+more than the last; what a corridor holds after it is made over memory that held something, or after a copy that failed; and a refused document whose memory was not given back. Eight changed code that did nothing, and it is gone.
+
+**Do the sweeps see a fault?** 393, made in the same way in the model: 281 are found by a fair share of each sweep. Golden rows see fifty more, most of them ties that decide between equal strings. Sixty-two change nothing: ties, looks that only save time, and
+branches that only 1.1.0's own rules reach.
+
+**Not timed for the record yet**: the host is busy with other work, at a load of 20 to 50. `smooth.bcyr` holds the twin, and what strings cost besides, for which 1.1.0 has no bench.
+
+**The gate** objected twice at the first run, and both times rightly: the test ledger was older than the last test, and a fault planted in the truth's `berth2` no longer showed, for the wider truth covered for it. `berths` asks for each part by itself now. The second run passed whole, on x86_64, PE (wine)
+and aarch64 (qemu).
+
 ## Obstacles and an agent's radius, M4 part 4
 
 **The first replay of erosion failed, and not always alike**: an answer depended on what had been computed before it. The port took a wall's place as a typed pointer and added bytes to it, and Cyrius steps

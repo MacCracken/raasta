@@ -1,0 +1,375 @@
+# smooth.fcyr — random waypoints and strings through random portals, under `cyrius fuzz --poison=ab --bounds`.
+#
+# Waypoints and portals have whole numbers, so that most is judged exactly. A string for a point goes through every
+# portal in turn and bends only round ends of portals, to their side: that makes it the shortest. One for a radius keeps
+# the distance that it tells from the lines between the ends of the portals, and less than the radius only where it
+# touches them so. Portals of any bits give a string from the first to the last, or none. Memory that runs out changes
+# nothing. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh_erode.cyr"
+include "src/smooth.cyr"
+include "src/smooth_round.cyr"
+
+const ROUNDS = 6000;
+const MOST = 16;                   # portals, or waypoints
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # calls that memory was refused to
+var bends = 0;                     # points between the ends of a string
+var roomy = 0;                     # strings that keep the radius
+var narrow = 0;                    # and that do not
+var nowhere = 0;                   # portals without a string
+
+var n = 0;                         # portals
+var lx: i64[MOST];                 # their left ends, and their right ones
+var ly: i64[MOST];
+var rx: i64[MOST];
+var ry: i64[MOST];
+var given: i64[32];                # the same as records
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Puts the point (x, y), whole numbers, at p.
+fn put(p: *HVec2f, x, y): i64 {
+    p.x = f64_from(x);
+    p.y = f64_from(y);
+    return 0;
+}
+
+# The coordinate k of the path: x and y in turn.
+fn part(k): f64 {
+    var x: f32 = load32(path.ptr + 4 * k);
+    var wide: f64 = x;
+    return wide;
+}
+
+# On which side of the way from (ax, ay) to (bx, by) the point (x, y) is: above 0 on the left.
+fn side(ax, ay, bx, by, x, y): i64 { return (bx - ax) * (y - ay) - (by - ay) * (x - ax); }
+
+# Whether the leg k of a path of whole numbers meets the portal g.
+fn meets(k, g): i64 {
+    var ax = f64_to(part(2 * k));
+    var ay = f64_to(part(2 * k + 1));
+    var bx = f64_to(part(2 * k + 2));
+    var by = f64_to(part(2 * k + 3));
+    var s = side(ax, ay, bx, by, lx[g], ly[g]);
+    var t = side(ax, ay, bx, by, rx[g], ry[g]);
+    var u = side(lx[g], ly[g], rx[g], ry[g], ax, ay);
+    var v = side(lx[g], ly[g], rx[g], ry[g], bx, by);
+    if ((s > 0 && t > 0) || (s < 0 && t < 0) || (u > 0 && v > 0) || (u < 0 && v < 0)) { return 0; }
+    if (s != 0 || t != 0) { return 1; }
+    # All on one line: they meet when they do along both axes.
+    return over(ax, bx, lx[g], rx[g]) == 1 && over(ay, by, ly[g], ry[g]) == 1;
+}
+
+# Whether what lies between a and b has a part of what lies between c and d.
+fn over(a, b, c, d): i64 {
+    if (a < c && b < c && a < d && b < d) { return 0; }
+    return (a > c && b > c && a > d && b > d) == 0;
+}
+
+# Makes the portals triangles in a row: each has one end of the one before it, and another further on.
+fn sleeve(): i64 {
+    var reach = 2 + below(9);
+    n = 2 + below(MOST - 2);
+    lx[1] = 0;
+    ly[1] = 1 + below(reach);
+    rx[1] = 0;
+    ry[1] = -1 - below(reach);
+    lx[0] = -1 - below(reach);
+    ly[0] = below(2 * reach + 1) - reach;
+    for (var k = 2; k < n; k += 1) {
+        var x = 0;
+        var y = 0;
+        while (side(rx[k - 1], ry[k - 1], lx[k - 1], ly[k - 1], x, y) >= 0 || (x == 0 && y == 0)) {
+            x = (lx[k - 1] + rx[k - 1]) / 2 + below(2 * reach + 1) - reach;
+            y = (ly[k - 1] + ry[k - 1]) / 2 + below(2 * reach + 1) - reach;
+        }
+        lx[k] = lx[k - 1];
+        ly[k] = ly[k - 1];
+        rx[k] = rx[k - 1];
+        ry[k] = ry[k - 1];
+        if (k == n - 1) {                                  # the goal, beyond the last portal
+            lx[k] = x;
+            ly[k] = y;
+        } elif (below(2) == 0) {
+            lx[k] = x;
+            ly[k] = y;
+        } else {
+            rx[k] = x;
+            ry[k] = y;
+        }
+    }
+    if (n == 2) {
+        lx[1] = below(2 * reach + 1) - reach;
+    }
+    rx[0] = lx[0];
+    ry[0] = ly[0];
+    rx[n - 1] = lx[n - 1];
+    ry[n - 1] = ly[n - 1];
+    return write();
+}
+
+# Makes the portals upright ones from left to right, so that the way never comes back over itself.
+fn strait(): i64 {
+    n = 3 + below(MOST - 3);
+    var x = 0;
+    var low = 0;
+    for (var k = 0; k < n; k += 1) {
+        x = x + 1 + below(8);
+        low = low + below(11) - 5;
+        lx[k] = x;
+        rx[k] = x;
+        ry[k] = low;
+        ly[k] = low + 1 + below(9);
+        if (k == 0 || k == n - 1) { ly[k] = low; }
+    }
+    return write();
+}
+
+# Writes the portals as records.
+fn write(): i64 {
+    for (var k = 0; k < n; k += 1) {
+        put(&given + 16 * k, lx[k], ly[k]);
+        put(&given + 16 * k + 8, rx[k], ry[k]);
+    }
+    return 0;
+}
+
+# Makes `path` the string for a radius, at times with too little memory at first. Returns its clearance.
+fn string(radius: f64): f64 {
+    var r: f32 = radius;
+    var kept: f32 = -7.0;
+    var before = path.len;
+    if (below(4) == 0) { fl_fail_after(below(12)); }
+    var e = raasta_funnel_portals(&given, n, r, &path, &kept, 0);
+    fl_fail_after(0 - 1);
+    var clear: f64 = kept;
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(path.len == before && clear == -7.0, "a string without memory changes nothing");
+        e = raasta_funnel_portals(&given, n, r, &path, &kept, 0);
+        clear = kept;
+    }
+    expect(e == RAASTA_ERR_NONE, "a string");
+    return clear;
+}
+
+# Judges the string of a point.
+fn judge_point(): i64 {
+    var clear: f64 = string(0.0);
+    var last = path.len - 1;
+    expect(clear == 0.0 && path.len > 0, "a point keeps no distance");
+    if (path.len == 0) { return 0; }
+    var start = part(0) == f64_from(lx[0]) && part(1) == f64_from(ly[0]);
+    expect(start == 1, "it begins at the start");
+    expect(part(2 * last) == f64_from(lx[n - 1]) && part(2 * last + 1) == f64_from(ly[n - 1]), "and ends at the goal");
+    var leg = 0;
+    for (var g = 1; g + 1 < n && last > 0; g += 1) {
+        while (leg < last) {
+            if (meets(leg, g) == 1) { break; }
+            leg = leg + 1;
+        }
+        expect(leg < last, "it goes through the portals in turn");
+        if (leg == last) { return 0; }
+    }
+    for (var k = 1; k < last; k += 1) {
+        var x = f64_to(part(2 * k));
+        var y = f64_to(part(2 * k + 1));
+        var turn = side(f64_to(part(2 * k - 2)), f64_to(part(2 * k - 1)), x, y, f64_to(part(2 * k + 2)),
+            f64_to(part(2 * k + 3)));
+        var held = 0;
+        var left = 0;
+        var right = 0;
+        for (var i = 1; i + 1 < n; i += 1) {
+            left = left + (lx[i] == x && ly[i] == y);
+            right = right + (rx[i] == x && ry[i] == y);
+        }
+        if (left > 0 && turn >= 0) { held = 1; }
+        if (right > 0 && turn <= 0) { held = 1; }
+        if (left > 1 || right > 1) { held = 1; }           # round two portals it can turn by more than half a turn
+        expect(held == 1, "it bends round ends of portals, to their side");
+        bends = bends + 1;
+    }
+    return 0;
+}
+
+# The distance between the leg k of the path and the line from (ax, ay) to (bx, by), which do not cross, seen from its
+# front: from below for an `up` of 1, and from above for -1.
+fn apart(k, ax: f64, ay: f64, bx: f64, by: f64, up: f64): f64 {
+    var least: f64 = F64_INFINITY;
+    for (var i = k; i < k + 2; i += 1) {
+        var x: f64 = part(2 * i);
+        var y: f64 = part(2 * i + 1);
+        if (((bx - ax) * (y - ay) - (by - ay) * (x - ax)) * up > 0.0) { continue; }                      # behind it
+        var u, v = _raasta_nearest_on_side(x, y, ax, ay, bx, by);
+        least = f64_min(least, f64_sqrt((x - u) * (x - u) + (y - v) * (y - v)));
+    }
+    var u2, v2 = _raasta_nearest_on_side(ax, ay, part(2 * k), part(2 * k + 1), part(2 * k + 2), part(2 * k + 3));
+    if (((bx - ax) * (v2 - ay) - (by - ay) * (u2 - ax)) * up <= 0.0) {
+        least = f64_min(least, f64_sqrt((ax - u2) * (ax - u2) + (ay - v2) * (ay - v2)));
+    }
+    u2, v2 = _raasta_nearest_on_side(bx, by, part(2 * k), part(2 * k + 1), part(2 * k + 2), part(2 * k + 3));
+    if (((bx - ax) * (v2 - ay) - (by - ay) * (u2 - ax)) * up > 0.0) { return least; }
+    return f64_min(least, f64_sqrt((bx - u2) * (bx - u2) + (by - v2) * (by - v2)));
+}
+
+# Judges the string of an agent through upright portals.
+fn judge_round(): i64 {
+    var radius: f64 = 0.125 * f64_from(1 + below(24));
+    var clear: f64 = string(radius);
+    var last = path.len - 1;
+    expect(last > 0 && clear > 0.0 && clear <= radius, "a distance of no more than the radius");
+    if (last < 1) { return 0; }
+    var least: f64 = F64_INFINITY;
+    for (var g = 1; g + 2 < n; g += 1) {
+        for (var k = 0; k < last; k += 1) {
+            var x: f64 = f64_from(lx[g]);
+            var u: f64 = f64_from(lx[g + 1]);
+            least = f64_min(least, apart(k, x, f64_from(ly[g]), u, f64_from(ly[g + 1]), 1.0));
+            least = f64_min(least, apart(k, x, f64_from(ry[g]), u, f64_from(ry[g + 1]), -1.0));
+        }
+    }
+    if (n < 4) { return 0; }
+    expect(least >= clear - 0.0001, "it keeps the distance that it tells");
+    if (clear < radius) { narrow = narrow + 1; } else { roomy = roomy + 1; }
+    return 0;
+}
+
+# Judges a string through portals of any bits.
+fn judge_any(): i64 {
+    n = below(7);
+    var whole = 1;
+    var tame = below(2);
+    for (var k = 0; k < 4 * n; k += 1) {
+        var bits = below(4294967296);
+        if (tame == 1 || below(3) > 0) {
+            var x: f32 = f64_from(below(7) - 3) * 0.5;
+            bits = load32(&x);
+        }
+        if ((bits & 2139095040) == 2139095040) { whole = 0; }
+        store32(&given + 4 * k, bits);
+    }
+    var radius: f64 = 0.0;
+    if (below(3) > 0) { radius = 0.25 * f64_from(1 + below(9)); }
+    var clear: f64 = string(radius);
+    if (n == 0 || whole == 0) {
+        nowhere = nowhere + 1;
+        return expect(path.len == 0 && clear == 0.0, "no string through what is nowhere");
+    }
+    expect(path.len > 0 && clear >= 0.0 && clear <= radius, "a string through any portals");
+    if (path.len == 0) { return 0; }
+    var last = 8 * (path.len - 1);
+    expect(_raasta_all_finite(path.ptr, path.len) == 1, "... of points that are somewhere");
+    expect(_raasta_vec2_same(path.ptr, &given) == 1, "... from the first one");
+    return expect(_raasta_vec2_same(path.ptr + last, &given + 16 * (n - 1)) == 1, "... to the last");
+}
+
+# Judges what is left of random waypoints.
+fn judge_waypoints(): i64 {
+    var m = below(2 * MOST);
+    var x: i64[32];
+    var y: i64[32];
+    for (var k = 0; k < m; k += 1) {
+        x[k] = below(21) - 10;
+        y[k] = below(21) - 10;
+        if (k > 1 && x[k - 1] / 200 == 0 && y[k - 1] / 200 == 0 && below(2) == 0) {           # straight on, or nearly
+            x[k] = 2 * x[k - 1] - x[k - 2] + (below(5) == 0);
+            y[k] = 2 * y[k - 1] - y[k - 2];
+        }
+        put(&given + 8 * k, x[k], y[k]);
+    }
+    expect(raasta_funnel_smooth(&given, m, &path, 0) == RAASTA_ERR_NONE, "a smooth path");
+    var at = 0;
+    var from = 0;
+    for (var i = 0; i < m; i += 1) {
+        var stays = i == 0 || i == m - 1;
+        if (stays == 0) {
+            var ax = x[i] - x[from];
+            var ay = y[i] - y[from];
+            var bx = x[i + 1] - x[i];
+            var by = y[i + 1] - y[i];
+            var cross = ax * by - ay * bx;
+            var size = (ax * ax + ay * ay) * (bx * bx + by * by);
+            if (10000 * cross * cross == 676 * size && size > 0) { return 0; }        # rounding decides
+            stays = 10000 * cross * cross > 676 * size || ax * bx + ay * by < 0;
+        }
+        if (stays == 0) { continue; }
+        expect(at < path.len, "a turn stays");
+        if (at == path.len) { return 0; }
+        expect(part(2 * at) == f64_from(x[i]) && part(2 * at + 1) == f64_from(y[i]), "... in its place");
+        at = at + 1;
+        from = i;
+    }
+    return expect(at == path.len, "... and nothing else does");
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    for (var i = 0; i < ROUNDS; i += 1) {
+        sleeve();
+        judge_point();
+        strait();
+        judge_point();
+        judge_round();
+        judge_any();
+        judge_waypoints();
+    }
+    raasta_buf_drop(&path);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(bends > ROUNDS && refusals > ROUNDS / 4 && nowhere > ROUNDS / 8, "every kind of answer is among them");
+    expect(roomy > ROUNDS / 8 && narrow > ROUNDS / 8, "... and strings with room, and without");
+    if (bad > 0) {
+        print_num(bends);
+        println(" bends");
+        print_num(roomy);
+        println(" with room");
+        print_num(narrow);
+        println(" without");
+        print_num(nowhere);
+        println(" nowhere");
+        print_num(refusals);
+        println(" refusals");
+        return 1;
+    }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

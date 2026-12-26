@@ -111,6 +111,20 @@ fn _par_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
     if (_par_eq(fp, fn_len, "serde_json::from_str<ObstacleCarver>") == 1) {
         return _par_carve_through(fp, fn_len, p, n, out);
     }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<Portal>") == 1) {
+        var portal: RaastaPortal;
+        var e6 = raasta_portal_from_json(&portal, p, n, 0);
+        if (e6 != RAASTA_ERR_NONE) { return e6; }
+        return raasta_portal_to_json(&portal, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<PathCorridor>") == 1) {
+        var c: RaastaPathCorridor;
+        raasta_path_corridor_init(&c, 0);
+        var e7 = raasta_path_corridor_from_json(&c, p, n, 0);
+        if (e7 == RAASTA_ERR_NONE) { e7 = raasta_path_corridor_to_json(&c, out); }
+        raasta_path_corridor_drop(&c);
+        return e7;
+    }
     if (_par_eq(fp, fn_len, "serde_json::from_str<Vec<Vec2>>") == 1) {
         var j: RaastaJson;
         var b: RaastaBuf;

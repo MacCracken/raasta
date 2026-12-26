@@ -276,9 +276,15 @@ def pieces(path, portals):
 
 
 def in_sight(path, portals, least):
-    """The square of the distance of a path from an end of a portal that is nearer than allowed, seen through the portals between;
-    None when there is none. A sleeve can come back to its own other side, and then an end is near behind a wall."""
+    """The square of the distance of a path from an end of a portal, or from a side between two, that is nearer than allowed, seen
+    through the portals between; None when there is none. A sleeve can come back to its own other side, and then an end is near behind a
+    wall."""
     for k, a, b in pieces(path, portals):
+        for m, _, u, v in truth.sides(portals):
+            some = [(p, plane.nearest_on_segment(p, u, v)) for p in (a, b)] + [(plane.nearest_on_segment(p, a, b), p) for p in (u, v)]
+            for n, p in some:
+                if plane.gap2(n, p) < least and truth.passes(n, p, portals[k:m + 1] if m >= k else portals[m + 1:k][::-1]):
+                    return plane.gap2(n, p)
         for m, ends in enumerate(portals):
             for p in ends:
                 n = plane.nearest_on_segment(p, a, b)
@@ -312,12 +318,25 @@ def judge_round(line, clear, radius, start, portals, goal, near, apart):
     return over / float(long)
 
 
+def strait(rng, n, reach):
+    """Portals of which both ends are others than those before, so that there is a wall on either side of each cell: upright ones from left to
+    right, turned by a quarter some times and mirrored."""
+    x, low, turn, gates = 0, 0, rng.randrange(4), []
+    for k in range(n + 2):
+        x, low = x + rng.randint(1, reach), low + rng.randint(-reach, reach)
+        gates.append(((x, low + (rng.randint(1, reach) if 0 < k <= n else 0)), (x, low)))
+    for _ in range(turn):
+        gates = [tuple((-y, x) for x, y in ends) for ends in gates]
+    return gates[0][0], gates[1:-1], gates[-1][0]
+
+
 @sweep(16)
 def rounded(rng, rules, t):
-    """`funnel_portals` with a radius through hand-made sleeves: wide enough, too narrow, or begun beside a corner."""
-    for _ in range(26):
+    """`funnel_portals` with a radius through hand-made sleeves, triangles in a row or cells with a wall on either side: wide enough, too
+    narrow, or begun beside a corner."""
+    for case in range(40):
         reach = rng.choice((3, 6, 12))
-        a, portals, b = sleeve(rng, rng.randint(1, 9), reach)
+        a, portals, b = (strait if case % 3 == 0 else sleeve)(rng, rng.randint(1, 9), reach)
         if rng.random() < .1:
             a = rng.choice(portals[0])
         if rng.random() < .1:
@@ -349,6 +368,35 @@ def rounded(rng, rules, t):
             t.add("through a point", wrong="" if got == (line[:-1] + then, min(clear, room)) else f"{got}, not {then} after it, {room}", says=says)
         t.add("no waypoint twice, a clearance in f32", wrong=f"{line}, {clear}" if any(
             p == r for p, r in zip(line, line[1:])) or M.f32(clear) != clear else "", says=says)
+
+
+@sweep(16)
+def straits(rng, rules, t):
+    """The distance that `funnel_portals` tells, on many sleeves with a wall on either side: where one is narrow the string has to go round the
+    end of a later portal before that of an earlier one, and start and goal can lie closer to a wall than to its ends."""
+    for _ in range(190):
+        reach = rng.choice((2, 4, 8))
+        a, portals, b = strait(rng, rng.randint(1, 5), reach)
+        portals = [tuple(tuple(map(float, p)) for p in ends) for ends in ((a, a), *portals, (b, b))]
+        berthed(t, "a wall on either side", portals, rng.choice((.25, .5, .5, .75, 1.0, 1.5)) * reach / 2, rules)
+
+
+def berthed(t, label, portals, radius, rules):
+    """The string through portals tells the distance that the narrowest place allows, and keeps it."""
+    line, clear = funnel_portals(portals, radius, rules)
+    path, exact = [point(p) for p in line], [(point(p), point(r)) for p, r in portals[1:-1]]
+    most = truth.berth2(point(portals[0][0]), exact, point(portals[-1][0]), radius)
+    near = q(2 * EPSILON * max(abs(c) for ends in portals for p in ends for c in p))
+
+    def kept():
+        if abs(q(clear) ** 2 - most) > BIT * most:
+            raise Wrong(f"says it keeps {clear}, where {math.sqrt(most)} is the most")
+        truth.judge_string(path, path[0], exact, path[-1])
+        less = in_sight(path, exact, max(q(clear) - near, 0) ** 2)
+        if less is not None:
+            raise Wrong(f"says it keeps {clear}, and keeps {math.sqrt(less)}")
+        return 0.0
+    t.judge(label, f"r {radius} {portals} gives {line}, {clear}", kept)
 
 
 @sweep(16)
@@ -615,7 +663,16 @@ def odd_radii(rng, rules, t):
     says("a needle is not left", erode_navmesh(needle, .5, rules).polys, [])
     ring = [(-2.0 ** -20, -1.0), (1.0, -1.0), (1.0, 1.0), (0.0, 1.0), (2.0 ** -20, 0.5)]
     says("the first corner is looked at again", settled([(0.0, 0.0), *ring]), ring[:-1])
-    says("no portals", (funnel_portals([], 1.0, rules), funnel_portals([(a, a)], 1.0, rules)), (([], 1.0), ([a], 1.0)))
+    says("no portals", (funnel_portals([], 1.0, rules), funnel_portals([(a, a)], 1.0, rules)), (([], 0.0), ([a], 1.0)))
+    for bad in ((INF, 1.0), (NAN, 1.0), (1.0, -INF)):
+        says(f"no string to, from or through {bad}", [funnel_portals(some, r, rules) for r in (0.0, 1.0) for some in ([(bad, bad)], [(bad, bad), (b, b)], [(a, a), (b, bad), (b, b)])]
+             + [smooth_path(PathCorridor([0], *ends), mesh, r) for r in (0.0, 1.0) for ends in ((a, bad), (bad, b))], [([], 0.0)] * 10)
+    says("a goal far smaller than the start", funnel_portals([((M.f32(1e20), 0.0),) * 2, ((M.f32(1e-20), 1.0),) * 2], 1.0, rules)[0], [(M.f32(1e20), 0.0), (M.f32(1e-20), 1.0)])
+    # Round the end of the later portal first; an end nearer to a wall than to its ends; and an end behind which there seems to be more room.
+    for label, some, radius in (("the later one first", ((6, -1), (7, 4), (7, -2), (8, 8), (8, 3), (9, 7)), 2.625), ("a goal beside a wall", ((5, -2), (13, 9), (13, 1), (17, 13), (17, 6), (18, 11)), 2.375),
+                                ("a start beside a wall", ((18, 11), (17, 6), (17, 13), (13, 1), (13, 9), (5, -2)), 2.375), ("an end hidden by another", ((2, 4), (0, 5), (6, 5), (9, 6), (14, 6), (8, 8), (14, 8), (21, 15)), 4.0)):
+        some = [tuple(map(float, p)) for p in (some[0], *some, some[-1])]
+        berthed(t, label, [*zip(some[::2], some[1::2])], radius, rules)
     says("start and goal in one place", funnel_portals([(a, a), (a, a)], 1.0, rules), ([a], 1.0))
     says("no polygons left", smooth_path(PathCorridor([], a, b), mesh, .5), ([a], 0.0))
     for _ in range(400):

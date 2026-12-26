@@ -56,6 +56,8 @@ class Rules:
     far_border: bool = True         # a vertex rounded onto a long edge is still on it far from the origin (P4)
     once: bool = True               # M13: no waypoint twice in a row
     loops_cut: bool = True          # a corridor mended by a local search visits no polygon twice (P4)
+    tail_met: bool = True           # a local search that does not lead to the rest of the corridor has failed (M4): there is a full one
+    behind_led: bool = True         # what lies behind an agent stays only when it still leads to the new way (M4)
     goal_kept: bool = True          # a new goal that cannot be reached leaves the corridor as it was (P4)
     # ── meshes in space, in tiles and in layers ──
     foot_on_plane: bool = True      # M10: a point is projected onto a polygon's plane at right angles, and only then seen along an axis

@@ -1,0 +1,235 @@
+# parity_smooth.cyr — the replay of the golden modules `smooth` and `corridor`, for tests/parity.tcyr.
+# scripts/oracle/emit/smooth.py and corridor.py say how a row is written. It needs tests/parity_mesh_search.cyr for
+# numbers and paths.
+
+# The ids that input k spells, commas between them, in `out`; none for `-`.
+#must_use
+fn _par_ids(k, out: *RaastaBuf): i64 {
+    var size = 0;
+    var i = 0;
+    var text = _par_in_text(k, &size);
+    var e = RAASTA_ERR_NONE;
+    while (i < size && load8(text) != 45) {
+        var id = _par_number(text, size, &i);
+        e = e | _raasta_buf_append(out, &id, 1, 8);
+    }
+    return e;
+}
+
+# funnel_smooth: waypoints. What is made of them in their own place must be the same.
+fn _par_waypoints(points: *RaastaBuf, many): i64 {
+    var out: RaastaBuf;
+    raasta_buf_init(&out, 0);
+    var e = raasta_funnel_smooth(points.ptr, many, &out, 0);
+    points.len = many;
+    points.cap = 8 * many;
+    e = e | raasta_funnel_smooth(points.ptr, many, points, 0);
+    if (_par_got_refusal(e) == 0) {
+        _par_got_points(out.ptr, out.len);
+        var same = out.len == points.len;
+        if (same == 1 && out.len > 0) { same = memeq(out.ptr, points.ptr, 8 * out.len) == 1; }
+        if (same == 0) { _par_got_points(points.ptr, points.len); }            # one output too many fails the row
+    }
+    raasta_buf_drop(&out);
+    return 1;
+}
+
+# extract_portals: a mesh, a path, and its ends.
+fn _par_portals(): i64 {
+    var m: RaastaNavMesh;
+    var bytes: RaastaBuf;
+    var path: RaastaBuf;
+    var ends: RaastaBuf;
+    var out: RaastaBuf;
+    raasta_nav_mesh_init(&m, 0);
+    raasta_buf_init(&bytes, 0);
+    raasta_buf_init(&path, 0);
+    raasta_buf_init(&ends, 0);
+    raasta_buf_init(&out, 0);
+    var len = _par_hex(0, &bytes);
+    var e = raasta_nav_mesh_from_bytes(&m, bytes.ptr, len, 0) | _par_ids(1, &path);
+    var two = _par_vectors(2, &ends);
+    var a: *HVec2f = _raasta_vec2_at(ends.ptr);
+    var b: *HVec2f = _raasta_vec2_at(ends.ptr + 8);
+    if (e == RAASTA_ERR_NONE && two == 2) { e = raasta_extract_portals(&m, path.ptr, path.len, a, b, &out, 0); }
+    if (_par_got_refusal(e) == 0) {
+        if (out.len == 0 && path.len > 0) { _par_got_bytes(115, "-", 1); }
+        else { _par_got_points(out.ptr, 2 * out.len); }
+    }
+    raasta_buf_drop(&bytes);
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&ends);
+    raasta_buf_drop(&out);
+    raasta_nav_mesh_drop(&m);
+    return 1;
+}
+
+# funnel_portals: portals and a radius.
+fn _par_strung(points: *RaastaBuf, many): i64 {
+    var path: RaastaBuf;
+    var clear: f32 = 7.0;
+    raasta_buf_init(&path, 0);
+    var radius: f32 = load32(&_par_in_val + 8);
+    var e = raasta_funnel_portals(points.ptr, many / 2, radius, &path, &clear, 0);
+    if (_par_got_refusal(e) == 0) {
+        _par_got_points(path.ptr, path.len);
+        _par_got(104, load32(&clear));
+    }
+    raasta_buf_drop(&path);
+    return 1;
+}
+
+# Does to the corridor `c` what one step of the row at `steps` says, from the place `at` on, which is moved behind it.
+# Writes what it gave to the word at `found`.
+fn _par_step(c: *RaastaPathCorridor, m: *RaastaNavMesh, steps, size, at, found): i64 {
+    var i = load64(at);
+    var way = load8(steps + i);
+    var p: HVec2f;
+    i = i + 1;
+    var e = RAASTA_ERR_NONE;
+    if (way == 109 || way == 103) {            # `m` and `g`
+        p.x = _par_digits(steps + i);
+        p.y = _par_digits(steps + i + 8);
+        i = i + 17;
+        if (way == 109) { raasta_path_corridor_move_position(c, m, &p); }
+        else { e = raasta_path_corridor_set_goal(c, m, &p, found, 0); }
+    } elif (way == 119) {                      # `w`
+        var id = _par_number(steps, size, &i);
+        var cost: f32 = _par_digits(steps + i);
+        raasta_nav_mesh_set_poly_cost(m, id, cost);
+        i = i + 9;
+    } elif (way == 108) {                      # `l`
+        var to = _par_number(steps, size, &i);
+        e = raasta_path_corridor_replan_local(c, m, to, found, 0);
+    } else {
+        i = i + 1;
+        if (way == 116) { raasta_path_corridor_trim_passed(c); }               # `t`
+        else { e = raasta_path_corridor_replan(c, m, found, 0); }
+    }
+    store64(at, i);
+    return e;
+}
+
+# PathCorridor: a mesh, a corridor's document, and what is done to it.
+fn _par_corridor(): i64 {
+    var m: RaastaNavMesh;
+    var c: RaastaPathCorridor;
+    var bytes: RaastaBuf;
+    var gave: RaastaBuf;
+    var text: RaastaBuf;
+    var size = 0;
+    raasta_nav_mesh_init(&m, 0);
+    raasta_path_corridor_init(&c, 0);
+    raasta_buf_init(&bytes, 0);
+    raasta_buf_init(&gave, bump_allocator());
+    raasta_buf_init(&text, bump_allocator());
+    var len = _par_hex(0, &bytes);
+    var doc = _par_in_text(1, &size);
+    var e = raasta_nav_mesh_from_bytes(&m, bytes.ptr, len, 0) | raasta_path_corridor_from_json(&c, doc, size, 0);
+    var steps = _par_in_text(2, &size);
+    var i = 0;
+    while (i < size && e == RAASTA_ERR_NONE) {
+        var found = -1;
+        e = _par_step(&c, &m, steps, size, &i, &found) | _par_put_word(&gave, "");
+        if (found < 0) { e = e | _raasta_buf_cstr(&gave, "-"); } else { e = e | _raasta_buf_int(&gave, found); }
+        e = e | _raasta_buf_int(&gave, raasta_path_corridor_current_index(&c)) | _raasta_buf_cstr(&gave, "/");
+        e = e | _raasta_buf_int(&gave, raasta_path_corridor_remaining_polys(&c));
+        if (raasta_path_corridor_is_at_end(&c) == 1) { e = e | _raasta_buf_cstr(&gave, "!"); }
+    }
+    e = e | raasta_path_corridor_to_json(&c, &text);
+    if (_par_got_refusal(e) == 0) {
+        _par_got_bytes(115, text.ptr, text.len);
+        _par_got_bytes(115, gave.ptr, gave.len);
+    }
+    raasta_buf_drop(&bytes);
+    raasta_nav_mesh_drop(&m);
+    raasta_path_corridor_drop(&c);
+    return 1;
+}
+
+# PathCorridor::find: a mesh and the two ends.
+fn _par_corridor_find(): i64 {
+    var m: RaastaNavMesh;
+    var c: RaastaPathCorridor;
+    var bytes: RaastaBuf;
+    var ends: RaastaBuf;
+    var text: RaastaBuf;
+    var found = 7;
+    raasta_nav_mesh_init(&m, 0);
+    raasta_path_corridor_init(&c, 0);
+    raasta_buf_init(&bytes, 0);
+    raasta_buf_init(&ends, 0);
+    raasta_buf_init(&text, bump_allocator());
+    var len = _par_hex(0, &bytes);
+    var e = raasta_nav_mesh_from_bytes(&m, bytes.ptr, len, 0);
+    if (_par_vectors(1, &ends) == 2 && e == RAASTA_ERR_NONE) {
+        var a: *HVec2f = _raasta_vec2_at(ends.ptr);
+        e = raasta_path_corridor_find(&c, &m, a, _raasta_vec2_at(ends.ptr + 8), &found, 0);
+    }
+    if (found == 1) { e = e | raasta_path_corridor_to_json(&c, &text); } else { e = e | _raasta_buf_cstr(&text, "-"); }
+    if (_par_got_refusal(e) == 0) { _par_got_bytes(115, text.ptr, text.len); }
+    raasta_buf_drop(&bytes);
+    raasta_buf_drop(&ends);
+    raasta_nav_mesh_drop(&m);
+    raasta_path_corridor_drop(&c);
+    return 1;
+}
+
+# PathCorridor::smooth_path: a mesh, a corridor as its polygons, the place where the agent is and both ends, and radii.
+fn _par_corridor_strings(): i64 {
+    var m: RaastaNavMesh;
+    var c: RaastaPathCorridor;
+    var bytes: RaastaBuf;
+    var ends: RaastaBuf;
+    var path: RaastaBuf;
+    var text: RaastaBuf;
+    var size = 0;
+    raasta_nav_mesh_init(&m, 0);
+    raasta_path_corridor_init(&c, 0);
+    raasta_buf_init(&bytes, 0);
+    raasta_buf_init(&ends, 0);
+    raasta_buf_init(&path, 0);
+    raasta_buf_init(&text, bump_allocator());
+    var len = _par_hex(0, &bytes);
+    var e = raasta_nav_mesh_from_bytes(&m, bytes.ptr, len, 0) | _par_ids(1, _raasta_corridor_polys(&c));
+    c.current_idx = load64(&_par_in_val + 16);
+    if (_par_vectors(3, &ends) != 2) { e = RAASTA_ERR_INVALID_PARAMETER; }
+    if (e == RAASTA_ERR_NONE) {
+        c.position = *_raasta_vec2_at(ends.ptr);
+        c.goal = *_raasta_vec2_at(ends.ptr + 8);
+    }
+    var radii = _par_in_text(4, &size);
+    for (var i = 0; i < size && e == RAASTA_ERR_NONE; i += 8) {
+        var clear: f32 = 7.0;
+        e = raasta_path_corridor_smooth_path(&c, &m, _par_digits(radii + i), &path, &clear, 0);
+        if (i > 0) { e = e | _raasta_buf_cstr(&text, ","); }
+        for (var k = 0; k < 2 * path.len && e == RAASTA_ERR_NONE; k += 1) {
+            var x: f32 = load32(path.ptr + 4 * k);
+            _par_put_h(&text, x);
+        }
+        e = e | _raasta_buf_cstr(&text, ":");
+        _par_put_h(&text, clear);
+    }
+    if (_par_got_refusal(e) == 0) { _par_got_bytes(115, text.ptr, text.len); }
+    raasta_buf_drop(&bytes);
+    raasta_buf_drop(&ends);
+    raasta_buf_drop(&path);
+    raasta_nav_mesh_drop(&m);
+    raasta_path_corridor_drop(&c);
+    return 1;
+}
+
+# smooth and corridor: waypoints, portals, strings, and corridors.
+fn _par_smooth(fp, n): i64 {
+    if (_par_eq(fp, n, "extract_portals") == 1) { return _par_portals(); }
+    if (_par_eq(fp, n, "PathCorridor") == 1) { return _par_corridor(); }
+    if (_par_eq(fp, n, "PathCorridor::find") == 1) { return _par_corridor_find(); }
+    if (_par_eq(fp, n, "PathCorridor::smooth_path") == 1) { return _par_corridor_strings(); }
+    var points: RaastaBuf;
+    raasta_buf_init(&points, 0);
+    var done = 0;
+    if (_par_eq(fp, n, "funnel_smooth") == 1) { done = _par_waypoints(&points, _par_vectors(0, &points)); }
+    if (_par_eq(fp, n, "funnel_portals") == 1) { done = _par_strung(&points, _par_vectors(0, &points)); }
+    raasta_buf_drop(&points);
+    return done;
+}

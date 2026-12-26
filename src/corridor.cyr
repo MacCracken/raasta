@@ -1,0 +1,430 @@
+# corridor.cyr — path corridors: the polygons of a path over a navigation mesh, where on them an agent is, and how the
+# rest of the way is found anew when the world or the goal has changed.
+# spec: corridor.rs
+
+# A path over a mesh from the agent at `position` to `goal`: the ids of its polygons in `polys`, a word each, and the
+# place there of the one that the agent is in, `current_idx`.
+#
+# The polygons of one mesh are taken to lie side by side: of floors above each other a search takes the first polygon
+# that holds a point.
+#
+# Call raasta_path_corridor_init on a new record before anything else, and raasta_path_corridor_drop when done with it.
+struct RaastaPathCorridor { polys: RaastaBuf; position: HVec2f; goal: HVec2f; current_idx; }
+
+# The buffer of the polygons' ids inside `c`.
+#must_use
+#inline
+fn _raasta_corridor_polys(c: *RaastaPathCorridor): *RaastaBuf {
+    var p = c;
+    return p + offsetof(RaastaPathCorridor, polys);
+}
+
+# Where the agent is, inside `c`.
+#must_use
+#inline
+fn _raasta_corridor_position(c: *RaastaPathCorridor): *HVec2f {
+    var p = c;
+    return p + offsetof(RaastaPathCorridor, position);
+}
+
+# The goal inside `c`.
+#must_use
+#inline
+fn _raasta_corridor_goal(c: *RaastaPathCorridor): *HVec2f {
+    var p = c;
+    return p + offsetof(RaastaPathCorridor, goal);
+}
+
+# Makes `c` a corridor without polygons, from (0, 0) to (0, 0), its memory to come from the Allocator `owner` (0: the
+# freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_path_corridor_init(c: *RaastaPathCorridor, owner): i64 {
+    c.position.x = 0.0;                        # lit: glam's Vec2::ZERO, as the next three
+    c.position.y = 0.0;                        # lit: as above
+    c.goal.x = 0.0;                            # lit: as above
+    c.goal.y = 0.0;                            # lit: as above
+    c.current_idx = 0;
+    return raasta_buf_init(_raasta_corridor_polys(c), owner);
+}
+
+# Frees what `c` holds and leaves it as raasta_path_corridor_init does, with the same owner.
+fn raasta_path_corridor_drop(c: *RaastaPathCorridor): i64 {
+    raasta_buf_drop(_raasta_corridor_polys(c));
+    return raasta_path_corridor_init(c, c.polys.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_path_corridor_init does.
+#must_use
+fn raasta_path_corridor_clone(dst: *RaastaPathCorridor, src: *RaastaPathCorridor): i64 {
+    raasta_path_corridor_init(dst, src.polys.owner);
+    var e = _raasta_buf_clone(_raasta_corridor_polys(dst), _raasta_corridor_polys(src), 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    dst.position = src.position;
+    dst.goal = src.goal;
+    dst.current_idx = src.current_idx;
+    return e;
+}
+
+# Appends the corridor as serde writes it. A coordinate that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_path_corridor_to_json(c: *RaastaPathCorridor, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "polys");
+    e = e | _raasta_json_put_u64s(out, c.polys.ptr, c.polys.len);
+    e = e | _raasta_json_put_key(out, "position") | _raasta_json_put_f32s(out, _raasta_corridor_position(c), 2);
+    e = e | _raasta_json_put_key(out, "goal") | _raasta_json_put_f32s(out, _raasta_corridor_goal(c), 2);
+    e = e | _raasta_json_put_key(out, "current_idx") | _raasta_buf_int(out, c.current_idx);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `PathCorridor`, into the corridor at `out`, in place of what it was. A
+# `current_idx` past the last polygon is that of the last.
+#must_use
+fn raasta_path_corridor_from_json(out: *RaastaPathCorridor, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaPathCorridor;
+    raasta_path_corridor_init(&read, out.polys.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 4);
+    _raasta_json_ids(&r, _raasta_json_field(&r, v, 0, "polys"), _raasta_corridor_polys(&read));
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 1, "position"), _raasta_corridor_position(&read), 2);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 2, "goal"), _raasta_corridor_goal(&read), 2);
+    read.current_idx = _raasta_json_count(&r, _raasta_json_field(&r, v, 3, "current_idx"));
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_path_corridor_drop(&read);
+        return e;
+    }
+    if (read.current_idx >= read.polys.len) { read.current_idx = _raasta_corridor_last(&read); }
+    raasta_path_corridor_drop(out);
+    *out = read;
+    return e;
+}
+
+# The place of the last polygon; 0 when there is none.
+#must_use
+fn _raasta_corridor_last(c: *RaastaPathCorridor): i64 {
+    if (c.polys.len == 0) { return 0; }
+    return c.polys.len - 1;
+}
+
+# ── a new one ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `c` the corridor of the path whose `n` polygons have the ids at `polys`, a word each, in place of what it was.
+# `position` should lie in the first of them, and `goal` in the last.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a path without polygons, a negative `n` or an id that is no u32, and
+# RAASTA_ERR_OUT_OF_MEMORY, leave `c` as it was.
+#must_use
+fn raasta_path_corridor_new(c: *RaastaPathCorridor, polys, n, position: *HVec2f, goal: *HVec2f,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::corridor::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 1) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a corridor without polygons"); }
+    var made: RaastaBuf;
+    raasta_buf_init(&made, c.polys.owner);
+    var e = _raasta_buf_reserve(&made, n, 8);
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the polygons of a corridor"); }
+    for (var k = 0; k < n; k += 1) {
+        var id = load64(polys + 8 * k);
+        if (_raasta_is_u32(id) == 0) {
+            raasta_buf_drop(&made);
+            return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a polygon whose id is no u32");
+        }
+        store64(made.ptr + 8 * k, id);
+    }
+    made.len = n;
+    _raasta_corridor_become(c, &made, position, goal);
+    return e;
+}
+
+# Makes `c` begin at `position`, in the first of `polys`, and end at `goal`. It takes the memory of `polys`.
+fn _raasta_corridor_become(c: *RaastaPathCorridor, polys: *RaastaBuf, position: *HVec2f, goal: *HVec2f): i64 {
+    var from: HVec2f = *position;              # both read before either is written: they may lie in `c`
+    var to: HVec2f = *goal;
+    raasta_buf_drop(_raasta_corridor_polys(c));
+    c.polys = *polys;
+    c.position = from;
+    c.goal = to;
+    c.current_idx = 0;
+    return 0;
+}
+
+# Writes `found` to the word at `at`, unless that is 0. Returns RAASTA_ERR_NONE.
+fn _raasta_corridor_tell(at, found): i64 {
+    if (at != 0) { store64(at, found); }
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `c` the corridor of a cheapest path over `m` from `position` to `goal`, and writes 1 to the word at `found`; or
+# leaves it as it was, and writes 0, when there is no path or no polygon holds one of the two. `found` may be 0.
+# RAASTA_ERR_OUT_OF_MEMORY leaves both as they were.
+#must_use
+fn raasta_path_corridor_find(c: *RaastaPathCorridor, m: *RaastaNavMesh, position: *HVec2f, goal: *HVec2f, found,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::corridor::find");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_corridor_find(c, m, position, goal, found, err);
+}
+
+# raasta_path_corridor_find for the library itself.
+#must_use
+fn _raasta_corridor_find(c: *RaastaPathCorridor, m: *RaastaNavMesh, position: *HVec2f, goal: *HVec2f, found,
+  err: *RaastaError): i64 {
+    var made: RaastaBuf;
+    raasta_buf_init(&made, c.polys.owner);
+    var e = raasta_nav_mesh_find_path(m, position, goal, &made, err);
+    var some = e == RAASTA_ERR_NONE && made.len > 0;
+    if (some == 1) { _raasta_corridor_become(c, &made, position, goal); } else { raasta_buf_drop(&made); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    return _raasta_corridor_tell(found, some);
+}
+
+# ── where the agent is ──────────────────────────────────────────────────────────────────────────────────────────────
+
+# The address of the polygons' ids, a word each, and how many there are; (0, 0) when there is none. They are the
+# corridor's own, to be read and not changed, and hold until it is trimmed or planned anew.
+#must_use
+fn raasta_path_corridor_polys(c: *RaastaPathCorridor): (i64, i64) {
+    if (c.polys.len == 0) { return (0, 0); }
+    return (c.polys.ptr, c.polys.len);
+}
+
+# Writes where the agent is to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_path_corridor_position(c: *RaastaPathCorridor, out: *HVec2f): i64 {
+    *out = *_raasta_corridor_position(c);
+    return RAASTA_ERR_NONE;
+}
+
+# Writes the goal to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_path_corridor_goal(c: *RaastaPathCorridor, out: *HVec2f): i64 {
+    *out = *_raasta_corridor_goal(c);
+    return RAASTA_ERR_NONE;
+}
+
+# The place in the corridor of the polygon that the agent is in.
+#must_use
+fn raasta_path_corridor_current_index(c: *RaastaPathCorridor): i64 { return c.current_idx; }
+
+# How many polygons are left, with the one that the agent is in.
+#must_use
+fn raasta_path_corridor_remaining_polys(c: *RaastaPathCorridor): i64 { return c.polys.len - c.current_idx; }
+
+# 1 when the agent is in the last polygon.
+#must_use
+fn raasta_path_corridor_is_at_end(c: *RaastaPathCorridor): i64 { return c.current_idx >= _raasta_corridor_last(c); }
+
+# Moves the agent to `position`. It is then in the first polygon that holds that, from the one that it was in on, or
+# else in the first one behind; or it stays in its polygon when none does. Returns RAASTA_ERR_NONE.
+fn raasta_path_corridor_move_position(c: *RaastaPathCorridor, m: *RaastaNavMesh, position: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::corridor::move_position");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    c.position = *position;
+    var x: f64 = c.position.x;
+    var y: f64 = c.position.y;
+    var i = c.current_idx;
+    for (var k = 0; k < c.polys.len; k += 1) {
+        if (i == c.polys.len) { i = 0; }
+        var id = load64(c.polys.ptr + 8 * i);
+        if (_raasta_mesh_get(m, id) != 0) {
+            if (_raasta_mesh_where(m, id, x, y) > 0) {
+                c.current_idx = i;
+                return RAASTA_ERR_NONE;
+            }
+        }
+        i = i + 1;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Takes the polygons out that the agent has left behind. Returns RAASTA_ERR_NONE.
+fn raasta_path_corridor_trim_passed(c: *RaastaPathCorridor): i64 {
+    if (c.current_idx == 0) { return RAASTA_ERR_NONE; }
+    c.polys.len = c.polys.len - c.current_idx;
+    memmove(c.polys.ptr, c.polys.ptr + 8 * c.current_idx, 8 * c.polys.len);
+    c.current_idx = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# ── a new way ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes the corridor that of a cheapest path over `m` from where the agent is to the goal, and writes 1 to the word at
+# `found`; or leaves it as it was, and writes 0, when there is none. `found` may be 0. RAASTA_ERR_OUT_OF_MEMORY leaves
+# both as they were.
+#must_use
+fn raasta_path_corridor_replan(c: *RaastaPathCorridor, m: *RaastaNavMesh, found, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::corridor::replan");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_corridor_find(c, m, _raasta_corridor_position(c), _raasta_corridor_goal(c), found, err);
+}
+
+# Makes a cheapest path over `m` from where the agent is to the polygon at place `rejoin`, or to an earlier meeting with
+# the corridor from there on, the part of the corridor before that; so no polygon comes twice (ADR 005 row 55). What
+# lies behind the agent stays only when it leads to the new way (row 141). A
+# `rejoin` past the last polygon is the last. Where the agent has come to `rejoin` already, or there is no such path, or
+# it does not meet the rest of the corridor, it is raasta_path_corridor_replan.
+#
+# It writes 1 to the word at `found`, or 0 when there is no way to the goal and the corridor is as it was. `found` may
+# be 0. RAASTA_ERR_INVALID_PARAMETER for a negative `rejoin`, and RAASTA_ERR_OUT_OF_MEMORY, leave both as they were.
+#must_use
+fn raasta_path_corridor_replan_local(c: *RaastaPathCorridor, m: *RaastaNavMesh, rejoin, found,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::corridor::replan_local");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (rejoin < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a negative place in a corridor"); }
+    if (rejoin >= c.polys.len) { rejoin = _raasta_corridor_last(c); }
+    if (rejoin <= c.current_idx) { return raasta_path_corridor_replan(c, m, found, err); }
+    var p: *RaastaNavPoly = _raasta_mesh_get(m, load64(c.polys.ptr + 8 * rejoin));
+    if (p == 0) { return raasta_path_corridor_replan(c, m, found, err); }
+    var middle: HVec2f;
+    raasta_nav_poly_centroid(p, &middle);
+    var path: RaastaBuf;
+    raasta_buf_init(&path, 0);
+    var e = raasta_nav_mesh_find_path(m, _raasta_corridor_position(c), &middle, &path, err);
+    var some = 0;
+    if (e == RAASTA_ERR_NONE && path.len > 0) {
+        e, some = _raasta_corridor_splice(c, m.polys.len, rejoin, &path);
+        if (e != RAASTA_ERR_NONE) { _raasta_fail(err, e, "the polygons of a corridor"); }
+    }
+    raasta_buf_drop(&path);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    if (some == 0) { return raasta_path_corridor_replan(c, m, found, err); }
+    return _raasta_corridor_tell(found, 1);
+}
+
+# Puts `path`, polygons of a mesh that has `many`, in place of those of the corridor from the agent's on, up to where it
+# first meets those from `rejoin` on, and there to the last that is the same. Those behind the agent stay when the path
+# begins in the polygon where the agent was; else they do not lead there. Returns the code and 1, or 0 when they do
+# not meet. The corridor is as it was then, and when memory ran out.
+#must_use
+fn _raasta_corridor_splice(c: *RaastaPathCorridor, many, rejoin, path: *RaastaBuf): (i64, i64) {
+    var place: RaastaBuf;                      # for each polygon 1 more than its place in the path, or 0
+    raasta_buf_init(&place, 0);
+    var e = _raasta_buf_reserve(&place, many, 8);
+    if (e != RAASTA_ERR_NONE) { return (e, 0); }
+    _raasta_fill_words(place.ptr, 0, many);
+    for (var k = path.len - 1; k >= 0; k -= 1) { store64(place.ptr + 8 * load64(path.ptr + 8 * k), k + 1); }
+    var met = path.len + 1;
+    var from = 0;
+    for (var i = c.polys.len - 1; i >= rejoin; i -= 1) {
+        var id = load64(c.polys.ptr + 8 * i);
+        if (id >= many) { continue; }
+        var at = load64(place.ptr + 8 * id);
+        if (at == 0 || at >= met) { continue; }
+        met = at;
+        from = i;
+    }
+    raasta_buf_drop(&place);
+    if (met > path.len) { return (e, 0); }
+    var keep = c.current_idx;
+    if (load64(path.ptr) != load64(c.polys.ptr + 8 * keep)) { keep = 0; }
+    var to = keep + met - 1;
+    var left = c.polys.len - from;
+    e = _raasta_buf_reserve(_raasta_corridor_polys(c), to + left, 8);
+    if (e != RAASTA_ERR_NONE) { return (e, 0); }
+    memmove(c.polys.ptr + 8 * to, c.polys.ptr + 8 * from, 8 * left);
+    memcpy(c.polys.ptr + 8 * keep, path.ptr, 8 * (met - 1));
+    c.polys.len = to + left;
+    c.current_idx = keep;
+    return (e, 1);
+}
+
+# Makes `goal` the goal, with a cheapest path to it over `m` from where the agent is, and writes 1 to the word at
+# `found`. When there is no way there the corridor keeps its goal and its path, and `found` is 0 (ADR 005 row 56).
+# `found` may be 0. RAASTA_ERR_OUT_OF_MEMORY leaves both as they were.
+#must_use
+fn raasta_path_corridor_set_goal(c: *RaastaPathCorridor, m: *RaastaNavMesh, goal: *HVec2f, found,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::corridor::set_goal");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_corridor_find(c, m, _raasta_corridor_position(c), goal, found, err);
+}
+
+# ── the string through it ───────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `path` the shortest string through the polygons that are left for an agent that is a point, or the way by their
+# middles where two of them have no border.
+#must_use
+fn _raasta_corridor_string(c: *RaastaPathCorridor, m: *RaastaNavMesh, path: *RaastaBuf): i64 {
+    var ids = c.polys.ptr + 8 * c.current_idx;
+    var n = c.polys.len - c.current_idx;
+    var from: *HVec2f = _raasta_corridor_position(c);
+    var to: *HVec2f = _raasta_corridor_goal(c);
+    var portals: RaastaBuf;
+    var parts: RaastaBuf;
+    raasta_buf_init(&portals, 0);
+    raasta_buf_init(&parts, 0);
+    var e = _raasta_portals_find(m, ids, n, from, to, &portals, &parts);
+    var some = portals.len > 0;
+    if (e == RAASTA_ERR_NONE && some == 1) { e = _raasta_funnel(portals.ptr, portals.len, path); }
+    raasta_buf_drop(&portals);
+    raasta_buf_drop(&parts);
+    if (e != RAASTA_ERR_NONE || some == 1) { return e; }
+    e = _raasta_buf_reserve(path, n + 2, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    path.len = 0;
+    if (_raasta_all_finite(from, 1) == 0 || _raasta_all_finite(to, 1) == 0) { return e; }
+    _raasta_funnel_put(path, from);
+    if (n == 0) { return e; }
+    for (var k = 0; k < n; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_get(m, load64(ids + 8 * k));
+        if (p == 0) { continue; }
+        var middle: HVec2f;
+        if (p.vertices.len == 0) { continue; }
+        raasta_nav_poly_centroid(p, &middle);
+        if (_raasta_all_finite(&middle, 1) == 1) { _raasta_funnel_put(path, &middle); }
+    }
+    _raasta_funnel_put(path, to);
+    return e;
+}
+
+# Makes `path`, a buffer of HVec2f, the shortest string through the polygons that are left, from the agent to the goal,
+# for an agent of the radius `radius`. It keeps the radius from every wall of `m`, also from those of polygons beside
+# the corridor, and runs through the middle where there is less room (ADR 005 rows 60, 62 and 65). For a radius that is
+# not above 0 the agent is a point.
+#
+# Where two of the polygons that follow each other have no border, as at an off-mesh link, the way goes by the middles
+# of the polygons instead, whatever the radius. There is no string when the agent or the goal is not at a finite place,
+# and it is where the agent is alone when no polygon is left.
+#
+# `clearance` is the address of an f32, or 0: the distance from the walls that the string keeps, which is the radius
+# when there is room for it, and 0 for a point and for a way by the middles.
+#
+# With a radius it looks at the whole of `m` each time. RAASTA_ERR_OUT_OF_MEMORY leaves `path` and `clearance` as they
+# were.
+#must_use
+fn raasta_path_corridor_smooth_path(c: *RaastaPathCorridor, m: *RaastaNavMesh, radius: f32, path: *RaastaBuf, clearance,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::corridor::smooth_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var from: *HVec2f = _raasta_corridor_position(c);
+    var to: *HVec2f = _raasta_corridor_goal(c);
+    var wide: f64 = radius;
+    var clear: f32 = 0.0;                      # lit: what a point keeps
+    var e = RAASTA_ERR_NONE;
+    var some = 0;
+    var known = _raasta_all_finite(from, 1) == 1 && _raasta_all_finite(to, 1) == 1;
+    if (known == 1 && wide > 0.0) {            # lit: another radius is none
+        var ids = c.polys.ptr + 8 * c.current_idx;
+        e, some = _raasta_string_over(m, ids, c.polys.len - c.current_idx, from, to, wide, path, &clear);
+    }
+    if (e == RAASTA_ERR_NONE && some == 0) { e = _raasta_corridor_string(c, m, path); }
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the string through a corridor"); }
+    if (clearance != 0) { store32(clearance, load32(&clear)); }
+    return e;
+}

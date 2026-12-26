@@ -5,14 +5,14 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**366 of 744 tests, 40 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**407 of 744 tests, 41 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
 | M1 | 14 of 14 |  |  |
 | M2 | 156 of 156 | 22 of 22 |  |
 | M3 | 77 of 77 | 4 of 4 |  |
-| M4 | 119 of 160 | 14 of 15 |  |
+| M4 | 160 of 160 | 15 of 15 |  |
 | M5 | 0 of 62 | 0 of 2 |  |
 | M6 | 0 of 72 | 0 of 3 |  |
 | M7 | 0 of 145 | 0 of 9 |  |
@@ -90,26 +90,26 @@
 | `src/collider_nav.rs` | `circle_collider_leaves_a_hole` | M6 | — |
 | `src/collider_nav.rs` | `concave_boundary_is_not_filled_in` | M6 | — |
 | `src/collider_nav.rs` | `open_rectangle_is_a_single_polygon` | M6 | — |
-| `src/corridor.rs` | `corridor_create` | M4 | — |
-| `src/corridor.rs` | `corridor_empty` | M4 | — |
-| `src/corridor.rs` | `corridor_find` | M4 | — |
-| `src/corridor.rs` | `corridor_move_position` | M4 | — |
-| `src/corridor.rs` | `corridor_trim` | M4 | — |
-| `src/corridor.rs` | `corridor_replan` | M4 | — |
-| `src/corridor.rs` | `corridor_set_goal` | M4 | — |
-| `src/corridor.rs` | `corridor_remaining` | M4 | — |
-| `src/corridor.rs` | `corridor_serde_roundtrip` | M4 | — |
-| `src/corridor.rs` | `corridor_single_poly` | M4 | — |
-| `src/corridor.rs` | `corridor_move_backward` | M4 | — |
-| `src/corridor.rs` | `corridor_move_off_mesh` | M4 | — |
-| `src/corridor.rs` | `corridor_replan_local` | M4 | — |
-| `src/corridor.rs` | `corridor_replan_local_at_current` | M4 | — |
-| `src/corridor.rs` | `corridor_smooth_path_single_poly` | M4 | — |
-| `src/corridor.rs` | `corridor_smooth_path_multi_poly` | M4 | — |
-| `src/corridor.rs` | `corridor_smooth_path_with_radius` | M4 | — |
-| `src/corridor.rs` | `corridor_trim_at_zero` | M4 | — |
-| `src/corridor.rs` | `deserialized_out_of_range_index_does_not_panic` | M4 | — |
-| `src/corridor.rs` | `smooth_path_fallback_follows_centroids` | M4 | — |
+| `src/corridor.rs` | `corridor_create` | M4 | `tests/corridor.tcyr:178` |
+| `src/corridor.rs` | `corridor_empty` | M4 | `tests/corridor.tcyr:182` |
+| `src/corridor.rs` | `corridor_find` | M4 | `tests/corridor.tcyr:185` |
+| `src/corridor.rs` | `corridor_move_position` | M4 | `tests/corridor.tcyr:187` |
+| `src/corridor.rs` | `corridor_trim` | M4 | `tests/corridor.tcyr:198` |
+| `src/corridor.rs` | `corridor_replan` | M4 | `tests/corridor.tcyr:232` |
+| `src/corridor.rs` | `corridor_set_goal` | M4 | `tests/corridor.tcyr:240` |
+| `src/corridor.rs` | `corridor_remaining` | M4 | `tests/corridor.tcyr:207` |
+| `src/corridor.rs` | `corridor_serde_roundtrip` | M4 | `tests/corridor.tcyr:214` |
+| `src/corridor.rs` | `corridor_single_poly` | M4 | `tests/corridor.tcyr:210` |
+| `src/corridor.rs` | `corridor_move_backward` | M4 | `tests/corridor.tcyr:190` |
+| `src/corridor.rs` | `corridor_move_off_mesh` | M4 | `tests/corridor.tcyr:192` |
+| `src/corridor.rs` | `corridor_replan_local` | M4 | `tests/corridor.tcyr:235` |
+| `src/corridor.rs` | `corridor_replan_local_at_current` | M4 | `tests/corridor.tcyr:238` |
+| `src/corridor.rs` | `corridor_smooth_path_single_poly` | M4 | `tests/corridor.tcyr:242` |
+| `src/corridor.rs` | `corridor_smooth_path_multi_poly` | M4 | `tests/corridor.tcyr:245` |
+| `src/corridor.rs` | `corridor_smooth_path_with_radius` | M4 | `tests/corridor.tcyr:248` |
+| `src/corridor.rs` | `corridor_trim_at_zero` | M4 | `tests/corridor.tcyr:203` |
+| `src/corridor.rs` | `deserialized_out_of_range_index_does_not_panic` | M4 | `tests/corridor.tcyr:250` |
+| `src/corridor.rs` | `smooth_path_fallback_follows_centroids` | M4 | `tests/corridor.tcyr:264` |
 | `src/crowd.rs` | `crowd_basic` | M7 | — |
 | `src/crowd.rs` | `density_damping` | M7 | — |
 | `src/crowd.rs` | `density_at_empty` | M7 | — |
@@ -495,7 +495,7 @@
 | `src/mesh.rs` | `erode_renumbers_ids_so_pathfinding_works` | M4 | `tests/mesh_erode.tcyr:194` |
 | `src/mesh.rs` | `astar_with_mismatched_ids_does_not_panic` | M4 | `tests/mesh_search.tcyr:271` |
 | `src/mesh.rs` | `erode_removes_over_eroded_polygon` | M4 | `tests/mesh_erode.tcyr:206` |
-| `src/mesh.rs` | `erode_keeps_portal_edges_connected` | M4 | — |
+| `src/mesh.rs` | `erode_keeps_portal_edges_connected` | M4 | `tests/smooth.tcyr:291` |
 | `src/mesh.rs` | `from_bytes_rejects_hostile_counts_without_allocating` | M4 | `tests/mesh.tcyr:503` |
 | `src/mesh.rs` | `binary_roundtrip_preserves_layer` | M4 | `tests/mesh_search.tcyr:298` |
 | `src/mesh.rs` | `from_bytes_reads_version_1` | M4 | `tests/mesh.tcyr:521` |
@@ -635,26 +635,26 @@
 | `src/rvo.rs` | `coincident_agents_separate` | M7 | — |
 | `src/rvo.rs` | `overlapping_agents_resolve_within_one_step` | M7 | — |
 | `src/rvo.rs` | `spatial_hash_prunes_stale_cells` | M7 | — |
-| `src/smooth.rs` | `smooth_empty` | M4 | — |
-| `src/smooth.rs` | `smooth_single` | M4 | — |
-| `src/smooth.rs` | `smooth_two_points` | M4 | — |
-| `src/smooth.rs` | `smooth_straight_line` | M4 | — |
-| `src/smooth.rs` | `smooth_right_angle` | M4 | — |
-| `src/smooth.rs` | `smooth_preserves_endpoints` | M4 | — |
-| `src/smooth.rs` | `smooth_u_turn` | M4 | — |
-| `src/smooth.rs` | `smooth_long_collinear` | M4 | — |
-| `src/smooth.rs` | `portal_shrink_basic` | M4 | — |
-| `src/smooth.rs` | `portal_shrink_narrow_collapses` | M4 | — |
-| `src/smooth.rs` | `funnel_straight_corridor` | M4 | — |
-| `src/smooth.rs` | `funnel_with_agent_radius` | M4 | — |
-| `src/smooth.rs` | `funnel_single_portal` | M4 | — |
-| `src/smooth.rs` | `funnel_empty` | M4 | — |
-| `src/smooth.rs` | `funnel_l_shaped_corridor` | M4 | — |
-| `src/smooth.rs` | `portal_serde_roundtrip` | M4 | — |
-| `src/smooth.rs` | `extract_portals_single_poly` | M4 | — |
-| `src/smooth.rs` | `funnel_respects_documented_left_right` | M4 | — |
-| `src/smooth.rs` | `funnel_turns_correct_corner_for_either_winding` | M4 | — |
-| `src/smooth.rs` | `portals_found_for_partially_overlapping_edges` | M4 | — |
+| `src/smooth.rs` | `smooth_empty` | M4 | `tests/smooth.tcyr:154` |
+| `src/smooth.rs` | `smooth_single` | M4 | `tests/smooth.tcyr:157` |
+| `src/smooth.rs` | `smooth_two_points` | M4 | `tests/smooth.tcyr:160` |
+| `src/smooth.rs` | `smooth_straight_line` | M4 | `tests/smooth.tcyr:165` |
+| `src/smooth.rs` | `smooth_right_angle` | M4 | `tests/smooth.tcyr:169` |
+| `src/smooth.rs` | `smooth_preserves_endpoints` | M4 | `tests/smooth.tcyr:175` |
+| `src/smooth.rs` | `smooth_u_turn` | M4 | `tests/smooth.tcyr:179` |
+| `src/smooth.rs` | `smooth_long_collinear` | M4 | `tests/smooth.tcyr:185` |
+| `src/smooth.rs` | `portal_shrink_basic` | M4 | `tests/smooth.tcyr:196` |
+| `src/smooth.rs` | `portal_shrink_narrow_collapses` | M4 | `tests/smooth.tcyr:204` |
+| `src/smooth.rs` | `funnel_straight_corridor` | M4 | `tests/smooth.tcyr:213` |
+| `src/smooth.rs` | `funnel_with_agent_radius` | M4 | `tests/smooth.tcyr:220` |
+| `src/smooth.rs` | `funnel_single_portal` | M4 | `tests/smooth.tcyr:222` |
+| `src/smooth.rs` | `funnel_empty` | M4 | `tests/smooth.tcyr:226` |
+| `src/smooth.rs` | `funnel_l_shaped_corridor` | M4 | `tests/smooth.tcyr:229` |
+| `src/smooth.rs` | `portal_serde_roundtrip` | M4 | `tests/smooth.tcyr:242` |
+| `src/smooth.rs` | `extract_portals_single_poly` | M4 | `tests/smooth.tcyr:261` |
+| `src/smooth.rs` | `funnel_respects_documented_left_right` | M4 | `tests/smooth.tcyr:236` |
+| `src/smooth.rs` | `funnel_turns_correct_corner_for_either_winding` | M4 | `tests/smooth.tcyr:272` |
+| `src/smooth.rs` | `portals_found_for_partially_overlapping_edges` | M4 | `tests/smooth.tcyr:285` |
 | `src/steer.rs` | `seek_toward_target` | M7 | — |
 | `src/steer.rs` | `flee_from_target` | M7 | — |
 | `src/steer.rs` | `arrive_full_speed` | M7 | — |
@@ -794,7 +794,7 @@
 | `benches/benchmarks.rs` | `navmesh_bake_square` | M4 | `tests/mesh.bcyr:165` |
 | `benches/benchmarks.rs` | `navmesh_bake_l_shape` | M4 | `tests/mesh.bcyr:167` |
 | `benches/benchmarks.rs` | `triangulate_20gon` | M4 | `tests/triangulate.bcyr:84` |
-| `benches/benchmarks.rs` | `funnel_smooth_20_points` | M4 | — |
+| `benches/benchmarks.rs` | `funnel_smooth_20_points` | M4 | `tests/smooth.bcyr:146` |
 | `benches/benchmarks.rs` | `lazy_theta_50x50` | M2 | `tests/grid.bcyr:140` |
 | `benches/benchmarks.rs` | `bidirectional_50x50` | M2 | `tests/grid.bcyr:124` |
 | `benches/benchmarks.rs` | `fringe_50x50` | M2 | `tests/grid.bcyr:124` |

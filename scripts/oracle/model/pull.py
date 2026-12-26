@@ -8,7 +8,7 @@ really keeps, the radius when there is room."""
 from math import isnan, sqrt
 
 from .erode import Ground, around
-from .plane import distance, nearest_on_segment, orient_sign
+from .plane import distance, finite, nearest_on_segment, orient_sign
 from .rules import EPSILON, M, PORT
 from .smooth import extract_portals, funnel
 
@@ -17,48 +17,46 @@ LINE = 1.02                                                     # a line round a
 
 def funnel_portals(portals, radius, rules=PORT):
     """(waypoints, clearance) of the string through portals in order. Nothing is known of the ground but the portals, so the lines from
-    the ends of one to the ends of the next count as walls. A radius that is not above 0 is that of a point."""
-    if isnan(radius) or radius <= 0.0 or len(portals) < 2:
-        return funnel(portals, rules), max(radius, 0.0) if not isnan(radius) else 0.0
+    the ends of one to the ends of the next count as walls. A radius that is not above 0 is that of a point. Without a string there is no
+    clearance."""
+    if isnan(radius) or radius <= 0.0:
+        return funnel(portals, rules), 0.0
+    if not portals or rules.finite_only and not finite(*(p for ends in portals for p in ends)):
+        return [], 0.0
+    if len(portals) < 2:
+        return funnel(portals, rules), radius
     if not rules.round_corners:
         return funnel([_shrunk(p, radius, rules) for p in portals], rules), radius
     path, clear, first = [], radius, 0
     wide = min(radius, sum(max(c) - min(c) for c in zip(*(p for ends in portals for p in ends))))       # no gate has more room
     for k in range(1, len(portals)):                            # a portal without a width is passed at its point
         if k == len(portals) - 1 or portals[k][0] == portals[k][1]:
-            gates = portals[first + 1:k]
-            cells = [[], *([(1, a, c), (-1, b, d)] for (a, b), (c, d) in zip(gates, gates[1:])), []]
-            some, rho, _ = _pull(portals[first][0], gates, portals[k][0], wide, cells)
+            some, room = _pull(portals[first][0], portals[first + 1:k], portals[k][0], wide)
             path += some[1:] if path else some
-            clear = min([clear, *rho])
+            clear = min(clear, room) if room < wide else clear
             first = k
     return _waypoints(path), M.f32(clear) if rules.narrow_reported else radius
 
 
-def smooth_path(way, mesh, radius):
+def smooth_path(way, mesh, radius, ground=None):
     """(waypoints, clearance) of a corridor's string, from the agent to the goal. It stays in the corridor's polygons and keeps
-    away from their walls, and from those behind open borders. Without a string there is no clearance."""
+    away from their walls, and from those behind open borders. Without a string there is no clearance. `ground` is the mesh's own, where
+    it is known already."""
     rules, rest = mesh.rules, way.polys[way.current:]
-    if isnan(radius) or radius <= 0.0:
+    if isnan(radius) or radius <= 0.0 or rules.finite_only and not finite(way.position, way.goal):
         return way.smooth_path(mesh), 0.0
     if not (rules.walls_known and rules.round_corners):
         portals = extract_portals(mesh, rest, way.position, way.goal)
         return funnel_portals(portals, radius, rules) if portals else (way.smooth_path(mesh), 0.0)
-    ground = Ground(mesh, rules)
+    ground = ground or Ground(mesh, rules)
     portals = ground.portals(rest, way.position, way.goal) if rest and all(mesh.get(i) and ground.rings[i] for i in rest) else None
     if not portals:
         return way.smooth_path(mesh), 0.0
     gates = portals[1:-1]
     radius = min(radius, ground.across)
     walls = [ground.near(i, radius) for i in rest]
-    held = [tuple(any(p in w for w in near) for p in gate) for gate, near in zip(gates, walls)]
-    opens = [[(a, b) for a, b, j in ground.border[i] if j is not None and j not in rest[max(k - 1, 0):k + 2]] for k, i in enumerate(rest)]
-    path, _, where = _pull(way.position, gates, way.goal, radius, (), held, walls, opens, [ground.rings[i] for i in rest], ground.hair)
-    clear = radius
-    for k, (a, b) in enumerate(zip(path, path[1:])):
-        for i in range(where[k][0], where[k + 1][1] + 1):
-            for c, d in walls[i]:
-                clear = min(clear, _apart(a, b, c, d))
+    opens = [[(a, b) for j, _, a, b in ground.shared[i] if j not in rest[max(k - 1, 0):k + 2]] for k, i in enumerate(rest)]
+    path, clear = _pull(way.position, gates, way.goal, radius, walls, opens, [ground.rings[i] for i in rest], ground.hair)
     if 0.0 < clear and radius - clear <= ground.hair:           # the walls are no more certain than that
         clear = radius
     return _waypoints(path), M.f32(clear) if rules.narrow_reported else radius
@@ -83,7 +81,7 @@ def _apart(a, b, c, d):
 
 # ── how much room there is ──────────────────────────────────────────────────────────────────────────────────────────
 
-def _scan(c, side, k, gates, cells, end, radius):
+def _scan(c, side, k, gates, end, radius):
     """[(room, point)] for the circle round an end c of gate k, where only the portals are known, from what is in sight ahead: half the
     way to the sleeve's other side, and all of the way to the end of the string. Only where there is hardly more room than the
     radius. The sleeve may overlap itself."""
@@ -95,13 +93,11 @@ def _scan(c, side, k, gates, cells, end, radius):
             out.append((room, q))
     take(gates[k][::side][1], 0.5)
     for m in range(k + 1, len(gates) + 1):
-        for on, a, b in cells[m]:
-            if on != side:
-                take(nearest_on_segment(c, a, b), 0.5)
         if m == len(gates):
             take(end, 1.0)
             break
         own, other = gates[m][::side]
+        take(nearest_on_segment(c, gates[m - 1][::side][1], other), 0.5)
         if own != c:
             if distance(c, nearest_on_segment(c, own, other), float) >= 2.0 * LINE * radius:
                 break
@@ -111,6 +107,22 @@ def _scan(c, side, k, gates, cells, end, radius):
             if orient_sign(c, left, right) >= 0:
                 break
     return out
+
+
+def _berth(p, gates, radius):
+    """How far p, an end of the string that lies before the gates, is from the walls that it sees through them; the radius at most."""
+    left, right = None, None
+    for (a, b), (c, d) in zip(gates, gates[1:]):
+        if distance(p, nearest_on_segment(p, a, b), float) >= radius:
+            break
+        left = a if left is None or orient_sign(p, left, a) < 0 else left
+        right = b if right is None or orient_sign(p, right, b) > 0 else right
+        if orient_sign(p, left, right) >= 0:
+            break
+        for q in (nearest_on_segment(p, a, c), nearest_on_segment(p, b, d)):
+            if orient_sign(p, left, q) <= 0 <= orient_sign(p, right, q):
+                radius = min(radius, distance(p, q, float))
+    return radius
 
 
 # ── the string ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -215,12 +227,15 @@ class _Sleeve:
     """What the string runs through: the gates and their corners, and where they are known, for each cell between them, the walls
     that lie within the radius of it, whichever polygon has them, its open borders and its vertices."""
 
-    def __init__(self, start, goal, gates, held, walls, opens, rings, radius, hair):
+    def __init__(self, start, goal, gates, walls, opens, rings, radius, hair):
         self.start, self.goal, self.gates, self.radius = start, goal, gates, radius
-        self.held, self.walls, self.opens, self.rings, self.hair = held, walls, opens, rings, hair
+        self.walls, self.opens, self.rings, self.hair = walls, opens, rings, hair
         self.middle = [start]                                   # a way through: by a point inside each cell and the middle of each gate
         for (a, b), ring in zip([*gates, (goal, goal)], rings):
-            self.middle += [tuple(sum(c) / len(c) for c in zip(*ring)), ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)]
+            x = y = 0.0                                         # Python's own sum() keeps what rounding loses
+            for p in ring:
+                x, y = x + p[0], y + p[1]
+            self.middle += [(x / len(ring), y / len(ring)), ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)]
         self.spots = [dict.fromkeys(p for w in near for p in w) for near in walls]
         self.ends = {1: [], -1: []}                             # for each gate its corner on either side
 
@@ -302,6 +317,12 @@ def _missed(a, b, sleeve, least):
                 worst, least = c, deep
     if worst:
         return worst
+    if not sleeve.rings:                                        # a circle reaches beyond its gate, and so into the cells on either side
+        for m in (low - 1, high + 1):
+            for c in (ends[1][m], ends[-1][m]) if 0 <= m < len(sleeve.gates) else ():
+                deep = 0.0 if c.at(a) or c.at(b) else _depth(c, a, b)
+                if deep > least:
+                    worst, least = c, deep
     for w in dict.fromkeys(w for near in sleeve.spots[low:high + 2] for w in near):
         c = sleeve.corner(w, a, b, low, high)
         deep = 0.0 if c is None or c.at(a) or c.at(b) else _depth(c, a, b)
@@ -338,43 +359,47 @@ def _settled(way, sleeve):
     return way
 
 
-def _pull(start, gates, goal, radius, cells, held=(), walls=(), opens=(), rings=(), hair=0.0):
-    """(points in f64, the radius of each corner's circle, the (first, last) cell of each point). It works from the start as origin.
-    `cells` are the sides of a sleeve where only the portals are known: [(1 on the left or −1, first, last)] for each cell. Else it
-    has the `rings` of the cells, and no wall's end is known more exactly than `hair` and its rounding to f32."""
-    ox, oy = start
+def _pull(start, gates, goal, radius, walls=(), opens=(), rings=(), hair=0.0):
+    """(points in f64, the distance they keep, the radius when that is no less). It works from the start as origin. Where only the
+    portals are known, the distance is the least radius of a corner's circle, or that of an end from the walls. With the `rings` of the cells it is that from their walls, and
+    no wall's end is known more exactly than `hair` and its rounding to f32. A gate's end that is no wall's holds nothing."""
+    (ox, oy), ends = start, (start, goal)                       # these two come back as they are
     hair = max(hair, 2.0 * EPSILON * max(abs(c) for p in (start, goal, *(p for gate in gates for p in gate)) for c in p))
 
     def here(p):
         return p[0] - ox, p[1] - oy
     start, goal, gates, n = (0.0, 0.0), here(goal), [(here(a), here(b)) for a, b in gates], len(gates)
-    cells = [[(on, here(a), here(b)) for on, a, b in cell] for cell in cells]
-    back, swapped = [[(-on, a, b) for on, a, b in cell] for cell in cells[::-1]], [g[::-1] for g in gates[::-1]]
+    swapped = [g[::-1] for g in gates[::-1]]
+    clear = radius if rings else min(_berth(start, gates, radius), _berth(goal, swapped, radius))
     walls, opens = ([[(here(a), here(b)) for a, b in some] for some in part or [[]] * (n + 1)] for part in (walls, opens))
-    sleeve, rho = _Sleeve(start, goal, gates, held, walls, opens, [list(map(here, ring)) for ring in rings], radius, hair), []
-    ends = sleeve.ends
+    sleeve = _Sleeve(start, goal, gates, walls, opens, [list(map(here, ring)) for ring in rings], radius, hair)
+    corners = sleeve.ends
     for side in (1, -1):
         for m, gate in enumerate(gates):
             c = gate[::side][0]
             if m and gates[m - 1][::side][0] == c:
-                ends[side].append(ends[side][-1])
+                corners[side].append(corners[side][-1])
                 continue
             last = m
             while last + 1 < n and gates[last + 1][::side][0] == c:
                 last += 1
             r, near = 0.0, []
-            if not held or any(held[k][::side][0] for k in range(m, last + 1)):
+            if not rings or any(c in sleeve.spots[k] for k in range(m, last + 1)):
                 near = sleeve.opposite(c, m, last + 1) if rings else [
-                    *_scan(c, side, m, gates, cells, goal, radius), *_scan(c, -side, n - 1 - m, swapped, back, start, radius)]
+                    *_scan(c, side, m, gates, goal, radius), *_scan(c, -side, n - 1 - m, swapped, start, radius)]
                 r = min([radius, *(room for room, _ in near)])
-                rho.append(r)
+                clear = clear if rings else min(clear, r)
             others = [g[::side][1] for g in gates[m:last + 1]]
-            ends[side].append(_Corner(c, side, r, m, last, [(q[0] - c[0], q[1] - c[1]) for q in others],
-                                      [(q[0] - c[0], q[1] - c[1]) for room, q in near if 0.0 < room < r * LINE]))
+            corners[side].append(_Corner(c, side, r, m, last, [(q[0] - c[0], q[1] - c[1]) for q in others],
+                                         [(q[0] - c[0], q[1] - c[1]) for room, q in near if 0.0 < room < r * LINE]))
+    for some in corners.values() if not rings else ():
+        for order in (some, some[::-1]):                        # an end does not see what the next one hides, and half the way there is less
+            for c, d in zip(order, order[1:]):
+                d.radius = min(d.radius, c.radius + 0.5 * distance((c.x, c.y), (d.x, d.y), float))
     f = _Funnel(_Corner(start, 0, 0.0, -1, -1))
     for m in range(n):
-        f.add(ends[1][m], 1)
-        f.add(ends[-1][m], -1)
+        f.add(corners[1][m], 1)
+        f.add(corners[-1][m], -1)
     f.add(_Corner(goal, 0, 0.0, n, n), 1)
     way = [*f.way, *f.sides[1]]
     way = _settled([c for k, c in enumerate(way) if not k or not c.same(way[k - 1])], sleeve)
@@ -386,7 +411,11 @@ def _pull(start, gates, goal, radius, cells, held=(), walls=(), opens=(), rings=
             where.append((c.first, c.last + 1))
     path.append(goal)
     where.append((n, n))
-    return [(x + ox, y + oy) for x, y in path], rho, where
+    for k, (a, b) in enumerate(zip(path, path[1:]) if rings else ()):
+        for i in range(where[k][0], where[k + 1][1] + 1):
+            for c, d in walls[i]:
+                clear = min(clear, _apart(a, b, c, d))
+    return [ends[0], *((x + ox, y + oy) for x, y in path[1:-1]), ends[1]], clear
 
 
 def _bend(c, u, v, laps):

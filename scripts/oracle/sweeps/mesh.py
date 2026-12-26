@@ -602,6 +602,17 @@ def odd_inputs(rng, rules, t):
     says("no portals", (smooth.funnel([], rules), smooth.extract_portals(mesh, [], here, far)), ([], []))
     says("no polygons left", smooth.PathCorridor([], here, far).smooth_path(mesh), [here])
     says("polygons apart", smooth.extract_portals(mesh, [0, 2], here, far), None)
+    for bad in ((INF, .5), (NAN, .5), (.5, -INF)):
+        says(f"no string to or from {bad}, nor through it", [smooth.PathCorridor([0, 1, 2], *ends).smooth_path(mesh) for ends in ((here, bad), (bad, far))]
+             + [smooth.PathCorridor([], bad, far).smooth_path(mesh), smooth.funnel([(here, here), (bad, here), (far, far)], rules)], [[]] * 4)
+    # Between two squares one that is nowhere, or flat along their border: it has no left, and no middle where it has a corner without end or none.
+    for name, ring, by in (("no corners", [], []), ("a NaN corner", [(1.0, 0.0), (NAN, .5), (1.0, 1.0)], []), ("a corner without end", [(1.0, 0.0), (INF, .5), (1.0, 1.0)], []),
+                           ("no area", [(1.0, 0.0), (1.0, 1.0), (1.0, .5)], [(1.0, .5)]), ("no area, the other way", [(1.0, 1.0), (1.0, 0.0), (1.0, .5)], [(1.0, .5)])):
+        torn = row(1.0, 1.0)
+        torn.add_poly(model.NavPoly(2, ring, [0, 1]))
+        way = smooth.PathCorridor([0, 2, 1], (.25, .25), (1.75, .75))
+        says(f"past a polygon with {name}", [smooth.extract_portals(torn, way.polys, way.position, way.goal), way.smooth_path(torn)],
+             [None, [(.25, .25), here, *by, (1.5, .5), (1.75, .75)]])
     small, hair = 1e-5, 2.0 ** -16
     one, two = [(0.0, 0.0), (small, 0.0), (small, small), (0.0, small)], [(small / 2, 2 * small), (2 * small, 2 * small), (2 * small, 3 * small)]
     says("nearer than borders may be apart, but no longer than that", smooth.shared_border(one, two, rules), None)
@@ -886,6 +897,23 @@ def corridors(rng, rules, t):
                         t.add("replan_local, against a whole replan", max(0.0, float(got - best) / float(best)) if best.terms else 0, None, says=says)
 
 
+@sweep(2)
+def floors(rng, rules, t):
+    """Two rows of rooms, one above the other and joined at one end, so that two polygons hold every point: whatever way a corridor is
+    mended, it is a chain of neighbours."""
+    for _ in range(400):
+        mesh, n = model.NavMesh(rules), rng.randint(3, 6)
+        for k in range(2 * n + 1):
+            i, beside = (n if k == 2 * n else k % n), [n - 1, 2 * n - 1] if k == 2 * n else [j for j in (k - 1, k + 1) if j >= 0 and j // n == k // n]
+            mesh.add_poly(model.NavPoly(k, [(float(i), 0.0), (i + 1.0, 0.0), (i + 1.0, 1.0), (float(i), 1.0)], beside + [2 * n] * (k % n == n - 1), rng.choice((1.0, 1.0, 3.0)), k // n % 2))
+        polys = [*range(rng.randrange(n), n), 2 * n, *range(2 * n - 1, n + rng.randrange(n) - 1, -1)][::rng.choice((1, -1))]
+        way = smooth.PathCorridor(polys, *(tuple(map(M.f32, flat.centroid(mesh.polys[i].vertices))) for i in (polys[0], polys[-1])), rng.choice((0, 0, 1)))
+        way.replan_local(mesh, rng.randint(1, len(polys)))
+        rest = way.polys[way.current:]
+        broken = [(i, j) for i, j in zip(rest, rest[1:]) if j not in mesh.polys[i].neighbors]
+        t.add("replan_local under another floor", wrong=f"{polys} became {rest}: {broken}" if broken else "", says=f"{n} rooms")
+
+
 @sweep(4)
 def pushed_off(rng, rules, t):
     """An agent pushed into a polygon beside its corridor, some way ahead, that is to rejoin it at the next polygon but one."""
@@ -903,6 +931,25 @@ def pushed_off(rng, rules, t):
         rest, says = way.polys[way.current:], f"{old} {way.polys} {shown(mesh, way.position, way.goal)}"
         t.add("pushed off, no polygon twice", wrong=f"{rest}" if len(set(rest)) < len(rest) else "", says=says)
         judge_line(t, "pushed off, smooth_path", says, way.smooth_path(mesh), way.position, truth.corridor(polys, rest), way.goal)
+
+
+@sweep(2)
+def pushed_back(rng, rules, t):
+    """An agent pushed off its way, that has a new one, and is then in a polygon behind it: from there too the corridor is a chain."""
+    for _ in range(400):
+        mesh = priced(rng, plan(rng, rules, FRAMES[0]), "unit")
+        way = smooth.PathCorridor.find(mesh, spot(rng, mesh, 0), spot(rng, mesh, 0))
+        if not way or len(way.polys) < 3:
+            continue
+        for among in (way.polys[1:-1], range(len(mesh.polys))):
+            way.move_position(mesh, tuple(map(M.f32, flat.centroid(mesh.polys[rng.choice(among)].vertices))))
+        old = list(way.polys)
+        way.replan_local(mesh, way.current + rng.randint(1, 3))
+        if way.current:
+            way.move_position(mesh, tuple(map(M.f32, flat.centroid(mesh.polys[rng.choice(way.polys[:way.current])].vertices))))
+        rest = way.polys[way.current:]
+        gaps = [(i, j) for i, j in zip(rest, rest[1:]) if j not in mesh.polys[i].neighbors]
+        t.add("pushed back", wrong=f"{old} became {way.polys}, from {way.current} on with {gaps}" if gaps else "", says=shown(mesh, way.position))
 
 
 @sweep(4)
@@ -958,6 +1005,6 @@ for rule, names in {
     "nearest_end": "mesh_paths far_beside", "partial_charged": "mesh_paths", "overlap_blocks": "carved", "finite_only": "spots odd_inputs",
     "chances_held": "odd_inputs",
     "on_the_mesh": "spots chances", "whole_border": "strung", "exact_border": "strung", "far_border": "crossings",
-    "once": "strung sleeves corridors", "loops_cut": "corridors pushed_off", "goal_kept": "corridors",
+    "once": "strung sleeves corridors", "loops_cut": "corridors pushed_off", "goal_kept": "corridors", "tail_met": "floors", "behind_led": "pushed_back",
 }.items():
     needs(rule, names)

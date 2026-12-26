@@ -1,0 +1,621 @@
+# smooth.tcyr — waypoints left out, portals, and strings through them: the tests of 1.1.0's smooth.rs, and what the port
+# adds, which is a radius that is kept (ADR 005 row 60) and a clearance that says when it is not (row 65), what is not
+# finite, refusals, and memory that can run out and is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh_erode.cyr"
+include "src/smooth.cyr"
+include "src/smooth_round.cyr"
+
+var given: i64[64];                                        # HVec2f records, or portals of two each
+var many = 0;                                              # how many points count
+var ids: i64[8];                                           # a path over the mesh
+var steps = 0;                                             # how many of them count
+var kept: f32 = 0.0;                                       # the clearance that the last string told
+var mesh: *RaastaNavMesh = 0;
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var portals: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# Puts (x, y) at p.
+fn put(p: *HVec2f, x: f64, y: f64): i64 {
+    p.x = x;
+    p.y = y;
+    return 0;
+}
+
+# Adds the point (x, y) to those that are given.
+fn at(x: f64, y: f64): i64 {
+    put(&given + 8 * many, x, y);
+    many = many + 1;
+    return 0;
+}
+
+# Adds a portal from (x, y) on the left to (u, v) on the right.
+fn gate(x: f64, y: f64, u: f64, v: f64): i64 {
+    at(x, y);
+    return at(u, v);
+}
+
+# Adds a portal without a width.
+fn point(x: f64, y: f64): i64 { return gate(x, y, x, y); }
+
+# Makes `path` the waypoints that are left of those given. Returns how many.
+fn smooth(): i64 {
+    assert_eq(raasta_funnel_smooth(&given, many, &path, 0), RAASTA_ERR_NONE, "a smooth path");
+    return path.len;
+}
+
+# Makes `path` the string through the portals that are given, and `kept` its clearance. Returns how many points it has.
+fn string(radius: f64): i64 {
+    var r: f32 = radius;
+    assert_eq(raasta_funnel_portals(&given, many / 2, r, &path, &kept, 0), RAASTA_ERR_NONE, "a string");
+    return path.len;
+}
+
+# The coordinate k of the path: x and y in turn.
+fn part(k): f64 {
+    var x: f32 = load32(path.ptr + 4 * k);
+    var wide: f64 = x;
+    return wide;
+}
+
+# Whether the point k of the path is (x, y).
+fn is(k, x: f64, y: f64): i64 { return k < path.len && part(2 * k) == x && part(2 * k + 1) == y; }
+
+# Whether the clearance is `want`.
+fn clear(want: f64): i64 {
+    var got: f64 = kept;
+    return got == want;
+}
+
+# The distance of the point (x, y) from the nearest leg of the path.
+fn off(x: f64, y: f64): f64 {
+    var least: f64 = F64_INFINITY;
+    for (var k = 1; k < path.len; k += 1) {
+        var u, v = _raasta_nearest_on_side(x, y, part(2 * k - 2), part(2 * k - 1), part(2 * k), part(2 * k + 1));
+        least = f64_min(least, f64_sqrt((x - u) * (x - u) + (y - v) * (y - v)));
+    }
+    return least;
+}
+
+# Adds the points that are given to the mesh as its next polygon, whose neighbours are the digits of `beside`; the other
+# way round with `turned`.
+fn add(beside: cstring, turned): i64 {
+    var p: RaastaNavPoly;
+    var words: i64[8];
+    raasta_nav_poly_init(&p, 0);
+    p.id = mesh.polys.len;
+    var n = strlen(beside);
+    for (var k = 0; k < n; k += 1) { words[k] = load8(beside + k) - 48; }
+    if (turned == 1) { _raasta_vec2_reverse(&given, many); }
+    var e = raasta_nav_poly_set(&p, &given, many, &words, n);
+    if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_add_poly(mesh, &p, 0); }
+    raasta_nav_poly_drop(&p);
+    assert_eq(e, RAASTA_ERR_NONE, "a polygon");
+    many = 0;
+    return 0;
+}
+
+# Adds the rectangle from (x, y) to (u, v) to the mesh.
+fn box(x: f64, y: f64, u: f64, v: f64, beside: cstring, turned): i64 {
+    many = 0;
+    at(x, y);
+    at(u, y);
+    at(u, v);
+    at(x, v);
+    return add(beside, turned);
+}
+
+# Makes `portals` those of the path `ids` from (x, y) to (u, v). Returns how many there are.
+fn cross(x: f64, y: f64, u: f64, v: f64): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, x, y);
+    put(&b, u, v);
+    assert_eq(raasta_extract_portals(mesh, &ids, steps, &a, &b, &portals, 0), RAASTA_ERR_NONE, "portals");
+    return portals.len;
+}
+
+# Whether the portal k is from (x, y) on the left to (u, v) on the right.
+fn is_gate(k, x: f64, y: f64, u: f64, v: f64): i64 {
+    if (k >= portals.len) { return 0; }
+    var p: *RaastaPortal = _raasta_portal_at(portals.ptr + k * sizeof(RaastaPortal));
+    var a: f64 = p.left.x;
+    var b: f64 = p.left.y;
+    var c: f64 = p.right.x;
+    var d: f64 = p.right.y;
+    return a == x && b == y && c == u && d == v;
+}
+
+# Makes the path the first n polygons.
+fn first(n): i64 {
+    for (var k = 0; k < n; k += 1) { ids[k] = k; }
+    steps = n;
+    return 0;
+}
+
+# The tests of waypoints.
+fn ported_waypoints() {
+    test_group("smooth.rs: waypoints");
+    # rust src/smooth.rs: smooth_empty
+    many = 0;
+    assert_eq(smooth(), 0, "of nothing");
+    # rust src/smooth.rs: smooth_single
+    at(1.0, 2.0);
+    assert(smooth() == 1 && is(0, 1.0, 2.0) == 1, "of one");
+    # rust src/smooth.rs: smooth_two_points
+    many = 0;
+    at(0.0, 0.0);
+    at(1.0, 1.0);
+    assert(smooth() == 2 && is(0, 0.0, 0.0) == 1 && is(1, 1.0, 1.0) == 1, "of two");
+    # rust src/smooth.rs: smooth_straight_line
+    many = 0;
+    for (var i = 0; i < 5; i += 1) { at(f64_from(i), f64_from(i)); }
+    assert(smooth() == 2 && is(0, 0.0, 0.0) == 1 && is(1, 4.0, 4.0) == 1, "a line keeps its ends");
+    # rust src/smooth.rs: smooth_right_angle
+    many = 0;
+    at(0.0, 0.0);
+    at(5.0, 0.0);
+    at(5.0, 5.0);
+    assert(smooth() == 3 && is(1, 5.0, 0.0) == 1, "a right angle stays");
+    # rust src/smooth.rs: smooth_preserves_endpoints
+    many = 0;
+    for (var j = 0; j < 5; j += 1) { at(f64_from(j), 0.5 * f64_from(j % 2)); }
+    assert(smooth() >= 2 && is(0, 0.0, 0.0) == 1 && is(path.len - 1, 4.0, 0.0) == 1, "a zigzag keeps its ends");
+    # rust src/smooth.rs: smooth_u_turn
+    many = 0;
+    at(0.0, 0.0);
+    at(5.0, 0.0);
+    at(0.0, 0.0);
+    assert(smooth() == 3 && is(1, 5.0, 0.0) == 1, "back again");
+    # rust src/smooth.rs: smooth_long_collinear
+    many = 0;
+    for (var k = 0; k < 20; k += 1) { at(f64_from(k), 0.0); }
+    assert(smooth() == 2 && is(0, 0.0, 0.0) == 1 && is(1, 19.0, 0.0) == 1, "twenty on a line");
+    return 0;
+}
+
+# The tests of strings.
+fn ported_strings() {
+    test_group("smooth.rs: strings");
+    # A portal is not moved in from its ends here (row 60), so what that was for is asked of the string.
+    # rust src/smooth.rs: portal_shrink_basic
+    many = 0;
+    point(-4.0, 5.0);
+    gate(0.0, 0.0, 10.0, 0.0);
+    point(-4.0, -5.0);
+    var n = string(1.0);
+    assert(n > 2 && off(0.0, 0.0) >= 0.9999 && off(0.0, 0.0) < 1.0001, "the string keeps the radius from an end");
+    assert_eq(clear(1.0), 1, "... and says so");
+    # rust src/smooth.rs: portal_shrink_narrow_collapses
+    many = 0;
+    point(-4.0, 5.0);
+    gate(0.0, 0.0, 1.0, 0.0);
+    point(-4.0, -5.0);
+    string(2.0);
+    assert(off(0.5, 0.0) < 0.0001, "through the middle of a portal that is too narrow");
+    assert_eq(clear(0.5), 1, "... which the clearance tells");
+
+    # rust src/smooth.rs: funnel_straight_corridor
+    many = 0;
+    point(0.0, 0.0);
+    gate(5.0, 2.0, 5.0, -2.0);
+    point(10.0, 0.0);
+    assert(string(0.0) == 2 && is(0, 0.0, 0.0) == 1 && is(1, 10.0, 0.0) == 1, "straight on");
+    assert_eq(clear(0.0), 1, "a point keeps no distance");
+    # rust src/smooth.rs: funnel_with_agent_radius
+    assert(string(0.5) == 2 && clear(0.5) == 1, "with a radius that is not in the way");
+    # rust src/smooth.rs: funnel_single_portal
+    many = 0;
+    point(5.0, 5.0);
+    assert(string(0.0) == 1 && is(0, 5.0, 5.0) == 1, "through one portal");
+    # rust src/smooth.rs: funnel_empty
+    many = 0;
+    assert_eq(string(0.0), 0, "through none");
+    # rust src/smooth.rs: funnel_l_shaped_corridor
+    point(0.0, 0.0);
+    gate(5.0, 1.0, 5.0, -1.0);
+    gate(6.0, 5.0, 4.0, 5.0);
+    point(10.0, 10.0);
+    n = string(0.0);
+    assert(n >= 2 && is(0, 0.0, 0.0) == 1 && is(n - 1, 10.0, 10.0) == 1, "round a bend, from the start to the goal");
+    # rust src/smooth.rs: funnel_respects_documented_left_right
+    many = 0;
+    point(0.0, 0.0);
+    gate(5.0, 1.0, 5.0, -1.0);
+    point(10.0, 10.0);
+    assert(string(0.0) == 3 && is(1, 5.0, 1.0) == 1, "the left end is on the left");
+    # rust src/smooth.rs: portal_serde_roundtrip
+    var one: RaastaPortal;
+    var two: RaastaPortal;
+    var text: RaastaBuf;
+    raasta_buf_init(&text, 0);
+    put(_raasta_portal_left(&one), 1.0, 2.0);
+    put(_raasta_portal_right(&one), 3.0, 4.0);
+    assert_eq(raasta_portal_to_json(&one, &text), RAASTA_ERR_NONE, "a portal is written");
+    var want = "{\"left\":[1.0,2.0],\"right\":[3.0,4.0]}";
+    assert(text.len == strlen(want) && memeq(text.ptr, want, text.len) == 1, "... as serde does");
+    assert_eq(raasta_portal_from_json(&two, text.ptr, text.len, 0), RAASTA_ERR_NONE, "... and read");
+    assert_eq(memeq(&one, &two, sizeof(RaastaPortal)), 1, "... as it was");
+    raasta_buf_drop(&text);
+    return 0;
+}
+
+# The tests of portals over a mesh.
+fn ported_portals() {
+    test_group("smooth.rs and mesh.rs: portals");
+    # rust src/smooth.rs: extract_portals_single_poly
+    raasta_nav_mesh_new(mesh);
+    many = 0;
+    at(0.0, 0.0);
+    at(10.0, 0.0);
+    at(5.0, 10.0);
+    add("", 0);
+    first(1);
+    assert_eq(cross(2.0, 2.0, 5.0, 5.0), 2, "one polygon: a portal at the start and one at the goal");
+    assert_eq(raasta_funnel_portals(portals.ptr, 2, kept, &path, 0, 0), RAASTA_ERR_NONE, "no clearance is asked for");
+    assert(path.len == 2 && is(0, 2.0, 2.0) == 1 && is(1, 5.0, 5.0) == 1, "... for a straight string");
+    # rust src/smooth.rs: funnel_turns_correct_corner_for_either_winding
+    for (var turned = 0; turned < 2; turned += 1) {
+        raasta_nav_mesh_new(mesh);
+        box(0.0, 0.0, 10.0, 10.0, "1", turned);
+        box(10.0, 0.0, 20.0, 10.0, "02", turned);
+        box(10.0, 10.0, 20.0, 20.0, "1", turned);
+        first(3);
+        assert_eq(cross(5.0, 5.0, 12.0, 18.0), 4, "three rooms in an L");
+        assert(is_gate(1, 10.0, 10.0, 10.0, 0.0) == 1 && is_gate(2, 10.0, 10.0, 20.0, 10.0) == 1, "... two doors");
+        var none: f32 = 0.0;
+        assert_eq(raasta_funnel_portals(portals.ptr, 4, none, &path, 0, 0), RAASTA_ERR_NONE, "a string");
+        assert(path.len == 3 && is(1, 10.0, 10.0) == 1, "... round the inner corner");
+    }
+    # rust src/smooth.rs: portals_found_for_partially_overlapping_edges
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0, "1", 0);
+    box(10.0, 2.0, 20.0, 8.0, "0", 0);
+    first(2);
+    assert(cross(5.0, 5.0, 15.0, 5.0) == 3 && is_gate(1, 10.0, 8.0, 10.0, 2.0) == 1, "a door in part of a side");
+    # rust src/mesh.rs: erode_keeps_portal_edges_connected
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0, "1", 0);
+    box(10.0, 0.0, 20.0, 10.0, "02", 0);
+    box(10.0, 10.0, 20.0, 20.0, "1", 0);
+    var one: f32 = 1.0;
+    assert_eq(raasta_erode_navmesh(mesh, one, mesh, 0), RAASTA_ERR_NONE, "eroded");
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, 5.0, 5.0);
+    put(&b, 12.0, 18.0);
+    var over: RaastaBuf;
+    raasta_buf_init(&over, 0);
+    assert_eq(raasta_nav_mesh_find_path(mesh, &a, &b, &over, 0), RAASTA_ERR_NONE, "a search");
+    var e = raasta_extract_portals(mesh, over.ptr, over.len, &a, &b, &portals, 0);
+    assert(e == RAASTA_ERR_NONE && over.len >= 3 && portals.len == over.len + 1, "its pieces still share borders");
+    raasta_buf_drop(&over);
+    var none2: f32 = 0.0;
+    assert_eq(raasta_funnel_portals(portals.ptr, portals.len, none2, &path, 0, 0), RAASTA_ERR_NONE, "a string");
+    for (var k = 1; k < path.len; k += 1) {
+        put(&a, 0.5 * (part(2 * k - 2) + part(2 * k)), 0.5 * (part(2 * k - 1) + part(2 * k + 1)));
+        assert(raasta_nav_mesh_find_poly_at(mesh, &a) >= 0, "every leg is on the mesh");
+    }
+    assert(off(10.0, 10.0) >= 0.9999, "... as far from the corner as the radius");
+    put(&a, 0.5, 5.0);
+    assert_eq(raasta_nav_mesh_find_poly_at(mesh, &a), -1, "ground beside a wall is gone");
+    return 0;
+}
+
+# What a turn is, at any size, and what nothing is known of.
+fn turns() {
+    test_group("turns");
+    many = 0;
+    at(0.0, 0.0);
+    at(0.0003, 0.0);
+    at(0.0003, 0.0003);
+    assert_eq(smooth(), 3, "a small right angle is one (row 45)");
+    many = 0;
+    at(0.0, 0.0);
+    at(100.0, 0.0);
+    at(200.0, 26.0);
+    at(300.0, 52.0);
+    assert_eq(smooth(), 2, "a turn of 14.6 degrees is none, ");
+    many = 0;
+    at(0.0, 0.0);
+    at(100.0, 0.0);
+    at(200.0, 27.0);
+    at(300.0, 54.0);
+    assert(smooth() == 3 && is(1, 100.0, 0.0) == 1, "and one of 15.1 is");
+    many = 0;
+    at(0.0, 0.0);
+    at(1.0, F64_NAN);
+    at(2.0, 5.0);
+    at(0.0, 0.0);
+    assert(smooth() >= 2 && is(0, 0.0, 0.0) == 1, "a point that is nowhere turns nothing");
+    # In their own place.
+    path.len = 0;
+    assert_eq(raasta_funnel_smooth(&given, many, &path, 0), RAASTA_ERR_NONE, "a path");
+    many = 0;
+    for (var k = 0; k < 12; k += 1) { at(f64_from(k), f64_from(k / 4)); }
+    assert_eq(smooth(), 6, "a stair");
+    var e = _raasta_buf_reserve(&path, many, 8);
+    memcpy(path.ptr, &given, 8 * many);
+    path.len = many;
+    e = e | raasta_funnel_smooth(path.ptr, path.len, &path, 0);
+    assert(e == RAASTA_ERR_NONE && path.len == 6, "... in its own place");
+    assert(is(0, 0.0, 0.0) == 1 && is(5, 11.0, 2.0) == 1, "... with its ends");
+    return 0;
+}
+
+# The distance that a string keeps.
+fn rounds() {
+    test_group("a radius is kept");
+    # Round the end of a wall, by half a turn: the string is a line round a circle, a fiftieth of the radius out at
+    # most.
+    many = 0;
+    point(-2.0, -1.0);
+    gate(0.0, 0.0, 0.0, -9.0);
+    gate(0.0, 0.0, 9.0, 0.0);
+    gate(0.0, 0.0, 0.0, 9.0);
+    point(-2.0, 1.0);
+    var n = string(0.5);
+    assert(n > 6 && clear(0.5) == 1, "round the end of a wall");
+    assert(off(0.0, 0.0) >= 0.49999 && off(0.0, 0.0) < 0.50001, "... at the radius");
+    for (var k = 1; k + 1 < n; k += 1) {
+        var far: f64 = f64_sqrt(part(2 * k) * part(2 * k) + part(2 * k + 1) * part(2 * k + 1));
+        assert(far >= 0.4999 && far < 0.51, "... every corner outside the circle, by a fiftieth at most");
+    }
+    assert(string(0.0) == 3 && is(1, 0.0, 0.0) == 1, "a point goes by the end itself");
+
+    # Between two ends that are 2 apart: as an agent of 1 at most.
+    many = 0;
+    point(-5.0, 0.0);
+    gate(0.0, 1.0, 0.0, -1.0);
+    point(5.0, 0.0);
+    assert(string(1.0) == 3 && is(1, 0.0, 0.0) == 1 && clear(1.0) == 1, "just room enough");
+    assert(string(0.99) == 2 && off(0.0, 0.0) == 0.0, "... and a little more");
+    string(3.0);
+    assert(clear(1.0) == 1 && off(0.0, 0.0) < 0.0001, "less than was asked for");
+    string(F64_INFINITY);
+    assert_eq(clear(1.0), 1, "a radius without end");
+    # Two portals and nothing between them: nothing is in the way.
+    many = 0;
+    point(0.0, 0.0);
+    point(3.0, 1.0);
+    assert(string(1000000.0) == 2 && clear(1000000.0) == 1, "nothing in the way");
+    # On through a portal without a width: the string touches it.
+    # Round the end of the second portal before that of the first: both circles touch where the way is narrowest.
+    many = 0;
+    point(6.0, -1.0);
+    gate(7.0, 4.0, 7.0, -2.0);
+    gate(8.0, 8.0, 8.0, 3.0);
+    point(9.0, 7.0);
+    string(2.625);
+    assert(off(7.0, 4.0) > 0.7071 && off(8.0, 3.0) > 0.7071, "between two ends that are the square root of 2 apart");
+    # A goal that is closer to a wall than to its ends.
+    many = 0;
+    point(5.0, -2.0);
+    gate(13.0, 9.0, 13.0, 1.0);
+    gate(17.0, 13.0, 17.0, 6.0);
+    point(18.0, 11.0);
+    string(2.375);
+    var told: f64 = kept;
+    assert(f64_abs(told - 2.1213203) < 0.000001, "the goal's distance from a wall counts");
+    many = 0;
+    point(0.0, 0.0);
+    point(3.0, 1.0);
+    point(3.0, 4.0);
+    assert(string(0.5) == 3 && is(1, 3.0, 1.0) == 1, "through a point");
+    return 0;
+}
+
+# Portals and radii that are none.
+fn odd() {
+    test_group("what is odd");
+    many = 0;
+    assert(string(1.0) == 0 && clear(0.0) == 1, "without portals there is no string, and no clearance");
+    point(1.0, 2.0);
+    assert(string(1.0) == 1 && clear(1.0) == 1, "one portal is a string of one point");
+    many = 0;
+    point(1.0, 2.0);
+    point(1.0, 2.0);
+    assert(string(1.0) == 1 && string(0.0) == 1, "from a point to itself");
+    many = 0;
+    point(0.0, 0.0);
+    gate(5.0, 1.0, 5.0, -1.0);
+    point(10.0, 10.0);
+    assert(string(-1.0) == 3 && clear(0.0) == 1, "a radius below 0 is that of a point");
+    assert(string(F64_NAN) == 3 && clear(0.0) == 1, "... and one that is no number");
+    for (var k = 0; k < 3; k += 1) {
+        many = 0;
+        point(0.0, 0.0);
+        gate(5.0, 1.0, 5.0, -1.0);
+        point(10.0, 10.0);
+        put(&given + 16 * k, F64_INFINITY, 0.0);
+        assert(string(0.0) == 0 && string(1.0) == 0 && clear(0.0) == 1, "through a portal that is nowhere");
+    }
+
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0, "", 0);
+    box(5.0, 0.0, 6.0, 1.0, "", 0);
+    many = 0;
+    at(1.0, 0.0);
+    at(1.0, 0.5);
+    at(1.0, 1.0);
+    add("", 0);                                            # flat along a side of the first
+    many = 0;
+    at(1.0, 0.0);
+    at(F64_INFINITY, 0.5);
+    at(1.0, 1.0);
+    add("", 0);
+    first(0);
+    assert_eq(cross(0.5, 0.5, 5.5, 0.5), 0, "an empty path has no portals");
+    first(2);
+    assert_eq(cross(0.5, 0.5, 5.5, 0.5), 0, "polygons that are apart");
+    for (var j = 2; j < 6; j += 1) {
+        ids[0] = 0;
+        ids[1] = j;
+        assert_eq(cross(0.5, 0.5, 5.5, 0.5), 0, "one that is none, or that there is not");
+        ids[0] = j;
+        ids[1] = 0;
+        assert_eq(cross(0.5, 0.5, 5.5, 0.5), 0, "... the first of them");
+    }
+    ids[0] = -1;
+    assert_eq(cross(0.5, 0.5, 5.5, 0.5), 0, "an id below 0");
+    return 0;
+}
+
+# 1 when `err` has the code `e` and that text. It is forgotten then.
+fn refused(err: *RaastaError, e, code, why: cstring): i64 {
+    var good = e == code && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    raasta_error_drop(err);
+    return good;
+}
+
+# One call after `room` blocks: waypoints, portals, or a string with a radius or without. Returns the code, or -1 when a
+# refusal has changed what was there.
+fn try(what, room): i64 {
+    var err: RaastaError;
+    var a: HVec2f;
+    var out: RaastaBuf;
+    var told: f32 = 7.0;
+    var radius: f32 = 0.5;
+    if (what == 3) { radius = 0.0; }
+    raasta_error_init(&err, bump_allocator());             # so that its message is not refused too
+    raasta_buf_init(&out, 0);
+    put(&a, 0.5, 0.5);
+    if (_raasta_buf_append(&out, &a, 1, sizeof(HVec2f)) != RAASTA_ERR_NONE) { return -1; }
+    var before = out.ptr;
+    var why = "a string through portals";
+    var e = RAASTA_ERR_NONE;
+    fl_fail_after(room);
+    if (what == 0) {
+        why = "the waypoints of a smooth path";
+        e = raasta_funnel_smooth(&given, many, &out, &err);
+    } elif (what == 1) {
+        why = "the portals of a path";
+        e = raasta_extract_portals(mesh, &ids, steps, &a, &a, &out, &err);
+    } elif (what == 4) {
+        why = "";                                          # it takes no record, and only the code tells
+        e = raasta_portal_to_json(_raasta_portal_at(&given), &out);
+        _raasta_fail(&err, e, why);
+    } else {
+        e = raasta_funnel_portals(&given, many / 2, radius, &out, &told, &err);
+    }
+    fl_fail_after(0 - 1);
+    var wide: f64 = told;
+    var same = out.len == 1 && out.ptr == before && wide == 7.0;
+    raasta_buf_drop(&out);
+    if (e == RAASTA_ERR_NONE) { return e; }
+    if (same == 0 || refused(&err, e, RAASTA_ERR_OUT_OF_MEMORY, why) == 0) { return -1; }
+    return e;
+}
+
+var blocks = 0;                    # that the Allocator below handed out
+
+# Hands out a block of the freelist, and counts it.
+fn count_alloc(state, n): i64 {
+    blocks = blocks + 1;
+    return fl_alloc(n);
+}
+
+# Takes a block back.
+fn count_free(state, p): i64 { return fl_free(p); }
+
+# Counts that are none; every allocation refused in turn; what a buffer holds is its Allocator's.
+fn memory() {
+    test_group("refusals, memory that runs out, and whose it is");
+    var err: RaastaError;
+    var a: HVec2f;
+    var r: f32 = 0.5;
+    raasta_error_init(&err, 0);
+    put(&a, 0.0, 0.0);
+    path.len = 1;
+    var e = raasta_funnel_smooth(&given, -1, &path, &err);
+    var why = "the waypoints of a smooth path";
+    assert(refused(&err, e, RAASTA_ERR_INVALID_PARAMETER, why) == 1 && path.len == 1, "waypoints below 0");
+    e = raasta_funnel_smooth(&given, 1 << 50, &path, &err);
+    assert(refused(&err, e, RAASTA_ERR_OUT_OF_MEMORY, why) == 1 && path.len == 1, "more than there can be");
+    e = raasta_funnel_portals(&given, -1, r, &path, 0, &err);
+    assert_eq(refused(&err, e, RAASTA_ERR_INVALID_PARAMETER, "fewer than no portals"), 1, "portals below 0");
+    e = raasta_extract_portals(mesh, &ids, -1, &a, &a, &path, &err);
+    assert_eq(refused(&err, e, RAASTA_ERR_INVALID_PARAMETER, "a path of fewer than no polygons"), 1, "a path below 0");
+    assert_eq(path.len, 1, "each leaves what was there");
+
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0, "1", 0);
+    box(10.0, 0.0, 20.0, 10.0, "02", 0);
+    box(10.0, 10.0, 20.0, 20.0, "1", 0);
+    first(3);
+    many = 0;
+    point(-2.0, -1.0);
+    gate(0.0, 0.0, 0.0, -9.0);
+    gate(0.0, 0.0, 9.0, 0.0);
+    gate(0.0, 0.0, 0.0, 9.0);
+    gate(-1.0, 1.0, -1.0, 9.0);
+    point(-4.0, 1.0);
+    for (var what = 0; what < 5; what += 1) {
+        var live = fl_live_count();
+        var room = 0;
+        while (room < 100) {
+            e = try(what, room);
+            if (e != RAASTA_ERR_OUT_OF_MEMORY) { break; }
+            room = room + 1;
+        }
+        assert_eq(e, RAASTA_ERR_NONE, "a call without memory changes nothing");
+        assert(room > 0 && room < 100, "there was too little memory at first");
+        assert_eq(fl_live_count(), live, "every block is given back");
+    }
+
+    var own: RaastaBuf;
+    var allocator = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    for (var i = 0; i < 3; i += 1) {
+        raasta_buf_init(&own, allocator);
+        blocks = 0;
+        if (i == 0) { e = raasta_funnel_smooth(&given, many, &own, 0); }
+        if (i == 1) { e = raasta_extract_portals(mesh, &ids, steps, &a, &a, &own, 0); }
+        if (i == 2) { e = raasta_funnel_portals(&given, many / 2, r, &own, 0, 0); }
+        assert(e == RAASTA_ERR_NONE && blocks > 0 && own.owner == allocator && own.len > 2, "with the buffer's memory");
+        raasta_buf_drop(&own);
+    }
+    return 0;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    mesh = &m;
+    raasta_nav_mesh_init(mesh, 0);
+    ported_waypoints();
+    ported_strings();
+    ported_portals();
+    turns();
+    rounds();
+    odd();
+    memory();
+    raasta_nav_mesh_drop(mesh);
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&portals);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

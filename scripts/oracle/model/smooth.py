@@ -1,7 +1,7 @@
 """The port's string pulling and path corridors: smooth.rs and corridor.rs, for an agent without a radius."""
 from math import sqrt
 
-from .plane import NEAR, border_parts, centroid, cross, edge_overlap, holds, turn, winding
+from .plane import NEAR, border_parts, centroid, cross, edge_overlap, finite, holds, turn, winding
 from .rules import EPSILON, M, PORT
 
 
@@ -26,13 +26,15 @@ def funnel_smooth(points, rules=PORT):
 
 def extract_portals(mesh, path, start, goal):
     """[(left, right)] of the borders a path of polygon ids crosses, between a portal at the start and one at the goal; None when two
-    polygons that follow each other share no border."""
+    polygons that follow each other share no border. One without area, or with a corner that is not finite, has none: it has no left."""
+    rules = mesh.rules
     if not path:
         return []
     out = [(start, start)]
     for i, j in zip(path, path[1:]):
         a, b = mesh.get(i), mesh.get(j)
-        shared = a and b and shared_border(a.vertices, b.vertices, mesh.rules)
+        shared = a and b and (not rules.finite_only or winding(a.vertices, rules) and winding(b.vertices, rules))
+        shared = shared and shared_border(a.vertices, b.vertices, rules)
         if not shared:
             return None
         out.append(shared)
@@ -64,7 +66,7 @@ def shared_border(one, two, rules=PORT, near=NEAR, ways=None):
 
 def funnel(portals, rules=PORT):
     """The shortest path through portals in order, by Mononen's funnel. It starts at the first portal's left end and stops at the
-    last one's."""
+    last one's. There is none through a portal that is not finite."""
     def same(p, q):
         if rules.zero_tests:
             return p == q
@@ -73,7 +75,7 @@ def funnel(portals, rules=PORT):
     def push(p):
         if not rules.once or path[-1] != p:
             path.append(p)
-    if not portals:
+    if not portals or rules.finite_only and not finite(*(p for ends in portals for p in ends)):
         return []
     if len(portals) == 1:
         return [portals[0][0]]
@@ -140,7 +142,9 @@ class PathCorridor:
         return True
 
     def replan_local(self, mesh, rejoin):
-        """A new way to the polygon at `rejoin`, or to an earlier meeting with the corridor beyond the agent when it crosses one."""
+        """A new way to the polygon at `rejoin`, or to an earlier meeting with the corridor beyond the agent when it crosses one. A
+        way that does not meet it, as to a floor below the polygon, is none. What lies behind the agent stays when the way begins in
+        the polygon where the agent was; else it does not lead there."""
         rejoin = min(rejoin, max(len(self.polys) - 1, 0))
         if rejoin <= self.current:
             return self.replan(mesh)
@@ -151,7 +155,9 @@ class PathCorridor:
         path = mesh.find_path(self.position, (M.f32(x), M.f32(y)))
         if path is None:
             return self.replan(mesh)
-        tail = self.polys[rejoin:]
+        tail, starts, here = self.polys[rejoin:], path[0], self.polys[self.current]
+        if mesh.rules.tail_met and not any(i in tail for i in path):
+            return self.replan(mesh)
         if mesh.rules.loops_cut:
             for k, i in enumerate(path):
                 if i in tail:
@@ -160,12 +166,16 @@ class PathCorridor:
         elif path[-1] == tail[0]:
             path = path[:-1]
         self.polys[self.current:] = path + tail
+        if mesh.rules.behind_led and starts != here:
+            self.trim_passed()
         return True
 
     def smooth_path(self, mesh):
-        """The waypoints from the position to the goal. Where two polygons of the corridor share no border, as at an off-mesh link,
-        it goes by way of the polygons' centroids."""
-        rest = self.polys[self.current:]
+        """The waypoints from the position to the goal; none when one of the two is not finite. Where two polygons of the corridor share
+        no border, as at an off-mesh link, it goes by way of the polygons' centroids, but not of one that is nowhere."""
+        rest, known = self.polys[self.current:], mesh.rules.finite_only
+        if known and not finite(self.position, self.goal):
+            return []
         if not rest:
             return [self.position]
         if len(rest) == 1 and not mesh.rules.once:
@@ -173,8 +183,9 @@ class PathCorridor:
         portals = extract_portals(mesh, rest, self.position, self.goal)
         if portals:
             return funnel(portals, mesh.rules)
-        middle = [centroid(p.vertices, mesh.rules) for i in rest if (p := mesh.get(i))]
-        path = [self.position, *((M.f32(x), M.f32(y)) for x, y in middle), self.goal]
+        middle = [centroid(p.vertices, mesh.rules) for i in rest if (p := mesh.get(i)) and (p.vertices or not known)]
+        middle = [(M.f32(x), M.f32(y)) for x, y in middle]
+        path = [self.position, *(p for p in middle if finite(p) or not known), self.goal]
         return [p for k, p in enumerate(path) if not k or p != path[k - 1] or not mesh.rules.once]
 
     def set_goal(self, mesh, goal):

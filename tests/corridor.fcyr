@@ -1,0 +1,411 @@
+# corridor.fcyr — agents on their way over random boards, under `cyrius fuzz --poison=ab --bounds`.
+#
+# A mesh is a board of squares, some of them missing and some of their doors shut, and an agent on it is moved, pushed
+# off its way, given new goals and new ways, while squares open and close. After every step its corridor must be a chain
+# of squares with open doors between them that ends at the goal, and the string through it must run from the agent to
+# the goal over squares of the board, as far from every wall as it tells. Memory that runs out changes nothing. Values
+# are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh_erode.cyr"
+include "src/smooth.cyr"
+include "src/smooth_round.cyr"
+include "src/corridor.cyr"
+
+const ROUNDS = 1200;
+const MOST = 36;                   # squares
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # calls that memory was refused to
+var ways = 0;                      # new ways that were found
+var none = 0;                      # and that were not
+var roomy = 0;                     # strings that keep the radius
+var narrow = 0;                    # and that do not
+
+var wide = 0;                      # squares in a row
+var high = 0;                      # rows
+var n = 0;                         # polygons
+var place: i64[MOST];              # the polygon of each square, or -1
+var square: i64[MOST];             # the square of each polygon
+var doors: i64[MOST];              # bits for a door to the right (1) and one upwards (2) of each square
+var shut: i64[MOST];               # 1 for a polygon that is closed
+
+var mesh: *RaastaNavMesh = 0;
+var way: *RaastaPathCorridor = 0;
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Puts the point (x, y), in eighths of a square, at p.
+fn put(p: *HVec2f, x, y): i64 {
+    p.x = f64_from(x) * 0.125;
+    p.y = f64_from(y) * 0.125;
+    return 0;
+}
+
+# Whether there is a door between the squares i and j, which lie side by side.
+fn door(i, j): i64 {
+    var low = i;
+    if (j < i) { low = j; }
+    var bit = 2;
+    if (j - i == 1 || i - j == 1) { bit = 1; }
+    return place[i] >= 0 && place[j] >= 0 && (doors[low] & bit) != 0;
+}
+
+# The square beside the square i on its side k, right, up, left, down; -1 beyond the board.
+fn next(i, k): i64 {
+    if (k == 0 && i % wide < wide - 1) { return i + 1; }
+    if (k == 1 && i + wide < wide * high) { return i + wide; }
+    if (k == 2 && i % wide > 0) { return i - 1; }
+    if (k == 3 && i >= wide) { return i - wide; }
+    return -1;
+}
+
+# Makes the mesh a board.
+fn board(): i64 {
+    raasta_nav_mesh_new(mesh);
+    wide = 1 + below(6);
+    high = 1 + below(6);
+    n = 0;
+    for (var i = 0; i < wide * high; i += 1) {
+        place[i] = -1;
+        doors[i] = 3;
+        if (below(7) == 0) { doors[i] = below(4); }
+        if (below(8) == 0 && (n > 0 || i < wide * high - 1)) { continue; }
+        place[i] = n;
+        square[n] = i;
+        shut[n] = 0;
+        n = n + 1;
+    }
+    for (var k = 0; k < n; k += 1) {
+        var p: RaastaNavPoly;
+        var corner: i64[4];
+        var list: i64[4];
+        var m = 0;
+        var x = 8 * (square[k] % wide);
+        var y = 8 * (square[k] / wide);
+        put(&corner, x, y);
+        put(&corner + 8, x + 8, y);
+        put(&corner + 16, x + 8, y + 8);
+        put(&corner + 24, x, y + 8);
+        if (below(4) == 0) { _raasta_vec2_reverse(&corner, 4); }
+        for (var j = 0; j < 4; j += 1) {
+            var other = next(square[k], j);
+            if (other < 0) { continue; }
+            if (door(square[k], other) == 0) { continue; }
+            list[m] = place[other];
+            m = m + 1;
+        }
+        raasta_nav_poly_init(&p, 0);
+        p.id = k;
+        var e = raasta_nav_poly_set(&p, &corner, 4, &list, m) | raasta_nav_mesh_add_poly(mesh, &p, 0);
+        expect(e == RAASTA_ERR_NONE, "a polygon");
+        raasta_nav_poly_drop(&p);
+    }
+    return 0;
+}
+
+# Puts a point of the board at p, inside a square or on its border.
+fn spot(p: *HVec2f): i64 {
+    var i = square[below(n)];
+    return put(p, 8 * (i % wide) + below(9), 8 * (i / wide) + below(9));
+}
+
+# Whether the polygon k holds the point p.
+fn holds(k, p: *HVec2f): i64 {
+    if (k < 0 || k >= n) { return 0; }
+    var x: f64 = p.x;
+    var y: f64 = p.y;
+    var u: f64 = f64_from(square[k] % wide);
+    var v: f64 = f64_from(square[k] / wide);
+    return x >= u && x <= u + 1.0 && y >= v && y <= v + 1.0;
+}
+
+# Whether the string is on the board: every eighth of a leg is in a square.
+fn stands(p: *HVec2f, q: *HVec2f): i64 {
+    for (var i = 0; i <= 8; i += 1) {
+        var x: f64 = p.x;
+        var y: f64 = p.y;
+        var u: f64 = q.x;
+        var v: f64 = q.y;
+        x = x + (u - x) * 0.125 * f64_from(i);
+        y = y + (v - y) * 0.125 * f64_from(i);
+        var some = 0;
+        for (var k = 0; k < n && some == 0; k += 1) {
+            var a: f64 = f64_from(square[k] % wide) - 0.0001;
+            var b: f64 = f64_from(square[k] / wide) - 0.0001;
+            some = x >= a && x <= a + 1.0002 && y >= b && y <= b + 1.0002;
+        }
+        if (some == 0) { return 0; }
+    }
+    return 1;
+}
+
+# The distance between the legs of the path and the wall from (ax, ay) to (bx, by), whole numbers, which they do not
+# cross.
+fn apart(ax: f64, ay: f64, bx: f64, by: f64): f64 {
+    var least: f64 = F64_INFINITY;
+    for (var k = 0; k < path.len; k += 1) {
+        var p: *HVec2f = _raasta_vec2_at(path.ptr + 8 * k);
+        var x: f64 = p.x;
+        var y: f64 = p.y;
+        var u, v = _raasta_nearest_on_side(x, y, ax, ay, bx, by);
+        least = f64_min(least, f64_sqrt((x - u) * (x - u) + (y - v) * (y - v)));
+        if (k == 0) { continue; }
+        var q: *HVec2f = _raasta_vec2_at(path.ptr + 8 * k - 8);
+        var s: f64 = q.x;
+        var t: f64 = q.y;
+        u, v = _raasta_nearest_on_side(ax, ay, s, t, x, y);
+        least = f64_min(least, f64_sqrt((ax - u) * (ax - u) + (ay - v) * (ay - v)));
+        u, v = _raasta_nearest_on_side(bx, by, s, t, x, y);
+        least = f64_min(least, f64_sqrt((bx - u) * (bx - u) + (by - v) * (by - v)));
+    }
+    return least;
+}
+
+# Judges the string through the corridor.
+fn judge_string(): i64 {
+    var radius: f32 = 0.0;
+    if (below(4) > 0) { radius = 0.0625 * f64_from(1 + below(12)); }
+    var kept: f32 = -7.0;
+    var before = path.len;
+    if (below(6) == 0) { fl_fail_after(below(30)); }
+    var e = raasta_path_corridor_smooth_path(way, mesh, radius, &path, &kept, 0);
+    fl_fail_after(0 - 1);
+    var clear: f64 = kept;
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(clear == -7.0 && path.len == before, "a string without memory changes nothing");
+        e = raasta_path_corridor_smooth_path(way, mesh, radius, &path, &kept, 0);
+        clear = kept;
+    }
+    var asked: f64 = radius;
+    expect(e == RAASTA_ERR_NONE && path.len > 0 && clear >= 0.0 && clear <= asked, "a string");
+    if (path.len == 0) { return 0; }
+    var last: *HVec2f = _raasta_vec2_at(path.ptr + 8 * path.len - 8);
+    expect(_raasta_vec2_same(_raasta_vec2_at(path.ptr), _raasta_corridor_position(way)) == 1, "it begins at the agent");
+    expect(_raasta_vec2_same(last, _raasta_corridor_goal(way)) == 1, "and ends at the goal");
+    for (var k = 1; k < path.len; k += 1) {
+        var p: *HVec2f = _raasta_vec2_at(path.ptr + 8 * k - 8);
+        var q: *HVec2f = _raasta_vec2_at(path.ptr + 8 * k);
+        expect(_raasta_vec2_same(p, q) == 0, "no point twice");
+        expect(stands(p, q) == 1, "on the board all the way");
+    }
+    if (asked == 0.0) { return 0; }
+    var least: f64 = F64_INFINITY;
+    for (var i = 0; i < n; i += 1) {
+        for (var j = 0; j < 4; j += 1) {
+            var other = next(square[i], j);
+            if (other >= 0) { if (door(square[i], other) == 1) { continue; } }
+            var x: f64 = f64_from(square[i] % wide + (j == 0));
+            var y: f64 = f64_from(square[i] / wide + (j == 1));
+            least = f64_min(least, apart(x, y, x + f64_from(j % 2), y + f64_from(1 - j % 2)));
+        }
+    }
+    expect(least >= clear - 0.0001, "as far from every wall as it tells");
+    if (clear < asked) {
+        narrow = narrow + 1;
+        return expect(least <= clear + 0.0001, "... and no farther, where there is less room");
+    }
+    roomy = roomy + 1;
+    return 0;
+}
+
+# Judges the corridor. With `whole` its goal is in its last polygon.
+fn judge(c: *RaastaPathCorridor, whole): i64 {
+    var p, len = raasta_path_corridor_polys(c);
+    var at = raasta_path_corridor_current_index(c);
+    expect(at >= 0 && at < len, "the agent has a place in it");
+    expect(raasta_path_corridor_remaining_polys(c) == len - at, "what is left");
+    expect(raasta_path_corridor_is_at_end(c) == (at == len - 1), "whether that is the last");
+    for (var k = at + 1; k < len; k += 1) {
+        var i = load64(p + 8 * k - 8);
+        var j = load64(p + 8 * k);
+        var near = 0;
+        for (var s = 0; s < 4; s += 1) { near = near | (next(square[i], s) == square[j]); }
+        expect(near == 1 && door(square[i], square[j]) == 1, "a chain of squares with doors between them");
+    }
+    if (whole == 1 && len > 0) {
+        expect(holds(load64(p + 8 * len - 8), _raasta_corridor_goal(c)) == 1, "the goal is in the last");
+    }
+    return 0;
+}
+
+# One step of the agent, or of the world.
+fn step(): i64 {
+    var p: HVec2f;
+    var e = RAASTA_ERR_NONE;
+    var found = -7;
+    var what = below(8);
+    var poor = below(4) == 0;
+    var held = way.polys.ptr;
+    var len = way.polys.len;
+    var at = way.current_idx;
+    var goal: HVec2f = *_raasta_corridor_goal(way);
+    spot(&p);
+    if (what < 2) {
+        raasta_path_corridor_move_position(way, mesh, &p);
+        var some = 0;
+        for (var k = 0; k < len; k += 1) { some = some | holds(load64(way.polys.ptr + 8 * k), &p); }
+        var now = way.current_idx;
+        var there = holds(load64(way.polys.ptr + 8 * now), &p);
+        expect(there == some && (some == 1 || now == at), "the agent is in its polygon, or stays");
+        for (var j = at; j < now; j += 1) {
+            expect(holds(load64(way.polys.ptr + 8 * j), &p) == 0, "... the first one ahead");
+        }
+        return 0;
+    }
+    if (what == 2) {
+        raasta_path_corridor_trim_passed(way);
+        return expect(way.polys.len == len - at && way.current_idx == 0, "what lies behind is gone");
+    }
+    if (what == 3) {
+        var i = below(n);
+        shut[i] = 1 - shut[i];
+        var cost: f32 = 1.0;
+        if (shut[i] == 1) { cost = F32_INFINITY; }
+        raasta_nav_mesh_set_poly_cost(mesh, i, cost);
+        return 0;
+    }
+    if (poor == 1) { fl_fail_after(below(6)); }
+    var to = at + below(5);
+    if (what == 4) { e = raasta_path_corridor_replan(way, mesh, &found, 0); }
+    elif (what < 7) { e = raasta_path_corridor_replan_local(way, mesh, to, &found, 0); }
+    else { e = raasta_path_corridor_set_goal(way, mesh, &p, &found, 0); }
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(found == -7, "a new way without memory is none");
+    } else {
+        expect(e == RAASTA_ERR_NONE && (found == 0 || found == 1), "a new way");
+    }
+    if (found == 1) {
+        ways = ways + 1;
+        if (what == 7) { expect(_raasta_vec2_same(_raasta_corridor_goal(way), &p) == 1, "a new goal"); }
+        if (what > 4 && what < 7) {
+            for (var a = way.current_idx; a < way.polys.len; a += 1) {
+                for (var b = a + 1; b < way.polys.len; b += 1) {
+                    expect(load64(way.polys.ptr + 8 * a) != load64(way.polys.ptr + 8 * b), "no polygon twice");
+                }
+            }
+        }
+        return 0;
+    }
+    none = none + 1;
+    expect(way.polys.ptr == held && way.polys.len == len && way.current_idx == at, "no way, and no change");
+    return expect(_raasta_vec2_same(_raasta_corridor_goal(way), &goal) == 1, "... of the goal either");
+}
+
+# Writes the corridor and reads it again, or copies it, and goes on with that one.
+fn again(): i64 {
+    var other: RaastaPathCorridor;
+    raasta_path_corridor_init(&other, 0);
+    var e = RAASTA_ERR_NONE;
+    if (below(2) == 0) {
+        text.len = 0;
+        e = raasta_path_corridor_to_json(way, &text);
+        expect(e == RAASTA_ERR_NONE, "a corridor is written");
+        e = raasta_path_corridor_from_json(way, text.ptr, below(text.len), 0);
+        expect(e == RAASTA_ERR_DESERIALIZE, "a text that breaks off is refused");
+        e = raasta_path_corridor_from_json(&other, text.ptr, text.len, 0);
+    } else {
+        e = raasta_path_corridor_clone(&other, way);
+    }
+    expect(e == RAASTA_ERR_NONE && other.polys.len == way.polys.len, "... and read, or copied");
+    expect(memeq(other.polys.ptr, way.polys.ptr, 8 * way.polys.len) == 1, "... with its polygons");
+    expect(memeq(_raasta_corridor_position(&other), _raasta_corridor_position(way), 16) == 1, "... and its ends");
+    expect(other.current_idx == way.current_idx, "... and the agent's place");
+    raasta_path_corridor_drop(way);
+    *way = other;
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    var c: RaastaPathCorridor;
+    mesh = &m;
+    way = &c;
+    raasta_nav_mesh_init(mesh, 0);
+    raasta_path_corridor_init(way, 0);
+    for (var round = 0; round < ROUNDS; round += 1) {
+        var a: HVec2f;
+        var b: HVec2f;
+        var found = 0;
+        board();
+        for (var t = 0; t < 8 && found == 0; t += 1) {
+            spot(&a);
+            spot(&b);
+            expect(raasta_path_corridor_find(way, mesh, &a, &b, &found, 0) == RAASTA_ERR_NONE, "a corridor");
+        }
+        if (found == 0) { continue; }
+        for (var k = 0; k < 10; k += 1) {
+            step();
+            judge(way, 1);
+            # A string begins in the agent's polygon.
+            var i = load64(way.polys.ptr + 8 * way.current_idx);
+            if (holds(i, _raasta_corridor_position(way)) == 1) { judge_string(); }
+        }
+        if (below(3) == 0) { again(); }
+        judge(way, 1);
+    }
+    raasta_nav_mesh_drop(mesh);
+    raasta_path_corridor_drop(way);
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&text);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(ways > ROUNDS && none > ROUNDS / 4 && refusals > ROUNDS / 4, "every kind of answer is among them");
+    expect(roomy > ROUNDS && narrow > ROUNDS, "... and strings with room, and without");
+    if (bad > 0) {
+        print_num(ways);
+        println(" new ways");
+        print_num(none);
+        println(" times none");
+        print_num(roomy);
+        println(" with room");
+        print_num(narrow);
+        println(" without");
+        print_num(refusals);
+        println(" refusals");
+        return 1;
+    }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);
