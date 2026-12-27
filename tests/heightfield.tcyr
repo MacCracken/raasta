@@ -1,0 +1,1140 @@
+# heightfield.tcyr — baking from triangles: 1.1.0's tests of heightfield.rs, and what the port adds, which is steps by
+# their exact heights, a radius in world units, documents with a span's top, refusals, and memory that is owned, can run
+# out, and is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh3d.cyr"
+include "src/region_mesh.cyr"
+include "src/heightfield.cyr"
+
+const FACETS = 128;                                        # that a scene may have
+
+var h: *RaastaHeightfield = 0;
+var mesh: *RaastaNavMesh = 0;
+var config: *RaastaHeightfieldConfig = 0;
+var scene = 0;                                             # the address of FACETS triangles
+var facets = 0;
+var out: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };             # a document
+
+# ── a scene ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `v` the point (x, y, z).
+fn put(v: *HVec3f, x: f64, y: f64, z: f64): i64 {
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    return 0;
+}
+
+# Puts corner k of the next triangle.
+fn corner(k, x: f64, y: f64, z: f64): i64 { return put(_raasta_facet_corner(scene, facets, k), x, y, z); }
+
+# Adds a level rectangle at the height y that faces up, or down for an `up` of 0.
+fn level(x0: f64, z0: f64, x1: f64, z1: f64, y: f64, up): i64 {
+    corner(0, x0, y, z0);
+    corner(2 - up, x0, y, z1);
+    corner(1 + up, x1, y, z0);
+    facets = facets + 1;
+    corner(0, x1, y, z0);
+    corner(2 - up, x0, y, z1);
+    corner(1 + up, x1, y, z1);
+    facets = facets + 1;
+    return 0;
+}
+
+# Adds an upright rectangle over the line from (x0, z0) to (x1, z1), from the height lo to hi.
+fn wall(x0: f64, z0: f64, x1: f64, z1: f64, lo: f64, hi: f64): i64 {
+    corner(0, x0, lo, z0);
+    corner(1, x1, lo, z1);
+    corner(2, x1, hi, z1);
+    facets = facets + 1;
+    corner(0, x0, lo, z0);
+    corner(1, x1, hi, z1);
+    corner(2, x0, hi, z0);
+    facets = facets + 1;
+    return 0;
+}
+
+# Adds a box from the ground up, without a bottom.
+fn box(x0: f64, z0: f64, x1: f64, z1: f64, high: f64): i64 {
+    level(x0, z0, x1, z1, high, 1);
+    wall(x0, z0, x1, z0, 0.0, high);
+    wall(x0, z1, x1, z1, 0.0, high);
+    wall(x0, z0, x0, z1, 0.0, high);
+    return wall(x1, z0, x1, z1, 0.0, high);
+}
+
+# Begins a scene, with 1.1.0's `exact_config`: cells of 1, voxels of 0.2, an agent of 1 without a radius.
+fn anew(): i64 {
+    raasta_heightfield_config_default(config);
+    config.cell_size = 1.0;
+    config.agent_height = 1.0;
+    config.agent_radius = 0.0;
+    config.min_region_area = 1;
+    facets = 0;
+    return 0;
+}
+
+# Bakes the scene. Returns how many polygons there are.
+fn bake(): i64 {
+    var e = raasta_bake_navmesh_from_geometry(mesh, scene, facets, config, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a bake");
+    return raasta_nav_mesh_poly_count(mesh);
+}
+
+# The polygon that holds (x, z), or -1.
+fn at(x: f64, z: f64): i64 {
+    var p: HVec2f;
+    p.x = x;
+    p.y = z;
+    return raasta_nav_mesh_find_poly_at(mesh, &p);
+}
+
+# How many polygons the path from (ax, az) to (bx, bz) has, 0 for none; and whether `over` is one of them.
+fn way(ax: f64, az: f64, bx: f64, bz: f64, over): (i64, i64) {
+    var a: HVec2f;
+    var b: HVec2f;
+    var path: RaastaBuf;
+    a.x = ax;
+    a.y = az;
+    b.x = bx;
+    b.y = bz;
+    raasta_buf_init(&path, 0);
+    assert_eq(raasta_nav_mesh_find_path(mesh, &a, &b, &path, 0), RAASTA_ERR_NONE, "a search");
+    var n = path.len;
+    var there = _raasta_ids_have(&path, over);
+    raasta_buf_drop(&path);
+    return (n, there);
+}
+
+# Whether one gets from (ax, az) to (bx, bz).
+fn joined(ax: f64, az: f64, bx: f64, bz: f64): i64 {
+    var n, there = way(ax, az, bx, bz, -1);
+    return n > 0;
+}
+
+# ── a heightfield ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `h` anew, from (lo, lo_y, lo) to (hi, hi_y, hi_z), in cells of `size` and voxels of `height`.
+fn field(lo: f64, lo_y: f64, hi: f64, hi_y: f64, hi_z: f64, size: f64, height: f64): i64 {
+    var a: HVec3f;
+    var b: HVec3f;
+    put(&a, lo, lo_y, lo);
+    put(&b, hi, hi_y, hi_z);
+    assert_eq(raasta_heightfield_new(h, &a, &b, size, height), RAASTA_ERR_NONE, "a heightfield");
+    return 0;
+}
+
+# Fills it with the scene.
+fn fill(): i64 {
+    var e = raasta_heightfield_rasterize_triangles(h, scene, facets, 0);
+    return assert_eq(e, RAASTA_ERR_NONE, "triangles");
+}
+
+# How many spans the column (x, z) has.
+fn count(x, z): i64 {
+    var p, n = raasta_heightfield_spans_at(h, x, z);
+    return n;
+}
+
+# The k-th span of the column (x, z), which has it.
+fn span(x, z, k): *RaastaHeightSpan {
+    var p, n = raasta_heightfield_spans_at(h, x, z);
+    return _raasta_span_at(p + k * sizeof(RaastaHeightSpan));
+}
+
+# Whether the k-th span of the column (x, z) goes from the voxel lo to before hi.
+fn is(x, z, k, lo, hi): i64 {
+    if (count(x, z) <= k) { return 0; }
+    var s: *RaastaHeightSpan = span(x, z, k);
+    return s.min_y == lo && s.max_y == hi;
+}
+
+# Whether one can stand on it.
+fn stands(x, z, k): i64 {
+    if (count(x, z) <= k) { return -1; }
+    var s: *RaastaHeightSpan = span(x, z, k);
+    return s.walkable;
+}
+
+# Adds a span to the column (x, z), on which one can stand when `on` is 1.
+fn solid(x, z, lo, hi, on): i64 {
+    var i = z * h.width + x;
+    assert_eq(_raasta_heightfield_add(h, i, lo, hi, f64_from(hi)), RAASTA_ERR_NONE, "a span");
+    for (var k = 0; k < count(x, z); k += 1) {
+        var s: *RaastaHeightSpan = span(x, z, k);
+        if (s.min_y <= lo && hi <= s.max_y) { s.walkable = on; }
+    }
+    return 0;
+}
+
+# heightfield.rs, the tests of a heightfield's parts.
+fn ported_fields() {
+    test_group("1.1.0's tests of a heightfield");
+    # rust src/heightfield.rs: heightfield_new
+    field(0.0, 0.0, 10.0, 5.0, 10.0, 1.0, 0.5);
+    assert(raasta_heightfield_width(h) == 10 && raasta_heightfield_depth(h) == 10, "ten by ten");
+    # rust src/heightfield.rs: heightfield_rasterize_flat
+    anew();
+    level(0.0, 0.0, 10.0, 10.0, 0.0, 1);
+    field(-1.0, -1.0, 11.0, 1.0, 11.0, 1.0, 0.5);
+    fill();
+    assert(count(5, 5) == 1 && is(5, 5, 0, 2, 3) == 1 && stands(5, 5, 0) == 0, "a floor");
+    # rust src/heightfield.rs: heightfield_mark_walkable
+    raasta_heightfield_mark_walkable(h, _RAASTA_FRAC_PI_4);
+    assert_eq(stands(5, 5, 0), 1, "... that can be walked");
+    # rust src/heightfield.rs: heightfield_overlapping_triangles
+    fill();
+    assert(count(5, 5) == 1 && stands(5, 5, 0) == 0, "the same once more is one, and new");
+    # rust src/heightfield.rs: heightfield_rasterize_indexed
+    var four: i64[8];
+    var order: i64[6];
+    put(&four, 0.0, 0.0, 0.0);
+    put(&four + 12, 10.0, 0.0, 10.0);
+    put(&four + 24, 10.0, 0.0, 0.0);
+    put(&four + 36, 0.0, 0.0, 10.0);
+    for (var k = 0; k < 6; k += 1) { order[k] = k - (k > 2) * 3 + (k > 3); }
+    field(-1.0, -1.0, 11.0, 1.0, 11.0, 1.0, 0.5);
+    var e = raasta_heightfield_rasterize_indexed(h, &four, 4, &order, 6, 0);
+    assert(e == RAASTA_ERR_NONE && count(5, 5) == 1, "a floor of indices");
+    # rust src/heightfield.rs: heightfield_filter_clearance
+    field(0.0, 0.0, 5.0, 10.0, 5.0, 1.0, 0.5);
+    solid(2, 2, 0, 1, 1);
+    solid(2, 2, 3, 4, 1);
+    raasta_heightfield_filter_clearance(h, 2.0);
+    assert(stands(2, 2, 0) == 0 && stands(2, 2, 1) == 1, "two voxels are no room for four, and the last has all");
+    # rust src/heightfield.rs: heightfield_degenerate_triangle
+    facets = 0;
+    corner(0, 0.0, 0.0, 0.0);
+    corner(1, 5.0, 0.0, 0.0);
+    corner(2, 10.0, 0.0, 0.0);
+    facets = 1;
+    field(-1.0, -1.0, 11.0, 1.0, 1.0, 1.0, 0.5);
+    fill();
+    assert(count(1, 0) == 0 && count(5, 1) == 0, "three corners on a line are nothing");
+    # rust src/heightfield.rs: heightfield_cell_size_clamped
+    field(0.0, 0.0, 0.001, 0.001, 0.001, 0.0, 0.0);
+    assert(raasta_heightfield_width(h) > 0 && raasta_heightfield_depth(h) > 0, "no size of a cell");
+    # rust src/heightfield.rs: zero_cell_size_does_not_allocate_huge_grid
+    field(0.0, 0.0, 10.0, 1.0, 10.0, 0.0, 0.0);
+    assert(h.width == 1 && h.depth == 1, "... makes one column");
+    field(0.0, 0.0, 10.0, 1.0, 10.0, F64_NAN, 0.2);
+    assert(h.width == 1 && h.depth == 1, "... and so does a NaN");
+    anew();
+    level(0.0, 0.0, 10.0, 10.0, 0.0, 1);
+    config.cell_size = 0.0;
+    assert_eq(bake(), 0, "... from which nothing is baked");
+    # rust src/heightfield.rs: vertical_triangle_fills_its_column
+    anew();
+    wall(0.5, 0.0, 0.5, 2.0, 0.0, 3.0);
+    field(-1.0, -1.0, 3.0, 4.0, 3.0, 1.0, 0.5);
+    fill();
+    assert(count(1, 1) == 1 && is(1, 1, 0, 2, 8) == 1 && count(1, 2) == 1 && is(1, 2, 0, 2, 8) == 1, "a wall");
+    assert(count(0, 1) == 0 && count(2, 1) == 0 && count(1, 0) == 0 && count(1, 3) == 0, "... in no other column");
+    # rust src/heightfield.rs: steep_triangle_spans_its_height_within_the_cell
+    facets = 0;
+    corner(0, 0.0, 0.0, 0.0);
+    corner(1, 2.0, 0.0, 0.0);
+    corner(2, 0.0, 4.0, 2.0);
+    facets = 1;
+    field(0.0, 0.0, 2.0, 10.0, 2.0, 1.0, 0.5);
+    fill();
+    assert(count(0, 0) == 1 && is(0, 0, 0, 0, 4) == 1, "a steep one is as high as it rises in the cell");
+    # rust src/heightfield.rs: steep_slope_not_walkable
+    facets = 0;
+    corner(0, 0.0, 0.0, 0.0);
+    corner(1, 0.0, 10.0, 0.0);
+    corner(2, 0.0, 10.0, 10.0);
+    facets = 1;
+    field(-1.0, -1.0, 1.0, 11.0, 11.0, 1.0, 0.5);
+    fill();
+    e = raasta_heightfield_mark_walkable_from_triangles(h, scene, facets, _RAASTA_FRAC_PI_4, 0);
+    var some = 0;
+    var stood = 0;
+    for (var i = 0; i < h.width * h.depth; i += 1) {
+        for (var k = 0; k < count(i % h.width, i / h.width); k += 1) {
+            some = some + 1;
+            stood = stood + stands(i % h.width, i / h.width, k);
+        }
+    }
+    assert(e == RAASTA_ERR_NONE && some > 9 && stood == 0, "an upright one cannot be walked");
+    # rust src/heightfield.rs: mark_walkable_marks_the_triangle_span_not_the_last
+    facets = 0;
+    level(0.0, 0.0, 2.0, 2.0, 0.0, 1);
+    corner(0, 0.0, 4.0, 0.0);
+    corner(1, 2.0, 4.0, 0.0);
+    corner(2, 0.0, 8.0, 2.0);
+    facets = facets + 1;
+    field(-1.0, -1.0, 3.0, 10.0, 3.0, 1.0, 0.5);
+    fill();
+    e = raasta_heightfield_mark_walkable_from_triangles(h, scene, facets, _RAASTA_FRAC_PI_4, 0);
+    assert(e == RAASTA_ERR_NONE && count(1, 1) == 2, "a steep one over a floor");
+    assert(stands(1, 1, 0) == 1 && stands(1, 1, 1) == 0, "... which alone can be walked");
+    # rust src/heightfield.rs: downward_facing_triangles_are_not_walkable
+    facets = 0;
+    level(0.0, 0.0, 4.0, 4.0, 0.0, 1);
+    level(0.0, 0.0, 4.0, 4.0, 3.0, 0);
+    field(-1.0, -1.0, 5.0, 4.0, 5.0, 1.0, 0.5);
+    fill();
+    e = raasta_heightfield_mark_walkable_from_triangles(h, scene, facets, _RAASTA_FRAC_PI_4, 0);
+    assert(e == RAASTA_ERR_NONE && count(2, 2) == 2, "a ceiling over a floor");
+    assert(stands(2, 2, 0) == 1 && stands(2, 2, 1) == 0, "... is not walked");
+    return 0;
+}
+
+# heightfield.rs, the tests of a whole bake.
+fn ported_bakes() {
+    test_group("1.1.0's tests of bakes");
+    # rust src/heightfield.rs: bake_full_pipeline
+    anew();
+    level(0.0, 0.0, 10.0, 10.0, 0.0, 1);
+    config.cell_height = 0.5;
+    config.agent_height = 2.0;
+    assert(bake() == 1 && at(5.0, 5.0) == 0, "a floor");
+    # rust src/heightfield.rs: bake_produces_pathable_mesh
+    config.cell_size = 0.5;
+    config.cell_height = 0.2;
+    assert(bake() == 1 && joined(1.0, 1.0, 9.0, 9.0) == 1, "in smaller cells");
+    # rust src/heightfield.rs: bake_empty_triangles
+    raasta_heightfield_config_default(config);
+    facets = 0;
+    assert_eq(bake(), 0, "nothing");
+    # rust src/heightfield.rs: heightfield_config_default
+    var size: f64 = config.cell_size;
+    var high: f64 = config.agent_height;
+    assert(size > 0.29 && size < 0.31 && high == 2.0 && config.min_region_area == 8, "the default");
+    # rust src/heightfield.rs: heightfield_single_triangle
+    anew();
+    corner(0, 0.0, 0.0, 0.0);
+    corner(1, 2.5, 0.0, 5.0);
+    corner(2, 5.0, 0.0, 0.0);
+    facets = 1;
+    config.cell_height = 0.5;
+    config.agent_height = 2.0;
+    assert(bake() > 0 && at(2.5, 1.0) >= 0, "one triangle");
+    # rust src/heightfield.rs: concave_floor_is_not_filled_in
+    anew();
+    level(0.0, 0.0, 10.0, 5.0, 0.0, 1);
+    level(0.0, 5.0, 5.0, 10.0, 0.0, 1);
+    bake();
+    assert(at(6.0, 6.0) == -1 && at(2.0, 8.0) >= 0 && at(8.0, 2.0) >= 0, "an L");
+    assert_eq(joined(2.0, 8.0, 8.0, 2.0), 1, "... round whose corner one walks");
+    # rust src/heightfield.rs: floor_hole_is_not_walkable
+    anew();
+    level(0.0, 0.0, 4.0, 10.0, 0.0, 1);
+    level(6.0, 0.0, 10.0, 10.0, 0.0, 1);
+    level(4.0, 0.0, 6.0, 4.0, 0.0, 1);
+    level(4.0, 6.0, 6.0, 10.0, 0.0, 1);
+    bake();
+    assert(at(5.0, 5.0) == -1 && joined(2.0, 5.0, 8.0, 5.0) == 1, "a hole, and a way round it");
+    var own = 1;
+    for (var k = 0; k < mesh.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, k);
+        own = own && p.id == k;
+    }
+    assert_eq(own, 1, "every id is its place");
+    # rust src/heightfield.rs: thin_wall_blocks_the_floor
+    anew();
+    level(0.0, 0.0, 10.0, 10.0, 0.0, 1);
+    wall(5.5, 0.0, 5.5, 8.0, 0.0, 3.0);
+    bake();
+    assert(at(5.5, 4.0) == -1 && joined(2.0, 4.0, 9.0, 4.0) == 1, "a wall, round whose end one walks");
+    wall(5.5, 8.0, 5.5, 10.0, 0.0, 3.0);
+    bake();
+    assert_eq(joined(2.0, 4.0, 9.0, 4.0), 0, "... and not where it has none");
+    # rust src/heightfield.rs: box_top_is_not_connected_to_the_floor
+    anew();
+    level(0.0, 0.0, 10.0, 10.0, 0.0, 1);
+    box(4.5, 4.5, 6.5, 6.5, 1.5);
+    bake();
+    assert(at(5.5, 5.5) >= 0 && joined(1.0, 1.0, 5.5, 5.5) == 0 && joined(1.0, 1.0, 9.0, 9.0) == 1, "a box");
+    config.max_climb = 2.0;
+    bake();
+    assert_eq(joined(1.0, 1.0, 5.5, 5.5), 1, "... that a climber gets on");
+    # rust src/heightfield.rs: stairs_within_climb_connect_but_a_cliff_does_not
+    for (var first = 0; first < 2; first += 1) {
+        anew();
+        for (var i = 0; i < 8; i += 1) {
+            var x: f64 = 0.5 + f64_from(i);
+            var y: f64 = 0.2 * f64_from(i);
+            if (i == 0) { level(0.5 * f64_from(first), 0.0, x + 1.0, 4.0, y, 1); }
+            else { level(x, 0.0, x + 1.0, 4.0, y, 1); }
+            if (i > 0) { wall(x, 0.0, x, 4.0, y - 0.2, y); }
+        }
+        bake();
+        assert_eq(joined(1.0, 2.0, 8.0, 2.0), 1, "a stair");
+        config.max_climb = 0.1;
+        bake();
+        assert_eq(joined(1.0, 2.0, 8.0, 2.0), 0, "... for whoever climbs its steps");
+    }
+    anew();
+    level(0.0, 0.0, 5.5, 4.0, 0.0, 1);
+    level(5.5, 0.0, 10.0, 4.0, 1.5, 1);
+    wall(5.5, 0.0, 5.5, 4.0, 0.0, 1.5);
+    bake();
+    assert(at(8.0, 2.0) >= 0 && joined(2.0, 2.0, 8.0, 2.0) == 0, "a cliff is not climbed");
+    # rust src/heightfield.rs: cliff_inside_one_region_is_not_crossed
+    anew();
+    level(0.0, 0.0, 10.0, 2.0, 0.0, 1);
+    level(0.0, 2.0, 8.0, 8.0, 1.5, 1);
+    corner(0, 8.0, 0.0, 2.0);
+    corner(1, 8.0, 1.5, 8.0);
+    corner(2, 10.0, 0.0, 2.0);
+    facets = facets + 1;
+    corner(0, 10.0, 0.0, 2.0);
+    corner(1, 8.0, 1.5, 8.0);
+    corner(2, 10.0, 1.5, 8.0);
+    facets = facets + 1;
+    bake();
+    var low = at(4.0, 1.5);
+    var up = at(4.0, 2.5);
+    assert(low >= 0 && up >= 0 && low != up, "two sides of a cliff");
+    var p: *RaastaNavPoly = raasta_nav_mesh_get_poly(mesh, low);
+    assert_eq(_raasta_ids_have(_raasta_nav_poly_beside(p), up), 0, "... are not beside each other");
+    var n, over = way(4.0, 1.5, 4.0, 2.5, at(9.0, 5.0));
+    assert(n > 2 && over == 1, "... and one gets up by the ramp");
+    # rust src/heightfield.rs: erosion_keeps_clear_of_boxes_with_walkable_tops
+    anew();
+    level(0.0, 0.0, 10.0, 10.0, 0.0, 1);
+    box(4.6, 4.6, 6.4, 6.4, 1.5);
+    config.cell_size = 0.5;
+    config.agent_radius = 0.5;
+    bake();
+    assert(at(4.25, 5.5) == -1 && at(2.0, 5.5) >= 0, "beside a box there is no room for a radius");
+    # rust src/heightfield.rs: overhang_over_a_pit_is_not_walkable
+    anew();
+    level(0.0, 0.0, 4.0, 10.0, 0.0, 1);
+    level(6.0, 0.0, 10.0, 10.0, 0.0, 1);
+    level(4.0, 0.0, 6.0, 10.0, 2.5, 0);
+    bake();
+    assert(at(5.0, 5.0) == -1 && at(2.0, 5.0) >= 0, "a roof over a pit");
+    facets = 0;
+    level(0.0, 0.0, 10.0, 10.0, 0.0, 0);
+    assert_eq(bake(), 0, "a floor wound the other way");
+    return 0;
+}
+
+var state = 0x9E3779B9;
+
+# The next of 1.1.0's pseudo-random u32s in its tests.
+fn next(): i64 {
+    state = (state * 1664525 + 1013904223) & _RAASTA_U32_MAX;
+    return state;
+}
+
+# The next one as a number from 0 to before `most`.
+fn chance(most: f64): f64 { return f64_from(next() >> 8) / 16777216.0 * most; }
+
+# heightfield.rs, its two tests against another method, and its documents.
+fn ported_rules() {
+    test_group("1.1.0's tests against a second way");
+    # rust src/heightfield.rs: erode_walkable_matches_the_radius_window_rule
+    # The rule is the port's: every column whose square is nearer than the radius (ADR 005 row 21), here two either way.
+    field(0.0, 0.0, 6.0, 4.0, 4.5, 0.5, 0.5);
+    var open: i64[108];
+    state = 0x2545F491;
+    assert(h.width == 12 && h.depth == 9, "twelve by nine");
+    for (var i = 0; i < 108; i += 1) {
+        open[i] = next() >> 28 < 15;
+        if (open[i] == 1) { solid(i % 12, i / 12, (state >> 8) % 20, (state >> 8) % 20 + 1, 1); }
+    }
+    assert_eq(raasta_heightfield_erode_walkable(h, 1.0, 0), RAASTA_ERR_NONE, "a radius of two cells");
+    var same = 1;
+    var left = 0;
+    for (var i = 0; i < 108; i += 1) {
+        var clear = open[i];
+        for (var k = 0; k < 25; k += 1) {
+            var x = i % 12 + k % 5 - 2;
+            var z = i / 12 + k / 5 - 2;
+            if (x < 0 || z < 0 || x >= 12 || z >= 9) { clear = 0; }
+            elif (open[z * 12 + x] == 0) { clear = 0; }
+        }
+        var on = 0;
+        if (count(i % 12, i / 12) > 0) { on = stands(i % 12, i / 12, 0); }
+        same = same && on == clear;
+        left = left + clear;
+    }
+    assert(same == 1 && left > 0, "what a radius leaves");
+    # rust src/heightfield.rs: plane_shortcut_matches_clipping
+    # A triangle too steep for its plane is cut to every cell: the same one in voxels a thousand times as high is not.
+    state = 0x9E3779B9;
+    var a: HVec3f;
+    var b: HVec3f;
+    var c: HVec3f;
+    var cells = 0;
+    same = 1;
+    var plane: RaastaHeightfield;
+    raasta_heightfield_init(&plane, 0);
+    for (var i = 0; i < 40; i += 1) {
+        put(&a, chance(14.0), chance(3.0), chance(14.0));
+        put(&b, chance(14.0), chance(3.0), chance(14.0));
+        put(&c, chance(14.0), chance(3.0), chance(14.0));
+        field(-1.0, -1.0, 14.0, 4.0, 14.0, 0.375, 0.125);
+        var e = raasta_heightfield_clone(&plane, h) | raasta_heightfield_rasterize_triangle(&plane, &a, &b, &c);
+        e = e | cut_only(&a, &b, &c);
+        assert_eq(e, RAASTA_ERR_NONE, "a triangle both ways");
+        for (var k = 0; k < h.width * h.depth; k += 1) {
+            var one = count(k % h.width, k / h.width);
+            var p, other = raasta_heightfield_spans_at(&plane, k % h.width, k / h.width);
+            same = same && one == other;
+            if (one != 1 || other != 1) { continue; }
+            var s: *RaastaHeightSpan = span(k % h.width, k / h.width, 0);
+            var t: *RaastaHeightSpan = _raasta_span_at(p);
+            same = same && s.min_y == t.min_y && f64_abs(s.top - t.top) < 0.001;
+            cells = cells + 1;
+        }
+        raasta_heightfield_drop(&plane);
+    }
+    assert_eq(same, 1, "the plane of a triangle against cutting it");
+    assert(cells > 5000, "... in thousands of cells");
+    return 0;
+}
+
+# Fills the columns with a triangle without asking its plane, cell by cell: a heightfield of one column for each has
+# no whole row in it that the triangle could cover.
+fn cut_only(a: *HVec3f, b: *HVec3f, c: *HVec3f): i64 {
+    var whole: f64[9];
+    var one: f64[39];
+    var two: f64[39];
+    var nx, ny, nz = _raasta_facet_normal(a, b, c);
+    if (nx == 0.0 && ny == 0.0 && nz == 0.0) { return 0; }
+    _raasta_heightfield_place(h, &whole, a);
+    _raasta_heightfield_place(h, &whole + 24, b);
+    _raasta_heightfield_place(h, &whole + 48, c);
+    var e = RAASTA_ERR_NONE;
+    for (var i = 0; i < h.width * h.depth; i += 1) {
+        var x: f64 = f64_from(i % h.width);
+        var z: f64 = f64_from(i / h.width);
+        var n = _raasta_cut(&whole, 3, &one, 1, z, 0);
+        n = _raasta_cut(&one, n, &two, 1, z + 1.0, 1);
+        if (n < 3) { continue; }
+        n = _raasta_cut(&two + 8, n, &one, 0, x, 0);
+        n = _raasta_cut(&one, n, &two, 0, x + 1.0, 1);
+        if (n < 3) { continue; }
+        var lo, hi = _raasta_cut_range(&two + 8, n);
+        var from = f64_to(f64_floor(lo + 0.0001));
+        var to = f64_to(f64_ceil(hi - 0.0001));
+        if (to <= from) { to = from + 1; }
+        e = e | _raasta_heightfield_add(h, i, from, to, hi);
+    }
+    return e;
+}
+
+# Steps, slopes and radii that 1.1.0 rounds to whole voxels and cells.
+fn exact() {
+    test_group("exact heights and distances");
+    for (var k = 0; k < 6; k += 1) {
+        var rise: f64 = 0.81 + 0.03 * f64_from(k);                          # up to 0.96, for a climb of 0.9
+        anew();
+        level(0.0, 0.0, 5.0, 10.0, 0.07, 1);
+        level(5.0, 0.0, 10.0, 10.0, 0.07 + rise, 1);
+        wall(5.0, 0.0, 5.0, 10.0, 0.07, 0.07 + rise);
+        bake();
+        assert_eq(joined(2.0, 5.0, 8.0, 5.0), k < 4, "a step up to the climb is climbed, and none above");
+    }
+    # A riser that shares a cell with the floor before it.
+    anew();
+    level(0.0, 0.0, 4.5, 10.0, 0.0, 1);
+    level(4.5, 0.0, 10.0, 10.0, 0.6, 1);
+    wall(4.5, 0.0, 4.5, 10.0, 0.0, 0.6);
+    bake();
+    assert_eq(joined(2.0, 5.0, 8.0, 5.0), 1, "a riser in the middle of a cell");
+    # A curb is stepped over, a higher one is not, and none under a ceiling that comes down to it.
+    anew();
+    level(0.0, 0.0, 10.0, 10.0, 0.0, 1);
+    wall(4.4, 0.0, 4.4, 10.0, 0.0, 0.5);
+    bake();
+    assert_eq(joined(2.0, 5.0, 8.0, 5.0), 1, "a curb");
+    config.max_climb = 0.4;
+    bake();
+    assert_eq(joined(2.0, 5.0, 8.0, 5.0), 0, "... too high for another");
+    config.max_climb = F64_INFINITY;
+    level(4.0, 0.0, 5.0, 10.0, 0.55, 0);
+    bake();
+    assert(at(4.5, 5.0) == -1 && joined(2.0, 5.0, 8.0, 5.0) == 0, "... with a ceiling on it, for any climb");
+    # The one function has no climb, and the other has.
+    field(-1.0, -1.0, 11.0, 3.0, 11.0, 1.0, 0.2);
+    facets = 4;
+    fill();
+    var e = raasta_heightfield_mark_walkable_from_triangles(h, scene, facets, _RAASTA_FRAC_PI_4, 0);
+    assert(e == RAASTA_ERR_NONE && stands(5, 5, 0) == 0 && stands(4, 5, 0) == 1, "a curb is the top there");
+    e = raasta_heightfield_mark_walkable_from_triangles_climb(h, scene, facets, _RAASTA_FRAC_PI_4, 0.9, 0);
+    assert(e == RAASTA_ERR_NONE && stands(5, 5, 0) == 1, "... on which one can step");
+    # Slopes: just as steep, a hair more, and limits that are none.
+    for (var k = 0; k < 7; k += 1) {
+        var limit: f32 = _RAASTA_FRAC_PI_4;
+        if (k == 1) { limit = 0.7853; }
+        if (k == 2) { limit = F32_NAN; }
+        if (k == 3) { limit = -0.5; }
+        if (k == 4) { limit = 6.0; }
+        if (k == 5) { limit = 0.0; }
+        if (k == 6) { limit = F32_INFINITY; }
+        facets = 0;
+        corner(0, 0.0, 0.0, 0.0);
+        corner(1, 0.0, 0.0, 3.0);
+        corner(2, 3.0, 3.0, 0.0);
+        facets = 1;
+        field(-1.0, -1.0, 4.0, 4.0, 4.0, 1.0, 0.5);
+        fill();
+        e = raasta_heightfield_mark_walkable_from_triangles(h, scene, facets, limit, 0);
+        assert(e == RAASTA_ERR_NONE && stands(1, 1, 0) == (k % 2 == 0 && k != 2), "a slope of 45 degrees");
+    }
+    # A radius is a distance, on any side of what it keeps from, and one of nothing takes nothing.
+    for (var k = 0; k < 4; k += 1) {
+        field(0.0, 0.0, 9.0, 4.0, 9.0, 1.0, 0.5);
+        for (var i = 0; i < 81; i += 1) {
+            if (i != 40) { solid(i % 9, i / 9, 0, 1, 1); }
+        }
+        var radius: f64 = 0.5 + 0.7 * f64_from(k);                          # 0.5, 1.2, 1.9 and 2.6
+        e = raasta_heightfield_erode_walkable(h, radius, 0);
+        var most = 1 + (k > 0) + (k == 3);                                  # how far a square is that is too near
+        assert(e == RAASTA_ERR_NONE && stands(4 - most, 4, 0) == 0 && stands(4, 4 + most, 0) == 0, "too near the hole");
+        if (k == 0) { assert(stands(2, 4, 0) == 1 && stands(4, 6, 0) == 1, "... and far enough"); }
+        assert(stands(0, 4, 0) == 0 && stands(8, 4, 0) == 0 && stands(4, 0, 0) == 0, "... and at the edges");
+        if (k == 1) { assert(stands(2, 2, 0) == 1 && stands(2, 3, 0) == 0, "a corner is √2 away"); }
+    }
+    field(0.0, 0.0, 3.0, 4.0, 3.0, 1.0, 0.5);
+    solid(1, 1, 0, 1, 1);
+    for (var k = 0; k < 3; k += 1) {
+        var none: f32 = 0.0;
+        if (k == 1) { none = F32_NAN; }
+        if (k == 2) { none = -2.0; }
+        e = raasta_heightfield_erode_walkable_climb(h, none, 0.9, 0);
+        assert(e == RAASTA_ERR_NONE && stands(1, 1, 0) == 1, "no radius");
+    }
+    e = raasta_heightfield_erode_walkable(h, F32_INFINITY, 0);
+    assert(e == RAASTA_ERR_NONE && stands(1, 1, 0) == 0, "a radius without end");
+    return 0;
+}
+
+# Heightfields that are none, and columns of several spans.
+fn columns() {
+    test_group("columns");
+    var o: HVec3f;
+    field(-2.5, 1.0, 3.0, 9.0, 1.5, 0.5, 0.25);
+    raasta_heightfield_origin(h, &o);
+    var x: f64 = o.x;
+    var y: f64 = o.y;
+    var z: f64 = o.z;
+    var size: f64 = raasta_heightfield_cell_size(h);
+    var height: f64 = raasta_heightfield_cell_height(h);
+    assert(x == -2.5 && y == 1.0 && z == -2.5 && size == 0.5 && height == 0.25, "where it lies, and its sizes");
+    assert(h.width == 11 && h.depth == 8 && count(-1, 0) == 0 && count(0, -1) == 0, "eleven by eight");
+    assert(count(11, 0) == 0 && count(0, 8) == 0 && count(10, 7) == 0, "none beside it");
+    var same: HVec3f;
+    put(&same, 0.0, 0.0, 0.0);
+    var p = h;
+    var own: *HVec3f = _raasta_vec3_at(p + offsetof(RaastaHeightfield, origin));
+    var e = raasta_heightfield_new(h, own, &same, 0.5, 0.25);
+    x = h.origin.x;
+    assert(e == RAASTA_ERR_NONE && x == -2.5 && h.width == 5 && h.depth == 5, "from the corner that it had");
+    solid(0, 1, 2, 3, 0);
+    solid(4, 0, 2, 3, 0);
+    var none, n = raasta_heightfield_spans_at(h, 5, 0);
+    assert(none == 0 && n == 0 && count(0, 1) == 1, "beside the first row there is not the second");
+    none, n = raasta_heightfield_spans_at(h, 1, 1);
+    assert(none == 0 && n == 0, "no address for no spans");
+    # A new record is empty, whatever was there before, and so is one that is laid anew.
+    var other: RaastaHeightfield;
+    memset(&other, 0xAB, sizeof(RaastaHeightfield));
+    raasta_heightfield_init(&other, 0);
+    size = other.cell_size;
+    height = other.cell_height;
+    assert(other.width == 0 && other.depth == 0 && size == 1.0 && height == 1.0, "a new one");
+    assert(other.origin.x == 0.0 && other.origin.y == 0.0 && other.origin.z == 0.0, "... at the origin");
+    assert(h.spans.len > 0, "one with spans");
+    field(0.0, 0.0, 3.0, 9.0, 3.0, 1.0, 0.5);
+    assert_eq(h.spans.len, 0, "... has none when it is laid anew");
+    memset(&other, 0xAB, sizeof(RaastaHeightfield));
+    fl_fail_after(0);
+    e = raasta_heightfield_clone(&other, h);
+    fl_fail_after(-1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && other.columns.ptr == 0 && other.width == 0, "no copy of columns alone");
+    # Spans that come in any order, touch, overlap, and join what lies between them.
+    field(0.0, 0.0, 1.0, 9.0, 1.0, 1.0, 0.5);
+    solid(0, 0, 10, 12, 0);
+    solid(0, 0, 2, 3, 1);
+    solid(0, 0, 6, 7, 0);
+    solid(0, 0, 20, 30, 0);
+    assert(count(0, 0) == 4 && is(0, 0, 0, 2, 3) == 1 && is(0, 0, 1, 6, 7) == 1, "from the lowest up");
+    assert(is(0, 0, 2, 10, 12) == 1 && is(0, 0, 3, 20, 30) == 1, "... to the highest");
+    solid(0, 0, 4, 5, 0);
+    assert(count(0, 0) == 5 && is(0, 0, 1, 4, 5) == 1, "one with a voxel of air on both sides");
+    solid(0, 0, 5, 6, 0);
+    assert(count(0, 0) == 4 && is(0, 0, 1, 4, 7) == 1 && stands(0, 0, 0) == 1, "what touches both of two joins them");
+    solid(0, 0, 7, 10, 0);
+    assert(count(0, 0) == 3 && is(0, 0, 1, 4, 12) == 1, "... and the next");
+    solid(0, 0, 0, 25, 0);
+    assert(count(0, 0) == 1 && is(0, 0, 0, 0, 30) == 1 && stands(0, 0, 0) == 0, "one over all of them");
+    var s: *RaastaHeightSpan = span(0, 0, 0);
+    assert(s.top == 30.0, "its top is the highest");
+    # Many in one column, and more in its neighbours: none is lost when a column moves.
+    field(0.0, 0.0, 3.0, 9.0, 1.0, 1.0, 0.5);
+    for (var k = 0; k < 40; k += 1) { solid(k % 3, 0, 5 * ((k * 17) % 40), 5 * ((k * 17) % 40) + 2, 0); }
+    var found = 0;
+    for (var c = 0; c < 3; c += 1) {
+        for (var k = 0; k < count(c, 0); k += 1) {
+            var t: *RaastaHeightSpan = span(c, 0, k);
+            found = found + (t.min_y % 5 == 0 && t.max_y == t.min_y + 2);
+            if (k > 0) {
+                var below: *RaastaHeightSpan = span(c, 0, k - 1);
+                found = found - (below.min_y >= t.min_y);
+            }
+        }
+    }
+    assert_eq(found, 40, "forty spans in three columns, in order");
+    # The voxels end, and nothing below the first counts.
+    field(0.0, 0.0, 1.0, 9.0, 1.0, 1.0, 0.5);
+    facets = 0;
+    level(0.0, 0.0, 1.0, 1.0, 100000000000.0, 1);
+    level(0.0, 0.0, 1.0, 1.0, -0.001, 1);
+    fill();
+    assert(count(0, 0) == 1 && is(0, 0, 0, 4294967294, 4294967295) == 1, "the last voxel there is");
+    field(0.0, 1.0, 1.0, 9.0, 1.0, 1.0, 1.0);
+    facets = 0;
+    level(0.0, 0.0, 1.0, 1.0, 4294967296.0, 1);
+    fill();
+    assert(count(0, 0) == 1 && is(0, 0, 0, 4294967294, 4294967295) == 1, "... just reached");
+    facets = 0;
+    level(10000000000000000000000000.0, 0.0, 20000000000000000000000000.0, 1.0, 2.0, 1);
+    level(0.0, 10000000000000000000000000.0, 1.0, 20000000000000000000000000.0, 2.0, 1);
+    fill();
+    assert_eq(count(0, 0), 1, "what is too far away for a number is in no column");
+    # Room above a floor: five voxels of 0.12 are enough for 0.6.
+    for (var k = 5; k > 3; k -= 1) {
+        field(0.0, 0.0, 1.0, 9.0, 1.0, 1.0, 0.12);
+        solid(0, 0, 0, 1, 1);
+        solid(0, 0, 1 + k, 9, 1);
+        raasta_heightfield_filter_clearance(h, F32_NAN);
+        assert_eq(stands(0, 0, 0), 1, "no height takes nothing");
+        raasta_heightfield_filter_clearance(h, 0.6);
+        assert_eq(stands(0, 0, 0), k == 5, "five voxels, and four");
+    }
+    # Too many cells for a grid, near the origin and far from it.
+    anew();
+    level(1000.0, 1000.0, 2000.0, 2000.0, 0.0, 1);
+    config.cell_size = 0.000001;
+    assert_eq(bake(), 0, "a mesh of too many cells has none");
+    field(0.0, 0.0, 1000.0, 9.0, 1000.0, 0.000001, 1.0);
+    assert(h.width == 1 && h.depth == 1, "... and a heightfield one");
+    # One triangle that is not finite, or has no area, spoils nothing.
+    anew();
+    level(0.0, 0.0, 10.0, 10.0, 0.0, 1);
+    corner(0, 0.0, 0.0, 0.0);
+    corner(1, F64_INFINITY, 0.0, 0.0);
+    corner(2, 0.0, 0.0, 1.0);
+    facets = facets + 1;
+    corner(0, 9000000.0, 0.0, 0.0);
+    corner(1, 9000000.0, 0.0, 0.0);
+    corner(2, 0.0, 0.0, F64_NAN);
+    facets = facets + 1;
+    assert(bake() == 1 && at(5.0, 5.0) == 0, "a floor with two lost triangles");
+    return 0;
+}
+
+# 1 when `err` has the code `e` and that text. It is forgotten then.
+fn refused(err: *RaastaError, e, code, why: cstring): i64 {
+    var good = e == code && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    if (good == 0) {
+        str_print(str_new(err.msg.ptr, err.msg.len));
+        println("");
+    }
+    raasta_error_drop(err);
+    return good;
+}
+
+# What is refused, with everything as it was.
+fn refusals() {
+    test_group("what is refused");
+    var err: RaastaError;
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    raasta_error_init(&err, bump_allocator());             # so that it has a text when nothing else has memory
+    anew();
+    level(0.0, 0.0, 4.0, 4.0, 0.0, 1);
+    var had = bake();
+    field(0.0, 0.0, 4.0, 4.0, 4.0, 1.0, 0.5);
+    fill();
+    raasta_heightfield_mark_walkable(h, 0.0);
+    var why = "a count of triangles below 0";
+    var e = raasta_heightfield_rasterize_triangles(h, scene, -1, &err);
+    assert(refused(&err, e, bad, why) == 1 && stands(1, 1, 0) == 1, "triangles");
+    e = raasta_heightfield_mark_walkable_from_triangles(h, scene, -1, 1.0, &err);
+    assert(refused(&err, e, bad, why) == 1 && stands(1, 1, 0) == 1, "... that say where one can stand");
+    e = raasta_heightfield_mark_walkable_from_triangles_climb(h, scene, -1, 1.0, 1.0, &err);
+    assert(refused(&err, e, bad, why) == 1 && stands(1, 1, 0) == 1, "... with a climb");
+    var order: i64[4];
+    for (var k = 0; k < 4; k += 1) { order[k] = k % 3; }
+    why = "a count below 0, or an index that is no 32-bit count";
+    e = raasta_heightfield_rasterize_indexed(h, scene, -1, &order, 3, &err);
+    assert(refused(&err, e, bad, why) == 1 && stands(1, 1, 0) == 1, "vertices");
+    e = raasta_heightfield_rasterize_indexed(h, scene, 3, &order, -1, &err);
+    assert(refused(&err, e, bad, why) == 1 && stands(1, 1, 0) == 1, "indices");
+    for (var k = 0; k < 2; k += 1) {
+        order[3] = -1 + k * 4294967297;
+        e = raasta_heightfield_rasterize_indexed(h, scene, 3, &order, 4, &err);
+        assert(refused(&err, e, bad, why) == 1 && stands(1, 1, 0) == 1, "an index");
+    }
+    for (var k = 0; k < 3; k += 1) {                       # the third vertex, where there are two
+        for (var j = 0; j < 3; j += 1) { order[j] = (j + 2 - k + 3) % 3; }
+        e = raasta_heightfield_rasterize_indexed(h, scene, 2, &order, 3, &err);
+        assert(e == RAASTA_ERR_NONE && stands(1, 1, 0) == 1, "one that no vertex has is passed over");
+    }
+    e = raasta_heightfield_mark_walkable_from_triangles(h, scene, 0, 1.0, &err);
+    assert(e == RAASTA_ERR_NONE && stands(1, 1, 0) == 0, "no triangles say that one can stand nowhere");
+    # Why there was no memory.
+    var gone = RAASTA_ERR_OUT_OF_MEMORY;
+    raasta_heightfield_mark_walkable(h, 0.0);
+    fl_fail_after(0);
+    e = raasta_heightfield_erode_walkable(h, 1.0, &err);
+    fl_fail_after(-1);
+    assert_eq(refused(&err, e, gone, "the ground that a radius leaves"), 1, "a radius without memory");
+    field(0.0, 0.0, 4.0, 4.0, 4.0, 1.0, 0.5);
+    raasta_buf_drop(_raasta_heightfield_spans(h));
+    for (var k = 0; k < 2; k += 1) {
+        for (var j = 0; j < 3; j += 1) { order[j] = j; }
+        fl_fail_after(0);
+        if (k == 0) { e = raasta_heightfield_rasterize_triangles(h, scene, facets, &err); }
+        if (k == 1) { e = raasta_heightfield_rasterize_indexed(h, scene, 3, &order, 3, &err); }
+        fl_fail_after(-1);
+        assert_eq(refused(&err, e, gone, "the spans of a heightfield"), 1, "triangles without memory");
+    }
+    fl_fail_after(0);
+    e = raasta_bake_from_heightfield(mesh, h, config, &err);
+    fl_fail_after(-1);
+    assert_eq(refused(&err, e, gone, "the cells and polygons of a mesh"), 1, "a bake without memory");
+    fl_fail_after(0);
+    e = raasta_bake_navmesh_from_geometry(mesh, scene, facets, config, &err);
+    fl_fail_after(-1);
+    assert_eq(refused(&err, e, gone, "the columns of a heightfield"), 1, "... of all of it");
+    fill();
+    config.min_region_area = -1;
+    e = raasta_bake_from_heightfield(mesh, h, config, &err);
+    assert(refused(&err, e, bad, "an area below 0") == 1 && mesh.polys.len == had, "an area");
+    why = "a count of triangles or cells below 0";
+    e = raasta_bake_navmesh_from_geometry(mesh, scene, facets, config, &err);
+    assert(refused(&err, e, bad, why) == 1 && mesh.polys.len == had, "... of a whole bake");
+    out.len = 3;
+    assert(raasta_heightfield_config_to_json(config, &out) == bad && out.len == 3, "... which has no document");
+    config.min_region_area = 1;
+    e = raasta_bake_navmesh_from_geometry(mesh, scene, -1, config, &err);
+    assert(refused(&err, e, bad, why) == 1 && mesh.polys.len == had, "triangles of one");
+    var s: RaastaHeightSpan;
+    for (var k = 0; k < 4; k += 1) {
+        s.min_y = 0;
+        s.max_y = 1;
+        s.walkable = 1;
+        s.top = 1.0;
+        var odd = -1 + (k % 2) * 4294967297;
+        if (k < 2) { s.min_y = odd; } else { s.max_y = odd; }
+        assert(raasta_height_span_to_json(&s, &out) == bad && out.len == 3, "a voxel that is none");
+    }
+    *span(1, 1, 0) = s;
+    assert(raasta_heightfield_to_json(h, &out) == bad && out.len == 3, "... in a heightfield");
+    return 0;
+}
+
+# 1 when what was written to `out` is `doc`.
+fn told(doc: cstring): i64 { return out.len == strlen(doc) && memeq(out.ptr, doc, out.len) == 1; }
+
+# 1 when the document `doc` is refused as a heightfield, or as what `kind` says, for that reason, and changes nothing.
+fn unread(kind, doc: cstring, why: cstring): i64 {
+    var err: RaastaError;
+    var s: RaastaHeightSpan;
+    raasta_error_init(&err, 0);
+    s.min_y = 77;
+    config.min_region_area = 77;
+    var had = h.width * 1000 + h.depth;
+    var spans = h.spans.ptr;
+    var n = strlen(doc);
+    var e = RAASTA_ERR_NONE;
+    if (kind == 0) { e = raasta_heightfield_from_json(h, doc, n, &err); }
+    if (kind == 1) { e = raasta_height_span_from_json(&s, doc, n, &err); }
+    if (kind == 2) { e = raasta_heightfield_config_from_json(config, doc, n, &err); }
+    var kept = s.min_y == 77 && config.min_region_area == 77 && h.width * 1000 + h.depth == had && h.spans.ptr == spans;
+    return refused(&err, e, RAASTA_ERR_DESERIALIZE, why) & kept;
+}
+
+# Documents.
+fn documents() {
+    test_group("documents");
+    # rust src/heightfield.rs: heightfield_serde_roundtrip
+    field(0.0, 0.0, 5.0, 5.0, 5.0, 1.0, 0.5);
+    out.len = 0;
+    var e = raasta_heightfield_to_json(h, &out) | raasta_heightfield_from_json(h, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && h.width == 5 && h.depth == 5 && h.columns.len == 25, "through a document");
+    # rust src/heightfield.rs: deserialize_validates_span_grid
+    var few = "{\"width\":4,\"depth\":4,\"origin\":[0,0,0],\"cell_size\":1,\"cell_height\":0.5,\"spans\":[]}";
+    assert_eq(unread(0, few, "Heightfield: spans has not one array for every cell"), 1, "too few columns");
+    field(0.0, 0.0, 4.0, 1.0, 4.0, 1.0, 0.5);
+    out.len = 0;
+    e = raasta_heightfield_to_json(h, &out) | raasta_heightfield_from_json(h, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && h.width == 4, "as many as cells");
+    # rust src/heightfield.rs: heightfield_config_serde_roundtrip
+    raasta_heightfield_config_default(config);
+    out.len = 0;
+    e = raasta_heightfield_config_to_json(config, &out);
+    var some = "{\"cell_size\":0.3,\"cell_height\":0.2,\"max_slope\":0.7853982,\"agent_height\":2.0,"
+        + "\"agent_radius\":0.6,\"min_region_area\":8,\"max_climb\":0.9}";
+    assert(e == RAASTA_ERR_NONE && told(some) == 1, "the default's document");
+    config.cell_size = 7.0;
+    e = raasta_heightfield_config_from_json(config, out.ptr, out.len, 0);
+    var size: f64 = config.cell_size;
+    var climb: f64 = config.max_climb;
+    assert(e == RAASTA_ERR_NONE && size < 0.31 && climb > 0.89, "... is read");
+    # rust src/heightfield.rs: config_without_max_climb_uses_the_default
+    config.max_climb = 7.0;
+    e = raasta_heightfield_config_from_json(config, "[1,2,3,4,5,6]", 13, 0);
+    climb = config.max_climb;
+    assert(e == RAASTA_ERR_NONE && f64_abs(climb - 0.9) < _RAASTA_F32_EPSILON, "one without a climb");
+    var old = "{\"cell_size\":1,\"cell_height\":2,\"max_slope\":3,\"agent_height\":4,"
+        + "\"agent_radius\":5,\"min_region_area\":6}";
+    config.max_climb = 7.0;
+    e = raasta_heightfield_config_from_json(config, old, strlen(old), 0);
+    climb = config.max_climb;
+    assert(e == RAASTA_ERR_NONE && f64_abs(climb - 0.9) < _RAASTA_F32_EPSILON, "... as 1.0.0 wrote it");
+    assert_eq(unread(2, "[1,2,3,4,5]", "min_region_area: missing"), 1, "one without an area");
+    # A span's exact top is one more key, and only where it says more than the voxels do.
+    var s: RaastaHeightSpan;
+    var with = "{\"min_y\":3,\"max_y\":4,\"walkable\":true,\"top\":3.25}";
+    var plain = "{\"min_y\":3,\"max_y\":4,\"walkable\":true}";
+    e = raasta_height_span_from_json(&s, with, strlen(with), 0);
+    out.len = 0;
+    e = e | raasta_height_span_to_json(&s, &out);
+    assert(e == RAASTA_ERR_NONE && s.top == 3.25 && told(with) == 1, "a span with its top");
+    e = raasta_height_span_from_json(&s, plain, strlen(plain), 0);
+    out.len = 0;
+    e = e | raasta_height_span_to_json(&s, &out);
+    assert(e == RAASTA_ERR_NONE && s.top == 4.0 && told(plain) == 1, "one of 1.x keeps its bytes");
+    var no = "{\"min_y\":3,\"max_y\":4,\"walkable\":true,\"top\":null}";
+    assert_eq(unread(1, no, "top: expected a number"), 1, "no top");
+    var far = "{\"min_y\":3,\"max_y\":4,\"walkable\":true,\"top\":1e400}";
+    assert_eq(unread(1, far, "top: the number is out of range"), 1, "one that is too far");
+    assert_eq(unread(1, "[3,4,true,3.5]", "expected an object with the type's fields"), 1, "a list of four");
+    # A heightfield keeps the tops, and its columns come out in order.
+    var whole = "{\"width\":2,\"depth\":1,\"origin\":[0,0,0],\"cell_size\":1,\"cell_height\":0.5,\"spans\":[["
+        + "[7,9,true],{\"min_y\":0,\"max_y\":1,\"walkable\":true,\"top\":0.75},[3,4,false]],[]]}";
+    e = raasta_heightfield_from_json(h, whole, strlen(whole), 0);
+    assert(e == RAASTA_ERR_NONE && count(0, 0) == 3 && is(0, 0, 0, 0, 1) == 1 && is(0, 0, 2, 7, 9) == 1, "in order");
+    var low: *RaastaHeightSpan = span(0, 0, 0);
+    assert(low.top == 0.75 && count(1, 0) == 0, "... with its top");
+    solid(0, 0, 5, 6, 0);
+    solid(1, 0, 1, 2, 0);
+    assert(count(0, 0) == 4 && is(0, 0, 2, 5, 6) == 1 && is(0, 0, 3, 7, 9) == 1 && count(1, 0) == 1, "it is filled on");
+    var wrong = "{\"width\":1,\"depth\":1,\"origin\":[0,0,0],\"cell_size\":0,\"cell_height\":1,\"spans\":[[]]}";
+    assert_eq(unread(0, wrong, "Heightfield: the cell sizes must be finite and positive"), 1, "no size");
+    wrong = "{\"width\":1,\"depth\":1,\"origin\":[0,0,0],\"cell_size\":1,\"cell_height\":1,\"spans\":[7]}";
+    assert_eq(unread(0, wrong, "spans: expected an array of spans"), 1, "no column");
+    wrong = "{\"width\":1,\"depth\":1,\"origin\":[0,0,0],\"cell_size\":1,\"cell_height\":1,\"spans\":[[[1,2]]]}";
+    assert_eq(unread(0, wrong, "walkable: missing"), 1, "no whole span");
+    wrong = "[3,12297829382473034411,[0,0,0],1,1,[[]]]";
+    assert_eq(unread(0, wrong, "depth: expected a count"), 1, "sides whose product is one");
+    wrong = "{\"width\":1,\"depth\":1,\"origin\":[0,0,0],\"cell_size\":1,\"cell_height\":1,\"spans\":7}";
+    assert_eq(unread(0, wrong, "spans: expected an array"), 1, "no columns at all");
+    wrong = "{\"width\":1,\"depth\":1,\"origin\":[0,0,0],\"cell_size\":1,\"cell_height\":1}";
+    assert_eq(unread(0, wrong, "spans: missing"), 1, "... nor a word of them");
+    # A document that there is no memory for leaves the text as it was.
+    raasta_heightfield_config_default(config);
+    low = span(0, 0, 0);
+    for (var k = 0; k < 3; k += 1) {
+        var refusals = 0;
+        for (var allowed = 0; allowed < 20; allowed += 1) {
+            var text: RaastaBuf;
+            raasta_buf_init(&text, 0);
+            e = _raasta_buf_cstr(&text, "[1,");
+            fl_fail_after(allowed);
+            if (k == 0) { e = e | raasta_height_span_to_json(low, &text); }
+            if (k == 1) { e = e | raasta_heightfield_config_to_json(config, &text); }
+            if (k == 2) { e = e | raasta_heightfield_to_json(h, &text); }
+            fl_fail_after(-1);
+            var kept = text.len == 3;
+            raasta_buf_drop(&text);
+            if (e == RAASTA_ERR_NONE) { break; }
+            refusals = refusals + 1;
+            assert(e == RAASTA_ERR_OUT_OF_MEMORY && kept == 1, "a text that is cut off is taken back");
+        }
+        assert(e == RAASTA_ERR_NONE && refusals > 0, "... and whole with enough memory");
+    }
+    # An empty record is written, and is no heightfield to read.
+    raasta_heightfield_drop(h);
+    out.len = 0;
+    e = raasta_heightfield_to_json(h, &out);
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    e = e | raasta_heightfield_from_json(h, out.ptr, out.len, &err);
+    var none = "Heightfield: spans has not one array for every cell";
+    assert_eq(refused(&err, e, RAASTA_ERR_DESERIALIZE, none), 1, "none");
+    return 0;
+}
+
+var given = 0;                                             # blocks that count_alloc gave
+
+# An allocator that counts.
+fn count_alloc(state, n): i64 {
+    given = given + 1;
+    return fl_alloc(n);
+}
+
+# Its other half.
+fn count_free(state, p): i64 { return fl_free(p); }
+
+var row = 0;                                               # the address of the indices 0, 1, 2 and so on
+
+# The calls that need memory, one by one. `other` is a record for a copy.
+fn try(k, other: *RaastaHeightfield): i64 {
+    if (k == 0) { return raasta_heightfield_rasterize_triangles(h, scene, facets, 0); }
+    if (k == 1) { return raasta_heightfield_erode_walkable_climb(h, 1.0, 0.9, 0); }
+    if (k == 2) { return raasta_bake_from_heightfield(mesh, h, config, 0); }
+    if (k == 3) { return raasta_bake_navmesh_from_geometry(mesh, scene, facets, config, 0); }
+    if (k == 4) { return raasta_heightfield_clone(other, h); }
+    if (k == 5) { return raasta_heightfield_from_json(h, out.ptr, out.len, 0); }
+    if (k == 6) { return raasta_heightfield_rasterize_indexed(h, scene, 3 * facets, row, 3 * facets, 0); }
+    var a: HVec3f;
+    var b: HVec3f;
+    put(&a, 0.0, 0.0, 0.0);
+    put(&b, 90.0, 1.0, 90.0);
+    return raasta_heightfield_new(h, &a, &b, 1.0, 1.0);
+}
+
+# Memory that runs out, and whose it is.
+fn memory() {
+    test_group("memory");
+    anew();
+    level(0.0, 0.0, 6.0, 6.0, 0.0, 1);
+    box(2.2, 2.2, 3.8, 3.8, 1.5);
+    level(0.0, 0.0, 6.0, 6.0, 3.0, 0);
+    bake();
+    var points = mesh.points.ptr;
+    field(-1.0, -1.0, 7.0, 4.0, 7.0, 1.0, 0.5);
+    fill();
+    var e = raasta_heightfield_mark_walkable_from_triangles_climb(h, scene, facets, _RAASTA_FRAC_PI_4, 0.9, 0);
+    raasta_buf_drop(&out);
+    e = e | raasta_heightfield_to_json(h, &out);
+    assert_eq(e, RAASTA_ERR_NONE, "a heightfield and its document");
+    var other: RaastaHeightfield;
+    row = alloc(8 * 3 * FACETS);
+    for (var k = 0; k < 3 * FACETS; k += 1) { store64(row + 8 * k, k); }
+    for (var k = 0; k < 8; k += 1) {
+        var refusals = 0;
+        var anew_each = k == 0 || k == 6;
+        var good = 1;
+        for (var allowed = 0; allowed < 60; allowed += 1) {
+            if (anew_each == 1) { field(-1.0, -1.0, 7.0, 4.0, 7.0, 1.0, 0.5); }
+            if (anew_each == 1) { raasta_buf_drop(_raasta_heightfield_spans(h)); }
+            if (k == 1) { e = raasta_heightfield_from_json(h, out.ptr, out.len, 0); }
+            var live = fl_live_count();
+            var spans = h.spans.ptr;
+            memset(&other, 0xAB, sizeof(RaastaHeightfield));
+            fl_fail_after(allowed);
+            e = try(k, &other);
+            fl_fail_after(-1);
+            if (e == RAASTA_ERR_NONE) { break; }
+            refusals = refusals + 1;
+            good = good && e == RAASTA_ERR_OUT_OF_MEMORY && mesh.points.ptr == points;
+            if (anew_each == 0) { good = good && fl_live_count() == live && h.spans.ptr == spans && h.width == 8; }
+            if (k == 1) { good = good && stands(3, 2, 0) == 1; }
+            if (k == 4) { good = good && other.columns.ptr == 0 && other.spans.ptr == 0 && other.width == 0; }
+            if (anew_each == 1) {              # what there was no memory for is filled when it is asked again
+                e = try(k, &other);
+                good = good && e == RAASTA_ERR_NONE && same_as_told() == 1;
+            }
+        }
+        assert(good == 1 && refusals > 0, "a call without memory");
+        points = mesh.points.ptr;
+        if (k == 4) { raasta_heightfield_drop(&other); }
+    }
+    # Records draw from their own allocator, and give all of it back.
+    raasta_heightfield_drop(h);
+    raasta_nav_mesh_drop(mesh);
+    var live2 = fl_live_count();
+    var a = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    raasta_heightfield_init(h, a);
+    raasta_nav_mesh_init(mesh, a);
+    for (var turn = 0; turn < 2; turn += 1) {
+        field(-1.0, -1.0, 7.0, 4.0, 7.0, 1.0, 0.5);
+        fill();
+        e = raasta_heightfield_from_json(h, out.ptr, out.len, 0) | raasta_heightfield_clone(&other, h);
+        e = e | raasta_bake_from_heightfield(mesh, h, config, 0);
+        assert(e == RAASTA_ERR_NONE && h.columns.owner == a && h.spans.owner == a, "a heightfield's memory");
+        assert(other.columns.owner == a && other.spans.owner == a, "... its copy's");
+        assert_eq(mesh.links.owner == a, 1, "... and its mesh's");
+        raasta_heightfield_drop(&other);
+        bake();
+        assert(mesh.polys.owner == a && mesh.polys.len > 0, "... and that of a whole bake");
+        facets = 0;
+        assert(bake() == 0 && mesh.polys.owner == a, "... of nothing");
+        level(0.0, 0.0, 6.0, 6.0, 0.0, 1);
+    }
+    raasta_heightfield_drop(h);
+    raasta_nav_mesh_drop(mesh);
+    assert(given > 9 && fl_live_count() == live2 && h.spans.owner == a, "nothing of it is left");
+    raasta_heightfield_init(h, 0);
+    raasta_nav_mesh_init(mesh, 0);
+    return 0;
+}
+
+# Whether `h` is filled as the document in `out` says, wherever one can stand.
+fn same_as_told(): i64 {
+    var from: RaastaHeightfield;
+    raasta_heightfield_init(&from, 0);
+    var same = raasta_heightfield_from_json(&from, out.ptr, out.len, 0) == RAASTA_ERR_NONE;
+    for (var i = 0; i < 64 && same == 1; i += 1) {
+        var p, n = raasta_heightfield_spans_at(&from, i % 8, i / 8);
+        same = n == count(i % 8, i / 8);
+        for (var k = 0; k < n && same == 1; k += 1) {
+            var s: *RaastaHeightSpan = _raasta_span_at(p + k * sizeof(RaastaHeightSpan));
+            var t: *RaastaHeightSpan = span(i % 8, i / 8, k);
+            same = s.min_y == t.min_y && s.max_y == t.max_y && s.top == t.top;
+        }
+    }
+    raasta_heightfield_drop(&from);
+    return same;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var f: RaastaHeightfield;
+    var m: RaastaNavMesh;
+    var c: RaastaHeightfieldConfig;
+    h = &f;
+    mesh = &m;
+    config = &c;
+    scene = alloc(FACETS * 36);
+    raasta_heightfield_init(h, 0);
+    raasta_nav_mesh_init(mesh, 0);
+    ported_fields();
+    ported_bakes();
+    ported_rules();
+    exact();
+    columns();
+    refusals();
+    documents();
+    memory();
+    raasta_heightfield_drop(h);
+    raasta_nav_mesh_drop(mesh);
+    raasta_buf_drop(&out);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

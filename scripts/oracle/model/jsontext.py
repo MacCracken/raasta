@@ -45,6 +45,8 @@ INTS = {"i32": (-2 ** 31, 2 ** 31 - 1), "u16": (0, 2 ** 16 - 1), "u32": (0, 2 **
 # Costs that may be infinite (the grid's setter documents it, the others' accept it), and their type with that said; serde_json writes `null`.
 COSTS = {("NavGrid", "costs"): "Vec<cost>", ("NavVolume", "costs"): "Vec<cost>", ("NavPoly", "cost"): "cost", ("NavPoly3D", "cost"): "cost",
          ("OffMeshLink", "cost"): "cost", ("OffMeshLinkDesc", "cost"): "cost", ("TileConnection", "cost"): "cost", ("LayerConnection", "cost"): "cost", ("AreaCostMultiplier", "multipliers"): "Vec<(NavPolyId,cost)>"}
+# Voxels: u16 in 1.x, u32 in the port (ADR 005 row 91).
+VOXELS = {("HeightSpan", "min_y"), ("HeightSpan", "max_y")}
 # Positions that add up: f64 in the port (D1), f32 in 1.x.
 WIDE = {("Agent", "position"), ("RvoAgent", "position")}
 
@@ -61,7 +63,7 @@ def fields(pairs, values, owner="", wide=False, without=()):
     for (name, ty), v in zip(pairs, values, strict=True):
         if name in without:
             continue
-        ty = COSTS.get((owner, name), ty)
+        ty = "u32" if (owner, name) in VOXELS else COSTS.get((owner, name), ty)
         if wide and (owner, name) in WIDE:
             ty = "[f64;2]"
         parts.append((name, text(ty, v, wide)))
@@ -96,6 +98,9 @@ def text(ty, v, wide=False, without=()):
         return ("true" if v else "false"), "b"
     if ty in NEWTYPES:
         return text(NEWTYPES[ty], v, wide)
+    if ty == "HeightSpan" and len(v) == 4:               # the port's own key, after 1.x's: a top that is not the voxel's upper edge (E26)
+        d, t = fields(STRUCTS[ty], v[:3], ty, wide, without)
+        return (d, t) if v[3] == v[1] else (f'{d[:-1]},"top":{text("f64", v[3])[0]}}}', t + "F")
     if ty in STRUCTS:
         return fields(STRUCTS[ty], v, ty, wide, without)
     if ty in ENUMS:

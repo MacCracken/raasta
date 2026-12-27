@@ -22,7 +22,7 @@ One bundle, `dist/raasta.cyr`, and `dist/raasta-parallel.cyr` for `parallel` alo
 | `dstar`, `incremental`, `hpa`, `batch` | M3 | replanning, time-sliced search, hierarchical search, request batching |
 | `plane`, `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `mesh_erode`, `smooth`, `smooth_round`, `corridor` | M4 | the exact sign that all of them decide by; triangulation and merging; the navmesh, its search, obstacles, and erosion, which works out the mesh's walls for string pulling too; string pulling, for a point and, in `smooth_round`, for an agent with a radius; path corridors |
 | `mesh3d`, `tiled`, `multilayer` | M5 | the navmesh in space, in tiles and in layers. Their paths come from one search in `mesh_search`, which asks each kind of mesh for the ways that lead on. In tiles and layers it counts the polygons through all of them, and touches only those that a path comes to |
-| `region_mesh`, `collider_nav`, `heightfield`, `voxel` | M6 | the bakers, and voxel volumes |
+| `region_mesh`, `collider_nav`, `heightfield`, `voxel` | M6 | the bakers, and voxel volumes. Both bakers end in `region_mesh`, which makes polygons of cells: `collider_nav` gives it those that are clear, `heightfield` the ground of each column with its exact height. `voxel` searches in the memory of `grid_search` |
 | `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo`, `crowd` | M7 | steering, agents, formations, collision avoidance and crowds |
 | `parallel`, `debug_draw`, `soorat` | M8 | batches on worker threads; debug geometry; the visualization structs |
 | `bridge` | 2.1.0 | held until the port, its audit and its repairs are done (D19) |

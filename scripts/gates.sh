@@ -262,11 +262,12 @@ if group suites; then
             fail "test-$t (its output differs from ELF's)" "$OUT/steps/test-$t.diff"
         fi
     done
-    # The suites again with the spans compiled in: each is built, on every way out of its function, and no result changes.
+    # The suites again with the spans compiled in: each is built, on every way out of its function, and no result changes. What is
+    # more than without them are the spans, and 1.1.0's one event.
     run test-logging "^$suites passed, 0 failed\$" cyrius test -D RAASTA_LOGGING
     clean test-logging
     spans_are test-logging
-    if ! diff <(told "$OUT/steps/test-elf.out") <(told "$OUT/steps/test-logging.out" | grep -avE '\[(ENTER|EXIT)\] raasta::') > "$OUT/steps/test-logging.diff"; then
+    if ! diff <(told "$OUT/steps/test-elf.out") <(told "$OUT/steps/test-logging.out" | grep -avE '\[(ENTER|EXIT)\] raasta::|\[WARN\] raasta::heightfield: no upward-facing') > "$OUT/steps/test-logging.diff"; then
         fail "test-logging (its output differs from ELF's)" "$OUT/steps/test-logging.diff"
     fi
 fi

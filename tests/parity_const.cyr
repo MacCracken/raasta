@@ -22,8 +22,16 @@ fn _par_const(p, n): (i64, i64) {
         x = _RAASTA_SQRT_2;
         return (1, load64(&x));
     }
+    if (_par_eq(p, n, "raasta::voxel::SQRT_3") == 1) {
+        x = _RAASTA_SQRT_3;
+        return (1, load64(&x));
+    }
     if (_par_eq(p, n, "raasta::mesh::NEAR") == 1) {
         x = _RAASTA_BORDER_NEAR;
+        return (1, load64(&x));
+    }
+    if (_par_eq(p, n, "raasta::heightfield::CLIP_EPS") == 1) {
+        x = _RAASTA_SNAP;
         return (1, load64(&x));
     }
     if (_par_eq(p, n, "raasta::mesh::COS_STEP") == 1) {

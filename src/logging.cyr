@@ -152,4 +152,33 @@ fn _raasta_span(level, name: cstring): i64 {
     if (level <= sakshi_get_level()) { n = strlen(name); }
     return sakshi_span_enter_at(level, name, n);
 }
+
+# Passes on the event of 1.1.0's that the module `target` has at `level`: `target: text`, with the number n in the place
+# of what `text` has in braces.
+fn _raasta_event(level, target: cstring, text: cstring, n): i64 {
+    if (level > sakshi_get_level()) { return 0; }
+    var line[512];
+    var len = strlen(target);
+    memcpy(&line, target, len);
+    memcpy(&line + len, ": ", 2);
+    len = len + 2;
+    var inside = 0;
+    for (var k = 0; load8(text + k) != 0 && len < 480; k += 1) {
+        var c = load8(text + k);
+        if (c == 123) { len = len + fmt_int_buf(n, &line + len); }
+        if (c == 123 || c == 125) {
+            inside = c == 123;
+            continue;
+        }
+        if (inside == 1) { continue; }
+        store8(&line + len, c);
+        len = len + 1;
+    }
+    match level {
+        SK_ERROR => { return sakshi_error(&line, len); }
+        SK_WARN => { return sakshi_warn(&line, len); }
+        _ => { return sakshi_info(&line, len); }
+    }
+    return 0;
+}
 #endif

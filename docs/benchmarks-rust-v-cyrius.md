@@ -69,9 +69,9 @@ Figures are ns per call. "—" is a twin not yet landed, and "— ³" one that h
 | `formation_slots_20` | 143 | — |
 | `influence_stamp_circle` ² | 610 | 1,648 |
 | `influence_decay_100x100` ² | 733 | 1,774 |
-| `collider_nav_20x20` | 28,682 | — |
-| `heightfield_bake_20x20` | 139,810 | — |
-| `heightfield_bake_obstacles` | 278,960 | — |
+| `collider_nav_20x20` | 28,682 | — ³ |
+| `heightfield_bake_20x20` | 139,810 | — ³ |
+| `heightfield_bake_obstacles` | 278,960 | — ³ |
 | `tiled_path_8x8_tiles_long` | 323,770 | — ³ |
 | `tiled_path_32x32_tiles_short` | 3,532 | — ³ |
 | `partial_path_50x50_blocked` | 274,800 | 490,483 |

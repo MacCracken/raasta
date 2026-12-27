@@ -5,7 +5,7 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**469 of 744 tests, 43 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**541 of 744 tests, 46 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
@@ -14,7 +14,7 @@
 | M3 | 77 of 77 | 4 of 4 |  |
 | M4 | 160 of 160 | 15 of 15 |  |
 | M5 | 62 of 62 | 2 of 2 |  |
-| M6 | 0 of 72 | 0 of 3 |  |
+| M6 | 72 of 72 | 3 of 3 |  |
 | M7 | 0 of 145 | 0 of 9 |  |
 | M8 | 0 of 32 |  |  |
 | M9 | 0 of 12 |  | 0 of 4 |
@@ -75,21 +75,21 @@
 | `src/bridge.rs` | `slope_flat` | held | held until 2.1.0: ADR 005 row 16 |
 | `src/bridge.rs` | `slope_steep_impassable` | held | held until 2.1.0: ADR 005 row 16 |
 | `src/bridge.rs` | `slope_moderate` | held | held until 2.1.0: ADR 005 row 16 |
-| `src/collider_nav.rs` | `empty_boundary` | M6 | — |
-| `src/collider_nav.rs` | `simple_rect_no_colliders` | M6 | — |
-| `src/collider_nav.rs` | `rect_with_circle_collider` | M6 | — |
-| `src/collider_nav.rs` | `rect_with_aabb_collider` | M6 | — |
-| `src/collider_nav.rs` | `rect_convenience` | M6 | — |
-| `src/collider_nav.rs` | `with_agent_radius` | M6 | — |
-| `src/collider_nav.rs` | `convex_poly_collider` | M6 | — |
-| `src/collider_nav.rs` | `collider_config_default` | M6 | — |
-| `src/collider_nav.rs` | `collider_shape_serde_roundtrip` | M6 | — |
-| `src/collider_nav.rs` | `full_coverage_collider_blocks_all` | M6 | — |
-| `src/collider_nav.rs` | `point_in_polygon_basic` | M6 | — |
-| `src/collider_nav.rs` | `zero_cell_size_returns_empty_mesh` | M6 | — |
-| `src/collider_nav.rs` | `circle_collider_leaves_a_hole` | M6 | — |
-| `src/collider_nav.rs` | `concave_boundary_is_not_filled_in` | M6 | — |
-| `src/collider_nav.rs` | `open_rectangle_is_a_single_polygon` | M6 | — |
+| `src/collider_nav.rs` | `empty_boundary` | M6 | `tests/collider_nav.tcyr:165` |
+| `src/collider_nav.rs` | `simple_rect_no_colliders` | M6 | `tests/collider_nav.tcyr:168` |
+| `src/collider_nav.rs` | `rect_with_circle_collider` | M6 | `tests/collider_nav.tcyr:172` |
+| `src/collider_nav.rs` | `rect_with_aabb_collider` | M6 | `tests/collider_nav.tcyr:179` |
+| `src/collider_nav.rs` | `rect_convenience` | M6 | `tests/collider_nav.tcyr:188` |
+| `src/collider_nav.rs` | `with_agent_radius` | M6 | `tests/collider_nav.tcyr:175` |
+| `src/collider_nav.rs` | `convex_poly_collider` | M6 | `tests/collider_nav.tcyr:184` |
+| `src/collider_nav.rs` | `collider_config_default` | M6 | `tests/collider_nav.tcyr:197` |
+| `src/collider_nav.rs` | `collider_shape_serde_roundtrip` | M6 | `tests/collider_nav.tcyr:438` |
+| `src/collider_nav.rs` | `full_coverage_collider_blocks_all` | M6 | `tests/collider_nav.tcyr:201` |
+| `src/collider_nav.rs` | `point_in_polygon_basic` | M6 | `tests/collider_nav.tcyr:206` |
+| `src/collider_nav.rs` | `zero_cell_size_returns_empty_mesh` | M6 | `tests/collider_nav.tcyr:214` |
+| `src/collider_nav.rs` | `circle_collider_leaves_a_hole` | M6 | `tests/collider_nav.tcyr:233` |
+| `src/collider_nav.rs` | `concave_boundary_is_not_filled_in` | M6 | `tests/collider_nav.tcyr:268` |
+| `src/collider_nav.rs` | `open_rectangle_is_a_single_polygon` | M6 | `tests/collider_nav.tcyr:279` |
 | `src/corridor.rs` | `corridor_create` | M4 | `tests/corridor.tcyr:178` |
 | `src/corridor.rs` | `corridor_empty` | M4 | `tests/corridor.tcyr:182` |
 | `src/corridor.rs` | `corridor_find` | M4 | `tests/corridor.tcyr:185` |
@@ -303,39 +303,39 @@
 | `src/grid.rs` | `optimal_algorithms_match_reference_on_random_grids` | M2 | `tests/grid_search.tcyr:463` |
 | `src/grid.rs` | `rect_search_matches_find_path` | M2 | `tests/grid_search.tcyr:563` |
 | `src/grid.rs` | `rect_search_stays_inside_its_rectangle` | M2 | `tests/grid_search.tcyr:593` |
-| `src/heightfield.rs` | `heightfield_new` | M6 | — |
-| `src/heightfield.rs` | `heightfield_rasterize_flat` | M6 | — |
-| `src/heightfield.rs` | `heightfield_mark_walkable` | M6 | — |
-| `src/heightfield.rs` | `heightfield_filter_clearance` | M6 | — |
-| `src/heightfield.rs` | `bake_full_pipeline` | M6 | — |
-| `src/heightfield.rs` | `bake_empty_triangles` | M6 | — |
-| `src/heightfield.rs` | `bake_produces_pathable_mesh` | M6 | — |
-| `src/heightfield.rs` | `heightfield_rasterize_indexed` | M6 | — |
-| `src/heightfield.rs` | `heightfield_config_default` | M6 | — |
-| `src/heightfield.rs` | `heightfield_serde_roundtrip` | M6 | — |
-| `src/heightfield.rs` | `heightfield_config_serde_roundtrip` | M6 | — |
-| `src/heightfield.rs` | `steep_slope_not_walkable` | M6 | — |
-| `src/heightfield.rs` | `heightfield_degenerate_triangle` | M6 | — |
-| `src/heightfield.rs` | `heightfield_single_triangle` | M6 | — |
-| `src/heightfield.rs` | `heightfield_cell_size_clamped` | M6 | — |
-| `src/heightfield.rs` | `heightfield_overlapping_triangles` | M6 | — |
-| `src/heightfield.rs` | `mark_walkable_marks_the_triangle_span_not_the_last` | M6 | — |
-| `src/heightfield.rs` | `zero_cell_size_does_not_allocate_huge_grid` | M6 | — |
-| `src/heightfield.rs` | `deserialize_validates_span_grid` | M6 | — |
-| `src/heightfield.rs` | `concave_floor_is_not_filled_in` | M6 | — |
-| `src/heightfield.rs` | `floor_hole_is_not_walkable` | M6 | — |
-| `src/heightfield.rs` | `vertical_triangle_fills_its_column` | M6 | — |
-| `src/heightfield.rs` | `steep_triangle_spans_its_height_within_the_cell` | M6 | — |
-| `src/heightfield.rs` | `thin_wall_blocks_the_floor` | M6 | — |
-| `src/heightfield.rs` | `box_top_is_not_connected_to_the_floor` | M6 | — |
-| `src/heightfield.rs` | `stairs_within_climb_connect_but_a_cliff_does_not` | M6 | — |
-| `src/heightfield.rs` | `cliff_inside_one_region_is_not_crossed` | M6 | — |
-| `src/heightfield.rs` | `erosion_keeps_clear_of_boxes_with_walkable_tops` | M6 | — |
-| `src/heightfield.rs` | `erode_walkable_matches_the_radius_window_rule` | M6 | — |
-| `src/heightfield.rs` | `plane_shortcut_matches_clipping` | M6 | — |
-| `src/heightfield.rs` | `config_without_max_climb_uses_the_default` | M6 | — |
-| `src/heightfield.rs` | `downward_facing_triangles_are_not_walkable` | M6 | — |
-| `src/heightfield.rs` | `overhang_over_a_pit_is_not_walkable` | M6 | — |
+| `src/heightfield.rs` | `heightfield_new` | M6 | `tests/heightfield.tcyr:188` |
+| `src/heightfield.rs` | `heightfield_rasterize_flat` | M6 | `tests/heightfield.tcyr:191` |
+| `src/heightfield.rs` | `heightfield_mark_walkable` | M6 | `tests/heightfield.tcyr:197` |
+| `src/heightfield.rs` | `heightfield_filter_clearance` | M6 | `tests/heightfield.tcyr:214` |
+| `src/heightfield.rs` | `bake_full_pipeline` | M6 | `tests/heightfield.tcyr:302` |
+| `src/heightfield.rs` | `bake_empty_triangles` | M6 | `tests/heightfield.tcyr:312` |
+| `src/heightfield.rs` | `bake_produces_pathable_mesh` | M6 | `tests/heightfield.tcyr:308` |
+| `src/heightfield.rs` | `heightfield_rasterize_indexed` | M6 | `tests/heightfield.tcyr:203` |
+| `src/heightfield.rs` | `heightfield_config_default` | M6 | `tests/heightfield.tcyr:316` |
+| `src/heightfield.rs` | `heightfield_serde_roundtrip` | M6 | `tests/heightfield.tcyr:875` |
+| `src/heightfield.rs` | `heightfield_config_serde_roundtrip` | M6 | `tests/heightfield.tcyr:887` |
+| `src/heightfield.rs` | `steep_slope_not_walkable` | M6 | `tests/heightfield.tcyr:257` |
+| `src/heightfield.rs` | `heightfield_degenerate_triangle` | M6 | `tests/heightfield.tcyr:220` |
+| `src/heightfield.rs` | `heightfield_single_triangle` | M6 | `tests/heightfield.tcyr:320` |
+| `src/heightfield.rs` | `heightfield_cell_size_clamped` | M6 | `tests/heightfield.tcyr:229` |
+| `src/heightfield.rs` | `heightfield_overlapping_triangles` | M6 | `tests/heightfield.tcyr:200` |
+| `src/heightfield.rs` | `mark_walkable_marks_the_triangle_span_not_the_last` | M6 | `tests/heightfield.tcyr:275` |
+| `src/heightfield.rs` | `zero_cell_size_does_not_allocate_huge_grid` | M6 | `tests/heightfield.tcyr:232` |
+| `src/heightfield.rs` | `deserialize_validates_span_grid` | M6 | `tests/heightfield.tcyr:880` |
+| `src/heightfield.rs` | `concave_floor_is_not_filled_in` | M6 | `tests/heightfield.tcyr:329` |
+| `src/heightfield.rs` | `floor_hole_is_not_walkable` | M6 | `tests/heightfield.tcyr:336` |
+| `src/heightfield.rs` | `vertical_triangle_fills_its_column` | M6 | `tests/heightfield.tcyr:241` |
+| `src/heightfield.rs` | `steep_triangle_spans_its_height_within_the_cell` | M6 | `tests/heightfield.tcyr:248` |
+| `src/heightfield.rs` | `thin_wall_blocks_the_floor` | M6 | `tests/heightfield.tcyr:350` |
+| `src/heightfield.rs` | `box_top_is_not_connected_to_the_floor` | M6 | `tests/heightfield.tcyr:359` |
+| `src/heightfield.rs` | `stairs_within_climb_connect_but_a_cliff_does_not` | M6 | `tests/heightfield.tcyr:368` |
+| `src/heightfield.rs` | `cliff_inside_one_region_is_not_crossed` | M6 | `tests/heightfield.tcyr:390` |
+| `src/heightfield.rs` | `erosion_keeps_clear_of_boxes_with_walkable_tops` | M6 | `tests/heightfield.tcyr:410` |
+| `src/heightfield.rs` | `erode_walkable_matches_the_radius_window_rule` | M6 | `tests/heightfield.tcyr:445` |
+| `src/heightfield.rs` | `plane_shortcut_matches_clipping` | M6 | `tests/heightfield.tcyr:472` |
+| `src/heightfield.rs` | `config_without_max_climb_uses_the_default` | M6 | `tests/heightfield.tcyr:899` |
+| `src/heightfield.rs` | `downward_facing_triangles_are_not_walkable` | M6 | `tests/heightfield.tcyr:287` |
+| `src/heightfield.rs` | `overhang_over_a_pit_is_not_walkable` | M6 | `tests/heightfield.tcyr:418` |
 | `src/hpa.rs` | `cluster_of_basic` | M3 | `tests/hpa.tcyr:123` |
 | `src/hpa.rs` | `cluster_dimensions` | M3 | `tests/hpa.tcyr:123` |
 | `src/hpa.rs` | `entrances_open_grid` | M3 | `tests/hpa.tcyr:133` |
@@ -583,14 +583,14 @@
 | `src/query.rs` | `query_many_sequential` | M2 | `tests/query.tcyr:83` |
 | `src/query.rs` | `query_with_mismatched_grid_does_not_panic` | M2 | `tests/query.tcyr:88` |
 | `src/query.rs` | `query_cheap_cells_stay_optimal` | M2 | `tests/query.tcyr:96` |
-| `src/region_mesh.rs` | `full_grid_is_one_rectangle` | M6 | — |
-| `src/region_mesh.rs` | `hole_is_excluded_and_ring_is_connected` | M6 | — |
-| `src/region_mesh.rs` | `corner_contact_is_not_a_neighbor` | M6 | — |
-| `src/region_mesh.rs` | `t_junction_neighbors_are_linked` | M6 | — |
-| `src/region_mesh.rs` | `different_regions_are_kept_separate` | M6 | — |
-| `src/region_mesh.rs` | `empty_grid_is_empty_mesh` | M6 | — |
-| `src/region_mesh.rs` | `seams_are_neither_merged_nor_linked` | M6 | — |
-| `src/region_mesh.rs` | `partially_connected_edges_are_split` | M6 | — |
+| `src/region_mesh.rs` | `full_grid_is_one_rectangle` | M6 | `tests/region_mesh.tcyr:128` |
+| `src/region_mesh.rs` | `hole_is_excluded_and_ring_is_connected` | M6 | `tests/region_mesh.tcyr:131` |
+| `src/region_mesh.rs` | `corner_contact_is_not_a_neighbor` | M6 | `tests/region_mesh.tcyr:135` |
+| `src/region_mesh.rs` | `t_junction_neighbors_are_linked` | M6 | `tests/region_mesh.tcyr:138` |
+| `src/region_mesh.rs` | `different_regions_are_kept_separate` | M6 | `tests/region_mesh.tcyr:148` |
+| `src/region_mesh.rs` | `empty_grid_is_empty_mesh` | M6 | `tests/region_mesh.tcyr:153` |
+| `src/region_mesh.rs` | `seams_are_neither_merged_nor_linked` | M6 | `tests/region_mesh.tcyr:159` |
+| `src/region_mesh.rs` | `partially_connected_edges_are_split` | M6 | `tests/region_mesh.tcyr:168` |
 | `src/rvo.rs` | `agents_moving_apart_no_constraint` | M7 | — |
 | `src/rvo.rs` | `head_on_collision_produces_constraint` | M7 | — |
 | `src/rvo.rs` | `overlapping_agents` | M7 | — |
@@ -738,22 +738,22 @@
 | `src/triangulate.rs` | `closed_ring_input_is_fully_triangulated` | M4 | `tests/triangulate.tcyr:196` |
 | `src/triangulate.rs` | `consecutive_duplicates_are_skipped` | M4 | `tests/triangulate.tcyr:205` |
 | `src/triangulate.rs` | `cw_triangle_is_returned_ccw` | M4 | `tests/triangulate.tcyr:213` |
-| `src/voxel.rs` | `basic_3d_path` | M6 | — |
-| `src/voxel.rs` | `same_start_goal` | M6 | — |
-| `src/voxel.rs` | `blocked_path` | M6 | — |
-| `src/voxel.rs` | `vertical_movement` | M6 | — |
-| `src/voxel.rs` | `not_navigable_start_goal` | M6 | — |
-| `src/voxel.rs` | `world_voxel_conversion_roundtrip` | M6 | — |
-| `src/voxel.rs` | `serde_roundtrip` | M6 | — |
-| `src/voxel.rs` | `voxel_1x1x1` | M6 | — |
-| `src/voxel.rs` | `voxel_cost_aware` | M6 | — |
-| `src/voxel.rs` | `voxel_all_blocked` | M6 | — |
-| `src/voxel.rs` | `voxel_large_volume` | M6 | — |
-| `src/voxel.rs` | `voxel_cell_size_clamped` | M6 | — |
-| `src/voxel.rs` | `diagonal_moves_do_not_cut_corners` | M6 | — |
-| `src/voxel.rs` | `huge_dimensions_do_not_panic` | M6 | — |
-| `src/voxel.rs` | `deserialize_validates_buffers` | M6 | — |
-| `src/voxel.rs` | `find_path_optimal_with_cheap_cells` | M6 | — |
+| `src/voxel.rs` | `basic_3d_path` | M6 | `tests/voxel.tcyr:83` |
+| `src/voxel.rs` | `same_start_goal` | M6 | `tests/voxel.tcyr:86` |
+| `src/voxel.rs` | `blocked_path` | M6 | `tests/voxel.tcyr:89` |
+| `src/voxel.rs` | `vertical_movement` | M6 | `tests/voxel.tcyr:93` |
+| `src/voxel.rs` | `not_navigable_start_goal` | M6 | `tests/voxel.tcyr:97` |
+| `src/voxel.rs` | `world_voxel_conversion_roundtrip` | M6 | `tests/voxel.tcyr:143` |
+| `src/voxel.rs` | `serde_roundtrip` | M6 | `tests/voxel.tcyr:150` |
+| `src/voxel.rs` | `voxel_1x1x1` | M6 | `tests/voxel.tcyr:104` |
+| `src/voxel.rs` | `voxel_cost_aware` | M6 | `tests/voxel.tcyr:107` |
+| `src/voxel.rs` | `voxel_all_blocked` | M6 | `tests/voxel.tcyr:115` |
+| `src/voxel.rs` | `voxel_large_volume` | M6 | `tests/voxel.tcyr:119` |
+| `src/voxel.rs` | `voxel_cell_size_clamped` | M6 | `tests/voxel.tcyr:163` |
+| `src/voxel.rs` | `diagonal_moves_do_not_cut_corners` | M6 | `tests/voxel.tcyr:122` |
+| `src/voxel.rs` | `huge_dimensions_do_not_panic` | M6 | `tests/voxel.tcyr:170` |
+| `src/voxel.rs` | `deserialize_validates_buffers` | M6 | `tests/voxel.tcyr:173` |
+| `src/voxel.rs` | `find_path_optimal_with_cheap_cells` | M6 | `tests/voxel.tcyr:130` |
 | `tests/integration.rs` | `grid_pathfinding_end_to_end` | M9 | — |
 | `tests/integration.rs` | `navmesh_pathfinding_end_to_end` | M9 | — |
 | `tests/integration.rs` | `grid_flow_field_end_to_end` | M9 | — |
@@ -815,9 +815,9 @@
 | `benches/benchmarks.rs` | `formation_slots_20` | M7 | — |
 | `benches/benchmarks.rs` | `influence_stamp_circle` | M2 | `tests/influence.bcyr:39` |
 | `benches/benchmarks.rs` | `influence_decay_100x100` | M2 | `tests/influence.bcyr:51` |
-| `benches/benchmarks.rs` | `collider_nav_20x20` | M6 | — |
-| `benches/benchmarks.rs` | `heightfield_bake_20x20` | M6 | — |
-| `benches/benchmarks.rs` | `heightfield_bake_obstacles` | M6 | — |
+| `benches/benchmarks.rs` | `collider_nav_20x20` | M6 | `tests/bake.bcyr:180` |
+| `benches/benchmarks.rs` | `heightfield_bake_20x20` | M6 | `tests/bake.bcyr:188` |
+| `benches/benchmarks.rs` | `heightfield_bake_obstacles` | M6 | `tests/bake.bcyr:191` |
 | `benches/benchmarks.rs` | `tiled_path_8x8_tiles_long` | M5 | `tests/tiled.bcyr:150` |
 | `benches/benchmarks.rs` | `tiled_path_32x32_tiles_short` | M5 | `tests/tiled.bcyr:155` |
 | `benches/benchmarks.rs` | `partial_path_50x50_blocked` | M2 | `tests/grid.bcyr:156` |

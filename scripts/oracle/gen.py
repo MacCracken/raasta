@@ -34,7 +34,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from emit import batch as emit_batch, dstar as emit_dstar, grid as emit_grid, grid_search as emit_search, incremental as emit_incremental  # noqa: E402
+from emit import heightfield as emit_heightfield  # noqa: E402
 from emit import hpa as emit_hpa, influence as emit_influence, json as emit_json, logging as emit_logging, path as emit_path, query as emit_query  # noqa: E402
+from emit import collider_nav as emit_colliders  # noqa: E402
 from emit import corridor as emit_corridor  # noqa: E402
 from emit import mesh as emit_mesh  # noqa: E402
 from emit import mesh3d as emit_mesh3d  # noqa: E402
@@ -46,7 +48,9 @@ from emit import offmesh as emit_offmesh  # noqa: E402
 from emit import smooth as emit_smooth  # noqa: E402
 from emit import tiled as emit_tiled  # noqa: E402
 from emit import triangulate as emit_triangulate  # noqa: E402
+from emit import voxel as emit_voxel  # noqa: E402
 from model import num as N  # noqa: E402
+from model.bake import SNAP  # noqa: E402
 from model.erode import COS_STEP  # noqa: E402
 from model.grid import to_i32  # noqa: E402
 from model.plane import NEAR as BORDER_NEAR  # noqa: E402
@@ -66,7 +70,9 @@ CONSTANTS = (
     ("std::f32::consts", "TAU", "_RAASTA_TAU", math.tau, "2π, Rust's TAU."),
     ("std::f32::consts", "FRAC_PI_4", "_RAASTA_FRAC_PI_4", math.pi / 4, "π/4, Rust's FRAC_PI_4: 45 degrees."),
     ("std::f32::consts", "SQRT_2", "_RAASTA_SQRT_2", math.sqrt(2.0), "√2, Rust's SQRT_2: the length of a diagonal step."),
+    ("raasta::voxel", "SQRT_3", "_RAASTA_SQRT_3", math.sqrt(3.0), "√3: the length of a step along three axes."),
     ("raasta::mesh", "NEAR", "_RAASTA_BORDER_NEAR", BORDER_NEAR, "10⁻⁴: how far apart, in world units, the borders of two polygons may be and still count as one."),
+    ("raasta::heightfield", "CLIP_EPS", "_RAASTA_SNAP", SNAP, "10⁻⁴ of a cell or a voxel: what is nearer than this to a side of one is on it."),
     ("raasta::mesh", "COS_STEP", "_RAASTA_COS_STEP", COS_STEP, "The cosine of 22.5° less 2⁻⁴⁰: the most of an arc that one segment stands for."),
 )
 
@@ -224,7 +230,8 @@ COMMITTED = {"src/constants.cyr": constants_file, "tests/parity_const.cyr": pari
 MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit, emit_logging.emit, emit_grid.emit,
            emit_search.emit, emit_query.emit, emit_influence.emit, emit_dstar.emit, emit_incremental.emit, emit_batch.emit, emit_hpa.emit,
            emit_triangulate.emit, emit_mesh.emit, emit_offmesh.emit, emit_mesh_search.emit, emit_mesh_carve.emit,
-           emit_mesh_erode.emit, emit_smooth.emit, emit_corridor.emit, emit_mesh3d.emit, emit_tiled.emit, emit_multilayer.emit)
+           emit_mesh_erode.emit, emit_smooth.emit, emit_corridor.emit, emit_mesh3d.emit, emit_tiled.emit, emit_multilayer.emit,
+           emit_colliders.region_mesh, emit_colliders.collider_nav, emit_heightfield.emit, emit_voxel.emit)
 
 
 def committed():

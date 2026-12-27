@@ -1,0 +1,471 @@
+# collider_nav.fcyr — random boundaries and colliders, under `cyrius fuzz --poison=ab --bounds`.
+#
+# Everything lies on whole numbers of half cells, so whole numbers know which cells are clear, whatever the size of a
+# cell is as an f32: what touches a cell is not in it. The mesh has to cover these cells once each and no others, and
+# polygons are neighbours just where their cells are. Documents that were damaged are refused or read, and memory that
+# runs out changes nothing. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/region_mesh.cyr"
+include "src/collider_nav.cyr"
+
+const ROUNDS = 2500;
+const SIDE = 14;                   # cells along a side, and a column to spare
+const MOST = 196;                  # SIDE times SIDE
+const SHAPES = 6;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # calls that memory was refused to
+var parted = 0;                    # meshes of more than one polygon
+var empty = 0;                     # meshes without any
+var islands = 0;                   # cells left out with their small regions
+var read = 0;                      # damaged documents that could be read
+var broken = 0;                    # and those that could not
+
+var half: f64 = 1.0;               # half a cell
+var low_x = 0;                     # the boundary's least corner, in half cells from (0, 0)
+var low_y = 0;
+var pad = 0;                       # the agent's radius in half cells
+var clear: i64[MOST];              # whether a cell is
+var owner: i64[MOST];              # the polygon over it, or -1
+var todo: i64[MOST];
+
+var mesh: *RaastaNavMesh = 0;
+var shapes = 0;                    # the address of SHAPES colliders
+var many = 0;
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# The larger of two numbers.
+fn most(a, b): i64 {
+    if (a > b) { return a; }
+    return b;
+}
+
+# The collider at place k.
+fn shape(k): *RaastaColliderShape { return _raasta_collider_at(shapes + k * sizeof(RaastaColliderShape)); }
+
+# Puts the point (x, y), in half cells from the boundary's least corner, at p.
+fn put(p: *HVec2f, x, y): i64 {
+    p.x = f64_from(low_x + x) * half;
+    p.y = f64_from(low_y + y) * half;
+    return 0;
+}
+
+# Closes the cells that the box from (x0, y0) to (x1, y1) reaches into, grown by `reach`, all in half cells.
+fn close(x0, y0, x1, y1, reach): i64 {
+    for (var i = 0; i < MOST; i += 1) {
+        var x = 2 * (i % SIDE);
+        var y = 2 * (i / SIDE);
+        if (reach == 0) {
+            if (x0 < x + 2 && x1 > x && y0 < y + 2 && y1 > y) { clear[i] = 0; }
+            continue;
+        }
+        var dx = most(most(x0 - x - 2, x - x1), 0);
+        var dy = most(most(y0 - y - 2, y - y1), 0);
+        if (dx * dx + dy * dy < reach * reach) { clear[i] = 0; }
+    }
+    return 0;
+}
+
+# Whether all of the four corners of the cell at (x, y) are on the outer side of the line from a to b, or on it, for a
+# triangle that lies left of it.
+fn beyond(ax, ay, bx, by, x, y): i64 {
+    for (var k = 0; k < 4; k += 1) {
+        if ((bx - ax) * (y + 2 * (k / 2) - ay) - (by - ay) * (x + 2 * (k % 2) - ax) > 0) { return 0; }
+    }
+    return 1;
+}
+
+# Adds a triangle, which has no radius round it, and closes its cells.
+fn wedge(): i64 {
+    var x: i64[3];
+    var y: i64[3];
+    for (var k = 0; k < 3; k += 1) {
+        x[k] = below(30) - 2;
+        y[k] = below(30) - 2;
+    }
+    var turn = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);
+    if (turn == 0) { return 0; }
+    if (turn < 0) {
+        var t = x[1];
+        x[1] = x[2];
+        x[2] = t;
+        t = y[1];
+        y[1] = y[2];
+        y[2] = t;
+    }
+    var points: i64[3];
+    for (var k = 0; k < 3; k += 1) { put(&points + 8 * k, x[k], y[k]); }
+    if (below(2) == 0) {                       # clockwise is a triangle too
+        var p = points[0];
+        points[0] = points[2];
+        points[2] = p;
+    }
+    expect(raasta_collider_shape_convex_poly(shape(many), &points, 3) == RAASTA_ERR_NONE, "a triangle");
+    many = many + 1;
+    var x0 = 99;
+    var x1 = -99;
+    var y0 = 99;
+    var y1 = -99;
+    for (var k = 0; k < 3; k += 1) {
+        if (x[k] < x0) { x0 = x[k]; }
+        if (x[k] > x1) { x1 = x[k]; }
+        if (y[k] < y0) { y0 = y[k]; }
+        if (y[k] > y1) { y1 = y[k]; }
+    }
+    for (var i = 0; i < MOST; i += 1) {
+        var u = 2 * (i % SIDE);
+        var v = 2 * (i / SIDE);
+        if (x1 <= u || x0 >= u + 2 || y1 <= v || y0 >= v + 2) { continue; }
+        var off = 0;
+        for (var k = 0; k < 3; k += 1) { off = off | beyond(x[k], y[k], x[(k + 1) % 3], y[(k + 1) % 3], u, v); }
+        if (off == 0) { clear[i] = 0; }
+    }
+    return 0;
+}
+
+# Adds a collider, and closes its cells.
+fn collide(): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    var x0 = below(30) - 2;
+    var y0 = below(30) - 2;
+    var x1 = x0 + below(9) * below(2);
+    var y1 = y0 + below(9) * below(2);
+    var way = below(5);
+    if (way == 4) {
+        if (pad == 0) { return wedge(); }
+        way = 0;
+    }
+    # A box that a negative radius leaves no width is a line, or nothing at all: that is for the last bit of its f32s.
+    if (way == 1 && x1 - x0 == -2 * pad && pad < 0) { x1 = x1 + 1; }
+    if (way == 1 && y1 - y0 == -2 * pad && pad < 0) { y1 = y1 + 1; }
+    put(&a, x0, y0);
+    put(&b, x1, y1);
+    if (way == 0) {                            # a disc
+        var radius = below(7);
+        raasta_collider_shape_circle(shape(many), &a, f64_from(radius) * half);
+        many = many + 1;
+        if (radius + pad >= 0) { close(x0, y0, x0, y0, radius + pad); }
+        return 0;
+    }
+    if (way == 1) {                            # a box, which a negative radius makes smaller
+        raasta_collider_shape_aabb(shape(many), &a, &b);
+        many = many + 1;
+        if (pad >= 0) { return close(x0, y0, x1, y1, pad); }
+        if (x0 - pad <= x1 + pad && y0 - pad <= y1 + pad) { close(x0 - pad, y0 - pad, x1 + pad, y1 + pad, 0); }
+        return 0;
+    }
+    var points: i64[4];
+    var n = 4;
+    put(&points, x0, y0);
+    put(&points + 8, x1, y0);
+    put(&points + 16, x1, y1);
+    put(&points + 24, x0, y1);
+    if (way == 3) {                            # a wall along an axis
+        if (below(2) == 0) { x1 = x0; } else { y1 = y0; }
+        put(&points + 8, x1, y1);
+        n = 2;
+    }
+    expect(raasta_collider_shape_convex_poly(shape(many), &points, n) == RAASTA_ERR_NONE, "a polygon");
+    many = many + 1;
+    return close(x0, y0, x1, y1, most(pad, 0));
+}
+
+# Makes a boundary, an L or a rectangle, at `ring`, and opens the cells inside. Returns how many corners it has.
+fn enclose(ring): i64 {
+    var x = 2 + below(25);
+    var y = 2 + below(25);
+    var u = 1 + below(x);
+    var v = 1 + below(y);
+    if (below(2) == 0) {
+        u = x;
+        v = y;
+    }
+    var corners: i64[6];
+    put(&corners, 0, 0);
+    put(&corners + 8, x, 0);
+    put(&corners + 16, x, v);
+    put(&corners + 24, u, v);
+    put(&corners + 32, u, y);
+    put(&corners + 40, 0, y);
+    var from = below(6);
+    var back = below(2);
+    for (var k = 0; k < 6; k += 1) {
+        var i = (from + k) % 6;
+        if (back == 1) { i = 5 - i; }
+        store64(ring + 8 * k, corners[i]);
+    }
+    for (var i = 0; i < MOST; i += 1) {
+        var right = 2 * (i % SIDE) + 2;
+        var top = 2 * (i / SIDE) + 2;
+        clear[i] = (right <= x && top <= v) || (right <= u && top <= y);
+    }
+    return 6;
+}
+
+# Closes the regions of fewer than `least` cells.
+fn drop_small(least): i64 {
+    for (var i = 0; i < MOST; i += 1) { owner[i] = 0; }                     # 1 when it was seen
+    for (var start = 0; start < MOST; start += 1) {
+        if (clear[start] == 0 || owner[start] == 1) { continue; }
+        var n = 1;
+        todo[0] = start;
+        owner[start] = 1;
+        for (var k = 0; k < n; k += 1) {
+            for (var way = 0; way < 4; way += 1) {
+                var j = beside(todo[k], way);
+                if (j < 0) { continue; }
+                if (clear[j] == 0 || owner[j] == 1) { continue; }
+                owner[j] = 1;
+                todo[n] = j;
+                n = n + 1;
+            }
+        }
+        if (n >= least) { continue; }
+        islands = islands + n;
+        for (var k = 0; k < n; k += 1) { clear[todo[k]] = 0; }
+    }
+    return 0;
+}
+
+# The cell beside the cell i: to the right, to the left, above and below; or -1.
+fn beside(i, way): i64 {
+    if (way == 0 && i % SIDE + 1 < SIDE) { return i + 1; }
+    if (way == 1 && i % SIDE > 0) { return i - 1; }
+    if (way == 2 && i + SIDE < MOST) { return i + SIDE; }
+    if (way == 3 && i >= SIDE) { return i - SIDE; }
+    return -1;
+}
+
+# The whole number of cells that `x` is from `low`, in half cells, or -1 when it is none.
+fn whole(x: f64, low): i64 {
+    var k: f64 = x / (2.0 * half) - f64_from(low) / 2.0;
+    var n = f64_to(f64_floor(k + 0.5));
+    if (f64_abs(k - f64_from(n)) > 0.001 || n < 0 || n > SIDE) { return -1; }
+    return n;
+}
+
+# Holds the mesh to the cells.
+fn judge(): i64 {
+    for (var i = 0; i < MOST; i += 1) { owner[i] = -1; }
+    for (var k = 0; k < mesh.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, k);
+        if (p.id != k || p.vertices.len != 4 || p.cost != 1.0 || p.layer != 0) { return expect(0, "a polygon"); }
+        var a: *HVec2f = _raasta_vec2_at(p.vertices.ptr);
+        var b: *HVec2f = _raasta_vec2_at(p.vertices.ptr + 16);
+        var x0 = whole(a.x, low_x);
+        var y0 = whole(a.y, low_y);
+        var x1 = whole(b.x, low_x);
+        var y1 = whole(b.y, low_y);
+        var c: *HVec2f = _raasta_vec2_at(p.vertices.ptr + 8);
+        var d: *HVec2f = _raasta_vec2_at(p.vertices.ptr + 24);
+        if (c.x != b.x || c.y != a.y || d.x != a.x || d.y != b.y) { return expect(0, "a rectangle"); }
+        if (x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0) { return expect(0, "... of whole cells"); }
+        for (var i = 0; i < (x1 - x0) * (y1 - y0); i += 1) {
+            var at = (y0 + i / (x1 - x0)) * SIDE + x0 + i % (x1 - x0);
+            if (owner[at] >= 0) { return expect(0, "no cell twice"); }
+            owner[at] = k;
+        }
+    }
+    for (var i = 0; i < MOST; i += 1) {
+        if ((owner[i] >= 0) != (clear[i] == 1)) { return expect(0, "the cells that are clear, and no others"); }
+    }
+    for (var k = 0; k < mesh.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, k);
+        var last = -1;
+        for (var j = 0; j < p.neighbors.len; j += 1) {
+            var other = load64(p.neighbors.ptr + 8 * j);
+            if (other <= last) { return expect(0, "neighbours in order"); }
+            last = other;
+        }
+        for (var i = 0; i < MOST; i += 1) {    # each neighbour's cell has to be listed, and is counted off once
+            if (owner[i] != k) { continue; }
+            for (var way = 0; way < 4; way += 1) {
+                var j = beside(i, way);
+                if (j < 0) { continue; }
+                if (owner[j] == k || owner[j] < 0) { continue; }
+                if (listed(p, owner[j]) == 0) { return expect(0, "a neighbour for every border"); }
+            }
+        }
+        for (var j = 0; j < p.neighbors.len; j += 1) {
+            if (touch(k, load64(p.neighbors.ptr + 8 * j)) == 0) { return expect(0, "a border for every neighbour"); }
+        }
+    }
+    return 0;
+}
+
+# Whether the polygon p lists `id`.
+fn listed(p: *RaastaNavPoly, id): i64 { return _raasta_ids_have(_raasta_nav_poly_beside(p), id); }
+
+# Whether a cell of the polygon a lies beside one of the polygon b.
+fn touch(a, b): i64 {
+    for (var i = 0; i < MOST; i += 1) {
+        if (owner[i] != a) { continue; }
+        for (var way = 0; way < 4; way += 1) {
+            var j = beside(i, way);
+            if (j < 0) { continue; }
+            if (owner[j] == b) { return 1; }
+        }
+    }
+    return 0;
+}
+
+# The side of a cell, as a decimal.
+fn decimal(k): f64 {
+    if (k == 0) { return 0.1; }
+    if (k == 1) { return 0.3; }
+    if (k == 2) { return 0.7; }
+    if (k == 3) { return 0.25; }
+    if (k == 4) { return 1.5; }
+    if (k == 5) { return 0.00001; }
+    return 12000.0;
+}
+
+# One boundary with its colliders.
+fn round(): i64 {
+    var ring: i64[6];
+    var config: RaastaColliderNavConfig;
+    half = decimal(below(7)) / 2.0;
+    low_x = 2 * (below(41) - 20);
+    low_y = 2 * (below(41) - 20);
+    pad = below(5) * below(2);
+    if (below(8) == 0) { pad = -1 - below(3); }
+    many = 0;
+    var n = enclose(&ring);
+    for (var k = below(SHAPES); k > 0; k -= 1) { collide(); }
+    config.cell_size = 2.0 * half;
+    config.agent_radius = f64_from(pad) * half;
+    config.min_region_area = below(5);
+    drop_small(config.min_region_area);
+    var had = mesh.polys.len;
+    var points = mesh.points.ptr;
+    if (below(3) == 0) { fl_fail_after(below(12)); }
+    var e = raasta_navmesh_from_colliders(mesh, &ring, n, shapes, many, &config, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(mesh.polys.len == had && mesh.points.ptr == points, "a bake without memory changes nothing");
+        e = raasta_navmesh_from_colliders(mesh, &ring, n, shapes, many, &config, 0);
+    }
+    expect(e == RAASTA_ERR_NONE, "a bake");
+    parted = parted + (mesh.polys.len > 1);
+    empty = empty + (mesh.polys.len == 0);
+    judge();
+    if (many > 0) { documents(shape(below(many))); }
+    return 0;
+}
+
+# Changes, drops or doubles a few bytes of `b`.
+fn damage(b: *RaastaBuf): i64 {
+    for (var more = 1 + below(2); more > 0 && b.len > 1; more -= 1) {
+        var i = below(b.len);
+        var way = below(4);
+        if (way == 0) {
+            store8(b.ptr + i, load8("[]{},:\"-0123456789.eE+nul " + below(26)));
+        } elif (way == 1) {
+            for (var k = i; k + 1 < b.len; k += 1) { store8(b.ptr + k, load8(b.ptr + k + 1)); }
+            b.len = b.len - 1;
+        } else {
+            store8(b.ptr + i, load8(b.ptr + below(b.len)));
+        }
+    }
+    return 0;
+}
+
+# Writes the shape, reads it, and reads it once more with bytes that were changed.
+fn documents(s: *RaastaColliderShape): i64 {
+    var file: RaastaBuf;
+    var text: RaastaBuf;
+    var other: RaastaColliderShape;
+    raasta_buf_init(&file, 0);
+    raasta_buf_init(&text, 0);
+    raasta_collider_shape_init(&other, 0);
+    expect(raasta_collider_shape_to_json(s, &file) == RAASTA_ERR_NONE, "a document");
+    var e = raasta_collider_shape_from_json(&other, file.ptr, file.len, 0);
+    e = e | raasta_collider_shape_to_json(&other, &text);
+    var same = e == RAASTA_ERR_NONE && text.len == file.len;
+    if (same == 1) { same = memeq(text.ptr, file.ptr, file.len); }
+    expect(same, "a document is read as it was written");
+    damage(&file);
+    var kind = other.kind;
+    var n = other.vertices.len;
+    e = raasta_collider_shape_from_json(&other, file.ptr, file.len, 0);
+    if (e == RAASTA_ERR_NONE) {
+        read = read + 1;
+    } else {
+        broken = broken + 1;
+        same = e == RAASTA_ERR_DESERIALIZE && other.kind == kind && other.vertices.len == n;
+        expect(same, "what cannot be read changes nothing");
+    }
+    raasta_collider_shape_drop(&other);
+    raasta_buf_drop(&file);
+    return raasta_buf_drop(&text);
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    mesh = &m;
+    shapes = alloc(SHAPES * sizeof(RaastaColliderShape));
+    for (var k = 0; k < SHAPES; k += 1) { raasta_collider_shape_init(shape(k), 0); }
+    raasta_nav_mesh_init(mesh, 0);
+    for (var i = 0; i < ROUNDS; i += 1) { round(); }
+    raasta_nav_mesh_drop(mesh);
+    for (var k = 0; k < SHAPES; k += 1) { raasta_collider_shape_drop(shape(k)); }
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(parted > ROUNDS / 3 && empty > ROUNDS / 60 && islands > ROUNDS / 30, "every kind of mesh");
+    expect(refusals > ROUNDS / 10 && read > ROUNDS / 30 && broken > ROUNDS / 4, "... and of document");
+    if (bad > 0) {
+        var counts: i64[6];
+        counts[0] = parted;
+        counts[1] = empty;
+        counts[2] = islands;
+        counts[3] = refusals;
+        counts[4] = read;
+        counts[5] = broken;
+        for (var k = 0; k < 6; k += 1) {
+            print_num(counts[k]);
+            println(" parted, empty, islands, refusals, read or broken, in this order");
+        }
+        return 1;
+    }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

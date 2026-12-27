@@ -583,6 +583,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-26**: the maintainer: "Do step 1, then stop: M6". M6 is done, in one part: cells made into polygons, colliders, heightfields and voxel volumes. It brought up no choice. Its
+  differences from 1.1.0 are rows 150 to 152, how answers and refusals come out, beside rows 87 to 104 of P4. Two answers of the model were wrong and are corrected ([`port-parity.md`](port-parity.md)).
 - **2026-12-26**: M5's third part is done, and with it M5: the mesh in layers. It brought up no choice. Its differences from 1.1.0 are rows 147, how answers and refusals come out;
   148, that no connection leads over a polygon that is nowhere, which P4's model did not know; and 149, the keys of its document. The three modules share the search of `mesh_search`.
 - **2026-12-26**: M5's second part is done: the mesh in tiles. It brought up no choice. Its differences from 1.1.0 are rows 145, how answers and refusals come out, and

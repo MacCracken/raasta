@@ -27,8 +27,14 @@ const _RAASTA_FRAC_PI_4 = 0.7853981633974483;
 # √2, Rust's SQRT_2: the length of a diagonal step.
 const _RAASTA_SQRT_2 = 1.4142135623730951;
 
+# √3: the length of a step along three axes.
+const _RAASTA_SQRT_3 = 1.7320508075688772;
+
 # 10⁻⁴: how far apart, in world units, the borders of two polygons may be and still count as one.
 const _RAASTA_BORDER_NEAR = 0.0001;
+
+# 10⁻⁴ of a cell or a voxel: what is nearer than this to a side of one is on it.
+const _RAASTA_SNAP = 0.0001;
 
 # The cosine of 22.5° less 2⁻⁴⁰: the most of an arc that one segment stands for.
 const _RAASTA_COS_STEP = 0.9238795325103772;
@@ -126,6 +132,9 @@ const _RAASTA_BUF_MAX = 1099511627776;
 
 # The longest text of an f32, which is Rust's `{}` of the negative smallest subnormal: 48 bytes.
 const _RAASTA_F32_TEXT = 48;
+
+# The longest that serde_json writes of an f64: 17 digits with a sign, a point and an exponent, 24 bytes.
+const _RAASTA_F64_TEXT = 32;
 
 # Makes `b` empty, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing: use it on a new
 # record, and raasta_buf_drop on one that holds memory. Returns RAASTA_ERR_NONE.
@@ -617,6 +626,13 @@ fn _raasta_json_put_f32(out: *RaastaBuf, x: f32): i64 {
     return _raasta_buf_append(out, &text, fmt_f32_serde_buf(load32(&x), &text), 1);
 }
 
+# _raasta_json_put_f32 for an f64.
+#must_use
+fn _raasta_json_put_f64(out: *RaastaBuf, x: f64): i64 {
+    var text[_RAASTA_F64_TEXT];
+    return _raasta_buf_append(out, &text, fmt_float_serde_buf(load64(&x), &text), 1);
+}
+
 # Appends the `n` f32s at `p` as an array: a vector, or a list of numbers.
 #must_use
 fn _raasta_json_put_f32s(out: *RaastaBuf, p, n): i64 {
@@ -778,6 +794,18 @@ fn _raasta_json_f32(r: *RaastaJson, v): f32 {
     var wide: f64 = bayan_json_v_float(v);
     if (f64_is_finite(wide) == 0) { _raasta_json_refuse(r, "the number is out of range"); }
     x = f32_parse_n(r.doc + at, bayan_json_v_num_len(v));
+    return x;
+}
+
+# The node `v` as an f64, which is what bayan makes of its text. One past the f64s is refused.
+fn _raasta_json_f64(r: *RaastaJson, v): f64 {
+    var x: f64 = 0.0;                          # lit: no number
+    if (bayan_json_v_num_pos(v) < 0) {
+        _raasta_json_not(r, v, "expected a number");
+        return x;
+    }
+    x = bayan_json_v_float(v);
+    if (f64_is_finite(x) == 0) { _raasta_json_refuse(r, "the number is out of range"); }
     return x;
 }
 
@@ -1404,6 +1432,35 @@ fn _raasta_span(level, name: cstring): i64 {
     if (level <= sakshi_get_level()) { n = strlen(name); }
     return sakshi_span_enter_at(level, name, n);
 }
+
+# Passes on the event of 1.1.0's that the module `target` has at `level`: `target: text`, with the number n in the place
+# of what `text` has in braces.
+fn _raasta_event(level, target: cstring, text: cstring, n): i64 {
+    if (level > sakshi_get_level()) { return 0; }
+    var line[512];
+    var len = strlen(target);
+    memcpy(&line, target, len);
+    memcpy(&line + len, ": ", 2);
+    len = len + 2;
+    var inside = 0;
+    for (var k = 0; load8(text + k) != 0 && len < 480; k += 1) {
+        var c = load8(text + k);
+        if (c == 123) { len = len + fmt_int_buf(n, &line + len); }
+        if (c == 123 || c == 125) {
+            inside = c == 123;
+            continue;
+        }
+        if (inside == 1) { continue; }
+        store8(&line + len, c);
+        len = len + 1;
+    }
+    match level {
+        SK_ERROR => { return sakshi_error(&line, len); }
+        SK_WARN => { return sakshi_warn(&line, len); }
+        _ => { return sakshi_info(&line, len); }
+    }
+    return 0;
+}
 #endif
 
 # --- grid.cyr ---
@@ -1587,13 +1644,17 @@ fn _raasta_nav_grid_shape(g: *RaastaNavGrid, width, height, cell_size: f32): i64
     return 0;
 }
 
+# Whether `size` can be the side of a cell: finite and above 0.
+#must_use
+fn _raasta_cell_usable(size: f64): i64 { return size > 0.0 && size < F64_INFINITY; }
+
 # RAASTA_ERR_NONE when a grid may have this size, and else the code of what is wrong, with 1.1.0's text for it. Sides of
 # at most 2³¹ have a product far below 2⁶³.
 #must_use
 fn _raasta_grid_checked(width, height, cell_size: f32, err: *RaastaError): i64 {
     if (width < 0 || height < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a grid's side below 0"); }
     var size: f64 = cell_size;
-    if (f64_is_finite(size) == 0 || size <= 0.0) { return _raasta_invalid_cell_size(err, cell_size); }
+    if (_raasta_cell_usable(size) == 0) { return _raasta_invalid_cell_size(err, cell_size); }
     if (width <= _RAASTA_GRID_SIDE && height <= _RAASTA_GRID_SIDE) { return RAASTA_ERR_NONE; }
     return _raasta_grid_overflow(err, width, height);
 }
@@ -17629,5 +17690,2857 @@ fn raasta_multi_layer_nav_mesh_from_json(out: *RaastaMultiLayerNavMesh, p, n, er
     _raasta_layered_index(&made);
     raasta_multi_layer_nav_mesh_drop(out);
     *out = made;
+    return e;
+}
+
+# --- region_mesh.cyr ---
+
+# region_mesh.cyr — cells made into a navmesh, for the bakers: the open cells of a grid in regions that one can walk
+# over, each region in rectangles of whole cells, and these as polygons with their neighbours.
+# spec: region_mesh.rs
+#
+# Runs of cells in a row are joined to the run below that has the same columns. So the rectangles cover the open cells
+# and no others, with holes and corners as they are, and every polygon is convex. Two are neighbours when they share a
+# part of a side that is longer than nothing.
+#
+# Cells side by side in one region may still be parted by a step that is too high, as beside a ramp that turns back on
+# itself. No rectangle holds such a pair, and where a side of one lies along its own region it has such pairs only, or
+# none. So a side between two polygons can be crossed all along, or nowhere.
+
+# The most cells of a grid, so that a cell's index fits 32 bits (ADR 005 row 95).
+const _RAASTA_CELLS_MAX = 2147483647;
+
+# What is held for a cell that is open and has no region yet. A closed one has 0, and so has one of a region that was
+# too small; the regions count from 1.
+const _RAASTA_CELL_OPEN = 4294967295;
+
+# What lies along one side of a run of cells, where that is of the same region: ground that one can step to, a step that
+# is too high, or both.
+const _RAASTA_SIDE_WALKED = 1;
+const _RAASTA_SIDE_PARTED = 2;
+const _RAASTA_SIDE_MIXED = 3;
+
+# The cells of a grid of `width` by `height`, row by row. `ids` is the address of a u32 for each, its region. `tops` is
+# that of an f64 for each, how high its ground is, and one can step between two that differ by no more than `climb`; or
+# 0, and all the ground is level.
+struct RaastaCellMap { width; height; ids; tops; climb: f64; }
+
+# A rectangle of cells, from the column x0 to before x1 and from the row y0 to before y1, with what lies along its left
+# and its right side.
+struct RaastaCellRect { x0: i32; x1: i32; y0: i32; y1: i32; left: i32; right: i32; }
+
+# The address p as a rectangle of cells.
+#must_use
+#inline
+fn _raasta_cell_rect_at(p): *RaastaCellRect { return p; }
+
+# How many cells of `size` cover `extent`: 0 for one that is a NaN or not above 0, and 2⁶² for more than that.
+#must_use
+fn _raasta_cells_across(extent: f64, size: f64): i64 {
+    var k: f64 = extent / size;
+    if ((k > 0.0) == 0) { return 0; }                                       # lit: above 0
+    if (k >= 4611686018427387904.0) { return 4611686018427387904; }         # lit: 2⁶²
+    return f64_to(f64_ceil(k));
+}
+
+# Whether a grid may have so many columns and rows.
+#must_use
+fn _raasta_cells_fit(width, height): i64 {
+    if (width > _RAASTA_CELLS_MAX || height > _RAASTA_CELLS_MAX) { return 0; }
+    return width * height <= _RAASTA_CELLS_MAX;
+}
+
+# Whether one can step between the cells a and b, which are open and side by side.
+#must_use
+#inline
+fn _raasta_cells_climb(c: *RaastaCellMap, a, b): i64 {
+    if (c.tops == 0) { return 1; }
+    var x: f64 = load64(c.tops + 8 * a);
+    var y: f64 = load64(c.tops + 8 * b);
+    return f64_abs(x - y) <= c.climb;
+}
+
+# What the cell b is to the cell a beside it: 0 when it is not of the same region.
+#must_use
+fn _raasta_cells_side(c: *RaastaCellMap, a, b): i64 {
+    if (load32(c.ids + 4 * a) != load32(c.ids + 4 * b)) { return 0; }
+    if (_raasta_cells_climb(c, a, b) == 1) { return _RAASTA_SIDE_WALKED; }
+    return _RAASTA_SIDE_PARTED;
+}
+
+# Gives the cell j, which is open and has no region, the region `id` when it can be stepped to from the cell i, and puts
+# it behind the `many` cells at `list`. Returns how many there are then.
+fn _raasta_cells_reach(c: *RaastaCellMap, i, j, id, list, many): i64 {
+    if (_raasta_cells_climb(c, i, j) == 0) { return many; }
+    store32(c.ids + 4 * j, id);
+    store32(list + 4 * many, j);
+    return many + 1;
+}
+
+# Gives each open cell its region: the cells that can be reached from each other, step by step over sides. They are
+# counted from 1 on by the first cell of each. One of fewer than `least` cells is closed. `list` is the address of room
+# for a u32 for every cell.
+fn _raasta_cells_name(c: *RaastaCellMap, least, list): i64 {
+    var w = c.width;
+    var n = w * c.height;
+    var id = 1;
+    for (var start = 0; start < n; start += 1) {
+        if (load32(c.ids + 4 * start) != _RAASTA_CELL_OPEN) { continue; }
+        store32(c.ids + 4 * start, id);
+        store32(list, start);
+        var many = 1;
+        for (var k = 0; k < many; k += 1) {
+            var i = load32(list + 4 * k);
+            var at = c.ids + 4 * i;
+            if (load32(at - 4 * (i > 0)) == _RAASTA_CELL_OPEN && i % w > 0) {
+                many = _raasta_cells_reach(c, i, i - 1, id, list, many);
+            }
+            if (i + 1 < n && load32(at + 4) == _RAASTA_CELL_OPEN && (i + 1) % w > 0) {
+                many = _raasta_cells_reach(c, i, i + 1, id, list, many);
+            }
+            if (i >= w && load32(at - 4 * w) == _RAASTA_CELL_OPEN) {
+                many = _raasta_cells_reach(c, i, i - w, id, list, many);
+            }
+            if (i + w < n && load32(at + 4 * w) == _RAASTA_CELL_OPEN) {
+                many = _raasta_cells_reach(c, i, i + w, id, list, many);
+            }
+        }
+        if (many >= least) {
+            id = id + 1;
+            continue;
+        }
+        for (var k = 0; k < many; k += 1) { store32(c.ids + 4 * load32(list + 4 * k), 0); }
+    }
+    return 0;
+}
+
+# The rectangle at place k.
+#must_use
+#inline
+fn _raasta_cells_rect(rects: *RaastaBuf, k): *RaastaCellRect {
+    return _raasta_cell_rect_at(rects.ptr + k * sizeof(RaastaCellRect));
+}
+
+# Appends the rectangles of the cells, which have their regions, to `rects`, by the first row and then the first column
+# of each, and gives each cell of one its place there, a u32 at `owner`.
+#must_use
+fn _raasta_cells_join(c: *RaastaCellMap, owner, rects: *RaastaBuf): i64 {
+    var w = c.width;
+    for (var y = 0; y < c.height; y += 1) {
+        var row = y * w;
+        var x = 0;
+        while (x < w) {
+            var id = load32(c.ids + 4 * (row + x));
+            if (id == 0) {
+                x = x + 1;
+                continue;
+            }
+            var from = x;
+            var below = 0;
+            var above = 0;
+            while (x < w) {                    # the run ends where a side of it would become mixed, too
+                var i = row + x;
+                if (x > from) {
+                    if (load32(c.ids + 4 * i) != id || _raasta_cells_climb(c, i - 1, i) == 0) { break; }
+                }
+                var down = below;
+                var up = above;
+                if (y > 0 && load32(c.ids + 4 * (i - w)) == id) {
+                    down = down | (_RAASTA_SIDE_PARTED - _raasta_cells_climb(c, i, i - w));
+                }
+                if (y + 1 < c.height && load32(c.ids + 4 * (i + w)) == id) {
+                    up = up | (_RAASTA_SIDE_PARTED - _raasta_cells_climb(c, i, i + w));
+                }
+                if (down == _RAASTA_SIDE_MIXED || up == _RAASTA_SIDE_MIXED) { break; }
+                below = down;
+                above = up;
+                x = x + 1;
+            }
+            var run: RaastaCellRect;
+            run.x0 = from;
+            run.x1 = x;
+            run.y0 = y;
+            run.y1 = y + 1;
+            run.left = 0;
+            run.right = 0;
+            if (from > 0) { run.left = _raasta_cells_side(c, row + from, row + from - 1); }
+            if (x < w) { run.right = _raasta_cells_side(c, row + x - 1, row + x); }
+            var k = _raasta_cells_under(c, owner, rects, &run, below);
+            if (k < 0) {
+                k = rects.len;
+                var e = _raasta_buf_append(rects, &run, 1, sizeof(RaastaCellRect));
+                if (e != RAASTA_ERR_NONE) { return e; }
+            }
+            for (var j = from; j < x; j += 1) { store32(owner + 4 * (row + j), k); }
+        }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Makes the rectangle that ends below the run `run`, whose lower side is `below`, one row higher, where the two are one:
+# they have the same columns, one can step between them all along, and no side becomes mixed. Returns its place, or -1.
+fn _raasta_cells_under(c: *RaastaCellMap, owner, rects: *RaastaBuf, run: *RaastaCellRect, below): i64 {
+    if (below != _RAASTA_SIDE_WALKED) { return -1; }
+    var i = run.y0 * c.width + run.x0;
+    if (load32(c.ids + 4 * (i - c.width)) != load32(c.ids + 4 * i)) { return -1; }
+    var k = load32(owner + 4 * (i - c.width));
+    var r: *RaastaCellRect = _raasta_cells_rect(rects, k);
+    if (r.x0 != run.x0 || r.x1 != run.x1) { return -1; }
+    var left = r.left | run.left;
+    var right = r.right | run.right;
+    if (left == _RAASTA_SIDE_MIXED || right == _RAASTA_SIDE_MIXED) { return -1; }
+    r.y1 = run.y1;
+    r.left = left;
+    r.right = right;
+    return k;
+}
+
+# Puts the polygons that lie along one side of a rectangle among the last neighbours in the mesh, those from the place
+# `link` on. The cells of the side are `n` from i on, `step` apart, and what is beside each is `over` away.
+fn _raasta_cells_beside(c: *RaastaCellMap, owner, m: *RaastaNavMesh, link, i, step, n, over): i64 {
+    var last = -1;
+    for (var k = 0; k < n; k += 1) {
+        if (_raasta_cells_side(c, i, i + over) == _RAASTA_SIDE_WALKED) {
+            var other = load32(owner + 4 * (i + over));
+            if (other != last) { _raasta_mesh_link(m, link, other); }
+            last = other;
+        }
+        i = i + step;
+    }
+    return 0;
+}
+
+# Makes `m`, which is empty, the mesh of the cells, which have their regions: a polygon for each rectangle, by its first
+# row and then its first column, with the ids 0, 1, 2 and so on, of cost 1 and on layer 0. The cell (x, y) goes from
+# (origin_x + x·size, origin_y + y·size) on. `owner` is the address of room for a u32 for every cell.
+# RAASTA_ERR_OUT_OF_MEMORY leaves `m` with some of it.
+#must_use
+fn _raasta_cells_mesh(c: *RaastaCellMap, owner, origin_x: f64, origin_y: f64, size: f64, m: *RaastaNavMesh): i64 {
+    var rects: RaastaBuf;
+    raasta_buf_init(&rects, 0);
+    var e = _raasta_cells_join(c, owner, &rects);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_mesh_room(m, rects.len, 4 * rects.len, 0); }
+    for (var k = 0; k < rects.len && e == RAASTA_ERR_NONE; k += 1) {
+        e = _raasta_cells_polygon(c, owner, _raasta_cells_rect(&rects, k), origin_x, origin_y, size, m);
+    }
+    raasta_buf_drop(&rects);
+    return e;
+}
+
+# Adds the rectangle `r`, which is the next, as a polygon to `m`, which has room for its corners.
+#must_use
+fn _raasta_cells_polygon(c: *RaastaCellMap, owner, r: *RaastaCellRect, origin_x: f64, origin_y: f64, size: f64,
+  m: *RaastaNavMesh): i64 {
+    var w = c.width;
+    var wide = r.x1 - r.x0;
+    var high = r.y1 - r.y0;
+    var e = _raasta_mesh_room(m, 0, 0, 2 * (wide + high));     # the most neighbours: one for each cell's side
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var corner = m.points.len;
+    var link = m.links.len;
+    for (var k = 0; k < 4; k += 1) {
+        var x: f64 = f64_from(r.x0);
+        var y: f64 = f64_from(r.y0);
+        if (k == 1 || k == 2) { x = f64_from(r.x1); }
+        if (k > 1) { y = f64_from(r.y1); }
+        var at: *HVec2f = _raasta_vec2_at(m.points.ptr + (corner + k) * sizeof(HVec2f));
+        at.x = origin_x + x * size;
+        at.y = origin_y + y * size;
+    }
+    m.points.len = corner + 4;
+    var first = r.y0 * w + r.x0;
+    if (r.y0 > 0) { _raasta_cells_beside(c, owner, m, link, first, 1, wide, -w); }
+    if (r.x0 > 0) { _raasta_cells_beside(c, owner, m, link, first, w, high, -1); }
+    if (r.x1 < w) { _raasta_cells_beside(c, owner, m, link, first + wide - 1, w, high, 1); }
+    if (r.y1 < c.height) { _raasta_cells_beside(c, owner, m, link, first + (high - 1) * w, 1, wide, w); }
+    var cost: f32 = 1.0;                       # lit: a normal cost
+    return _raasta_mesh_join(m, corner, link, m.polys.len, cost, 0);
+}
+
+# --- collider_nav.cyr ---
+
+# collider_nav.cyr — a navmesh of the ground inside a boundary that no collider covers.
+# spec: collider_nav.rs
+#
+# The ground is laid out in square cells from the boundary's least corner on. A cell is walkable when its whole square
+# lies inside the boundary and no collider, grown by the agent's radius, reaches into it (ADR 005 row 20): a wall blocks
+# however thin it is, and an agent of that radius can stand anywhere on the mesh. A square is taken smaller by a 10⁻⁴th
+# of a cell on every side, so that what only touches it does not count, though its f32s are off by a hair (row 93).
+#
+# All is reckoned in f64 from that least corner, where the numbers are small.
+
+# ── colliders ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# What a collider is. Append-only, never renumbered.
+enum RaastaColliderShapeKind {
+    # A disc.
+    RAASTA_COLLIDER_SHAPE_CIRCLE = 0;
+    # A box along the axes.
+    RAASTA_COLLIDER_SHAPE_AABB = 1;
+    # A convex polygon.
+    RAASTA_COLLIDER_SHAPE_CONVEX_POLY = 2;
+}
+
+const _RAASTA_COLLIDER_SHAPE_COUNT = 3;
+
+# The shape of a collider. `kind` is a RAASTA_COLLIDER_SHAPE_*: a circle has `center` and `radius`; a box its least
+# corner `min` and its greatest `max`; and a polygon `vertices`, an HVec2f for each corner, in order and of either
+# winding. Two corners are a wall, and one is a post.
+#
+# Call raasta_collider_shape_init on a new record before anything else, and raasta_collider_shape_drop when done with
+# it. raasta_collider_shape_circle, raasta_collider_shape_aabb and raasta_collider_shape_convex_poly make it a shape.
+struct RaastaColliderShape { kind; center: HVec2f; radius: f32; min: HVec2f; max: HVec2f; vertices: RaastaBuf; }
+
+# The name of a shape's kind: Rust's variant name.
+#must_use
+#pure
+fn raasta_collider_shape_name(kind): cstring {
+    match kind {
+        RAASTA_COLLIDER_SHAPE_CIRCLE => { return "Circle"; }
+        RAASTA_COLLIDER_SHAPE_AABB => { return "Aabb"; }
+        RAASTA_COLLIDER_SHAPE_CONVEX_POLY => { return "ConvexPoly"; }
+        _ => { return "Unknown"; }
+    }
+    return "Unknown";
+}
+
+# The address p as a collider.
+#must_use
+#inline
+fn _raasta_collider_at(p): *RaastaColliderShape { return p; }
+
+# The corners of a polygon.
+#must_use
+#inline
+fn _raasta_collider_corners(s: *RaastaColliderShape): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaColliderShape, vertices);
+}
+
+# Makes `s` of the kind `kind`, with nothing else in it, but for its corners.
+fn _raasta_collider_blank(s: *RaastaColliderShape, kind): i64 {
+    s.kind = kind;
+    s.center.x = 0.0;
+    s.center.y = 0.0;
+    s.radius = 0.0;
+    s.min.x = 0.0;
+    s.min.y = 0.0;
+    s.max.x = 0.0;
+    s.max.y = 0.0;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `s` the circle of radius 0 at (0, 0), its memory to come from the Allocator `owner` (0: the freelist). It frees
+# nothing. Returns RAASTA_ERR_NONE.
+fn raasta_collider_shape_init(s: *RaastaColliderShape, owner): i64 {
+    _raasta_collider_blank(s, RAASTA_COLLIDER_SHAPE_CIRCLE);
+    return raasta_buf_init(_raasta_collider_corners(s), owner);
+}
+
+# Frees what `s` holds and leaves it as raasta_collider_shape_init does, with the same owner.
+fn raasta_collider_shape_drop(s: *RaastaColliderShape): i64 {
+    raasta_buf_drop(_raasta_collider_corners(s));
+    return raasta_collider_shape_init(s, s.vertices.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_collider_shape_init does.
+#must_use
+fn raasta_collider_shape_clone(dst: *RaastaColliderShape, src: *RaastaColliderShape): i64 {
+    raasta_collider_shape_init(dst, src.vertices.owner);
+    var corners: RaastaBuf;
+    var e = _raasta_buf_clone(&corners, _raasta_collider_corners(src), sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    *dst = *src;
+    dst.vertices = corners;
+    return e;
+}
+
+# Makes `s` a disc about `center`, in place of what it was. With the agent's radius added, one of a radius below 0
+# blocks nothing. Returns RAASTA_ERR_NONE.
+fn raasta_collider_shape_circle(s: *RaastaColliderShape, center: *HVec2f, radius: f32): i64 {
+    var at: HVec2f = *center;
+    raasta_collider_shape_drop(s);
+    s.center = at;
+    s.radius = radius;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `s` the box from `min` to `max`, in place of what it was. One whose corners are the wrong way round blocks
+# nothing, and a side may lie at infinity. Returns RAASTA_ERR_NONE.
+fn raasta_collider_shape_aabb(s: *RaastaColliderShape, min: *HVec2f, max: *HVec2f): i64 {
+    var low: HVec2f = *min;
+    var high: HVec2f = *max;
+    raasta_collider_shape_drop(s);
+    s.kind = RAASTA_COLLIDER_SHAPE_AABB;
+    s.min = low;
+    s.max = high;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `s` the polygon of the `n` HVec2f records at `vertices`, in place of what it was. RAASTA_ERR_INVALID_PARAMETER
+# for a count below 0, and RAASTA_ERR_OUT_OF_MEMORY, leave `s` as it was.
+#must_use
+fn raasta_collider_shape_convex_poly(s: *RaastaColliderShape, vertices, n): i64 {
+    var corners: RaastaBuf;
+    raasta_buf_init(&corners, s.vertices.owner);
+    var e = _raasta_buf_append(&corners, vertices, n, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    raasta_collider_shape_drop(s);
+    s.kind = RAASTA_COLLIDER_SHAPE_CONVEX_POLY;
+    s.vertices = corners;
+    return e;
+}
+
+# How a mesh is made of colliders: `cell_size` is the side of a cell in the world's units, and less of it gives a mesh
+# that comes nearer to the colliders and takes longer; `agent_radius` is added to every collider; and a piece of ground
+# of fewer than `min_region_area` cells is left out.
+struct RaastaColliderNavConfig { cell_size: f32; agent_radius: f32; min_region_area; }
+
+# Makes `c` 1.1.0's `Default`: cells of 0.5, no radius, and pieces from 4 cells on. Returns RAASTA_ERR_NONE.
+fn raasta_collider_nav_config_default(c: *RaastaColliderNavConfig): i64 {
+    c.cell_size = 0.5;
+    c.agent_radius = 0.0;
+    c.min_region_area = 4;
+    return RAASTA_ERR_NONE;
+}
+
+# ── cells clear of colliders ────────────────────────────────────────────────────────────────────────────────────────
+
+# The cells that are being closed: a u32 for each of `width` by `height` at `ids`, _RAASTA_CELL_OPEN or 0. A cell's
+# square, as it is asked about, is smaller than `size` by `off` on every side.
+struct RaastaClearing { ids; width; height; size: f64; off: f64; }
+
+# A point, from the grid's least corner on.
+struct RaastaClearPoint { x: f64; y: f64; }
+
+# The address p as such a point.
+#must_use
+#inline
+fn _raasta_clear_at(p): *RaastaClearPoint { return p; }
+
+# Where the square of the k-th row or column begins, and where it ends.
+#must_use
+#inline
+fn _raasta_clear_low(c: *RaastaClearing, k): f64 { return f64_from(k) * c.size + c.off; }
+
+# See _raasta_clear_low.
+#must_use
+#inline
+fn _raasta_clear_high(c: *RaastaClearing, k): f64 { return f64_from(k + 1) * c.size - c.off; }
+
+# The rows or columns, of `count`, that something from `low` to `high` may reach into: the first, and the one behind the
+# last; (0, 0) when there is none, or when either is a NaN.
+#must_use
+fn _raasta_clear_span(low: f64, high: f64, size: f64, count): (i64, i64) {
+    var lo: f64 = low / size;
+    var hi: f64 = high / size;
+    var most: f64 = f64_from(count);
+    if ((hi >= 0.0) == 0 || (lo <= most) == 0) { return (0, 0); }
+    var first = f64_to(f64_floor(_raasta_max(lo, 0.0))) - 1;
+    var end = f64_to(f64_ceil(_raasta_min(hi, most))) + 1;
+    if (first < 0) { first = 0; }
+    if (end > count) { end = count; }
+    return (first, end);
+}
+
+# Opens the cells whose middles are inside the outline of the `n` RaastaClearPoint records at `points`, and closes the
+# rest. `cuts` is the address of room for an f64 for each corner: where the sides cross the middle of a row, in order.
+fn _raasta_clear_inside(c: *RaastaClearing, points, n, cuts): i64 {
+    for (var y = 0; y < c.height; y += 1) {
+        var low: f64 = _raasta_clear_low(c, y);
+        var high: f64 = _raasta_clear_high(c, y);
+        var at: f64 = (low + high) / 2.0;      # lit: half way
+        var many = 0;
+        var before: *RaastaClearPoint = _raasta_clear_at(points + (n - 1) * sizeof(RaastaClearPoint));
+        for (var k = 0; k < n; k += 1) {
+            var a: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+            if ((a.y > at) != (before.y > at)) {
+                var cut: f64 = (before.x - a.x) * (at - a.y) / (before.y - a.y) + a.x;
+                var i = many;
+                while (i > 0) {
+                    var held: f64 = load64(cuts + 8 * i - 8);
+                    if (held <= cut) { break; }
+                    store64(cuts + 8 * i, load64(cuts + 8 * i - 8));
+                    i = i - 1;
+                }
+                store64(cuts + 8 * i, load64(&cut));
+                many = many + 1;
+            }
+            before = a;
+        }
+        var row = c.ids + 4 * y * c.width;
+        var passed = 0;                        # the sides that lie to the left
+        for (var x = 0; x < c.width; x += 1) {
+            low = _raasta_clear_low(c, x);
+            high = _raasta_clear_high(c, x);
+            at = (low + high) / 2.0;           # lit: half way
+            while (passed < many) {
+                var next: f64 = load64(cuts + 8 * passed);
+                if (at < next) { break; }
+                passed = passed + 1;
+            }
+            store32(row + 4 * x, _RAASTA_CELL_OPEN * ((many - passed) & 1));
+        }
+    }
+    return 0;
+}
+
+# Whether the segment from (ax, ay) to (bx, by) comes into the box from (lx, ly) to (hx, hy), or touches it.
+#must_use
+fn _raasta_clear_meets(ax: f64, ay: f64, bx: f64, by: f64, lx: f64, ly: f64, hx: f64, hy: f64): i64 {
+    if ((ax < lx && bx < lx) || (ax > hx && bx > hx) || (ay < ly && by < ly) || (ay > hy && by > hy)) { return 0; }
+    var ux: f64 = bx - ax;
+    var uy: f64 = by - ay;
+    var low: f64 = ux * (ly - ay) - uy * (lx - ax);
+    var high: f64 = low;
+    for (var k = 1; k < 4; k += 1) {           # on which side of the segment's line the other corners are
+        var x: f64 = hx;
+        var y: f64 = hy;
+        if (k == 1) { y = ly; }
+        if (k == 3) { x = lx; }
+        var turn: f64 = ux * (y - ay) - uy * (x - ax);
+        if (turn < low) { low = turn; }
+        if (turn > high) { high = turn; }
+    }
+    return low <= 0.0 && high >= 0.0;
+}
+
+# The square of the distance between the same two; 0 when they meet.
+#must_use
+fn _raasta_clear_gap2(ax: f64, ay: f64, bx: f64, by: f64, lx: f64, ly: f64, hx: f64, hy: f64): f64 {
+    if (_raasta_clear_meets(ax, ay, bx, by, lx, ly, hx, hy) == 1) { return 0.0; }
+    var ux: f64 = bx - ax;
+    var uy: f64 = by - ay;
+    var dx: f64 = _raasta_max(_raasta_max(lx - ax, ax - hx), 0.0);
+    var dy: f64 = _raasta_max(_raasta_max(ly - ay, ay - hy), 0.0);
+    var best: f64 = dx * dx + dy * dy;         # from the first end; the other one begins another side
+    var full: f64 = ux * ux + uy * uy;
+    if (full == 0.0) { return best; }
+    for (var k = 0; k < 4; k += 1) {           # and from each corner of the box
+        var x: f64 = lx;
+        var y: f64 = ly;
+        if (k == 1 || k == 2) { x = hx; }
+        if (k > 1) { y = hy; }
+        var t: f64 = ((x - ax) * ux + (y - ay) * uy) / full;
+        t = _raasta_min(_raasta_max(t, 0.0), 1.0);
+        dx = x - (ax + ux * t);
+        dy = y - (ay + uy * t);
+        best = _raasta_min(best, dx * dx + dy * dy);
+    }
+    return best;
+}
+
+# Closes the cells that a side of the outline of the `n` points at `points` runs through.
+fn _raasta_clear_sides(c: *RaastaClearing, points, n): i64 {
+    var b: *RaastaClearPoint = _raasta_clear_at(points + (n - 1) * sizeof(RaastaClearPoint));
+    for (var k = 0; k < n; k += 1) {
+        var a: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+        var x0, x1 = _raasta_clear_span(_raasta_min(a.x, b.x), _raasta_max(a.x, b.x), c.size, c.width);
+        var y0, y1 = _raasta_clear_span(_raasta_min(a.y, b.y), _raasta_max(a.y, b.y), c.size, c.height);
+        for (var y = y0; y < y1; y += 1) {
+            var ly: f64 = _raasta_clear_low(c, y);
+            var hy: f64 = _raasta_clear_high(c, y);
+            if ((a.y < ly && b.y < ly) || (a.y > hy && b.y > hy)) { continue; }
+            for (var x = x0; x < x1; x += 1) {
+                var cell = c.ids + 4 * (y * c.width + x);
+                if (load32(cell) == 0) { continue; }
+                var lx: f64 = _raasta_clear_low(c, x);
+                var hx: f64 = _raasta_clear_high(c, x);
+                if (_raasta_clear_meets(a.x, a.y, b.x, b.y, lx, ly, hx, hy) == 1) { store32(cell, 0); }
+            }
+        }
+        b = a;
+    }
+    return 0;
+}
+
+# Whether (x, y) is inside the outline of the `n` points at `points`: an odd number of its sides lie to the right.
+#must_use
+fn _raasta_clear_holds(points, n, x: f64, y: f64): i64 {
+    var inside = 0;
+    var b: *RaastaClearPoint = _raasta_clear_at(points + (n - 1) * sizeof(RaastaClearPoint));
+    for (var k = 0; k < n; k += 1) {
+        var a: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+        if ((a.y > y) != (b.y > y)) {
+            var cut: f64 = (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x;
+            if (x < cut) { inside = 1 - inside; }
+        }
+        b = a;
+    }
+    return inside;
+}
+
+# Whether the polygon of the `n` points at `points` comes as near to a box as the root of `reach2`.
+#must_use
+fn _raasta_clear_near(points, n, lx: f64, ly: f64, hx: f64, hy: f64, reach2: f64): i64 {
+    if (n > 2 && _raasta_clear_holds(points, n, (lx + hx) / 2.0, (ly + hy) / 2.0) == 1) { return 1; }  # lit: the middle
+    var b: *RaastaClearPoint = _raasta_clear_at(points + (n - 1) * sizeof(RaastaClearPoint));
+    for (var k = 0; k < n; k += 1) {
+        var a: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+        var gap2: f64 = _raasta_clear_gap2(a.x, a.y, b.x, b.y, lx, ly, hx, hy);
+        if (gap2 <= reach2) { return 1; }
+        b = a;
+    }
+    return 0;
+}
+
+# Closes the cells that come nearer than `reach` to a collider of the kind `kind`. Its `n` points are at `points`: a
+# circle's middle, a box's least and greatest corner, or the corners of a polygon.
+fn _raasta_clear_shape(c: *RaastaClearing, kind, points, n, reach: f64): i64 {
+    var low: RaastaClearPoint = *_raasta_clear_at(points);
+    var high: RaastaClearPoint = low;
+    for (var k = 1; k < n; k += 1) {
+        var p: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+        low.x = _raasta_min(low.x, p.x);
+        low.y = _raasta_min(low.y, p.y);
+        high.x = _raasta_max(high.x, p.x);
+        high.y = _raasta_max(high.y, p.y);
+    }
+    var x0, x1 = _raasta_clear_span(low.x - reach, high.x + reach, c.size, c.width);
+    var y0, y1 = _raasta_clear_span(low.y - reach, high.y + reach, c.size, c.height);
+    var reach2: f64 = reach * reach;
+    for (var y = y0; y < y1; y += 1) {
+        var ly: f64 = _raasta_clear_low(c, y);
+        var hy: f64 = _raasta_clear_high(c, y);
+        var dy: f64 = _raasta_max(_raasta_max(low.y - hy, ly - high.y), 0.0);
+        for (var x = x0; x < x1; x += 1) {
+            var cell = c.ids + 4 * (y * c.width + x);
+            if (load32(cell) == 0) { continue; }
+            var lx: f64 = _raasta_clear_low(c, x);
+            var hx: f64 = _raasta_clear_high(c, x);
+            if (kind == RAASTA_COLLIDER_SHAPE_CONVEX_POLY) {
+                if (_raasta_clear_near(points, n, lx, ly, hx, hy, reach2) == 1) { store32(cell, 0); }
+                continue;
+            }
+            var dx: f64 = _raasta_max(_raasta_max(low.x - hx, lx - high.x), 0.0);
+            if (dx * dx + dy * dy <= reach2) { store32(cell, 0); }
+        }
+    }
+    return 0;
+}
+
+# Whether a coordinate of the vector `v` is a NaN.
+#must_use
+fn _raasta_vec2_torn(v: *HVec2f): i64 { return v.x != v.x || v.y != v.y; }
+
+# Puts the vector `v` at the k-th RaastaClearPoint from `points` on, as it is seen from (low_x, low_y).
+fn _raasta_clear_point(points, k, v: *HVec2f, low_x: f64, low_y: f64): i64 {
+    var to: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+    var x: f64 = v.x;
+    var y: f64 = v.y;
+    to.x = x - low_x;
+    to.y = y - low_y;
+    return 0;
+}
+
+# Closes the cells that the collider `s`, grown by `padding`, reaches into, the grid's least corner being (low_x,
+# low_y). `points` is the address of room for as many RaastaClearPoint records as it has corners, and two at least. What
+# has a NaN blocks nothing, and neither does a polygon with a corner that is not finite (ADR 005 row 104). With a
+# padding below 0 a circle and a box become smaller, down to nothing (row 97).
+fn _raasta_clear_collider(c: *RaastaClearing, s: *RaastaColliderShape, padding: f64, low_x: f64, low_y: f64,
+  points): i64 {
+    var reach: f64 = _raasta_max(padding, 0.0);
+    var p = s;
+    if (s.kind == RAASTA_COLLIDER_SHAPE_CIRCLE) {
+        var center: *HVec2f = _raasta_vec2_at(p + offsetof(RaastaColliderShape, center));
+        var radius: f64 = s.radius;
+        reach = radius + padding;
+        if ((reach >= 0.0) == 0 || _raasta_vec2_torn(center) == 1) { return 0; }
+        _raasta_clear_point(points, 0, center, low_x, low_y);
+        return _raasta_clear_shape(c, s.kind, points, 1, reach);
+    }
+    if (s.kind == RAASTA_COLLIDER_SHAPE_AABB) {
+        var low: *HVec2f = _raasta_vec2_at(p + offsetof(RaastaColliderShape, min));
+        var high: *HVec2f = _raasta_vec2_at(p + offsetof(RaastaColliderShape, max));
+        if (_raasta_vec2_torn(low) == 1 || _raasta_vec2_torn(high) == 1) { return 0; }
+        var less: f64 = _raasta_max(-padding, 0.0);
+        _raasta_clear_point(points, 0, low, low_x, low_y);
+        _raasta_clear_point(points, 1, high, low_x, low_y);
+        var a: *RaastaClearPoint = _raasta_clear_at(points);
+        var b: *RaastaClearPoint = _raasta_clear_at(points + sizeof(RaastaClearPoint));
+        a.x = a.x + less;
+        a.y = a.y + less;
+        b.x = b.x - less;
+        b.y = b.y - less;
+        if (a.x > b.x || a.y > b.y) { return 0; }
+        return _raasta_clear_shape(c, s.kind, points, 2, reach);
+    }
+    var n = s.vertices.len;
+    if (n == 0 || _raasta_all_finite(s.vertices.ptr, n) == 0) { return 0; }
+    for (var k = 0; k < n; k += 1) {
+        _raasta_clear_point(points, k, _raasta_vec2_at(s.vertices.ptr + k * sizeof(HVec2f)), low_x, low_y);
+    }
+    return _raasta_clear_shape(c, s.kind, points, n, reach);
+}
+
+# ── the mesh ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `m`, which is empty, the mesh of the ground inside the outline of the `n` HVec2f records at `boundary`, at least
+# three, all finite, and clear of the `many` colliders at `colliders`. The memory that it works in is that of `ids`,
+# `list` and `points`. RAASTA_ERR_OUT_OF_MEMORY leaves `m` with some of it.
+#must_use
+fn _raasta_colliders_bake(m: *RaastaNavMesh, boundary, n, colliders, many, config: *RaastaColliderNavConfig,
+  ids: *RaastaBuf, list: *RaastaBuf, points: *RaastaBuf): i64 {
+    var size: f64 = config.cell_size;
+    var padding: f64 = config.agent_radius;
+    var first: *HVec2f = _raasta_vec2_at(boundary);
+    var low_x: f64 = first.x;
+    var low_y: f64 = first.y;
+    var high_x: f64 = low_x;
+    var high_y: f64 = low_y;
+    var corners = n;                           # the most that anything has
+    for (var k = 1; k < n; k += 1) {
+        var at: *HVec2f = _raasta_vec2_at(boundary + k * sizeof(HVec2f));
+        var x: f64 = at.x;
+        var y: f64 = at.y;
+        low_x = _raasta_min(low_x, x);
+        low_y = _raasta_min(low_y, y);
+        high_x = _raasta_max(high_x, x);
+        high_y = _raasta_max(high_y, y);
+    }
+    for (var k = 0; k < many; k += 1) {
+        var s: *RaastaColliderShape = _raasta_collider_at(colliders + k * sizeof(RaastaColliderShape));
+        if (s.vertices.len > corners) { corners = s.vertices.len; }
+    }
+    var width = _raasta_cells_across(high_x - low_x, size);
+    var height = _raasta_cells_across(high_y - low_y, size);
+    if (width == 0 || height == 0 || _raasta_cells_fit(width, height) == 0) { return RAASTA_ERR_NONE; }
+    var cells = width * height;
+    var e = _raasta_buf_reserve(points, corners, sizeof(RaastaClearPoint) + 8);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(ids, cells, 4); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(list, cells, 4); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var c: RaastaClearing;
+    c.ids = ids.ptr;
+    c.width = width;
+    c.height = height;
+    c.size = size;
+    c.off = _RAASTA_SNAP * size;
+    for (var k = 0; k < n; k += 1) {
+        _raasta_clear_point(points.ptr, k, _raasta_vec2_at(boundary + k * sizeof(HVec2f)), low_x, low_y);
+    }
+    _raasta_clear_inside(&c, points.ptr, n, points.ptr + n * sizeof(RaastaClearPoint));
+    _raasta_clear_sides(&c, points.ptr, n);
+    for (var k = 0; k < many; k += 1) {
+        var s: *RaastaColliderShape = _raasta_collider_at(colliders + k * sizeof(RaastaColliderShape));
+        _raasta_clear_collider(&c, s, padding, low_x, low_y, points.ptr);
+    }
+    var map: RaastaCellMap;
+    map.width = width;
+    map.height = height;
+    map.ids = ids.ptr;
+    map.tops = 0;
+    map.climb = 0.0;
+    _raasta_cells_name(&map, config.min_region_area, list.ptr);
+    return _raasta_cells_mesh(&map, list.ptr, low_x, low_y, size, m);
+}
+
+# Makes `m` the mesh of the walkable ground inside a boundary, in place of what it was: the outline of the `n` HVec2f
+# records at `boundary`, in order and of either winding, with reflex corners or without, less the `many` colliders at
+# `colliders`, a RaastaColliderShape each. Its polygons are rectangles of whole cells, of cost 1 and on layer 0.
+#
+# The mesh has no polygon when the boundary has fewer than three corners or one that is not finite, when the cell size
+# is not finite and above 0 or the radius is a NaN, and when there would be more than 2³¹ − 1 cells.
+# RAASTA_ERR_INVALID_PARAMETER for a count or an area below 0 and for a collider of no known kind, and
+# RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
+#must_use
+fn raasta_navmesh_from_colliders(m: *RaastaNavMesh, boundary, n, colliders, many, config: *RaastaColliderNavConfig,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::collider_nav::navmesh_from_colliders");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0 || many < 0 || config.min_region_area < 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a count of corners, colliders or cells below 0");
+    }
+    for (var k = 0; k < many; k += 1) {
+        var s: *RaastaColliderShape = _raasta_collider_at(colliders + k * sizeof(RaastaColliderShape));
+        if (s.kind < 0 || s.kind >= _RAASTA_COLLIDER_SHAPE_COUNT) {
+            return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a collider of no known shape");
+        }
+    }
+    var made: RaastaNavMesh;
+    raasta_nav_mesh_init(&made, m.polys.owner);
+    var size: f64 = config.cell_size;
+    var padding: f64 = config.agent_radius;
+    var e = RAASTA_ERR_NONE;
+    if (n >= 3 && _raasta_cell_usable(size) == 1 && padding == padding && _raasta_all_finite(boundary, n) == 1) {
+        var ids: RaastaBuf;
+        var list: RaastaBuf;
+        var points: RaastaBuf;
+        raasta_buf_init(&ids, 0);
+        raasta_buf_init(&list, 0);
+        raasta_buf_init(&points, 0);
+        e = _raasta_colliders_bake(&made, boundary, n, colliders, many, config, &ids, &list, &points);
+        raasta_buf_drop(&ids);
+        raasta_buf_drop(&list);
+        raasta_buf_drop(&points);
+    }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_mesh_drop(&made);
+        return _raasta_fail(err, e, "the cells and polygons of a mesh");
+    }
+    raasta_nav_mesh_drop(m);
+    *m = made;
+    return e;
+}
+
+# raasta_navmesh_from_colliders inside the rectangle from `area_min` to `area_max`.
+#must_use
+fn raasta_navmesh_from_colliders_rect(m: *RaastaNavMesh, area_min: *HVec2f, area_max: *HVec2f, colliders, many,
+  config: *RaastaColliderNavConfig, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::collider_nav::navmesh_from_colliders_rect");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var corners: i64[4];
+    var a: *HVec2f = _raasta_vec2_at(&corners);
+    var b: *HVec2f = _raasta_vec2_at(&corners + sizeof(HVec2f));
+    var c: *HVec2f = _raasta_vec2_at(&corners + 2 * sizeof(HVec2f));
+    var d: *HVec2f = _raasta_vec2_at(&corners + 3 * sizeof(HVec2f));
+    *a = *area_min;
+    b.x = area_max.x;
+    b.y = area_min.y;
+    *c = *area_max;
+    d.x = area_min.x;
+    d.y = area_max.y;
+    return raasta_navmesh_from_colliders(m, &corners, 4, colliders, many, config, err);
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the shape as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a kind that is none.
+#must_use
+fn raasta_collider_shape_to_json(s: *RaastaColliderShape, out: *RaastaBuf): i64 {
+    if (s.kind < 0 || s.kind >= _RAASTA_COLLIDER_SHAPE_COUNT) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var p = s;
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, raasta_collider_shape_name(s.kind));
+    e = e | _raasta_buf_cstr(out, "{");
+    if (s.kind == RAASTA_COLLIDER_SHAPE_CIRCLE) {
+        e = e | _raasta_json_put_key(out, "center");
+        e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaColliderShape, center), 2);
+        e = e | _raasta_json_put_key(out, "radius") | _raasta_json_put_f32(out, s.radius);
+    } elif (s.kind == RAASTA_COLLIDER_SHAPE_AABB) {
+        e = e | _raasta_json_put_key(out, "min");
+        e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaColliderShape, min), 2);
+        e = e | _raasta_json_put_key(out, "max");
+        e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaColliderShape, max), 2);
+    } else {
+        e = e | _raasta_json_put_key(out, "vertices");
+        e = e | _raasta_json_put_vectors(out, s.vertices.ptr, s.vertices.len, 2);
+    }
+    e = e | _raasta_buf_cstr(out, "}}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the node `v` as a shape into `s`, which holds nothing.
+fn _raasta_json_collider(r: *RaastaJson, v, s: *RaastaColliderShape): i64 {
+    var p = s;
+    var last = _RAASTA_COLLIDER_SHAPE_COUNT - 1;
+    var kind, payload = _raasta_json_variant(r, v, &raasta_collider_shape_name, 0, last);
+    s.kind = kind;
+    if (kind == RAASTA_COLLIDER_SHAPE_CONVEX_POLY) {
+        payload = _raasta_json_struct(r, payload, 1);
+        var corners: *RaastaBuf = _raasta_collider_corners(s);
+        return _raasta_json_vectors(r, _raasta_json_field(r, payload, 0, "vertices"), 2, corners);
+    }
+    payload = _raasta_json_struct(r, payload, 2);
+    if (kind == RAASTA_COLLIDER_SHAPE_CIRCLE) {
+        var center = _raasta_json_field(r, payload, 0, "center");
+        _raasta_json_f32s(r, center, p + offsetof(RaastaColliderShape, center), 2);
+        s.radius = _raasta_json_f32(r, _raasta_json_field(r, payload, 1, "radius"));
+        return 0;
+    }
+    _raasta_json_f32s(r, _raasta_json_field(r, payload, 0, "min"), p + offsetof(RaastaColliderShape, min), 2);
+    return _raasta_json_f32s(r, _raasta_json_field(r, payload, 1, "max"), p + offsetof(RaastaColliderShape, max), 2);
+}
+
+# Reads the `n` bytes at `p` as serde reads a `ColliderShape`, into the shape at `out`, in place of what it was.
+#must_use
+fn raasta_collider_shape_from_json(out: *RaastaColliderShape, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaColliderShape;
+    raasta_collider_shape_init(&read, out.vertices.owner);
+    _raasta_json_collider(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_collider_shape_drop(&read);
+        return e;
+    }
+    raasta_collider_shape_drop(out);
+    *out = read;
+    return e;
+}
+
+# Appends the settings as serde writes them. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for an area below 0.
+#must_use
+fn raasta_collider_nav_config_to_json(c: *RaastaColliderNavConfig, out: *RaastaBuf): i64 {
+    if (c.min_region_area < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "cell_size");
+    e = e | _raasta_json_put_f32(out, c.cell_size) | _raasta_json_put_key(out, "agent_radius");
+    e = e | _raasta_json_put_f32(out, c.agent_radius) | _raasta_json_put_key(out, "min_region_area");
+    e = e | _raasta_buf_int(out, c.min_region_area) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `ColliderNavConfig`, into the record at `out`.
+#must_use
+fn raasta_collider_nav_config_from_json(out: *RaastaColliderNavConfig, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaColliderNavConfig;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    read.cell_size = _raasta_json_f32(&r, _raasta_json_field(&r, v, 0, "cell_size"));
+    read.agent_radius = _raasta_json_f32(&r, _raasta_json_field(&r, v, 1, "agent_radius"));
+    read.min_region_area = _raasta_json_count(&r, _raasta_json_field(&r, v, 2, "min_region_area"));
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# --- heightfield.cyr ---
+
+# heightfield.cyr — a navmesh baked from the triangles of a scene in space: what they fill in columns of voxels, the
+# tops one can stand on, what an agent's height and radius take from these, and the mesh of the rest.
+# spec: heightfield.rs
+#
+# A heightfield has a column over each square cell of the ground, x and z, and y is up. A triangle is cut to every cell
+# that it runs through, and fills the column there from its lowest point to its highest, in whole voxels. So walls and
+# steep faces block the cells that they pass, however thin they are. What overlaps or touches in a column is one span.
+#
+# A span can be walked on when a triangle that faces up, no steeper than the slope allowed, comes near enough to its
+# top. A triangle faces up when its normal (v1 − v0) × (v2 − v0) does: counter-clockwise when seen from above in a
+# right-handed frame, as glTF, OpenGL and Recast have it. Ceilings and floors that are wound the other way are never
+# walked on, though they block.
+#
+# Beside its whole voxels a span keeps how high its top is exactly (E26), and that is what a climb is compared with. So
+# neither a step nor an agent's radius is rounded to whole voxels or cells (ADR 005 rows 21 and 88). What is measured
+# against cells and voxels counts from a 10⁻⁴th of one on: the f32s of a scene in tenths are off by a hair (row 93).
+
+# ── a column's spans ────────────────────────────────────────────────────────────────────────────────────────────────
+
+# What is solid in a column, from the voxel `min_y` to before `max_y`, both u32s counted from the heightfield's lowest
+# corner. `walkable` is 1 when one can stand on it. `top` is its height exactly, in voxels: `max_y` or at most one below
+# it, except where the voxels end or a document says otherwise.
+struct RaastaHeightSpan { min_y; max_y; walkable; top: f64; }
+
+# A column: where its spans begin among all, how many it has, and for how many there is room.
+struct RaastaColumn { at; len: i32; cap: i32; }
+
+# A heightfield of `width` by `depth` columns, row by row, a RaastaColumn each in `columns`. A column's spans lie side
+# by side in `spans`, from the lowest up. `origin` is its lowest corner, `cell_size` the side of a cell and
+# `cell_height` the height of a voxel.
+#
+# Call raasta_heightfield_init on a new record before anything else, and raasta_heightfield_drop when done with it.
+struct RaastaHeightfield {
+    width;
+    depth;
+    origin: HVec3f;
+    cell_size: f32;
+    cell_height: f32;
+    columns: RaastaBuf;
+    spans: RaastaBuf;
+}
+
+# How a mesh is baked from triangles. `cell_size` is the side of a cell on the ground, and `cell_height` the height of a
+# voxel; `max_slope` the steepest slope that can be walked, in radians; `agent_height` the air that an agent needs above
+# the ground, and `agent_radius` how far it keeps from walls, edges and steps that it cannot climb; ground of fewer
+# than `min_region_area` cells is left out; and `max_climb` is the highest step.
+struct RaastaHeightfieldConfig {
+    cell_size: f32;
+    cell_height: f32;
+    max_slope: f32;
+    agent_height: f32;
+    agent_radius: f32;
+    min_region_area;
+    max_climb: f32;
+}
+
+# The last voxel there is: the last u32.
+const _RAASTA_VOXEL_MAX = 4294967295.0;                                     # lit: 2³² − 1
+
+# The climb of a document that does not name one, as those of raasta 1.0.0 do not.
+const _RAASTA_MAX_CLIMB = 0.9;
+
+# Makes `c` 1.1.0's `Default`: cells of 0.3 and voxels of 0.2, slopes up to 45 degrees, an agent 2 high with a radius of
+# 0.6 that climbs 0.9, and ground from 8 cells on. Returns RAASTA_ERR_NONE.
+fn raasta_heightfield_config_default(c: *RaastaHeightfieldConfig): i64 {
+    c.cell_size = 0.3;
+    c.cell_height = 0.2;
+    c.max_slope = _RAASTA_FRAC_PI_4;
+    c.agent_height = 2.0;
+    c.agent_radius = 0.6;
+    c.min_region_area = 8;
+    c.max_climb = _RAASTA_MAX_CLIMB;
+    return RAASTA_ERR_NONE;
+}
+
+# The address p as a span.
+#must_use
+#inline
+fn _raasta_span_at(p): *RaastaHeightSpan { return p; }
+
+# The address p as a column.
+#must_use
+#inline
+fn _raasta_column_at(p): *RaastaColumn { return p; }
+
+# The columns of `h`.
+#must_use
+#inline
+fn _raasta_heightfield_columns(h: *RaastaHeightfield): *RaastaBuf {
+    var p = h;
+    return p + offsetof(RaastaHeightfield, columns);
+}
+
+# The spans of `h`.
+#must_use
+#inline
+fn _raasta_heightfield_spans(h: *RaastaHeightfield): *RaastaBuf {
+    var p = h;
+    return p + offsetof(RaastaHeightfield, spans);
+}
+
+# The column with the index i.
+#must_use
+#inline
+fn _raasta_heightfield_column(h: *RaastaHeightfield, i): *RaastaColumn {
+    return _raasta_column_at(h.columns.ptr + i * sizeof(RaastaColumn));
+}
+
+# The k-th span of the column `c`.
+#must_use
+#inline
+fn _raasta_heightfield_span(h: *RaastaHeightfield, c: *RaastaColumn, k): *RaastaHeightSpan {
+    return _raasta_span_at(h.spans.ptr + (c.at + k) * sizeof(RaastaHeightSpan));
+}
+
+# ── the heightfield ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Gives `h` its size, and cells and voxels of 1 by 1, from (0, 0, 0) on. Its columns are the caller's.
+fn _raasta_heightfield_blank(h: *RaastaHeightfield, width, depth): i64 {
+    h.width = width;
+    h.depth = depth;
+    h.origin.x = 0.0;
+    h.origin.y = 0.0;
+    h.origin.z = 0.0;
+    h.cell_size = 1.0;
+    h.cell_height = 1.0;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `h` a heightfield without columns, its memory to come from the Allocator `owner` (0: the freelist). It frees
+# nothing. Returns RAASTA_ERR_NONE.
+fn raasta_heightfield_init(h: *RaastaHeightfield, owner): i64 {
+    raasta_buf_init(_raasta_heightfield_columns(h), owner);
+    raasta_buf_init(_raasta_heightfield_spans(h), owner);
+    return _raasta_heightfield_blank(h, 0, 0);
+}
+
+# Frees what `h` holds and leaves it as raasta_heightfield_init does, with the same owner.
+fn raasta_heightfield_drop(h: *RaastaHeightfield): i64 {
+    raasta_buf_drop(_raasta_heightfield_columns(h));
+    raasta_buf_drop(_raasta_heightfield_spans(h));
+    return _raasta_heightfield_blank(h, 0, 0);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_heightfield_init does.
+#must_use
+fn raasta_heightfield_clone(dst: *RaastaHeightfield, src: *RaastaHeightfield): i64 {
+    raasta_heightfield_init(dst, src.columns.owner);
+    var columns: RaastaBuf;
+    var spans: RaastaBuf;
+    var e = _raasta_buf_clone(&columns, _raasta_heightfield_columns(src), sizeof(RaastaColumn));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    e = _raasta_buf_clone(&spans, _raasta_heightfield_spans(src), sizeof(RaastaHeightSpan));
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&columns);
+        return e;
+    }
+    *dst = *src;
+    dst.columns = columns;
+    dst.spans = spans;
+    return e;
+}
+
+# Makes `h` a heightfield of `width` by `depth` empty columns from `origin` on, in place of what it was.
+# RAASTA_ERR_OUT_OF_MEMORY leaves it as it was.
+#must_use
+fn _raasta_heightfield_lay(h: *RaastaHeightfield, width, depth, origin: *HVec3f, cell_size: f32,
+  cell_height: f32): i64 {
+    var at: HVec3f = *origin;                  # it may be that of `h`
+    var n = width * depth;
+    var e = _raasta_buf_reserve(_raasta_heightfield_columns(h), n, sizeof(RaastaColumn));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    _raasta_fill_words(h.columns.ptr, 0, n * sizeof(RaastaColumn) / 8);
+    h.columns.len = n;
+    h.spans.len = 0;
+    h.width = width;
+    h.depth = depth;
+    h.origin = at;
+    h.cell_size = cell_size;
+    h.cell_height = cell_height;
+    return e;
+}
+
+# `size` when it can be the side of a cell, and else 1.
+#must_use
+fn _raasta_cell_or_one(size: f32): f32 {
+    var wide: f64 = size;
+    var one: f32 = 1.0;
+    if (_raasta_cell_usable(wide) == 1) { return size; }
+    return one;
+}
+
+# Makes `h` an empty heightfield over the ground from `min` to `max`, from the height of `min` up, in place of what it
+# was. It has one column when `cell_size` or `cell_height` is not finite and above 0, which then counts as 1, and when
+# there would be more than 2³¹ − 1; nothing is baked from that. RAASTA_ERR_OUT_OF_MEMORY leaves `h` as it was.
+#must_use
+fn raasta_heightfield_new(h: *RaastaHeightfield, min: *HVec3f, max: *HVec3f, cell_size: f32, cell_height: f32): i64 {
+    var width = 1;
+    var depth = 1;
+    var size: f64 = cell_size;
+    var height: f64 = cell_height;
+    if (_raasta_cell_usable(size) == 1 && _raasta_cell_usable(height) == 1) {
+        var x0: f64 = min.x;
+        var x1: f64 = max.x;
+        var z0: f64 = min.z;
+        var z1: f64 = max.z;
+        width = _raasta_cells_across(x1 - x0, size);
+        depth = _raasta_cells_across(z1 - z0, size);
+        if (width == 0) { width = 1; }
+        if (depth == 0) { depth = 1; }
+        if (_raasta_cells_fit(width, depth) == 0) {
+            width = 1;
+            depth = 1;
+        }
+    }
+    return _raasta_heightfield_lay(h, width, depth, min, _raasta_cell_or_one(cell_size),
+      _raasta_cell_or_one(cell_height));
+}
+
+# The columns along x.
+#must_use
+fn raasta_heightfield_width(h: *RaastaHeightfield): i64 { return h.width; }
+
+# The columns along z.
+#must_use
+fn raasta_heightfield_depth(h: *RaastaHeightfield): i64 { return h.depth; }
+
+# Writes the lowest corner to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_heightfield_origin(h: *RaastaHeightfield, out: *HVec3f): i64 {
+    *out = h.origin;
+    return RAASTA_ERR_NONE;
+}
+
+# The side of a cell, in the world's units.
+#must_use
+fn raasta_heightfield_cell_size(h: *RaastaHeightfield): f32 { return h.cell_size; }
+
+# The height of a voxel, in the world's units.
+#must_use
+fn raasta_heightfield_cell_height(h: *RaastaHeightfield): f32 { return h.cell_height; }
+
+# The address of the spans of the column (x, z), a RaastaHeightSpan each from the lowest up, and how many there are;
+# (0, 0) when there is none, and off the heightfield. They are the heightfield's own, to be read and not changed, and
+# hold until it is filled further.
+#must_use
+fn raasta_heightfield_spans_at(h: *RaastaHeightfield, x, z): (i64, i64) {
+    if (x < 0 || z < 0 || x >= h.width || z >= h.depth) { return (0, 0); }
+    var c: *RaastaColumn = _raasta_heightfield_column(h, z * h.width + x);
+    if (c.len == 0) { return (0, 0); }
+    return (h.spans.ptr + c.at * sizeof(RaastaHeightSpan), c.len);
+}
+
+# ── what triangles fill ─────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes room for one more span in the column with the index i, which is full, by moving it behind all others unless it
+# is there already. RAASTA_ERR_OUT_OF_MEMORY leaves it as it was.
+#must_use
+fn _raasta_heightfield_room(h: *RaastaHeightfield, i): i64 {
+    var spans: *RaastaBuf = _raasta_heightfield_spans(h);
+    var c: *RaastaColumn = _raasta_heightfield_column(h, i);
+    var had = c.cap;
+    var cap = 2 * had + (had == 0);
+    var more = cap;
+    if (had > 0 && c.at + had == spans.len) { more = cap - had; }
+    var e = _raasta_buf_reserve(spans, spans.len + more, sizeof(RaastaHeightSpan));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var to = spans.len + more - cap;
+    if (had > 0 && to != c.at) {
+        var size = sizeof(RaastaHeightSpan);
+        memcpy(spans.ptr + to * size, spans.ptr + c.at * size, c.len * size);
+    }
+    c.at = to;
+    c.cap = cap;
+    spans.len = spans.len + more;
+    return e;
+}
+
+# Adds what is solid from the voxel `lo` to before `hi`, with its exact top, to the column with the index i: as one span
+# with all that it overlaps or touches, on which nobody can stand yet. RAASTA_ERR_OUT_OF_MEMORY leaves the column as it
+# was.
+#must_use
+fn _raasta_heightfield_add(h: *RaastaHeightfield, i, lo, hi, top: f64): i64 {
+    var c: *RaastaColumn = _raasta_heightfield_column(h, i);
+    var n = c.len;
+    if (n == 1) {                              # as most have, which it mostly touches
+        var one: *RaastaHeightSpan = _raasta_heightfield_span(h, c, 0);
+        if (one.min_y <= hi && one.max_y >= lo) {
+            if (lo < one.min_y) { one.min_y = lo; }
+            if (hi > one.max_y) { one.max_y = hi; }
+            if (top >= one.top) { one.top = top; }
+            one.walkable = 0;
+            return RAASTA_ERR_NONE;
+        }
+    }
+    var left = 0;
+    for (var k = 0; k < n; k += 1) {
+        var s: *RaastaHeightSpan = _raasta_heightfield_span(h, c, k);
+        if (s.min_y <= hi && s.max_y >= lo) {
+            if (s.min_y < lo) { lo = s.min_y; }
+            if (s.max_y > hi) { hi = s.max_y; }
+            if (s.top > top) { top = s.top; }
+            continue;
+        }
+        if (left < k) { *_raasta_heightfield_span(h, c, left) = *s; }
+        left = left + 1;
+    }
+    if (left == c.cap) {
+        var e = _raasta_heightfield_room(h, i);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    var place = left;
+    while (place > 0) {
+        var below: *RaastaHeightSpan = _raasta_heightfield_span(h, c, place - 1);
+        if (below.min_y < lo) { break; }
+        *_raasta_heightfield_span(h, c, place) = *below;
+        place = place - 1;
+    }
+    var new: *RaastaHeightSpan = _raasta_heightfield_span(h, c, place);
+    new.min_y = lo;
+    new.max_y = hi;
+    new.walkable = 0;
+    new.top = top;
+    c.len = left + 1;
+    return RAASTA_ERR_NONE;
+}
+
+# What a span's tops say while it is being told where one can stand, in its `walkable`: a slope that can be walked comes
+# within a voxel of the top; one comes within a climb of it; and something that is no ceiling reaches it.
+const _RAASTA_TOP_NEAR = 1;
+const _RAASTA_TOP_CLIMBED = 2;
+const _RAASTA_TOP_FLOOR = 4;
+
+# What a triangle that does not face down says of the spans that it is in: whether its slope can be walked, and the
+# climb in voxels.
+struct RaastaTopMarks { walked; climb: f64; }
+
+# Marks the span of the column with the index i that holds the voxels from `lo` to before `hi`, which a triangle fills
+# whose highest point there is `top`.
+fn _raasta_heightfield_note(h: *RaastaHeightfield, i, lo, hi, top: f64, marks: *RaastaTopMarks): i64 {
+    var c: *RaastaColumn = _raasta_heightfield_column(h, i);
+    for (var k = 0; k < c.len; k += 1) {
+        var s: *RaastaHeightSpan = _raasta_heightfield_span(h, c, k);
+        if (s.min_y > lo || hi > s.max_y) { continue; }
+        if (top >= s.top - _RAASTA_SNAP) { s.walkable = s.walkable | _RAASTA_TOP_FLOOR; }
+        if (marks.walked == 0) { continue; }
+        if (top >= s.top - 1.0 - _RAASTA_SNAP) { s.walkable = s.walkable | _RAASTA_TOP_NEAR; }     # lit: one voxel
+        if (top >= s.top - marks.climb) { s.walkable = s.walkable | _RAASTA_TOP_CLIMBED; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# The corners that a triangle can have when it was cut four times. A cut gives a polygon of n corners at most half as
+# many more: 3, 4, 6, 9 and 13. A convex one gets one more each time, but rounding may bend it.
+const _RAASTA_CUT_MAX = 13;
+
+# What a triangle's corner takes: three f64s, z in cells, x in cells and y in voxels. A cut looks at the first of what
+# it is given: along z at whole corners, and along x at their last two numbers, for of a piece in a cell only the
+# height is asked.
+const _RAASTA_CUT_CORNER = 24;
+
+# Writes the part of the polygon of the `n` corners at `from` that lies above `bound` along the first of their numbers,
+# or with `below` under it, to `to`, with the number behind that and with `whole` a third one. What is within a 10⁻⁴th
+# of the bound is on it. Returns how many corners that has.
+#must_use
+fn _raasta_cut(from, n, to, whole, bound: f64, below): i64 {
+    if (n == 0) { return 0; }
+    var end = from + _RAASTA_CUT_CORNER * n;
+    var out = to;
+    var a = end - _RAASTA_CUT_CORNER;
+    var at_a: f64 = load64(a);
+    var s: f64 = _raasta_cut_off(at_a, bound, below);
+    for (var b = from; b < end; b += _RAASTA_CUT_CORNER) {
+        var at_b: f64 = load64(b);
+        var t: f64 = _raasta_cut_off(at_b, bound, below);
+        if (s * t < 0.0) {                     # neither is less than a 10⁻⁴th, or it is 0
+            var part: f64 = s / (s - t);
+            at_a = at_a + (at_b - at_a) * part;
+            store64(out, load64(&at_a));
+            var x: f64 = load64(a + 8);
+            var y: f64 = load64(b + 8);
+            x = x + (y - x) * part;
+            store64(out + 8, load64(&x));
+            if (whole == 1) {
+                x = load64(a + 16);
+                y = load64(b + 16);
+                x = x + (y - x) * part;
+                store64(out + 16, load64(&x));
+            }
+            out = out + _RAASTA_CUT_CORNER;
+        }
+        if (t >= 0.0) {
+            store64(out, load64(b));
+            store64(out + 8, load64(b + 8));
+            if (whole == 1) { store64(out + 16, load64(b + 16)); }
+            out = out + _RAASTA_CUT_CORNER;
+        }
+        a = b;
+        at_a = at_b;
+        s = t;
+    }
+    return (out - to) / _RAASTA_CUT_CORNER;
+}
+
+# How far `at` is on the side of the bound that is kept: below 0 when it is not, and 0 on it.
+#must_use
+#inline
+fn _raasta_cut_off(at: f64, bound: f64, below): f64 {
+    var d: f64 = at - bound;
+    if (f64_abs(d) <= _RAASTA_SNAP) { return 0.0; }
+    if (below == 1) { return -d; }
+    return d;
+}
+
+# The part of the polygon of the `n` corners at `from`, whose first numbers go from `lo` to `hi`, that lies between
+# `bound` and one more: the address of its corners, and how many they are. It is `from` itself where nothing is cut
+# off, and otherwise at `half` or `to`.
+#must_use
+fn _raasta_cut_slab(from, n, lo: f64, hi: f64, half, to, whole, bound: f64): (i64, i64) {
+    if (lo - bound < -_RAASTA_SNAP) {
+        n = _raasta_cut(from, n, half, whole, bound, 0);
+        from = half;
+    }
+    var end: f64 = bound + 1.0;
+    if (hi - end > _RAASTA_SNAP) {
+        n = _raasta_cut(from, n, to, whole, end, 1);
+        from = to;
+    }
+    return (from, n);
+}
+
+# The least and the greatest of the first numbers of the `n` corners at `points`, at least one.
+#must_use
+fn _raasta_cut_range(points, n): (f64, f64) {
+    var lo: f64 = load64(points);
+    var hi: f64 = lo;
+    for (var k = 1; k < n; k += 1) {
+        var x: f64 = load64(points + _RAASTA_CUT_CORNER * k);
+        if (x < lo) { lo = x; }
+        if (x > hi) { hi = x; }
+    }
+    return (lo, hi);
+}
+
+# The first and the last of `count` cells that what goes from `lo` to `hi` may touch; the last comes before the first
+# when there is none.
+#must_use
+fn _raasta_cut_touched(lo: f64, hi: f64, count): (i64, i64) {
+    var first: f64 = _raasta_max(0.0, f64_floor(lo - _RAASTA_SNAP));
+    var last: f64 = _raasta_min(f64_from(count - 1), f64_floor(hi + _RAASTA_SNAP));
+    if ((first <= last) == 0) { return (0, -1); }
+    return (f64_to(first), f64_to(last));
+}
+
+# Of the polygon of the `n` corners at `points`, cut to the row from z to z + 1, what it covers along x over the whole
+# row: from the first to the second, which is not more when that is nothing. The sides of a convex polygon lie farthest
+# out at an edge of the row, so it is what the polygon covers of both edges.
+#must_use
+fn _raasta_cut_whole(points, n, z: f64): (f64, f64) {
+    var left: f64 = -F64_INFINITY;
+    var right: f64 = F64_INFINITY;
+    for (var edge = 0; edge < 2; edge += 1) {
+        var line: f64 = z + f64_from(edge);
+        var lo: f64 = F64_INFINITY;
+        var hi: f64 = -F64_INFINITY;
+        for (var k = 0; k < n; k += 1) {
+            var p = points + _RAASTA_CUT_CORNER * k;
+            var at: f64 = load64(p);
+            if (f64_abs(at - line) > _RAASTA_SNAP) { continue; }
+            var x: f64 = load64(p + 8);
+            if (x < lo) { lo = x; }
+            if (x > hi) { hi = x; }
+        }
+        if (lo > left) { left = lo; }
+        if (hi < right) { right = hi; }
+    }
+    return (left, right);
+}
+
+# The normal (b − a) × (c − a) of a triangle, not of length 1; (0, 0, 0) for one without area or with a corner that is
+# not finite, of which nothing is made (ADR 005 row 90).
+#must_use
+fn _raasta_facet_normal(a: *HVec3f, b: *HVec3f, c: *HVec3f): (f64, f64, f64) {
+    if (_raasta_all_finite3(a, 1) == 0 || _raasta_all_finite3(b, 1) == 0 || _raasta_all_finite3(c, 1) == 0) {
+        return (0.0, 0.0, 0.0);
+    }
+    var ax: f64 = a.x;
+    var ay: f64 = a.y;
+    var az: f64 = a.z;
+    var ux: f64 = b.x;
+    var uy: f64 = b.y;
+    var uz: f64 = b.z;
+    var vx: f64 = c.x;
+    var vy: f64 = c.y;
+    var vz: f64 = c.z;
+    ux = ux - ax;
+    uy = uy - ay;
+    uz = uz - az;
+    vx = vx - ax;
+    vy = vy - ay;
+    vz = vz - az;
+    return (uy * vz - vy * uz, uz * vx - vz * ux, ux * vy - vx * uy);
+}
+
+# The steepest rise, in voxels for each cell, for which a triangle's plane is asked how high it is over a whole cell.
+const _RAASTA_PLANE_RISE = 64.0;
+
+# Goes over the cells that a triangle runs through, and adds what it fills there to the columns, or with `marks` not 0
+# notes on their spans what that says. A triangle that only touches a cell along a side is not in it, but one that is
+# upright is, and in both of two cells when it stands on the side between them. What is below the heightfield is left
+# out.
+#
+# RAASTA_ERR_OUT_OF_MEMORY, only without `marks`, leaves some of the triangle added: a second time adds the rest.
+#must_use
+fn _raasta_heightfield_run(h: *RaastaHeightfield, a: *HVec3f, b: *HVec3f, c: *HVec3f, marks: *RaastaTopMarks): i64 {
+    var nx, ny, nz = _raasta_facet_normal(a, b, c);
+    if (nx == 0.0 && ny == 0.0 && nz == 0.0) { return RAASTA_ERR_NONE; }
+    var p = h;
+    if (_raasta_all_finite3(p + offsetof(RaastaHeightfield, origin), 1) == 0) { return RAASTA_ERR_NONE; }
+    var whole: f64[9];                         # the triangle
+    var above: f64[39];                        # it above a row's lower edge: _RAASTA_CUT_MAX corners, as the others
+    var strip: f64[39];                        # it in a row
+    var right: f64[39];                        # the row right of a cell's left side
+    var piece: f64[39];                        # it in a cell
+    _raasta_heightfield_place(h, &whole, a);
+    _raasta_heightfield_place(h, &whole + 24, b);
+    _raasta_heightfield_place(h, &whole + 48, c);
+    var flat, rise_x, rise_z = _raasta_cut_plane(&whole);
+    var from_z: f64 = whole[0];
+    var from_x: f64 = whole[1];
+    var from_y: f64 = whole[2];
+    var down_x: f64 = _raasta_min(rise_x, 0.0);                             # to the lowest corner of a cell
+    var down_z: f64 = _raasta_min(rise_z, 0.0);
+    var up_x: f64 = _raasta_max(rise_x, 0.0);
+    var up_z: f64 = _raasta_max(rise_z, 0.0);
+    var most: f64 = _RAASTA_VOXEL_MAX;
+    var z_lo, z_hi = _raasta_cut_range(&whole, 3);
+    var z0, z1 = _raasta_cut_touched(z_lo, z_hi, h.depth);
+    for (var z = z0; z <= z1; z += 1) {
+        var at_z: f64 = f64_from(z);
+        var row, m = _raasta_cut_slab(&whole, 3, z_lo, z_hi, &above, &strip, 1, at_z);
+        if (m < 3) { continue; }
+        var x_lo, x_hi = _raasta_cut_range(row + 8, m);
+        var x0, x1 = _raasta_cut_touched(x_lo, x_hi, h.width);
+        var full = x1 + 1;                     # the first of the cells that it covers all over, and the last
+        var last = x1;
+        if (flat == 1) {
+            var begin, end = _raasta_cut_whole(row, m, at_z);
+            if (begin < end) {
+                full = f64_to(f64_ceil(begin));
+                last = f64_to(f64_floor(end)) - 1;
+            }
+        }
+        var along: f64 = rise_z * (at_z - from_z);
+        for (var x = x0; x <= x1; x += 1) {
+            var at_x: f64 = f64_from(x);
+            var lo: f64 = 0.0;
+            var hi: f64 = 0.0;
+            if (x >= full && x <= last) {
+                # A plane is lowest and highest over the corners of a cell.
+                var y: f64 = from_y + rise_x * (at_x - from_x) + along;
+                lo = y + down_x + down_z;
+                hi = y + up_x + up_z;
+            } else {
+                var part, n = _raasta_cut_slab(row + 8, m, x_lo, x_hi, &right, &piece, 0, at_x);
+                if (n < 3) { continue; }
+                lo, hi = _raasta_cut_range(part + 8, n);
+            }
+            if (hi < 0.0) { continue; }
+            var bottom: f64 = f64_floor(lo + _RAASTA_SNAP);
+            if (bottom < 0.0) { bottom = 0.0; }
+            if (bottom >= most) { bottom = most - 1.0; }
+            var edge: f64 = f64_ceil(hi - _RAASTA_SNAP);
+            if (edge > most) { edge = most; }
+            var from = f64_to(bottom);
+            var to = f64_to(edge);
+            if (to <= from) { to = from + 1; }
+            var i = z * h.width + x;
+            if (marks != 0) {
+                _raasta_heightfield_note(h, i, from, to, hi, marks);
+                continue;
+            }
+            var e = _raasta_heightfield_add(h, i, from, to, hi);
+            if (e != RAASTA_ERR_NONE) { return e; }
+        }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Puts the corner `v` at `to`, as a cut has it, from the heightfield's lowest corner on.
+fn _raasta_heightfield_place(h: *RaastaHeightfield, to, v: *HVec3f): i64 {
+    var size: f64 = h.cell_size;
+    var height: f64 = h.cell_height;
+    var x: f64 = v.x;
+    var y: f64 = v.y;
+    var z: f64 = v.z;
+    var ox: f64 = h.origin.x;
+    var oy: f64 = h.origin.y;
+    var oz: f64 = h.origin.z;
+    x = (x - ox) / size;
+    y = (y - oy) / height;
+    z = (z - oz) / size;
+    store64(to, load64(&z));
+    store64(to + 8, load64(&x));
+    store64(to + 16, load64(&y));
+    return 0;
+}
+
+# How the plane of the triangle at `points` rises, in voxels for each cell along x and along z, behind a 1; or three
+# zeros when it is upright or too steep to be read from: there the little that rounding does to a cell's place would
+# count.
+#must_use
+fn _raasta_cut_plane(points): (i64, f64, f64) {
+    var b = points + _RAASTA_CUT_CORNER;
+    var c = b + _RAASTA_CUT_CORNER;
+    var oz: f64 = load64(points);
+    var ox: f64 = load64(points + 8);
+    var oy: f64 = load64(points + 16);
+    var uz: f64 = load64(b);
+    var ux: f64 = load64(b + 8);
+    var uy: f64 = load64(b + 16);
+    var wz: f64 = load64(c);
+    var wx: f64 = load64(c + 8);
+    var wy: f64 = load64(c + 16);
+    ux = ux - ox;
+    uy = uy - oy;
+    uz = uz - oz;
+    wx = wx - ox;
+    wy = wy - oy;
+    wz = wz - oz;
+    var nx: f64 = uy * wz - uz * wy;
+    var ny: f64 = uz * wx - ux * wz;
+    var nz: f64 = ux * wy - uy * wx;
+    if (f64_abs(ny) < 0.000000001) { return (0, 0.0, 0.0); }
+    var x: f64 = -nx / ny;
+    var z: f64 = -nz / ny;
+    if (f64_abs(x) <= _RAASTA_PLANE_RISE && f64_abs(z) <= _RAASTA_PLANE_RISE) { return (1, x, z); }
+    return (0, 0.0, 0.0);
+}
+
+# The address of corner k of the i-th of the triangles at `triangles`, three HVec3f records each.
+#must_use
+#inline
+fn _raasta_facet_corner(triangles, i, k): *HVec3f {
+    return _raasta_vec3_at(triangles + (3 * i + k) * sizeof(HVec3f));
+}
+
+# Fills the columns with the triangle of the corners v0, v1 and v2: in each cell that it runs through, from its lowest
+# point there to its highest. One without area or with a corner that is not finite fills nothing, and neither does what
+# lies below the heightfield. New spans are not walkable.
+#
+# RAASTA_ERR_OUT_OF_MEMORY leaves some of it filled, and the same call made again fills the rest.
+#must_use
+fn raasta_heightfield_rasterize_triangle(h: *RaastaHeightfield, v0: *HVec3f, v1: *HVec3f, v2: *HVec3f): i64 {
+    return _raasta_heightfield_run(h, v0, v1, v2, 0);
+}
+
+# raasta_heightfield_rasterize_triangle for each of the `n` triangles at `triangles`, three HVec3f records each.
+# RAASTA_ERR_INVALID_PARAMETER for a count below 0 leaves `h` as it was.
+#must_use
+fn raasta_heightfield_rasterize_triangles(h: *RaastaHeightfield, triangles, n, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::heightfield::rasterize_triangles");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a count of triangles below 0"); }
+    for (var i = 0; i < n; i += 1) {
+        var a: *HVec3f = _raasta_facet_corner(triangles, i, 0);
+        var b: *HVec3f = _raasta_facet_corner(triangles, i, 1);
+        var e = _raasta_heightfield_run(h, a, b, _raasta_facet_corner(triangles, i, 2), 0);
+        if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the spans of a heightfield"); }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# raasta_heightfield_rasterize_triangle for each three of the `m` words at `indices`, which are places among the `n`
+# HVec3f records at `vertices`. Three with a place that is none are passed over, and so are one or two that are left at
+# the end. RAASTA_ERR_INVALID_PARAMETER for a count below 0 and for an index that is no u32 leaves `h` as it was.
+#must_use
+fn raasta_heightfield_rasterize_indexed(h: *RaastaHeightfield, vertices, n, indices, m, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::heightfield::rasterize_indexed");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0 || m < 0 || _raasta_all_ids(indices, m) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a count below 0, or an index that is no 32-bit count");
+    }
+    for (var i = 0; i + 2 < m; i += 3) {
+        var a = load64(indices + 8 * i);
+        var b = load64(indices + 8 * i + 8);
+        var c = load64(indices + 8 * i + 16);
+        if (a >= n || b >= n || c >= n) { continue; }
+        var v0: *HVec3f = _raasta_facet_corner(vertices, 0, a);
+        var v1: *HVec3f = _raasta_facet_corner(vertices, 0, b);
+        var e = _raasta_heightfield_run(h, v0, v1, _raasta_facet_corner(vertices, 0, c), 0);
+        if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the spans of a heightfield"); }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# ── where one can stand ─────────────────────────────────────────────────────────────────────────────────────────────
+
+# Marks every span as one that can be walked on, whatever its slope: `max_slope` is not looked at, as 1.1.0 does not.
+# raasta_heightfield_mark_walkable_from_triangles looks at slopes. Returns RAASTA_ERR_NONE.
+fn raasta_heightfield_mark_walkable(h: *RaastaHeightfield, max_slope: f32): i64 {
+    return _raasta_heightfield_say(h, 1);
+}
+
+# Gives every span the word `on` for whether it can be walked on: those that no column holds any more, too, for they lie
+# between the others.
+fn _raasta_heightfield_say(h: *RaastaHeightfield, on): i64 {
+    for (var i = 0; i < h.spans.len; i += 1) {
+        var s: *RaastaHeightSpan = _raasta_span_at(h.spans.ptr + i * sizeof(RaastaHeightSpan));
+        s.walkable = on;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# The least that a normal's height is of its length on a slope of at most `max_slope` radians: more than 1, which none
+# has, for a NaN or a slope below 0, and less than 0 for one of a right angle or more, under which all that faces up can
+# be walked.
+#must_use
+fn _raasta_slope_least(max_slope: f64): f64 {
+    if ((max_slope >= 0.0) == 0) { return 2.0; }                            # lit: more than all of it
+    if (max_slope >= 2.0 * _RAASTA_FRAC_PI_4) { return -1.0; }              # lit: a right angle, and less than nothing
+    return _raasta_cos(max_slope);
+}
+
+# The highest step in voxels that a climb of `max_climb` allows, with what rounding may add: 0 for a NaN and for less
+# than 0.
+#must_use
+fn _raasta_heightfield_climb(h: *RaastaHeightfield, max_climb: f32): f64 {
+    var climb: f64 = max_climb;
+    var height: f64 = h.cell_height;
+    climb = climb / height;
+    if ((climb >= 0.0) == 0) { return 0.0; }
+    return climb + _RAASTA_SNAP;
+}
+
+# raasta_heightfield_mark_walkable_from_triangles, where a slope that can be walked need come no nearer to the top of a
+# span than `max_climb`, unless the top is that of a ceiling. What is above it is then a step, a curb or the riser of a
+# stair that shares the cell, and no higher than one can climb. The bake uses this one; 1.1.0 has the other.
+#must_use
+fn raasta_heightfield_mark_walkable_from_triangles_climb(h: *RaastaHeightfield, triangles, n, max_slope: f32,
+  max_climb: f32, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::heightfield::mark_walkable_from_triangles");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    var turned = 0;                            # how many would be walkable the other way round
+    #endif
+    if (n < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a count of triangles below 0"); }
+    _raasta_heightfield_say(h, 0);
+    var slope: f64 = max_slope;
+    var least: f64 = _raasta_slope_least(slope);
+    var marks: RaastaTopMarks;
+    marks.climb = _raasta_heightfield_climb(h, max_climb);
+    var walked = 0;
+    var e = RAASTA_ERR_NONE;
+    for (var i = 0; i < n; i += 1) {
+        var a: *HVec3f = _raasta_facet_corner(triangles, i, 0);
+        var b: *HVec3f = _raasta_facet_corner(triangles, i, 1);
+        var c: *HVec3f = _raasta_facet_corner(triangles, i, 2);
+        var nx, ny, nz = _raasta_facet_normal(a, b, c);
+        var steep: f64 = least * f64_sqrt(nx * nx + ny * ny + nz * nz);
+        if (ny < 0.0) {
+            #ifdef RAASTA_LOGGING
+            if (-ny >= steep) { turned = turned + 1; }
+            #endif
+            continue;
+        }
+        marks.walked = ny > 0.0 && ny >= steep;
+        walked = walked + marks.walked;
+        e = e | _raasta_heightfield_run(h, a, b, c, &marks);                # which never fails with marks
+    }
+    #ifdef RAASTA_LOGGING
+    if (walked == 0 && turned > 0) {
+        _raasta_event(SK_WARN, "raasta::heightfield", "no upward-facing walkable triangles but {facing_down} face "
+          + "down; is the winding reversed? (v1 - v0) x (v2 - v0) must point up", turned);
+    }
+    #endif
+    var both = _RAASTA_TOP_CLIMBED | _RAASTA_TOP_FLOOR;
+    for (var i = 0; i < h.spans.len; i += 1) {
+        var s: *RaastaHeightSpan = _raasta_span_at(h.spans.ptr + i * sizeof(RaastaHeightSpan));
+        s.walkable = (s.walkable & _RAASTA_TOP_NEAR) != 0 || (s.walkable & both) == both;
+    }
+    return e;
+}
+
+# Marks the spans that can be walked on: those with a triangle that faces up, no steeper than `max_slope` radians, whose
+# highest point in that cell comes within a voxel of their top. `triangles` is the address of `n` triangles, three
+# HVec3f records each, all that were rasterized: every span is marked anew. A wall that stands in a cell is the top of
+# the floor there, which then cannot be walked. A slope that is a NaN or below 0 admits nothing, and one of a right
+# angle or more all that faces up.
+#
+# When no triangle can be walked, but some could if they faced the other way, `-D RAASTA_LOGGING` warns of it: the
+# winding is likely reversed. RAASTA_ERR_INVALID_PARAMETER for a count below 0 leaves `h` as it was.
+#must_use
+fn raasta_heightfield_mark_walkable_from_triangles(h: *RaastaHeightfield, triangles, n, max_slope: f32,
+  err: *RaastaError): i64 {
+    var level: f32 = 0.0;                      # lit: no climb
+    return raasta_heightfield_mark_walkable_from_triangles_climb(h, triangles, n, max_slope, level, err);
+}
+
+# Takes from the spans that can be walked those with less air above them than `agent_height`, up to the next span in
+# their column. The last one always has enough. A NaN changes nothing. Returns RAASTA_ERR_NONE.
+fn raasta_heightfield_filter_clearance(h: *RaastaHeightfield, agent_height: f32): i64 {
+    var need: f64 = agent_height;
+    var height: f64 = h.cell_height;
+    need = need / height - _RAASTA_SNAP;
+    for (var i = 0; i < h.columns.len; i += 1) {
+        var c: *RaastaColumn = _raasta_heightfield_column(h, i);
+        for (var k = 0; k + 1 < c.len; k += 1) {
+            var s: *RaastaHeightSpan = _raasta_heightfield_span(h, c, k);
+            var above: *RaastaHeightSpan = _raasta_heightfield_span(h, c, k + 1);
+            var air: f64 = f64_from(above.min_y - s.max_y);
+            if (air < need) { s.walkable = 0; }
+        }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Puts the height of the ground in each column at `tops`, an f64 for each in voxels: the exact top of the lowest span
+# that can be walked, and a NaN where there is none.
+fn _raasta_heightfield_ground(h: *RaastaHeightfield, tops): i64 {
+    for (var i = 0; i < h.columns.len; i += 1) {
+        var c: *RaastaColumn = _raasta_heightfield_column(h, i);
+        var top: f64 = F64_NAN;
+        var least = -1;
+        for (var k = 0; k < c.len; k += 1) {
+            var s: *RaastaHeightSpan = _raasta_heightfield_span(h, c, k);
+            if (s.walkable == 0 || (least >= 0 && s.max_y >= least)) { continue; }
+            least = s.max_y;
+            top = s.top;
+        }
+        store64(tops + 8 * i, load64(&top));
+    }
+    return 0;
+}
+
+# ── what an agent's radius takes ────────────────────────────────────────────────────────────────────────────────────
+
+# What erosion looks at round a cell: the cells whose squares are nearer to its own than the radius. They lie in rows,
+# from `r` below to `r` above, and `wide` has for each, a word, how many columns it goes to either side; `size` is how
+# many there are. For each cell of the grid `runs` has two u32s: how many cells with ground come from it on in its row,
+# and how many of them one can walk along, from each to the next. `seen` is a byte for each cell of the window of
+# 2·r + 1 by 2·r + 1, `todo` a word.
+struct RaastaDisc { r; size; wide; runs; seen; todo; }
+
+# Fills `runs` for the ground at map.tops.
+fn _raasta_disc_runs(d: *RaastaDisc, map: *RaastaCellMap): i64 {
+    for (var i = map.width * map.height - 1; i >= 0; i -= 1) {
+        var top: f64 = load64(map.tops + 8 * i);
+        var open = 0;
+        var walked = 0;
+        if (top == top) {
+            open = 1;
+            walked = 1;
+            if (i % map.width + 1 < map.width) {
+                open = 1 + load32(d.runs + 8 * i + 8);
+                if (_raasta_cells_climb(map, i, i + 1) == 1) { walked = 1 + load32(d.runs + 8 * i + 12); }
+            }
+        }
+        store32(d.runs + 8 * i, open);
+        store32(d.runs + 8 * i + 4, walked);
+    }
+    return 0;
+}
+
+# Whether the agent can stand in the cell i, whose disc lies on the grid: every cell of that has ground, and is reached
+# from it over others of them by steps that can be climbed.
+#must_use
+fn _raasta_disc_clear(d: *RaastaDisc, map: *RaastaCellMap, i): i64 {
+    var parted = 0;
+    for (var k = -d.r; k <= d.r; k += 1) {
+        var wide = load64(d.wide + 8 * (k + d.r));
+        var row = i + k * map.width;
+        var from = d.runs + 8 * (row - wide);
+        if (load32(from) <= 2 * wide) { return 0; }
+        if (load32(from + 4) <= 2 * wide) { parted = 1; }
+        if (k > -d.r) { parted = parted | (_raasta_cells_climb(map, row - map.width, row) == 0); }
+    }
+    # Each row can be walked along, and so can the column through the middle: every cell is reached.
+    if (parted == 0) { return 1; }
+    return _raasta_disc_walk(d, map, i);
+}
+
+# Whether every cell of the disc round the cell i, which all have ground, is reached from it.
+#must_use
+fn _raasta_disc_walk(d: *RaastaDisc, map: *RaastaCellMap, i): i64 {
+    var side = 2 * d.r + 1;
+    memset(d.seen, 0, side * side);
+    store8(d.seen + d.r * side + d.r, 1);
+    store64(d.todo, d.r * side + d.r);
+    var many = 1;
+    for (var k = 0; k < many; k += 1) {
+        var place = load64(d.todo + 8 * k);
+        var x = place % side - d.r;
+        var z = place / side - d.r;
+        var from = i + z * map.width + x;
+        for (var way = 0; way < 4; way += 1) {
+            var to_x = x + (way == 0) - (way == 1);
+            var to_z = z + (way == 2) - (way == 3);
+            if (to_z < -d.r || to_z > d.r) { continue; }
+            var wide = load64(d.wide + 8 * (to_z + d.r));
+            if (to_x < -wide || to_x > wide) { continue; }
+            var next = (to_z + d.r) * side + to_x + d.r;
+            if (load8(d.seen + next) == 1) { continue; }
+            if (_raasta_cells_climb(map, from, i + to_z * map.width + to_x) == 0) { continue; }
+            store8(d.seen + next, 1);
+            store64(d.todo + 8 * many, next);
+            many = many + 1;
+        }
+    }
+    return many == d.size;
+}
+
+# Takes the ground from every column whose disc of the radius `reach`, in cells and above 0, leaves the grid or is not
+# clear, with memory from `tops` and `work`. RAASTA_ERR_OUT_OF_MEMORY leaves `h` as it was.
+#must_use
+fn _raasta_heightfield_shrink(h: *RaastaHeightfield, reach: f64, climb: f64, tops: *RaastaBuf,
+  work: *RaastaBuf): i64 {
+    var w = h.width;
+    var n = h.columns.len;
+    var far: f64 = _raasta_min(reach, f64_from(w));                        # a wider one leaves the grid as well
+    var d: RaastaDisc;
+    d.r = f64_to(f64_ceil(far));
+    var side = 2 * d.r + 1;
+    var inside = w >= side && h.depth >= side;
+    var map: RaastaCellMap;
+    if (inside == 1) {                         # else every disc leaves the grid
+        var e = _raasta_buf_reserve(tops, n, 8);
+        if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(work, 8 * (n + side + side * side) + side * side, 1); }
+        if (e != RAASTA_ERR_NONE) { return e; }
+        _raasta_heightfield_ground(h, tops.ptr);
+        map.width = w;
+        map.height = h.depth;
+        map.tops = tops.ptr;
+        map.climb = climb;
+        d.runs = work.ptr;
+        d.wide = d.runs + 8 * n;
+        d.todo = d.wide + 8 * side;
+        d.seen = d.todo + 8 * side * side;
+        d.size = 0;
+        for (var k = 0; k < side; k += 1) {
+            var wide = 0;
+            while (_raasta_disc_near(wide + 1, k - d.r, reach) == 1) { wide = wide + 1; }
+            store64(d.wide + 8 * k, wide);
+            d.size = d.size + 2 * wide + 1;
+        }
+        _raasta_disc_runs(&d, &map);
+    }
+    for (var i = 0; i < n; i += 1) {
+        var x = i % w;
+        var z = i / w;
+        if (inside == 1 && x >= d.r && z >= d.r && x + d.r < w && z + d.r < h.depth) {
+            if (_raasta_disc_clear(&d, &map, i) == 1) { continue; }
+        }
+        var c: *RaastaColumn = _raasta_heightfield_column(h, i);
+        for (var k = 0; k < c.len; k += 1) {
+            var s: *RaastaHeightSpan = _raasta_heightfield_span(h, c, k);
+            s.walkable = 0;
+        }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Whether the square of the cell that is `x` columns, at least one, and `z` rows away is nearer than `reach` cells.
+#must_use
+fn _raasta_disc_near(x, z, reach: f64): i64 {
+    var dx = x - 1;
+    var dz = _raasta_apart(z, 0) - 1;
+    if (dz < 0) { dz = 0; }
+    var gap2: f64 = f64_from(dx * dx + dz * dz);
+    return gap2 < reach * reach;
+}
+
+# Takes the ground from every column that an agent of `agent_radius` cannot stand in: one nearer than that, from square
+# to square, to a column that is off the heightfield or has no ground, or that he does not reach over columns as near by
+# steps of at most `max_climb`. So he keeps clear of boxes, of their edges when he is on top, and of cliffs. The ground
+# of a column is its lowest span that can be walked, as it is in the bake.
+#
+# A radius that is a NaN or not above 0 takes nothing. RAASTA_ERR_OUT_OF_MEMORY leaves `h` as it was.
+#must_use
+fn raasta_heightfield_erode_walkable_climb(h: *RaastaHeightfield, agent_radius: f32, max_climb: f32,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::heightfield::erode_walkable_climb");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var reach: f64 = agent_radius;
+    var size: f64 = h.cell_size;
+    reach = reach / size - _RAASTA_SNAP;
+    if ((reach > 0.0) == 0) { return RAASTA_ERR_NONE; }                     # lit: no radius
+    var tops: RaastaBuf;
+    var work: RaastaBuf;
+    raasta_buf_init(&tops, 0);
+    raasta_buf_init(&work, 0);
+    var e = _raasta_heightfield_shrink(h, reach, _raasta_heightfield_climb(h, max_climb), &tops, &work);
+    raasta_buf_drop(&tops);
+    raasta_buf_drop(&work);
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the ground that a radius leaves"); }
+    return e;
+}
+
+# raasta_heightfield_erode_walkable_climb for an agent that climbs any step: only columns without ground, and the edge
+# of the heightfield, are kept clear of.
+#must_use
+fn raasta_heightfield_erode_walkable(h: *RaastaHeightfield, agent_radius: f32, err: *RaastaError): i64 {
+    var any: f32 = F32_INFINITY;
+    return raasta_heightfield_erode_walkable_climb(h, agent_radius, any, err);
+}
+
+# ── the mesh ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `m`, which is empty, the mesh of the ground of `h`, with memory from `tops` and `ids`. RAASTA_ERR_OUT_OF_MEMORY
+# leaves `m` with some of it.
+#must_use
+fn _raasta_heightfield_mesh(m: *RaastaNavMesh, h: *RaastaHeightfield, climb: f64, least, tops: *RaastaBuf,
+  ids: *RaastaBuf): i64 {
+    var n = h.columns.len;
+    var e = _raasta_buf_reserve(tops, n, 8);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(ids, 2 * n, 4); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    _raasta_heightfield_ground(h, tops.ptr);
+    var map: RaastaCellMap;
+    map.width = h.width;
+    map.height = h.depth;
+    map.ids = ids.ptr;
+    map.tops = tops.ptr;
+    map.climb = climb;
+    for (var i = 0; i < n; i += 1) {
+        var top: f64 = load64(map.tops + 8 * i);
+        store32(map.ids + 4 * i, _RAASTA_CELL_OPEN * (top == top));
+    }
+    var list = ids.ptr + 4 * n;
+    var x: f64 = h.origin.x;
+    var z: f64 = h.origin.z;
+    var size: f64 = h.cell_size;
+    _raasta_cells_name(&map, least, list);
+    return _raasta_cells_mesh(&map, list, x, z, size, m);
+}
+
+# Makes `m` the mesh of the ground of `h`, in place of what it was: the lowest span of each column that can be walked,
+# where that of the next is no more than config.max_climb higher or lower. Ground of fewer than config.min_region_area
+# cells is left out. The mesh lies in the plane of x and z, z being its y; its polygons are rectangles of whole cells,
+# of cost 1 and on layer 0, and only those are neighbours between which one can step all along their border.
+#
+# RAASTA_ERR_INVALID_PARAMETER for an area below 0, and RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
+#must_use
+fn raasta_bake_from_heightfield(m: *RaastaNavMesh, h: *RaastaHeightfield, config: *RaastaHeightfieldConfig,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::heightfield::bake_from_heightfield");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (config.min_region_area < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "an area below 0"); }
+    var made: RaastaNavMesh;
+    var tops: RaastaBuf;
+    var ids: RaastaBuf;
+    raasta_nav_mesh_init(&made, m.polys.owner);
+    raasta_buf_init(&tops, 0);
+    raasta_buf_init(&ids, 0);
+    var climb: f64 = _raasta_heightfield_climb(h, config.max_climb);
+    var e = _raasta_heightfield_mesh(&made, h, climb, config.min_region_area, &tops, &ids);
+    raasta_buf_drop(&tops);
+    raasta_buf_drop(&ids);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_mesh_drop(&made);
+        return _raasta_fail(err, e, "the cells and polygons of a mesh");
+    }
+    raasta_nav_mesh_drop(m);
+    *m = made;
+    return e;
+}
+
+# Lays `h` round those of the `n` triangles at `triangles` that have an area and are finite, with a cell and a voxel to
+# spare on every side. Returns a code, and 1, or 0 with `h` as it was when there is none or there would be too many
+# cells.
+#must_use
+fn _raasta_heightfield_round(h: *RaastaHeightfield, triangles, n, config: *RaastaHeightfieldConfig): (i64, i64) {
+    var size: f64 = config.cell_size;
+    var height: f64 = config.cell_height;
+    var lo_x: f64 = F64_INFINITY;
+    var lo_y: f64 = F64_INFINITY;
+    var lo_z: f64 = F64_INFINITY;
+    var hi_x: f64 = -F64_INFINITY;
+    var hi_z: f64 = -F64_INFINITY;
+    for (var i = 0; i < n; i += 1) {
+        var a: *HVec3f = _raasta_facet_corner(triangles, i, 0);
+        var b: *HVec3f = _raasta_facet_corner(triangles, i, 1);
+        var nx, ny, nz = _raasta_facet_normal(a, b, _raasta_facet_corner(triangles, i, 2));
+        if (nx == 0.0 && ny == 0.0 && nz == 0.0) { continue; }
+        for (var k = 0; k < 3; k += 1) {
+            var v: *HVec3f = _raasta_facet_corner(triangles, i, k);
+            var x: f64 = v.x;
+            var y: f64 = v.y;
+            var z: f64 = v.z;
+            lo_x = _raasta_min(lo_x, x);
+            lo_y = _raasta_min(lo_y, y);
+            lo_z = _raasta_min(lo_z, z);
+            hi_x = _raasta_max(hi_x, x);
+            hi_z = _raasta_max(hi_z, z);
+        }
+    }
+    if (lo_x > hi_x) { return (RAASTA_ERR_NONE, 0); }
+    var low: HVec3f;
+    low.x = lo_x - size;
+    low.y = lo_y - height;
+    low.z = lo_z - size;
+    lo_x = low.x;
+    lo_z = low.z;
+    var width = _raasta_cells_across(hi_x + size - lo_x, size);
+    var depth = _raasta_cells_across(hi_z + size - lo_z, size);
+    # The spare cells are more than nothing, unless the cells are smaller than the step from one f32 to the next.
+    if (width == 0) { width = 1; }
+    if (depth == 0) { depth = 1; }
+    if (_raasta_cells_fit(width, depth) == 0) { return (RAASTA_ERR_NONE, 0); }
+    return (_raasta_heightfield_lay(h, width, depth, &low, config.cell_size, config.cell_height), 1);
+}
+
+# Makes `m` the mesh that the `n` triangles at `triangles`, three HVec3f records each, give an agent, in place of what
+# it was: a heightfield is laid round them and filled, and the ground is marked, cleared of what hangs too low, and
+# eroded by the radius, as `config` has it. Ground has to face up, as raasta_heightfield_mark_walkable_from_triangles
+# says. A floor under another one hides it, for a column has one ground.
+#
+# The mesh has no polygon when no triangle has an area, when a cell's side or a voxel's height is not finite and above
+# 0, and when there would be more than 2³¹ − 1 columns. RAASTA_ERR_INVALID_PARAMETER for a count or an area below 0, and
+# RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
+#must_use
+fn raasta_bake_navmesh_from_geometry(m: *RaastaNavMesh, triangles, n, config: *RaastaHeightfieldConfig,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::heightfield::bake_navmesh_from_geometry");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0 || config.min_region_area < 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a count of triangles or cells below 0");
+    }
+    var size: f64 = config.cell_size;
+    var height: f64 = config.cell_height;
+    var e = RAASTA_ERR_NONE;
+    var some = 0;
+    var h: RaastaHeightfield;
+    raasta_heightfield_init(&h, 0);
+    if (_raasta_cell_usable(size) == 1 && _raasta_cell_usable(height) == 1) {
+        e, some = _raasta_heightfield_round(&h, triangles, n, config);
+        if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the columns of a heightfield"); }
+    }
+    if (some == 0) {
+        raasta_nav_mesh_drop(m);
+        return e;
+    }
+    var climb: f32 = config.max_climb;
+    e = raasta_heightfield_rasterize_triangles(&h, triangles, n, err);
+    if (e == RAASTA_ERR_NONE) {
+        e = raasta_heightfield_mark_walkable_from_triangles_climb(&h, triangles, n, config.max_slope, climb, err);
+    }
+    if (e == RAASTA_ERR_NONE) {
+        raasta_heightfield_filter_clearance(&h, config.agent_height);
+        e = raasta_heightfield_erode_walkable_climb(&h, config.agent_radius, climb, err);
+    }
+    if (e == RAASTA_ERR_NONE) { e = raasta_bake_from_heightfield(m, &h, config, err); }
+    raasta_heightfield_drop(&h);
+    return e;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the span as serde writes it, and then its top as `top`, unless that is the upper edge of its last voxel, which
+# it is without the key. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a voxel that is no u32.
+#must_use
+fn raasta_height_span_to_json(s: *RaastaHeightSpan, out: *RaastaBuf): i64 {
+    if (_raasta_is_u32(s.min_y) == 0 || _raasta_is_u32(s.max_y) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "min_y") | _raasta_buf_int(out, s.min_y);
+    e = e | _raasta_json_put_key(out, "max_y") | _raasta_buf_int(out, s.max_y);
+    e = e | _raasta_json_put_key(out, "walkable") | _raasta_json_put_bool(out, s.walkable);
+    if (s.top != f64_from(s.max_y)) { e = e | _raasta_json_put_key(out, "top") | _raasta_json_put_f64(out, s.top); }
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the node `v` as a span.
+fn _raasta_json_height_span(r: *RaastaJson, v, s: *RaastaHeightSpan): i64 {
+    v = _raasta_json_struct(r, v, 3);
+    s.min_y = _raasta_json_u32(r, _raasta_json_field(r, v, 0, "min_y"));
+    s.max_y = _raasta_json_u32(r, _raasta_json_field(r, v, 1, "max_y"));
+    s.walkable = _raasta_json_bool(r, _raasta_json_field(r, v, 2, "walkable"));
+    s.top = f64_from(s.max_y);
+    var top = _raasta_json_field(r, v, 3, "top");
+    if (top != 0) { s.top = _raasta_json_f64(r, top); }
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `HeightSpan`, into the record at `out`. A `top` that is not there is the
+# upper edge of the last voxel. Voxels go up to the last u32, where 1.x ends at 65,535 (ADR 005 row 91).
+#must_use
+fn raasta_height_span_from_json(out: *RaastaHeightSpan, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaHeightSpan;
+    _raasta_json_height_span(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Appends the settings as serde writes them. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for an area below 0.
+#must_use
+fn raasta_heightfield_config_to_json(c: *RaastaHeightfieldConfig, out: *RaastaBuf): i64 {
+    if (c.min_region_area < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{");
+    e = e | _raasta_json_put_key(out, "cell_size") | _raasta_json_put_f32(out, c.cell_size);
+    e = e | _raasta_json_put_key(out, "cell_height") | _raasta_json_put_f32(out, c.cell_height);
+    e = e | _raasta_json_put_key(out, "max_slope") | _raasta_json_put_f32(out, c.max_slope);
+    e = e | _raasta_json_put_key(out, "agent_height") | _raasta_json_put_f32(out, c.agent_height);
+    e = e | _raasta_json_put_key(out, "agent_radius") | _raasta_json_put_f32(out, c.agent_radius);
+    e = e | _raasta_json_put_key(out, "min_region_area") | _raasta_buf_int(out, c.min_region_area);
+    e = e | _raasta_json_put_key(out, "max_climb") | _raasta_json_put_f32(out, c.max_climb);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `HeightfieldConfig`, into the record at `out`. Without a `max_climb`, as
+# raasta 1.0.0 wrote it, that is 0.9.
+#must_use
+fn raasta_heightfield_config_from_json(out: *RaastaHeightfieldConfig, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaHeightfieldConfig;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 7);
+    read.cell_size = _raasta_json_f32(&r, _raasta_json_field(&r, v, 0, "cell_size"));
+    read.cell_height = _raasta_json_f32(&r, _raasta_json_field(&r, v, 1, "cell_height"));
+    read.max_slope = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "max_slope"));
+    read.agent_height = _raasta_json_f32(&r, _raasta_json_field(&r, v, 3, "agent_height"));
+    read.agent_radius = _raasta_json_f32(&r, _raasta_json_field(&r, v, 4, "agent_radius"));
+    read.min_region_area = _raasta_json_count(&r, _raasta_json_field(&r, v, 5, "min_region_area"));
+    read.max_climb = _RAASTA_MAX_CLIMB;
+    var climb = _raasta_json_field(&r, v, 6, "max_climb");
+    if (climb != 0) { read.max_climb = _raasta_json_f32(&r, climb); }
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Appends the heightfield as serde writes it, each span as raasta_height_span_to_json does. One without columns is
+# written, but not read again.
+#must_use
+fn raasta_heightfield_to_json(h: *RaastaHeightfield, out: *RaastaBuf): i64 {
+    var p = h;
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "width") | _raasta_buf_int(out, h.width);
+    e = e | _raasta_json_put_key(out, "depth") | _raasta_buf_int(out, h.depth) | _raasta_json_put_key(out, "origin");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaHeightfield, origin), 3);
+    e = e | _raasta_json_put_key(out, "cell_size") | _raasta_json_put_f32(out, h.cell_size);
+    e = e | _raasta_json_put_key(out, "cell_height") | _raasta_json_put_f32(out, h.cell_height);
+    e = e | _raasta_json_put_key(out, "spans") | _raasta_buf_cstr(out, "[");
+    for (var i = 0; i < h.columns.len && e == RAASTA_ERR_NONE; i += 1) {
+        var c: *RaastaColumn = _raasta_heightfield_column(h, i);
+        if (i > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | _raasta_buf_cstr(out, "[");
+        for (var k = 0; k < c.len && e == RAASTA_ERR_NONE; k += 1) {
+            if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+            e = e | raasta_height_span_to_json(_raasta_heightfield_span(h, c, k), out);
+        }
+        e = e | _raasta_buf_cstr(out, "]");
+    }
+    e = e | _raasta_buf_cstr(out, "]}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the array node `v` as the column with the index i, whose spans come behind those that `h` has. They may be in
+# any order, as 1.x leaves them, and are put in theirs by the heap `order`, which is empty before and after.
+fn _raasta_json_column(r: *RaastaJson, v, h: *RaastaHeightfield, i, order: *RaastaBuf): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array of spans"); }
+    var n = bayan_json_v_arr_len(v);
+    var spans: *RaastaBuf = _raasta_heightfield_spans(h);
+    var size = sizeof(RaastaHeightSpan);
+    # Behind the column there is room for it once more, from where its spans are taken by their lowest voxels.
+    if (_raasta_buf_reserve(spans, spans.len + 2 * n, size) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    var to = spans.ptr + spans.len * size;
+    var from = to + n * size;
+    for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
+        var s: *RaastaHeightSpan = _raasta_span_at(from + k * size);
+        _raasta_json_height_span(r, bayan_json_v_arr_get(v, k), s);
+        if (_raasta_heap_push(order, f64_from(s.min_y), k) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    }
+    var first: RaastaOpen;
+    var many = 0;
+    while (_raasta_heap_pop(order, &first) == 1) {
+        *_raasta_span_at(to + many * size) = *_raasta_span_at(from + first.idx * size);
+        many = many + 1;
+    }
+    var c: *RaastaColumn = _raasta_heightfield_column(h, i);
+    c.at = spans.len;
+    c.len = many;
+    c.cap = many;
+    spans.len = spans.len + many;
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `Heightfield`, into the one at `out`, in place of what it was, and refuses
+# what does not fit together as 1.1.0 does. The spans of a column come out from the lowest up, whatever their order.
+#must_use
+fn raasta_heightfield_from_json(out: *RaastaHeightfield, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaHeightfield;
+    var order: RaastaBuf;
+    var low: HVec3f;
+    raasta_heightfield_init(&read, out.columns.owner);
+    raasta_buf_init(&order, 0);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 6);
+    var width = _raasta_json_count(&r, _raasta_json_field(&r, v, 0, "width"));
+    var depth = _raasta_json_count(&r, _raasta_json_field(&r, v, 1, "depth"));
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 2, "origin"), &low, 3);
+    var cell_size: f32 = _raasta_json_f32(&r, _raasta_json_field(&r, v, 3, "cell_size"));
+    var cell_height: f32 = _raasta_json_f32(&r, _raasta_json_field(&r, v, 4, "cell_height"));
+    var spans = _raasta_json_field(&r, v, 5, "spans");
+    if (bayan_json_v_is_arr(spans) == 0) { _raasta_json_not(&r, spans, "expected an array"); }
+    var size: f64 = cell_size;
+    var height: f64 = cell_height;
+    if (r.code == RAASTA_ERR_NONE) {
+        r.name = "Heightfield";
+        var cells = bayan_json_v_arr_len(spans);
+        if (cells == 0 || _raasta_cells_fit(width, depth) == 0 || width * depth != cells) {
+            _raasta_json_refuse(&r, "spans has not one array for every cell");
+        } elif (_raasta_cell_usable(size) == 0 || _raasta_cell_usable(height) == 0) {
+            _raasta_json_refuse(&r, "the cell sizes must be finite and positive");
+        } elif (_raasta_heightfield_lay(&read, width, depth, &low, cell_size, cell_height) != RAASTA_ERR_NONE) {
+            _raasta_json_no_room(&r);
+        }
+    }
+    r.name = "spans";
+    for (var i = 0; i < read.columns.len && r.code == RAASTA_ERR_NONE; i += 1) {
+        _raasta_json_column(&r, bayan_json_v_arr_get(spans, i), &read, i, &order);
+    }
+    raasta_buf_drop(&order);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_heightfield_drop(&read);
+        return e;
+    }
+    raasta_heightfield_drop(out);
+    *out = read;
+    return e;
+}
+
+# --- voxel.cyr ---
+
+# voxel.cyr — navigation volumes: boxes of voxels for agents that fly or swim, what each voxel costs, and paths through
+# them.
+# spec: voxel.rs
+#
+# A voxel is (x, y, z), and its index (z·height + y)·width + x. A step leads to any of the 26 voxels around, and one
+# along two or three axes cuts no corner: every voxel that it could have gone by has to be open too. A voxel off the
+# volume is closed, costs infinity, and is passed over by every edit.
+#
+# Places are worked out in f64 and rounded once where one is stored, as for a grid (ADR 007).
+
+# A voxel of a volume, or one beside it.
+struct RaastaVoxelPos { x: i32; y: i32; z: i32; }
+
+# The address p as a voxel.
+#must_use
+#inline
+fn _raasta_voxel_pos_at(p): *RaastaVoxelPos { return p; }
+
+# Writes the voxel (x, y, z) to `out`. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a coordinate that is no
+# i32.
+#must_use
+fn raasta_voxel_pos_new(out: *RaastaVoxelPos, x, y, z): i64 {
+    if (x < _RAASTA_I32_MIN || x > _RAASTA_I32_MAX || y < _RAASTA_I32_MIN || y > _RAASTA_I32_MAX) {
+        return RAASTA_ERR_INVALID_PARAMETER;
+    }
+    if (z < _RAASTA_I32_MIN || z > _RAASTA_I32_MAX) { return RAASTA_ERR_INVALID_PARAMETER; }
+    out.x = x;
+    out.y = y;
+    out.z = z;
+    return RAASTA_ERR_NONE;
+}
+
+# 1 when the two are the same voxel: Rust's `==`.
+#must_use
+fn raasta_voxel_pos_eq(a: *RaastaVoxelPos, b: *RaastaVoxelPos): i64 {
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
+# The steps from one voxel to the other over open ground. It is exact, where 1.1.0's i32 can overflow (ADR 005 row 100).
+#must_use
+fn raasta_voxel_pos_chebyshev_distance(a: *RaastaVoxelPos, b: *RaastaVoxelPos): i64 {
+    var most = _raasta_apart(a.x, b.x);
+    if (_raasta_apart(a.y, b.y) > most) { most = _raasta_apart(a.y, b.y); }
+    if (_raasta_apart(a.z, b.z) > most) { most = _raasta_apart(a.z, b.z); }
+    return most;
+}
+
+# The length of the shortest way from one voxel to the other by steps of the lengths 1, √2 and √3, over open ground.
+#must_use
+fn raasta_voxel_pos_distance_3d(a: *RaastaVoxelPos, b: *RaastaVoxelPos): f32 {
+    var d: f64 = _raasta_steps_3d(_raasta_apart(a.x, b.x), _raasta_apart(a.y, b.y), _raasta_apart(a.z, b.z));
+    var once: f32 = d;
+    return once;
+}
+
+# That length over `dx`, `dy` and `dz` voxels, none below 0: as many steps along three axes as the least of them, then
+# along two up to the middle one, and along one up to the greatest.
+#must_use
+fn _raasta_steps_3d(dx, dy, dz): f64 {
+    var low = dx;
+    var high = dy;
+    if (dx > dy) {
+        low = dy;
+        high = dx;
+    }
+    var middle = dz;
+    if (dz < low) {
+        middle = low;
+        low = dz;
+    } elif (dz > high) {
+        middle = high;
+        high = dz;
+    }
+    var least: f64 = f64_from(low);
+    var between: f64 = f64_from(middle);
+    var most: f64 = f64_from(high);
+    var two: f64 = _RAASTA_SQRT_2;
+    var three: f64 = _RAASTA_SQRT_3;
+    return most + (two - 1.0) * between + (three - two) * least;
+}
+
+# Appends the voxel as serde writes it.
+#must_use
+fn raasta_voxel_pos_to_json(p: *RaastaVoxelPos, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "x") | _raasta_buf_int(out, p.x);
+    e = e | _raasta_json_put_key(out, "y") | _raasta_buf_int(out, p.y);
+    e = e | _raasta_json_put_key(out, "z") | _raasta_buf_int(out, p.z) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `VoxelPos`, into the record at `out`.
+#must_use
+fn raasta_voxel_pos_from_json(out: *RaastaVoxelPos, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaVoxelPos;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    read.x = _raasta_json_i32(&r, _raasta_json_field(&r, v, 0, "x"));
+    read.y = _raasta_json_i32(&r, _raasta_json_field(&r, v, 1, "y"));
+    read.z = _raasta_json_i32(&r, _raasta_json_field(&r, v, 2, "z"));
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# ── the volume ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A volume of `width` by `height` by `depth` voxels. `navigable` has a bit for each, 1 for an open one, in 64-bit words;
+# `costs` an f32 for each, what a step of length 1 into it costs. `min_cost` is the least of them, or 1 when that is
+# less, which keeps every estimate of a search from being too long, and `min_cost_cells` counts the voxels that hold it,
+# a cost over 1 taken as 1.
+#
+# Call raasta_nav_volume_init on a new record before anything else, and raasta_nav_volume_drop when done with it.
+struct RaastaNavVolume {
+    width;
+    height;
+    depth;
+    cell_size: f32;
+    navigable: RaastaBuf;
+    costs: RaastaBuf;
+    min_cost: f32;
+    min_cost_cells;
+}
+
+# The words' buffer inside `v`.
+#must_use
+#inline
+fn _raasta_nav_volume_words(v: *RaastaNavVolume): *RaastaBuf {
+    var p = v;
+    return p + offsetof(RaastaNavVolume, navigable);
+}
+
+# The costs' buffer inside `v`.
+#must_use
+#inline
+fn _raasta_nav_volume_costs(v: *RaastaNavVolume): *RaastaBuf {
+    var p = v;
+    return p + offsetof(RaastaNavVolume, costs);
+}
+
+# Gives `v` its size, without a cost below 1. Its voxels are the caller's.
+fn _raasta_nav_volume_shape(v: *RaastaNavVolume, width, height, depth, cell_size: f32): i64 {
+    v.width = width;
+    v.height = height;
+    v.depth = depth;
+    v.cell_size = cell_size;
+    v.min_cost = 1.0;
+    v.min_cost_cells = v.costs.len;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `v` a volume without voxels, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_nav_volume_init(v: *RaastaNavVolume, owner): i64 {
+    raasta_buf_init(_raasta_nav_volume_words(v), owner);
+    raasta_buf_init(_raasta_nav_volume_costs(v), owner);
+    return _raasta_nav_volume_shape(v, 0, 0, 0, 1.0);
+}
+
+# Frees the voxels and leaves `v` as raasta_nav_volume_init does, with the same owner.
+fn raasta_nav_volume_drop(v: *RaastaNavVolume): i64 {
+    raasta_buf_drop(_raasta_nav_volume_words(v));
+    raasta_buf_drop(_raasta_nav_volume_costs(v));
+    return _raasta_nav_volume_shape(v, 0, 0, 0, 1.0);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_nav_volume_init does.
+#must_use
+fn raasta_nav_volume_clone(dst: *RaastaNavVolume, src: *RaastaNavVolume): i64 {
+    raasta_nav_volume_init(dst, src.navigable.owner);
+    var words: RaastaBuf;
+    var costs: RaastaBuf;
+    var e = _raasta_buf_clone(&words, _raasta_nav_volume_words(src), 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    e = _raasta_buf_clone(&costs, _raasta_nav_volume_costs(src), 4);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&words);
+        return e;
+    }
+    *dst = *src;
+    dst.navigable = words;
+    dst.costs = costs;
+    return e;
+}
+
+# How many voxels a volume of these sides has, or -1 when it cannot be: a side has more than 2³¹, past which a voxel's
+# coordinate is no i32, or they are more than an i64 counts (ADR 005 row 112).
+#must_use
+fn _raasta_nav_volume_cells(width, height, depth): i64 {
+    if (width > _RAASTA_GRID_SIDE || height > _RAASTA_GRID_SIDE || depth > _RAASTA_GRID_SIDE) { return -1; }
+    if (width == 0 || height == 0 || depth == 0) { return 0; }
+    if (depth > 9223372036854775807 / (width * height)) { return -1; }
+    return width * height * depth;
+}
+
+# Makes `v` a volume of `width` by `height` by `depth` open voxels of cost 1, in place of what it was. The cell size is
+# `cell_size` where that is finite and at least 2⁻²³, the largest f32 for infinity, and 2⁻²³ for the rest. A volume that
+# has a side of more than 2³¹ voxels, or more of them than an i64 counts, is one without voxels, in which nothing is
+# found. RAASTA_ERR_INVALID_PARAMETER for a negative side, and RAASTA_ERR_OUT_OF_MEMORY, leave `v` as it was.
+#must_use
+fn raasta_nav_volume_new(v: *RaastaNavVolume, width, height, depth, cell_size: f32): i64 {
+    if (width < 0 || height < 0 || depth < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var cells = _raasta_nav_volume_cells(width, height, depth);
+    if (cells < 0) {
+        cells = 0;
+        width = 0;
+        height = 0;
+        depth = 0;
+    }
+    var words = (cells + 63) >> 6;
+    var e = _raasta_buf_reserve(_raasta_nav_volume_words(v), words, 8);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_nav_volume_costs(v), cells, 4); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    v.navigable.len = words;
+    v.costs.len = cells;
+    _raasta_fill_words(v.navigable.ptr, -1, words);
+    var one: f32 = 1.0;
+    for (var i = 0; i < cells; i += 1) { store32(v.costs.ptr + 4 * i, load32(&one)); }
+    return _raasta_nav_volume_shape(v, width, height, depth, _raasta_cell_size(cell_size));
+}
+
+# The voxels along x.
+#must_use
+fn raasta_nav_volume_width(v: *RaastaNavVolume): i64 { return v.width; }
+
+# The voxels along y.
+#must_use
+fn raasta_nav_volume_height(v: *RaastaNavVolume): i64 { return v.height; }
+
+# The voxels along z.
+#must_use
+fn raasta_nav_volume_depth(v: *RaastaNavVolume): i64 { return v.depth; }
+
+# The side of a voxel, in the world's units.
+#must_use
+fn raasta_nav_volume_cell_size(v: *RaastaNavVolume): f32 { return v.cell_size; }
+
+# The index of the voxel (x, y, z), or -1 off the volume.
+#must_use
+fn _raasta_nav_volume_index(v: *RaastaNavVolume, x, y, z): i64 {
+    if (x < 0 || y < 0 || z < 0 || x >= v.width || y >= v.height || z >= v.depth) { return -1; }
+    return (z * v.height + y) * v.width + x;
+}
+
+# Opens the voxel (x, y, z) when `navigable` is not 0, and closes it otherwise.
+fn raasta_nav_volume_set_navigable(v: *RaastaNavVolume, x, y, z, navigable): i64 {
+    var i = _raasta_nav_volume_index(v, x, y, z);
+    if (i < 0) { return 0; }
+    var at = v.navigable.ptr + 8 * (i >> 6);
+    var bit = 1 << (i & 63);
+    var word = load64(at) | bit;
+    if (navigable == 0) { word = word ^ bit; }
+    store64(at, word);
+    return 0;
+}
+
+# 1 when the voxel (x, y, z) is in the volume and open.
+#must_use
+fn raasta_nav_volume_is_navigable(v: *RaastaNavVolume, x, y, z): i64 {
+    var i = _raasta_nav_volume_index(v, x, y, z);
+    if (i < 0) { return 0; }
+    return (load64(v.navigable.ptr + 8 * (i >> 6)) >> (i & 63)) & 1;
+}
+
+# What a volume stores for the cost `cost`: at least 0.
+#must_use
+fn _raasta_voxel_cost(cost: f32): f32 {
+    var c: f64 = cost;
+    var none: f32 = 0.0;
+    if (c < 0.0) { return none; }
+    return cost;
+}
+
+# Sets what a step into the voxel (x, y, z) costs, for each unit of its length: less than 0 counts as 0, a NaN is
+# ignored, and infinity makes it one that no path enters.
+fn raasta_nav_volume_set_cost(v: *RaastaNavVolume, x, y, z, cost: f32): i64 {
+    var i = _raasta_nav_volume_index(v, x, y, z);
+    var asked: f64 = cost;
+    if (i < 0 || asked != asked) { return 0; }
+    var at = v.costs.ptr + 4 * i;
+    var held: f32 = load32(at);
+    var stored: f32 = _raasta_voxel_cost(cost);
+    store32(at, load32(&stored));
+    var old: f64 = held;
+    var new: f64 = stored;
+    var least: f64 = v.min_cost;
+    var one: f64 = 1.0;                        # lit: the most that a least cost is
+    if (old > one) { old = one; }
+    if (new > one) { new = one; }
+    if (new < least) {
+        v.min_cost = new;
+        v.min_cost_cells = 1;
+        return 0;
+    }
+    v.min_cost_cells = v.min_cost_cells + (new == least) - (old == least);
+    if (v.min_cost_cells == 0) { _raasta_nav_volume_weigh(v); }             # the last voxel that held it has risen
+    return 0;
+}
+
+# Finds the least cost anew, from every voxel.
+fn _raasta_nav_volume_weigh(v: *RaastaNavVolume): i64 {
+    var least: f64 = 1.0;
+    var many = 0;
+    for (var i = 0; i < v.costs.len; i += 1) {
+        var held: f32 = load32(v.costs.ptr + 4 * i);
+        var c: f64 = held;
+        if (c > 1.0) { c = 1.0; }
+        if (c < least) {
+            least = c;
+            many = 0;
+        }
+        many = many + (c == least);
+    }
+    v.min_cost = least;
+    v.min_cost_cells = many;
+    return 0;
+}
+
+# The cost of the voxel (x, y, z); infinity off the volume.
+#must_use
+fn raasta_nav_volume_cost(v: *RaastaNavVolume, x, y, z): f32 {
+    var i = _raasta_nav_volume_index(v, x, y, z);
+    var c: f32 = F32_INFINITY;
+    if (i >= 0) { c = load32(v.costs.ptr + 4 * i); }
+    return c;
+}
+
+# ── places in the world ─────────────────────────────────────────────────────────────────────────────────────────────
+
+# Writes the middle of the voxel `pos`, in the volume or outside, to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_nav_volume_voxel_to_world(v: *RaastaNavVolume, pos: *RaastaVoxelPos, out: *HVec3f): i64 {
+    var size: f64 = v.cell_size;
+    out.x = _raasta_cell_centre(pos.x, size);
+    out.y = _raasta_cell_centre(pos.y, size);
+    out.z = _raasta_cell_centre(pos.z, size);
+    return RAASTA_ERR_NONE;
+}
+
+# Writes the voxel that holds the position `world`, in the volume or outside, to `out`; a position between two is in the
+# later one, and one past the i32s in the last there is. Returns 1, or 0 with `out` as it was when a coordinate is a
+# NaN, which is in no voxel.
+#must_use
+fn raasta_nav_volume_world_to_voxel(v: *RaastaNavVolume, world: *HVec3f, out: *RaastaVoxelPos): i64 {
+    var x: f64 = world.x;
+    var y: f64 = world.y;
+    var z: f64 = world.z;
+    var size: f64 = v.cell_size;
+    if (x != x || y != y || z != z) { return 0; }
+    out.x = _raasta_cell_along(x, size);
+    out.y = _raasta_cell_along(y, size);
+    out.z = _raasta_cell_along(z, size);
+    return 1;
+}
+
+# ── paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The voxels around one, and itself in the middle, are numbered from 0 to 26 in the order in which 1.1.0 looks at them:
+# along x first, then along y and then along z. What a step to one of them needs is a bit for each voxel that has to be
+# open: all that lie between the two, the last with them.
+struct RaastaVoxelSteps { needs: i64[27]; lengths: f64[27]; }
+
+# Fills `s`.
+fn _raasta_voxel_steps(s: *RaastaVoxelSteps): i64 {
+    for (var k = 0; k < 27; k += 1) {
+        var dx = k % 3 - 1;
+        var dy = k / 3 % 3 - 1;
+        var dz = k / 9 - 1;
+        var needs = 0;
+        for (var part = 1; part < 8; part += 1) {
+            needs = needs | 1 << (13 + dx * (part & 1) + 3 * dy * ((part >> 1) & 1) + 9 * dz * (part >> 2));
+        }
+        var axes = dx * dx + dy * dy + dz * dz;
+        var length: f64 = 1.0;
+        if (axes == 2) { length = _RAASTA_SQRT_2; }
+        if (axes == 3) { length = _RAASTA_SQRT_3; }
+        s.needs[k] = needs;
+        s.lengths[k] = length;
+    }
+    return 0;
+}
+
+# Which of the voxels around (x, y, z) are open, by their numbers, a bit for each.
+#must_use
+fn _raasta_nav_volume_around(v: *RaastaNavVolume, x, y, z): i64 {
+    var words = v.navigable.ptr;
+    var open = 0;
+    for (var dz = -1; dz <= 1; dz += 1) {
+        if (z + dz < 0 || z + dz >= v.depth) { continue; }
+        for (var dy = -1; dy <= 1; dy += 1) {
+            if (y + dy < 0 || y + dy >= v.height) { continue; }
+            var i = ((z + dz) * v.height + y + dy) * v.width + x;
+            var row = ((load64(words + 8 * (i >> 6)) >> (i & 63)) & 1) << 1;
+            if (x > 0) { row = row | ((load64(words + 8 * ((i - 1) >> 6)) >> ((i - 1) & 63)) & 1); }
+            if (x + 1 < v.width) { row = row | (((load64(words + 8 * ((i + 1) >> 6)) >> ((i + 1) & 63)) & 1) << 2); }
+            open = open | row << (12 + 3 * dy + 9 * dz);
+        }
+    }
+    return open;
+}
+
+# What is left to go from (x, y, z) to the voxel `goal` at the least, `least` being the least cost.
+#must_use
+fn _raasta_voxel_left(x, y, z, goal: *RaastaVoxelPos, least: f64): f64 {
+    var d: f64 = _raasta_steps_3d(_raasta_apart(x, goal.x), _raasta_apart(y, goal.y), _raasta_apart(z, goal.z));
+    return d * least;
+}
+
+# Walks on from the voxel with the index i to those around it: each that is not closed and can be reached at a lower
+# cost than before gets that cost and goes on the open list.
+#must_use
+fn _raasta_nav_volume_expand(v: *RaastaNavVolume, q: *RaastaSearch, s: *RaastaVoxelSteps, i,
+  goal: *RaastaVoxelPos): i64 {
+    var w = v.width;
+    var h = v.height;
+    var x = i % w;
+    var y = i / w % h;
+    var z = i / (w * h);
+    var open = _raasta_nav_volume_around(v, x, y, z);
+    var costs = q.cost.ptr;
+    var closed = q.closed.ptr;
+    var least: f64 = v.min_cost;
+    var here: f64 = load64(costs + 8 * i);
+    var list: *RaastaBuf = _raasta_search_list(q);
+    for (var k = 0; k < 27; k += 1) {
+        var needs = s.needs[k];
+        if (k == 13 || (open & needs) != needs) { continue; }
+        var dx = k % 3 - 1;
+        var dy = k / 3 % 3 - 1;
+        var dz = k / 9 - 1;
+        var j = i + dx + w * (dy + h * dz);
+        if (load8(closed + j) == 1) { continue; }
+        var held: f32 = load32(v.costs.ptr + 4 * j);
+        var price: f64 = held;
+        var length: f64 = s.lengths[k];
+        var there: f64 = here + length * price;
+        var old: f64 = load64(costs + 8 * j);
+        if ((there < old) == 0) { continue; }
+        store64(costs + 8 * j, load64(&there));
+        store64(q.from.ptr + 8 * j, i + 1);
+        var left: f64 = _raasta_voxel_left(x + dx, y + dy, z + dz, goal, least);
+        var e = _raasta_heap_push(list, there + left, j);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Searches from the voxel with the index `from`, which is open, until `to`, that of the open voxel `goal`, is closed, or
+# all that can be reached is: `q.found` says which.
+#must_use
+fn _raasta_nav_volume_search(v: *RaastaNavVolume, q: *RaastaSearch, from, to, start: *RaastaVoxelPos,
+  goal: *RaastaVoxelPos): i64 {
+    var e = _raasta_search_blank(q, v.costs.len);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var s: RaastaVoxelSteps;
+    _raasta_voxel_steps(&s);
+    var nothing: f64 = 0.0;
+    var least: f64 = v.min_cost;
+    store64(q.cost.ptr + 8 * from, load64(&nothing));
+    store64(q.from.ptr + 8 * from, 0);
+    var left: f64 = _raasta_voxel_left(start.x, start.y, start.z, goal, least);
+    e = _raasta_heap_push(_raasta_search_list(q), left, from);
+    while (e == RAASTA_ERR_NONE) {
+        var i = _raasta_search_next(q);
+        if (i < 0) { return e; }
+        if (i == to) {
+            q.found = 1;
+            return e;
+        }
+        e = _raasta_nav_volume_expand(v, q, &s, i, goal);
+    }
+    return e;
+}
+
+# Writes the way that `q` found to the voxel with the index `to`, a RaastaVoxelPos for each voxel, to `path`.
+#must_use
+fn _raasta_nav_volume_trace(v: *RaastaNavVolume, q: *RaastaSearch, to, path: *RaastaBuf): i64 {
+    var many = 0;
+    for (var i = to + 1; i != 0; i = load64(q.from.ptr + 8 * i - 8)) { many = many + 1; }
+    var e = _raasta_buf_reserve(path, many, sizeof(RaastaVoxelPos));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var k = many;
+    for (var i = to + 1; i != 0; i = load64(q.from.ptr + 8 * i - 8)) {
+        k = k - 1;
+        var p: *RaastaVoxelPos = _raasta_voxel_pos_at(path.ptr + k * sizeof(RaastaVoxelPos));
+        p.x = (i - 1) % v.width;
+        p.y = (i - 1) / v.width % v.height;
+        p.z = (i - 1) / (v.width * v.height);
+    }
+    path.len = many;
+    return e;
+}
+
+# Writes the cheapest path from `start` to `goal` to `path`, a RaastaVoxelPos for each voxel, both among them. A step
+# costs its length, 1, √2 or √3, times the cost of the voxel that it enters. A path without voxels means that there is
+# none: one of the two is closed or off the volume, or nothing leads there. RAASTA_ERR_OUT_OF_MEMORY leaves `path` as it
+# was.
+#must_use
+fn raasta_nav_volume_find_path(v: *RaastaNavVolume, start: *RaastaVoxelPos, goal: *RaastaVoxelPos, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::voxel::find_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (raasta_nav_volume_is_navigable(v, start.x, start.y, start.z) == 0
+      || raasta_nav_volume_is_navigable(v, goal.x, goal.y, goal.z) == 0) {
+        path.len = 0;
+        return RAASTA_ERR_NONE;
+    }
+    var from = _raasta_nav_volume_index(v, start.x, start.y, start.z);
+    var to = _raasta_nav_volume_index(v, goal.x, goal.y, goal.z);
+    var q: RaastaSearch;
+    _raasta_search_init(&q, 0);
+    var e = _raasta_nav_volume_search(v, &q, from, to, start, goal);
+    if (e == RAASTA_ERR_NONE) {
+        if (q.found == 1) { e = _raasta_nav_volume_trace(v, &q, to, path); } else { path.len = 0; }
+    }
+    _raasta_search_drop(&q);
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a search through a volume"); }
+    return e;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the volume as serde writes it. An infinite cost is `null`.
+#must_use
+fn raasta_nav_volume_to_json(v: *RaastaNavVolume, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "width") | _raasta_buf_int(out, v.width);
+    e = e | _raasta_json_put_key(out, "height") | _raasta_buf_int(out, v.height);
+    e = e | _raasta_json_put_key(out, "depth") | _raasta_buf_int(out, v.depth);
+    e = e | _raasta_json_put_key(out, "cell_size") | _raasta_json_put_f32(out, v.cell_size);
+    e = e | _raasta_json_put_key(out, "navigable") | _raasta_json_put_u64s(out, v.navigable.ptr, v.navigable.len);
+    e = e | _raasta_json_put_key(out, "costs") | _raasta_json_put_f32s(out, v.costs.ptr, v.costs.len);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `NavVolume`, into the record at `out`, in place of what it was, and
+# refuses what does not fit together as 1.1.0 does. A `null` cost is infinity (ADR 005 row 24), and one below 0 is 0
+# (row 101).
+#must_use
+fn raasta_nav_volume_from_json(out: *RaastaNavVolume, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var words: RaastaBuf;
+    var costs: RaastaBuf;
+    raasta_buf_init(&words, out.navigable.owner);
+    raasta_buf_init(&costs, out.costs.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 6);
+    var width = _raasta_json_count(&r, _raasta_json_field(&r, v, 0, "width"));
+    var height = _raasta_json_count(&r, _raasta_json_field(&r, v, 1, "height"));
+    var depth = _raasta_json_count(&r, _raasta_json_field(&r, v, 2, "depth"));
+    var cell_size: f32 = _raasta_json_f32(&r, _raasta_json_field(&r, v, 3, "cell_size"));
+    _raasta_json_u64s(&r, _raasta_json_field(&r, v, 4, "navigable"), &words);
+    _raasta_json_numbers(&r, _raasta_json_field(&r, v, 5, "costs"), &costs, 1);
+    if (r.code == RAASTA_ERR_NONE) {
+        r.name = "NavVolume";
+        var cells = _raasta_nav_volume_cells(width, height, depth);
+        var size: f64 = cell_size;
+        if (cells < 0) {
+            _raasta_json_refuse(&r, "a side has more than 2147483648 voxels, or there are too many");
+        } elif (words.len != (cells + 63) >> 6) {
+            _raasta_json_refuse(&r, "navigable has not one word for every 64 voxels");
+        } elif (costs.len != cells) {
+            _raasta_json_refuse(&r, "costs has not one for every voxel");
+        } elif (_raasta_cell_usable(size) == 0) {
+            _raasta_json_refuse(&r, "the cell size must be finite and positive");
+        }
+    }
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&words);
+        raasta_buf_drop(&costs);
+        return e;
+    }
+    raasta_nav_volume_drop(out);
+    out.navigable = words;
+    out.costs = costs;
+    _raasta_nav_volume_shape(out, width, height, depth, cell_size);
+    for (var i = 0; i < costs.len; i += 1) {
+        var held: f32 = load32(costs.ptr + 4 * i);
+        var c: f32 = _raasta_voxel_cost(held);
+        store32(costs.ptr + 4 * i, load32(&c));
+    }
+    _raasta_nav_volume_weigh(out);
     return e;
 }

@@ -14,10 +14,12 @@ import mpfr_ref as M
 
 from . import jsontext as J
 from .rules import EPSILON, F32_MAX
+from .voxel import fits
 
 DEPTH = 128             # the open containers the port's parser allows (bayan's limit)
 ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 DIGITS = tuple("-0123456789")
+DEFAULTS = {"max_climb": M.from_decimal32("0.9"), "top": None}    # what a document may leave out: 1.0.0 had no `max_climb`, and 1.x has no `top`
 
 
 class Refused(Exception):
@@ -92,6 +94,15 @@ class Reader:
         if n >= 2 ** 63 and ty == "usize":
             self.mapped.add("a count past an i64")
         return n
+
+    def f64(self):
+        """A span's `top`, which the port alone reads: 1.1.0 passes over it, and so takes any value there."""
+        if self.blank() not in DIGITS:
+            raise Refused("not a number")
+        x = M.from_decimal(self.number()[2])
+        if math.isinf(x):
+            raise Refused("number out of range")
+        return x
 
     def cost(self):
         if self.blank() != "n":
@@ -223,7 +234,14 @@ class Reader:
         """serde_derive's visitor of the fields `pairs`: an object by name, or an array by position."""
         c = self.blank()
         if c == "[":
-            return self.seq([t for _, t in pairs])
+            back = self.i, self.depth
+            try:
+                return self.seq([t for _, t in pairs])
+            except Refused:
+                if pairs[-1][0] not in DEFAULTS:                # `#[serde(default)]`, on the last field: the array may end before it
+                    raise
+            self.i, self.depth = back
+            return [*self.seq([t for _, t in pairs[:-1]]), DEFAULTS[pairs[-1][0]]]
         if c != "{":
             raise Refused("neither an object nor an array")
         self.open(c)
@@ -240,10 +258,31 @@ class Reader:
         self.depth -= 1
         for name, t in pairs:
             if name not in got:
+                if name in DEFAULTS:
+                    got[name] = DEFAULTS[name]
+                    continue
                 if not t.startswith("Option<"):
                     raise Refused(f"missing field {name}")
                 got[name] = None
         return [got[name] for name, _ in pairs]
+
+    def span(self):
+        """A `HeightSpan` as the port reads it: voxels up to a u32's end, and from an object its `top` too. 1.1.0 passes over that key, whatever
+        is there."""
+        pairs = [(n, "u32") if (("HeightSpan", n) in J.VOXELS) else (n, t) for n, t in J.STRUCTS["HeightSpan"]]
+        named, back = self.blank() == "{", (self.i, self.depth)
+        value, top = self.struct(pairs), None
+        end = self.i, self.depth
+        if named:
+            self.i, self.depth = back
+            try:
+                top = self.struct([*pairs, ("top", "f64")])[3]
+            except Refused:
+                self.mapped.add("a top that is no number, or is there twice")
+            self.i, self.depth = end
+        if max(value[:2]) > 2 ** 16 - 1:
+            self.wider.add("a voxel past 65535")
+        return [*value, float(value[1]) if top is None else top]
 
     def numbered(self, key, ty):
         """A map with integers for keys: `MapKey::deserialize_number` takes the digits between the quotes as they stand. The port's parser has
@@ -296,12 +335,14 @@ class Reader:
         return value
 
     def read(self, ty):
-        if ty in ("f32", "bool", "cost"):
+        if ty in ("f32", "f64", "bool", "cost"):
             return getattr(self, ty)()
         if ty in J.INTS:
             return self.integer(ty)
         if ty in J.NEWTYPES:
             return self.read(J.NEWTYPES[ty])
+        if ty == "HeightSpan":
+            return self.span()
         if ty in J.STRUCTS:
             value = self.struct([(n, J.COSTS.get((ty, n), t)) for n, t in J.STRUCTS[ty]])
             return CHECKS[ty](self, value) if ty in CHECKS else value
@@ -360,7 +401,32 @@ def tiled_nav_mesh(r, value):
     return value
 
 
-CHECKS = {"TiledNavMesh": tiled_nav_mesh, "NavGrid": nav_grid, "InfluenceMap": influence_map, "PathCorridor": path_corridor}
+def nav_volume(r, value):
+    """`TryFrom<NavVolumeData>`. A cost below 0 is raised to 0, as where it is set (ADR 005 row 101)."""
+    *sides, size, words, costs = value
+    cells = math.prod(sides)
+    if cells >= 2 ** 64:
+        raise Refused("NavVolume dimensions overflow")
+    if len(words) != (cells + 63) // 64 or len(costs) != cells:
+        raise Refused("a word for every 64 cells, and a cost for each")
+    if not (math.isfinite(size) and size > 0.0):
+        raise Refused("invalid cell size")
+    if not fits(*sides):
+        r.mapped.add("a side past 2147483648 cells")
+    return [*sides, size, words, [max(c, 0.0) for c in costs]]
+
+
+def heightfield(_, value):
+    """`TryFrom<HeightfieldData>`. The spans of a column are put in order (row 103)."""
+    width, depth, origin, size, height, spans = value
+    if len(spans) != width * depth or not spans:                # a product past a usize among them, since no document holds so many
+        raise Refused("a column for each cell")
+    if not all(math.isfinite(s) and s > 0.0 for s in (size, height)):
+        raise Refused("cell sizes must be positive and finite")
+    return [width, depth, origin, size, height, [sorted(column, key=lambda s: s[0]) for column in spans]]
+
+
+CHECKS = {"NavVolume": nav_volume, "Heightfield": heightfield, "TiledNavMesh": tiled_nav_mesh, "NavGrid": nav_grid, "InfluenceMap": influence_map, "PathCorridor": path_corridor}
 
 
 def read(ty, doc):
@@ -392,6 +458,13 @@ def self_checks():
                            '"connections":[{"from":{"tile":{"x":0,"y":7},"local":1},"to":{"tile":{"x":9,"y":9},"local":2},"cost":null}]}'),
                           ("MultiLayerNavMesh", b'{"layers":{"7":[[]],"0":{"polys":[]}, "7" :[[]]},"connections":[[[0,1],[7,2],null,true]]}',
                            '{"layers":{"0":{"polys":[]},"7":{"polys":[]}},"connections":[{"from":{"layer":0,"poly":1},"to":{"layer":7,"poly":2},"cost":null,"bidirectional":true}]}'),
+                          ("NavVolume", b"[3,1,1,2,[7],[1,-2,null]]", '{"width":3,"height":1,"depth":1,"cell_size":2.0,"navigable":[7],"costs":[1.0,0.0,null]}'),
+                          ("HeightfieldConfig", b"[1,2,3,4,5,6]", '{"cell_size":1.0,"cell_height":2.0,"max_slope":3.0,"agent_height":4.0,"agent_radius":5.0,"min_region_area":6,"max_climb":0.9}'),
+                          ("HeightSpan", b'{"top":1.5,"min_y":1,"max_y":2,"walkable":true}', '{"min_y":1,"max_y":2,"walkable":true,"top":1.5}'),
+                          ("HeightSpan", b'{"min_y":1,"max_y":2,"walkable":true,"top":2}', '{"min_y":1,"max_y":2,"walkable":true}'),
+                          ("Heightfield", b'[1,1,[0,0,0],1,1,[[[7,8,true],{"min_y":0,"max_y":70000,"walkable":false}]]]',
+                           '{"width":1,"depth":1,"origin":[0.0,0.0,0.0],"cell_size":1.0,"cell_height":1.0,"spans":[[{"min_y":0,"max_y":70000,"walkable":false},{"min_y":7,"max_y":8,"walkable":true}]]}'),
+                          ("ColliderShape", b'{"ConvexPoly":[[[1,2],[3,4]]]}', '{"ConvexPoly":{"vertices":[[1.0,2.0],[3.0,4.0]]}}'),
                           ("InfluenceMap", b"[1,2,1e39,[1,-2]]", '{"width":1,"height":2,"cell_size":3.4028235e+38,"values":[1.0,-2.0]}')):
         v, *_ = read(ty, doc)
         assert J.text(ty, v)[0] == want, (ty, doc, v)
@@ -404,6 +477,9 @@ def self_checks():
                     ("NavGrid", b"[2,1,1,[1],[1],true]"), ("NavGrid", b"[2,1,1,[],[1,1],true]"), ("NavGrid", b"[2,1,1,[-1],[1,1],true]"),
                     ("NavGrid", b"[4294967296,4294967296,1,[],[],true]"), ("NavGrid", b"[2,1,1,[1],[1,1],1]"),
                     *(("MultiLayerNavMesh", b'{"layers":{%s:[[]]},"connections":[]}' % k) for k in (b"7", b'"01"', b'"-0"', b'"-1"', b'" 1"', b'"1 "', b'"1.0"', b'"1e0"', b'""', b'"4294967296"', b'"x"', b'"+1"')),
+                    ("HeightSpan", b"[1,2,true,1.5]"), ("HeightSpan", b"[1,2]"), ("HeightSpan", b"[4294967296,2,true]"), ("HeightSpan", b"[-1,2,true]"), ("HeightfieldConfig", b"[1,2,3,4,5]"),
+                    ("HeightfieldConfig", b"[1,2,3,4,5,6,7,8]"), ("Heightfield", b"[0,1,[0,0,0],1,1,[]]"), ("Heightfield", b"[1,1,[0,0,0],0,1,[[]]]"), ("Heightfield", b"[1,1,[0,0,0],1,1,[]]"),
+                    ("NavVolume", b"[4,4,4,1,[],[]]"), ("NavVolume", b"[1,1,1,0,[1],[1]]"), ("ColliderShape", b'"Circle"'), ("ColliderShape", b'{"Circle":[[1,2]]}'),
                     ("InfluenceMap", b"[2,1,0,[1,1]]"), ("InfluenceMap", b"[2,1,1,[1,null]]"), ("InfluenceMap", b"[4294967296,4294967296,1,[]]")):
         try:
             got = read(ty, doc)

@@ -69,6 +69,10 @@ modules = [
     "src/mesh3d.cyr",
     "src/tiled.cyr",
     "src/multilayer.cyr",
+    "src/region_mesh.cyr",
+    "src/collider_nav.cyr",
+    "src/heightfield.cyr",
+    "src/voxel.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

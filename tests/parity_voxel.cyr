@@ -1,0 +1,160 @@
+# parity_voxel.cyr — the replay of the golden module `voxel`, for tests/parity.tcyr. scripts/oracle/emit/voxel.py says
+# how a row is written. It needs tests/parity_tiled.cyr for the parts of a text.
+#
+# A path is asked of three volumes: the one that the script made, a copy of it, and one that is read from its document.
+
+# The voxel that comes next in the step.
+fn _par_voxel_at(s: *ParStep, out: *RaastaVoxelPos): i64 {
+    var x = _par_signed(s);
+    var y = _par_signed(s);
+    var z = _par_signed(s);
+    return raasta_voxel_pos_new(out, x, y, z);
+}
+
+# Appends a path from a to b through `v`: its voxels with `>` between them, or `-`.
+fn _par_put_flight(out: *RaastaBuf, v: *RaastaNavVolume, a: *RaastaVoxelPos, b: *RaastaVoxelPos): i64 {
+    var path: RaastaBuf;
+    raasta_buf_init(&path, 0);
+    var e = raasta_nav_volume_find_path(v, a, b, &path, 0);
+    if (path.len == 0) { e = e | _raasta_buf_cstr(out, "-"); }
+    for (var k = 0; k < path.len; k += 1) {
+        var p: *RaastaVoxelPos = _raasta_voxel_pos_at(path.ptr + k * sizeof(RaastaVoxelPos));
+        if (k > 0) { e = e | _raasta_buf_cstr(out, ">"); }
+        e = e | _raasta_buf_int(out, p.x) | _raasta_buf_cstr(out, ",") | _raasta_buf_int(out, p.y);
+        e = e | _raasta_buf_cstr(out, ",") | _raasta_buf_int(out, p.z);
+    }
+    raasta_buf_drop(&path);
+    return e;
+}
+
+# _par_put_flight for `v`, and for its copy and the one that its document gives. Where one of them has another path it
+# says so.
+fn _par_put_flights(out: *RaastaBuf, v: *RaastaNavVolume, a: *RaastaVoxelPos, b: *RaastaVoxelPos): i64 {
+    var from = out.len;
+    var e = _par_put_flight(out, v, a, b);
+    var size = out.len - from;
+    for (var way = 0; way < 2; way += 1) {
+        var other: RaastaNavVolume;
+        var text: RaastaBuf;
+        raasta_buf_init(&text, 0);
+        if (way == 0) {
+            e = e | raasta_nav_volume_clone(&other, v);
+        } else {
+            raasta_nav_volume_init(&other, 0);
+            e = e | raasta_nav_volume_to_json(v, &text) | raasta_nav_volume_from_json(&other, text.ptr, text.len, 0);
+        }
+        text.len = 0;
+        e = e | _par_put_flight(&text, &other, a, b);
+        var same = text.len == size;
+        if (same == 1) { same = memeq(text.ptr, out.ptr + from, size); }
+        if (same == 0) { e = e | _raasta_buf_cstr(out, "!another"); }
+        raasta_buf_drop(&text);
+        raasta_nav_volume_drop(&other);
+    }
+    return e;
+}
+
+# Does one step to `v`, and appends its answer to `gave`.
+fn _par_volume_step(v: *RaastaNavVolume, way, s: *ParStep, gave: *RaastaBuf): i64 {
+    if (way == 68) { return raasta_nav_volume_from_json(v, s.at, s.end - s.at, 0); }                    # `D`
+    var a: RaastaVoxelPos;
+    if (way == 78) {                           # `N`
+        var w = _par_signed(s);
+        var h = _par_signed(s);
+        var d = _par_signed(s);
+        return raasta_nav_volume_new(v, w, h, d, _par_digits(s.at));
+    }
+    var e = _par_voxel_at(s, &a);
+    if (way == 79) { return e | raasta_nav_volume_set_navigable(v, a.x, a.y, a.z, _par_signed(s)); }    # `O`
+    if (way == 67) { return e | raasta_nav_volume_set_cost(v, a.x, a.y, a.z, _par_digits(s.at)); }      # `C`
+    if (gave.len > 0) { e = e | _raasta_buf_cstr(gave, " "); }
+    if (way == 71) {                           # `G`
+        e = e | _raasta_buf_int(gave, raasta_nav_volume_is_navigable(v, a.x, a.y, a.z)) | _raasta_buf_cstr(gave, ":");
+        return e | _par_put_h(gave, raasta_nav_volume_cost(v, a.x, a.y, a.z));
+    }
+    var b: RaastaVoxelPos;                     # `P`
+    e = e | _par_voxel_at(s, &b);
+    return e | _par_put_flights(gave, v, &a, &b);
+}
+
+# NavVolume: a script.
+fn _par_volume(): i64 {
+    var v: RaastaNavVolume;
+    var gave: RaastaBuf;
+    var text: RaastaBuf;
+    var len = 0;
+    raasta_nav_volume_init(&v, 0);
+    raasta_buf_init(&gave, bump_allocator());
+    raasta_buf_init(&text, bump_allocator());
+    var script = _par_in_text(0, &len);
+    var e = RAASTA_ERR_NONE;
+    var i = 0;
+    while (i < len && e == RAASTA_ERR_NONE) {
+        var s: ParStep;
+        s.at = script + i + 1;
+        s.end = s.at;
+        while (s.end < script + len && load8(s.end) != 32) { s.end = s.end + 1; }
+        var way = load8(script + i);
+        i = s.end + 1 - script;
+        e = _par_volume_step(&v, way, &s, &gave);
+    }
+    e = e | raasta_nav_volume_to_json(&v, &text);
+    if (_par_got_refusal(e) == 0) {
+        _par_got_bytes(115, gave.ptr, gave.len);
+        _par_got_bytes(115, text.ptr, text.len);
+        _par_got_h(v.min_cost);
+        _par_got(105, v.min_cost_cells);
+    }
+    raasta_nav_volume_drop(&v);
+    return 1;
+}
+
+# A document of one of the two types of voxel.rs, for _par_through; -1 for another.
+fn _par_volume_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
+    var e = RAASTA_ERR_NONE;
+    if (_par_eq(fp, fn_len, "serde_json::from_str<VoxelPos>") == 1) {
+        var at: RaastaVoxelPos;
+        e = raasta_voxel_pos_from_json(&at, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_voxel_pos_to_json(&at, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<NavVolume>") == 0) { return -1; }
+    var v: RaastaNavVolume;
+    raasta_nav_volume_init(&v, 0);
+    e = raasta_nav_volume_from_json(&v, p, n, 0);
+    if (e == RAASTA_ERR_NONE) { e = raasta_nav_volume_to_json(&v, out); }
+    raasta_nav_volume_drop(&v);
+    return e;
+}
+
+# voxel: positions and volumes.
+fn _par_voxel(fp, n): i64 {
+    if (_par_eq(fp, n, "NavVolume") == 1) { return _par_volume(); }
+    var a: RaastaVoxelPos;
+    var b: RaastaVoxelPos;
+    if (n > 10 && memeq(fp, "VoxelPos::", 10) == 1) {
+        if (raasta_voxel_pos_new(&a, _par_i(0), _par_i(1), _par_i(2)) != RAASTA_ERR_NONE) { return 1; }
+        if (raasta_voxel_pos_new(&b, _par_i(3), _par_i(4), _par_i(5)) != RAASTA_ERR_NONE) { return 1; }
+        if (_par_eq(fp, n, "VoxelPos::chebyshev_distance") == 1) {
+            return 1 + _par_got(105, raasta_voxel_pos_chebyshev_distance(&a, &b));
+        }
+        return 1 + _par_got_h(raasta_voxel_pos_distance_3d(&a, &b));
+    }
+    if (n < 11 || memeq(fp, "NavVolume::", 11) == 0) { return 0; }
+    var v: RaastaNavVolume;
+    var at: HVec3f;
+    raasta_nav_volume_init(&v, bump_allocator());
+    var e = raasta_nav_volume_new(&v, 1, 1, 1, _par_h(0));
+    if (_par_eq(fp, n, "NavVolume::voxel_to_world") == 1) {
+        e = e | raasta_voxel_pos_new(&a, _par_i(1), _par_i(2), _par_i(3));
+        raasta_nav_volume_voxel_to_world(&v, &a, &at);
+        if (e == RAASTA_ERR_NONE) { return 1 + _par_got_h(at.x) + _par_got_h(at.y) + _par_got_h(at.z); }
+    } else {
+        at.x = _par_h(1);
+        at.y = _par_h(2);
+        at.z = _par_h(3);
+        if (raasta_nav_volume_world_to_voxel(&v, &at, &a) == 0) { return 1 + _par_got(110, 0); }
+        return 1 + _par_got(105, a.x) + _par_got(105, a.y) + _par_got(105, a.z);
+    }
+    return 1;
+}

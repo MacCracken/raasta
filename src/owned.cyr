@@ -17,6 +17,9 @@ const _RAASTA_BUF_MAX = 1099511627776;
 # The longest text of an f32, which is Rust's `{}` of the negative smallest subnormal: 48 bytes.
 const _RAASTA_F32_TEXT = 48;
 
+# The longest that serde_json writes of an f64: 17 digits with a sign, a point and an exponent, 24 bytes.
+const _RAASTA_F64_TEXT = 32;
+
 # Makes `b` empty, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing: use it on a new
 # record, and raasta_buf_drop on one that holds memory. Returns RAASTA_ERR_NONE.
 fn raasta_buf_init(b: *RaastaBuf, owner): i64 {

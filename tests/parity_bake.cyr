@@ -1,0 +1,357 @@
+# parity_bake.cyr — the replay of the golden modules of the bakers, `region_mesh`, `collider_nav` and `heightfield`, for
+# tests/parity.tcyr. scripts/oracle/emit/collider_nav.py and heightfield.py say how a row is written. It needs
+# tests/parity_tiled.cyr for the parts of a text.
+
+# The value of the base 36 digit d.
+#must_use
+fn _par_digit36(d): i64 {
+    if (d >= 97) { return d - 87; }
+    return d - 48;
+}
+
+# mesh_from_cells: cells with their regions, or that find them, made into a mesh.
+fn _par_cells(): i64 {
+    var len = 0;
+    var text = _par_in_text(7, &len);
+    var c: RaastaCellMap;
+    c.width = load64(&_par_in_val);
+    c.height = load64(&_par_in_val + 8);
+    var n = c.width * c.height;
+    if (len != 3 * n) { return 1; }
+    var ids: RaastaBuf;
+    var tops: RaastaBuf;
+    var list: RaastaBuf;
+    var m: RaastaNavMesh;
+    raasta_buf_init(&ids, 0);
+    raasta_buf_init(&tops, 0);
+    raasta_buf_init(&list, 0);
+    raasta_nav_mesh_init(&m, 0);
+    var e = _raasta_buf_reserve(&ids, n, 4) | _raasta_buf_reserve(&tops, n, 8) | _raasta_buf_reserve(&list, n, 4);
+    var level = 1;                             # then no height is asked for either
+    var first: f64 = 0.0;
+    for (var i = 0; i < n; i += 1) {
+        var p = text + 3 * i;
+        var top: f64 = F64_NAN;
+        var id = 0;
+        if (load8(p) != 46) {
+            top = f64_from(36 * _par_digit36(load8(p + 1)) + _par_digit36(load8(p + 2))) / 4.0;
+            id = _RAASTA_CELL_OPEN;
+            if (load8(p) != 42) { id = load8(p) - 48; }
+            if (first == 0.0) { first = top + 1.0; }
+            if (top + 1.0 != first) { level = 0; }
+        }
+        store32(ids.ptr + 4 * i, id);
+        store64(tops.ptr + 8 * i, load64(&top));
+    }
+    var climb: f64 = _par_h(6);
+    c.ids = ids.ptr;
+    c.tops = tops.ptr;
+    c.climb = climb;
+    if (level == 1 && climb >= 0.0) { c.tops = 0; }
+    var given = 0;                             # whether a cell has its region
+    for (var i = 0; i < n; i += 1) {
+        var id = load32(ids.ptr + 4 * i);
+        given = given | (id > 0 && id < 36);
+    }
+    if (given == 0) { _raasta_cells_name(&c, _par_i(2), list.ptr); }
+    var size: f64 = _par_h(3);
+    var x: f64 = _par_h(4);
+    var y: f64 = _par_h(5);
+    e = e | _raasta_cells_mesh(&c, list.ptr, x, y, size, &m);
+    if (_par_got_refusal(e) == 0) { _par_got_mesh(&m); }
+    raasta_nav_mesh_drop(&m);
+    raasta_buf_drop(&ids);
+    raasta_buf_drop(&tops);
+    raasta_buf_drop(&list);
+    return 1;
+}
+
+# The collider that the bytes of a step spell behind its letter `way`, in `s`.
+fn _par_collider(s: *RaastaColliderShape, way, step: *ParStep): i64 {
+    var numbers: RaastaBuf;
+    raasta_collider_shape_init(s, 0);
+    raasta_buf_init(&numbers, 0);
+    var n = _par_step_f32s(step, &numbers);
+    var p = numbers.ptr;
+    var e = RAASTA_ERR_NONE;
+    if (way == 99) {                           # `c`
+        var radius: f32 = load32(p + 8);
+        e = raasta_collider_shape_circle(s, _raasta_vec2_at(p), radius);
+    } elif (way == 98) {                       # `b`
+        e = raasta_collider_shape_aabb(s, _raasta_vec2_at(p), _raasta_vec2_at(p + 8));
+    } else {
+        e = raasta_collider_shape_convex_poly(s, p, n / 2);
+    }
+    raasta_buf_drop(&numbers);
+    return e;
+}
+
+# navmesh_from_colliders. A boundary that is a rectangle from its first corner to its third is asked for as one, too.
+fn _par_colliders(): i64 {
+    var outline: RaastaBuf;
+    var shapes: RaastaBuf;
+    var m: RaastaNavMesh;
+    var config: RaastaColliderNavConfig;
+    raasta_buf_init(&outline, 0);
+    raasta_buf_init(&shapes, 0);
+    raasta_nav_mesh_init(&m, 0);
+    var n = _par_f32s(0, &outline) / 2;
+    var len = 0;
+    var text = _par_in_text(1, &len);
+    config.cell_size = _par_h(2);
+    config.agent_radius = _par_h(3);
+    config.min_region_area = load64(&_par_in_val + 32);
+    var e = RAASTA_ERR_NONE;
+    var i = 0;
+    while (i < len && e == RAASTA_ERR_NONE) {
+        var step: ParStep;
+        step.at = text + i + 1;
+        step.end = step.at;
+        while (step.end < text + len && load8(step.end) != 32) { step.end = step.end + 1; }
+        e = _raasta_buf_reserve(&shapes, shapes.len + 1, sizeof(RaastaColliderShape));
+        if (e == RAASTA_ERR_NONE) {
+            var s: *RaastaColliderShape = _raasta_collider_at(shapes.ptr + shapes.len * sizeof(RaastaColliderShape));
+            e = _par_collider(s, load8(text + i), &step);
+            shapes.len = shapes.len + 1;
+        }
+        i = step.end + 1 - text;
+    }
+    e = e | raasta_navmesh_from_colliders(&m, outline.ptr, n, shapes.ptr, shapes.len, &config, 0);
+    if (_par_got_refusal(e) == 0) { _par_got_mesh(&m); }
+    if (n == 4) {
+        var a: *HVec2f = _raasta_vec2_at(outline.ptr);
+        var b: *HVec2f = _raasta_vec2_at(outline.ptr + 8);
+        var c: *HVec2f = _raasta_vec2_at(outline.ptr + 16);
+        var d: *HVec2f = _raasta_vec2_at(outline.ptr + 24);
+        if (b.x == c.x && b.y == a.y && d.x == a.x && d.y == c.y) {
+            var o: RaastaNavMesh;
+            raasta_nav_mesh_init(&o, 0);
+            e = raasta_navmesh_from_colliders_rect(&o, a, c, shapes.ptr, shapes.len, &config, 0);
+            if (e != RAASTA_ERR_NONE || _par_same_mesh(&m, &o) == 0) { _par_got(105, -1); }
+            raasta_nav_mesh_drop(&o);
+        }
+    }
+    raasta_nav_mesh_drop(&m);
+    for (var k = 0; k < shapes.len; k += 1) {
+        raasta_collider_shape_drop(_raasta_collider_at(shapes.ptr + k * sizeof(RaastaColliderShape)));
+    }
+    raasta_buf_drop(&shapes);
+    raasta_buf_drop(&outline);
+    return 1;
+}
+
+# ── heightfields ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The f32 whose eight digits come next in the step.
+fn _par_step_f32(s: *ParStep): f32 {
+    var x: f32 = _par_digits(s.at);
+    s.at = s.at + 8;
+    return x;
+}
+
+# Appends the bytes of `m`, two digits for each, to `out`.
+fn _par_put_mesh(out: *RaastaBuf, m: *RaastaNavMesh): i64 {
+    var bytes: RaastaBuf;
+    raasta_buf_init(&bytes, 0);
+    var e = raasta_nav_mesh_to_bytes(m, &bytes) | _raasta_buf_reserve(out, out.len + 2 * bytes.len + 1, 1);
+    for (var i = 0; i < bytes.len && e == RAASTA_ERR_NONE; i += 1) { _par_put_hex(out, load8(bytes.ptr + i), 2); }
+    raasta_buf_drop(&bytes);
+    return e;
+}
+
+# Fills `h` with the triangles of the step, which `held` then has. Those of `I` come as vertices and indices.
+fn _par_field_fill(h: *RaastaHeightfield, way, s: *ParStep, held: *RaastaBuf): i64 {
+    if (way == 84) {                           # `T`
+        held.len = _par_step_f32s(s, held);
+        if (held.len == 9) {
+            var p = held.ptr;
+            return raasta_heightfield_rasterize_triangle(h, _raasta_vec3_at(p), _raasta_vec3_at(p + 12),
+              _raasta_vec3_at(p + 24));
+        }
+        return raasta_heightfield_rasterize_triangles(h, held.ptr, held.len / 9, 0);
+    }
+    var end = s.end;
+    while (load8(s.end - 1) != 58) { s.end = s.end - 1; }
+    var from = s.end;
+    s.end = s.end - 1;
+    held.len = _par_step_f32s(s, held);
+    var order: RaastaBuf;
+    raasta_buf_init(&order, 0);
+    s.at = from;
+    s.end = end;
+    var e = RAASTA_ERR_NONE;
+    while (s.at < end && e == RAASTA_ERR_NONE) {
+        var i = _par_signed(s);
+        e = _raasta_buf_append(&order, &i, 1, 8);
+    }
+    e = e | raasta_heightfield_rasterize_indexed(h, held.ptr, held.len / 3, order.ptr, order.len, 0);
+    raasta_buf_drop(&order);
+    return e;
+}
+
+# Does one step to `h`, and appends the mesh that it gives to `gave`.
+fn _par_field_step(h: *RaastaHeightfield, way, s: *ParStep, held: *RaastaBuf, gave: *RaastaBuf): i64 {
+    match way {
+        78 => {                                # `N`
+            var n = _par_step_f32s(s, held);
+            var p = held.ptr;
+            var size: f32 = load32(p + 24);
+            var height: f32 = load32(p + 28);
+            return raasta_heightfield_new(h, _raasta_vec3_at(p), _raasta_vec3_at(p + 12), size, height);
+        }
+        68 => { return raasta_heightfield_from_json(h, s.at, s.end - s.at, 0); }                        # `D`
+        84 => { return _par_field_fill(h, way, s, held); }
+        73 => { return _par_field_fill(h, way, s, held); }                                              # `I`
+        87 => { return raasta_heightfield_mark_walkable(h, _RAASTA_FRAC_PI_4); }                        # `W`
+        77 => {                                # `M`
+            return raasta_heightfield_mark_walkable_from_triangles(h, held.ptr, held.len / 9, _par_step_f32(s), 0);
+        }
+        67 => {                                # `C`
+            var slope: f32 = _par_step_f32(s);
+            var climb: f32 = _par_step_f32(s);
+            return raasta_heightfield_mark_walkable_from_triangles_climb(h, held.ptr, held.len / 9, slope, climb, 0);
+        }
+        70 => { return raasta_heightfield_filter_clearance(h, _par_step_f32(s)); }                      # `F`
+        69 => { return raasta_heightfield_erode_walkable(h, _par_step_f32(s), 0); }                     # `E`
+        82 => {                                # `R`
+            var radius: f32 = _par_step_f32(s);
+            var most: f32 = _par_step_f32(s);
+            return raasta_heightfield_erode_walkable_climb(h, radius, most, 0);
+        }
+        _ => {                                 # `B`: of a copy, whose settings are otherwise nobody's
+            var m: RaastaNavMesh;
+            var config: RaastaHeightfieldConfig;
+            var other: RaastaHeightfield;
+            raasta_nav_mesh_init(&m, 0);
+            config.max_climb = _par_step_f32(s);
+            config.min_region_area = _par_signed(s);
+            config.cell_size = 77.0;
+            config.agent_radius = 77.0;
+            var e = raasta_heightfield_clone(&other, h);
+            if (e == RAASTA_ERR_NONE) { e = raasta_bake_from_heightfield(&m, &other, &config, 0); }
+            raasta_heightfield_drop(&other);
+            if (gave.len > 0) { e = e | _raasta_buf_cstr(gave, " "); }
+            e = e | _par_put_mesh(gave, &m);
+            raasta_nav_mesh_drop(&m);
+            return e;
+        }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Heightfield: a script.
+fn _par_heightfield(): i64 {
+    var h: RaastaHeightfield;
+    var held: RaastaBuf;
+    var gave: RaastaBuf;
+    var text: RaastaBuf;
+    var len = 0;
+    raasta_heightfield_init(&h, 0);
+    raasta_buf_init(&held, 0);
+    raasta_buf_init(&gave, 0);
+    raasta_buf_init(&text, 0);
+    var script = _par_in_text(0, &len);
+    var e = RAASTA_ERR_NONE;
+    var i = 0;
+    while (i < len && e == RAASTA_ERR_NONE) {
+        var s: ParStep;
+        s.at = script + i + 1;
+        s.end = s.at;
+        while (s.end < script + len && load8(s.end) != 32) { s.end = s.end + 1; }
+        var way = load8(script + i);
+        i = s.end + 1 - script;
+        e = _par_field_step(&h, way, &s, &held, &gave);
+    }
+    e = e | raasta_heightfield_to_json(&h, &text);
+    if (_par_got_refusal(e) == 0) {
+        _par_got_bytes(115, _par_kept(&gave), gave.len);
+        _par_got_bytes(115, _par_kept(&text), text.len);
+    }
+    raasta_buf_drop(&held);
+    raasta_buf_drop(&gave);
+    raasta_buf_drop(&text);
+    raasta_heightfield_drop(&h);
+    return 1;
+}
+
+# The address of a copy of what `b` holds, in memory that stays.
+fn _par_kept(b: *RaastaBuf): i64 {
+    var p = alloc(b.len + 1);
+    if (p != 0 && b.len > 0) { memcpy(p, b.ptr, b.len); }
+    return p;
+}
+
+# bake_navmesh_from_geometry.
+fn _par_geometry(): i64 {
+    var facets: RaastaBuf;
+    var m: RaastaNavMesh;
+    var config: RaastaHeightfieldConfig;
+    raasta_buf_init(&facets, 0);
+    raasta_nav_mesh_init(&m, 0);
+    var n = _par_f32s(0, &facets) / 9;
+    config.cell_size = _par_h(1);
+    config.cell_height = _par_h(2);
+    config.max_slope = _par_h(3);
+    config.agent_height = _par_h(4);
+    config.agent_radius = _par_h(5);
+    config.max_climb = _par_h(6);
+    config.min_region_area = _par_i(7);
+    var e = raasta_bake_navmesh_from_geometry(&m, facets.ptr, n, &config, 0);
+    if (_par_got_refusal(e) == 0) { _par_got_mesh(&m); }
+    raasta_nav_mesh_drop(&m);
+    raasta_buf_drop(&facets);
+    return 1;
+}
+
+# A document of one of the bakers' types, for _par_through; -1 for another.
+fn _par_baked_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
+    var e = RAASTA_ERR_NONE;
+    if (_par_eq(fp, fn_len, "serde_json::from_str<ColliderShape>") == 1) {
+        var s: RaastaColliderShape;
+        var other: RaastaColliderShape;
+        raasta_collider_shape_init(&s, 0);
+        e = raasta_collider_shape_from_json(&s, p, n, 0);
+        if (e == RAASTA_ERR_NONE) {
+            e = raasta_collider_shape_clone(&other, &s) | raasta_collider_shape_to_json(&other, out);
+            raasta_collider_shape_drop(&other);
+        }
+        raasta_collider_shape_drop(&s);
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<ColliderNavConfig>") == 1) {
+        var c: RaastaColliderNavConfig;
+        e = raasta_collider_nav_config_from_json(&c, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_collider_nav_config_to_json(&c, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<HeightSpan>") == 1) {
+        var span: RaastaHeightSpan;
+        e = raasta_height_span_from_json(&span, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_height_span_to_json(&span, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<HeightfieldConfig>") == 1) {
+        var how: RaastaHeightfieldConfig;
+        e = raasta_heightfield_config_from_json(&how, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_heightfield_config_to_json(&how, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<Heightfield>") == 1) {
+        var h: RaastaHeightfield;
+        raasta_heightfield_init(&h, 0);
+        e = raasta_heightfield_from_json(&h, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_heightfield_to_json(&h, out); }
+        raasta_heightfield_drop(&h);
+        return e;
+    }
+    return -1;
+}
+
+# region_mesh, collider_nav and heightfield.
+fn _par_bake(fp, n): i64 {
+    if (_par_eq(fp, n, "mesh_from_cells") == 1) { return _par_cells(); }
+    if (_par_eq(fp, n, "navmesh_from_colliders") == 1) { return _par_colliders(); }
+    if (_par_eq(fp, n, "Heightfield") == 1) { return _par_heightfield(); }
+    if (_par_eq(fp, n, "bake_navmesh_from_geometry") == 1) { return _par_geometry(); }
+    return 0;
+}

@@ -1,0 +1,261 @@
+# region_mesh.cyr — cells made into a navmesh, for the bakers: the open cells of a grid in regions that one can walk
+# over, each region in rectangles of whole cells, and these as polygons with their neighbours.
+# spec: region_mesh.rs
+#
+# Runs of cells in a row are joined to the run below that has the same columns. So the rectangles cover the open cells
+# and no others, with holes and corners as they are, and every polygon is convex. Two are neighbours when they share a
+# part of a side that is longer than nothing.
+#
+# Cells side by side in one region may still be parted by a step that is too high, as beside a ramp that turns back on
+# itself. No rectangle holds such a pair, and where a side of one lies along its own region it has such pairs only, or
+# none. So a side between two polygons can be crossed all along, or nowhere.
+
+# The most cells of a grid, so that a cell's index fits 32 bits (ADR 005 row 95).
+const _RAASTA_CELLS_MAX = 2147483647;
+
+# What is held for a cell that is open and has no region yet. A closed one has 0, and so has one of a region that was
+# too small; the regions count from 1.
+const _RAASTA_CELL_OPEN = 4294967295;
+
+# What lies along one side of a run of cells, where that is of the same region: ground that one can step to, a step that
+# is too high, or both.
+const _RAASTA_SIDE_WALKED = 1;
+const _RAASTA_SIDE_PARTED = 2;
+const _RAASTA_SIDE_MIXED = 3;
+
+# The cells of a grid of `width` by `height`, row by row. `ids` is the address of a u32 for each, its region. `tops` is
+# that of an f64 for each, how high its ground is, and one can step between two that differ by no more than `climb`; or
+# 0, and all the ground is level.
+struct RaastaCellMap { width; height; ids; tops; climb: f64; }
+
+# A rectangle of cells, from the column x0 to before x1 and from the row y0 to before y1, with what lies along its left
+# and its right side.
+struct RaastaCellRect { x0: i32; x1: i32; y0: i32; y1: i32; left: i32; right: i32; }
+
+# The address p as a rectangle of cells.
+#must_use
+#inline
+fn _raasta_cell_rect_at(p): *RaastaCellRect { return p; }
+
+# How many cells of `size` cover `extent`: 0 for one that is a NaN or not above 0, and 2⁶² for more than that.
+#must_use
+fn _raasta_cells_across(extent: f64, size: f64): i64 {
+    var k: f64 = extent / size;
+    if ((k > 0.0) == 0) { return 0; }                                       # lit: above 0
+    if (k >= 4611686018427387904.0) { return 4611686018427387904; }         # lit: 2⁶²
+    return f64_to(f64_ceil(k));
+}
+
+# Whether a grid may have so many columns and rows.
+#must_use
+fn _raasta_cells_fit(width, height): i64 {
+    if (width > _RAASTA_CELLS_MAX || height > _RAASTA_CELLS_MAX) { return 0; }
+    return width * height <= _RAASTA_CELLS_MAX;
+}
+
+# Whether one can step between the cells a and b, which are open and side by side.
+#must_use
+#inline
+fn _raasta_cells_climb(c: *RaastaCellMap, a, b): i64 {
+    if (c.tops == 0) { return 1; }
+    var x: f64 = load64(c.tops + 8 * a);
+    var y: f64 = load64(c.tops + 8 * b);
+    return f64_abs(x - y) <= c.climb;
+}
+
+# What the cell b is to the cell a beside it: 0 when it is not of the same region.
+#must_use
+fn _raasta_cells_side(c: *RaastaCellMap, a, b): i64 {
+    if (load32(c.ids + 4 * a) != load32(c.ids + 4 * b)) { return 0; }
+    if (_raasta_cells_climb(c, a, b) == 1) { return _RAASTA_SIDE_WALKED; }
+    return _RAASTA_SIDE_PARTED;
+}
+
+# Gives the cell j, which is open and has no region, the region `id` when it can be stepped to from the cell i, and puts
+# it behind the `many` cells at `list`. Returns how many there are then.
+fn _raasta_cells_reach(c: *RaastaCellMap, i, j, id, list, many): i64 {
+    if (_raasta_cells_climb(c, i, j) == 0) { return many; }
+    store32(c.ids + 4 * j, id);
+    store32(list + 4 * many, j);
+    return many + 1;
+}
+
+# Gives each open cell its region: the cells that can be reached from each other, step by step over sides. They are
+# counted from 1 on by the first cell of each. One of fewer than `least` cells is closed. `list` is the address of room
+# for a u32 for every cell.
+fn _raasta_cells_name(c: *RaastaCellMap, least, list): i64 {
+    var w = c.width;
+    var n = w * c.height;
+    var id = 1;
+    for (var start = 0; start < n; start += 1) {
+        if (load32(c.ids + 4 * start) != _RAASTA_CELL_OPEN) { continue; }
+        store32(c.ids + 4 * start, id);
+        store32(list, start);
+        var many = 1;
+        for (var k = 0; k < many; k += 1) {
+            var i = load32(list + 4 * k);
+            var at = c.ids + 4 * i;
+            if (load32(at - 4 * (i > 0)) == _RAASTA_CELL_OPEN && i % w > 0) {
+                many = _raasta_cells_reach(c, i, i - 1, id, list, many);
+            }
+            if (i + 1 < n && load32(at + 4) == _RAASTA_CELL_OPEN && (i + 1) % w > 0) {
+                many = _raasta_cells_reach(c, i, i + 1, id, list, many);
+            }
+            if (i >= w && load32(at - 4 * w) == _RAASTA_CELL_OPEN) {
+                many = _raasta_cells_reach(c, i, i - w, id, list, many);
+            }
+            if (i + w < n && load32(at + 4 * w) == _RAASTA_CELL_OPEN) {
+                many = _raasta_cells_reach(c, i, i + w, id, list, many);
+            }
+        }
+        if (many >= least) {
+            id = id + 1;
+            continue;
+        }
+        for (var k = 0; k < many; k += 1) { store32(c.ids + 4 * load32(list + 4 * k), 0); }
+    }
+    return 0;
+}
+
+# The rectangle at place k.
+#must_use
+#inline
+fn _raasta_cells_rect(rects: *RaastaBuf, k): *RaastaCellRect {
+    return _raasta_cell_rect_at(rects.ptr + k * sizeof(RaastaCellRect));
+}
+
+# Appends the rectangles of the cells, which have their regions, to `rects`, by the first row and then the first column
+# of each, and gives each cell of one its place there, a u32 at `owner`.
+#must_use
+fn _raasta_cells_join(c: *RaastaCellMap, owner, rects: *RaastaBuf): i64 {
+    var w = c.width;
+    for (var y = 0; y < c.height; y += 1) {
+        var row = y * w;
+        var x = 0;
+        while (x < w) {
+            var id = load32(c.ids + 4 * (row + x));
+            if (id == 0) {
+                x = x + 1;
+                continue;
+            }
+            var from = x;
+            var below = 0;
+            var above = 0;
+            while (x < w) {                    # the run ends where a side of it would become mixed, too
+                var i = row + x;
+                if (x > from) {
+                    if (load32(c.ids + 4 * i) != id || _raasta_cells_climb(c, i - 1, i) == 0) { break; }
+                }
+                var down = below;
+                var up = above;
+                if (y > 0 && load32(c.ids + 4 * (i - w)) == id) {
+                    down = down | (_RAASTA_SIDE_PARTED - _raasta_cells_climb(c, i, i - w));
+                }
+                if (y + 1 < c.height && load32(c.ids + 4 * (i + w)) == id) {
+                    up = up | (_RAASTA_SIDE_PARTED - _raasta_cells_climb(c, i, i + w));
+                }
+                if (down == _RAASTA_SIDE_MIXED || up == _RAASTA_SIDE_MIXED) { break; }
+                below = down;
+                above = up;
+                x = x + 1;
+            }
+            var run: RaastaCellRect;
+            run.x0 = from;
+            run.x1 = x;
+            run.y0 = y;
+            run.y1 = y + 1;
+            run.left = 0;
+            run.right = 0;
+            if (from > 0) { run.left = _raasta_cells_side(c, row + from, row + from - 1); }
+            if (x < w) { run.right = _raasta_cells_side(c, row + x - 1, row + x); }
+            var k = _raasta_cells_under(c, owner, rects, &run, below);
+            if (k < 0) {
+                k = rects.len;
+                var e = _raasta_buf_append(rects, &run, 1, sizeof(RaastaCellRect));
+                if (e != RAASTA_ERR_NONE) { return e; }
+            }
+            for (var j = from; j < x; j += 1) { store32(owner + 4 * (row + j), k); }
+        }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Makes the rectangle that ends below the run `run`, whose lower side is `below`, one row higher, where the two are one:
+# they have the same columns, one can step between them all along, and no side becomes mixed. Returns its place, or -1.
+fn _raasta_cells_under(c: *RaastaCellMap, owner, rects: *RaastaBuf, run: *RaastaCellRect, below): i64 {
+    if (below != _RAASTA_SIDE_WALKED) { return -1; }
+    var i = run.y0 * c.width + run.x0;
+    if (load32(c.ids + 4 * (i - c.width)) != load32(c.ids + 4 * i)) { return -1; }
+    var k = load32(owner + 4 * (i - c.width));
+    var r: *RaastaCellRect = _raasta_cells_rect(rects, k);
+    if (r.x0 != run.x0 || r.x1 != run.x1) { return -1; }
+    var left = r.left | run.left;
+    var right = r.right | run.right;
+    if (left == _RAASTA_SIDE_MIXED || right == _RAASTA_SIDE_MIXED) { return -1; }
+    r.y1 = run.y1;
+    r.left = left;
+    r.right = right;
+    return k;
+}
+
+# Puts the polygons that lie along one side of a rectangle among the last neighbours in the mesh, those from the place
+# `link` on. The cells of the side are `n` from i on, `step` apart, and what is beside each is `over` away.
+fn _raasta_cells_beside(c: *RaastaCellMap, owner, m: *RaastaNavMesh, link, i, step, n, over): i64 {
+    var last = -1;
+    for (var k = 0; k < n; k += 1) {
+        if (_raasta_cells_side(c, i, i + over) == _RAASTA_SIDE_WALKED) {
+            var other = load32(owner + 4 * (i + over));
+            if (other != last) { _raasta_mesh_link(m, link, other); }
+            last = other;
+        }
+        i = i + step;
+    }
+    return 0;
+}
+
+# Makes `m`, which is empty, the mesh of the cells, which have their regions: a polygon for each rectangle, by its first
+# row and then its first column, with the ids 0, 1, 2 and so on, of cost 1 and on layer 0. The cell (x, y) goes from
+# (origin_x + x·size, origin_y + y·size) on. `owner` is the address of room for a u32 for every cell.
+# RAASTA_ERR_OUT_OF_MEMORY leaves `m` with some of it.
+#must_use
+fn _raasta_cells_mesh(c: *RaastaCellMap, owner, origin_x: f64, origin_y: f64, size: f64, m: *RaastaNavMesh): i64 {
+    var rects: RaastaBuf;
+    raasta_buf_init(&rects, 0);
+    var e = _raasta_cells_join(c, owner, &rects);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_mesh_room(m, rects.len, 4 * rects.len, 0); }
+    for (var k = 0; k < rects.len && e == RAASTA_ERR_NONE; k += 1) {
+        e = _raasta_cells_polygon(c, owner, _raasta_cells_rect(&rects, k), origin_x, origin_y, size, m);
+    }
+    raasta_buf_drop(&rects);
+    return e;
+}
+
+# Adds the rectangle `r`, which is the next, as a polygon to `m`, which has room for its corners.
+#must_use
+fn _raasta_cells_polygon(c: *RaastaCellMap, owner, r: *RaastaCellRect, origin_x: f64, origin_y: f64, size: f64,
+  m: *RaastaNavMesh): i64 {
+    var w = c.width;
+    var wide = r.x1 - r.x0;
+    var high = r.y1 - r.y0;
+    var e = _raasta_mesh_room(m, 0, 0, 2 * (wide + high));     # the most neighbours: one for each cell's side
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var corner = m.points.len;
+    var link = m.links.len;
+    for (var k = 0; k < 4; k += 1) {
+        var x: f64 = f64_from(r.x0);
+        var y: f64 = f64_from(r.y0);
+        if (k == 1 || k == 2) { x = f64_from(r.x1); }
+        if (k > 1) { y = f64_from(r.y1); }
+        var at: *HVec2f = _raasta_vec2_at(m.points.ptr + (corner + k) * sizeof(HVec2f));
+        at.x = origin_x + x * size;
+        at.y = origin_y + y * size;
+    }
+    m.points.len = corner + 4;
+    var first = r.y0 * w + r.x0;
+    if (r.y0 > 0) { _raasta_cells_beside(c, owner, m, link, first, 1, wide, -w); }
+    if (r.x0 > 0) { _raasta_cells_beside(c, owner, m, link, first, w, high, -1); }
+    if (r.x1 < w) { _raasta_cells_beside(c, owner, m, link, first + wide - 1, w, high, 1); }
+    if (r.y1 < c.height) { _raasta_cells_beside(c, owner, m, link, first + (high - 1) * w, 1, wide, w); }
+    var cost: f32 = 1.0;                       # lit: a normal cost
+    return _raasta_mesh_join(m, corner, link, m.polys.len, cost, 0);
+}

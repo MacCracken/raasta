@@ -1,0 +1,642 @@
+# collider_nav.cyr — a navmesh of the ground inside a boundary that no collider covers.
+# spec: collider_nav.rs
+#
+# The ground is laid out in square cells from the boundary's least corner on. A cell is walkable when its whole square
+# lies inside the boundary and no collider, grown by the agent's radius, reaches into it (ADR 005 row 20): a wall blocks
+# however thin it is, and an agent of that radius can stand anywhere on the mesh. A square is taken smaller by a 10⁻⁴th
+# of a cell on every side, so that what only touches it does not count, though its f32s are off by a hair (row 93).
+#
+# All is reckoned in f64 from that least corner, where the numbers are small.
+
+# ── colliders ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# What a collider is. Append-only, never renumbered.
+enum RaastaColliderShapeKind {
+    # A disc.
+    RAASTA_COLLIDER_SHAPE_CIRCLE = 0;
+    # A box along the axes.
+    RAASTA_COLLIDER_SHAPE_AABB = 1;
+    # A convex polygon.
+    RAASTA_COLLIDER_SHAPE_CONVEX_POLY = 2;
+}
+
+const _RAASTA_COLLIDER_SHAPE_COUNT = 3;
+
+# The shape of a collider. `kind` is a RAASTA_COLLIDER_SHAPE_*: a circle has `center` and `radius`; a box its least
+# corner `min` and its greatest `max`; and a polygon `vertices`, an HVec2f for each corner, in order and of either
+# winding. Two corners are a wall, and one is a post.
+#
+# Call raasta_collider_shape_init on a new record before anything else, and raasta_collider_shape_drop when done with
+# it. raasta_collider_shape_circle, raasta_collider_shape_aabb and raasta_collider_shape_convex_poly make it a shape.
+struct RaastaColliderShape { kind; center: HVec2f; radius: f32; min: HVec2f; max: HVec2f; vertices: RaastaBuf; }
+
+# The name of a shape's kind: Rust's variant name.
+#must_use
+#pure
+fn raasta_collider_shape_name(kind): cstring {
+    match kind {
+        RAASTA_COLLIDER_SHAPE_CIRCLE => { return "Circle"; }
+        RAASTA_COLLIDER_SHAPE_AABB => { return "Aabb"; }
+        RAASTA_COLLIDER_SHAPE_CONVEX_POLY => { return "ConvexPoly"; }
+        _ => { return "Unknown"; }
+    }
+    return "Unknown";
+}
+
+# The address p as a collider.
+#must_use
+#inline
+fn _raasta_collider_at(p): *RaastaColliderShape { return p; }
+
+# The corners of a polygon.
+#must_use
+#inline
+fn _raasta_collider_corners(s: *RaastaColliderShape): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaColliderShape, vertices);
+}
+
+# Makes `s` of the kind `kind`, with nothing else in it, but for its corners.
+fn _raasta_collider_blank(s: *RaastaColliderShape, kind): i64 {
+    s.kind = kind;
+    s.center.x = 0.0;
+    s.center.y = 0.0;
+    s.radius = 0.0;
+    s.min.x = 0.0;
+    s.min.y = 0.0;
+    s.max.x = 0.0;
+    s.max.y = 0.0;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `s` the circle of radius 0 at (0, 0), its memory to come from the Allocator `owner` (0: the freelist). It frees
+# nothing. Returns RAASTA_ERR_NONE.
+fn raasta_collider_shape_init(s: *RaastaColliderShape, owner): i64 {
+    _raasta_collider_blank(s, RAASTA_COLLIDER_SHAPE_CIRCLE);
+    return raasta_buf_init(_raasta_collider_corners(s), owner);
+}
+
+# Frees what `s` holds and leaves it as raasta_collider_shape_init does, with the same owner.
+fn raasta_collider_shape_drop(s: *RaastaColliderShape): i64 {
+    raasta_buf_drop(_raasta_collider_corners(s));
+    return raasta_collider_shape_init(s, s.vertices.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_collider_shape_init does.
+#must_use
+fn raasta_collider_shape_clone(dst: *RaastaColliderShape, src: *RaastaColliderShape): i64 {
+    raasta_collider_shape_init(dst, src.vertices.owner);
+    var corners: RaastaBuf;
+    var e = _raasta_buf_clone(&corners, _raasta_collider_corners(src), sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    *dst = *src;
+    dst.vertices = corners;
+    return e;
+}
+
+# Makes `s` a disc about `center`, in place of what it was. With the agent's radius added, one of a radius below 0
+# blocks nothing. Returns RAASTA_ERR_NONE.
+fn raasta_collider_shape_circle(s: *RaastaColliderShape, center: *HVec2f, radius: f32): i64 {
+    var at: HVec2f = *center;
+    raasta_collider_shape_drop(s);
+    s.center = at;
+    s.radius = radius;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `s` the box from `min` to `max`, in place of what it was. One whose corners are the wrong way round blocks
+# nothing, and a side may lie at infinity. Returns RAASTA_ERR_NONE.
+fn raasta_collider_shape_aabb(s: *RaastaColliderShape, min: *HVec2f, max: *HVec2f): i64 {
+    var low: HVec2f = *min;
+    var high: HVec2f = *max;
+    raasta_collider_shape_drop(s);
+    s.kind = RAASTA_COLLIDER_SHAPE_AABB;
+    s.min = low;
+    s.max = high;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `s` the polygon of the `n` HVec2f records at `vertices`, in place of what it was. RAASTA_ERR_INVALID_PARAMETER
+# for a count below 0, and RAASTA_ERR_OUT_OF_MEMORY, leave `s` as it was.
+#must_use
+fn raasta_collider_shape_convex_poly(s: *RaastaColliderShape, vertices, n): i64 {
+    var corners: RaastaBuf;
+    raasta_buf_init(&corners, s.vertices.owner);
+    var e = _raasta_buf_append(&corners, vertices, n, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    raasta_collider_shape_drop(s);
+    s.kind = RAASTA_COLLIDER_SHAPE_CONVEX_POLY;
+    s.vertices = corners;
+    return e;
+}
+
+# How a mesh is made of colliders: `cell_size` is the side of a cell in the world's units, and less of it gives a mesh
+# that comes nearer to the colliders and takes longer; `agent_radius` is added to every collider; and a piece of ground
+# of fewer than `min_region_area` cells is left out.
+struct RaastaColliderNavConfig { cell_size: f32; agent_radius: f32; min_region_area; }
+
+# Makes `c` 1.1.0's `Default`: cells of 0.5, no radius, and pieces from 4 cells on. Returns RAASTA_ERR_NONE.
+fn raasta_collider_nav_config_default(c: *RaastaColliderNavConfig): i64 {
+    c.cell_size = 0.5;
+    c.agent_radius = 0.0;
+    c.min_region_area = 4;
+    return RAASTA_ERR_NONE;
+}
+
+# ── cells clear of colliders ────────────────────────────────────────────────────────────────────────────────────────
+
+# The cells that are being closed: a u32 for each of `width` by `height` at `ids`, _RAASTA_CELL_OPEN or 0. A cell's
+# square, as it is asked about, is smaller than `size` by `off` on every side.
+struct RaastaClearing { ids; width; height; size: f64; off: f64; }
+
+# A point, from the grid's least corner on.
+struct RaastaClearPoint { x: f64; y: f64; }
+
+# The address p as such a point.
+#must_use
+#inline
+fn _raasta_clear_at(p): *RaastaClearPoint { return p; }
+
+# Where the square of the k-th row or column begins, and where it ends.
+#must_use
+#inline
+fn _raasta_clear_low(c: *RaastaClearing, k): f64 { return f64_from(k) * c.size + c.off; }
+
+# See _raasta_clear_low.
+#must_use
+#inline
+fn _raasta_clear_high(c: *RaastaClearing, k): f64 { return f64_from(k + 1) * c.size - c.off; }
+
+# The rows or columns, of `count`, that something from `low` to `high` may reach into: the first, and the one behind the
+# last; (0, 0) when there is none, or when either is a NaN.
+#must_use
+fn _raasta_clear_span(low: f64, high: f64, size: f64, count): (i64, i64) {
+    var lo: f64 = low / size;
+    var hi: f64 = high / size;
+    var most: f64 = f64_from(count);
+    if ((hi >= 0.0) == 0 || (lo <= most) == 0) { return (0, 0); }
+    var first = f64_to(f64_floor(_raasta_max(lo, 0.0))) - 1;
+    var end = f64_to(f64_ceil(_raasta_min(hi, most))) + 1;
+    if (first < 0) { first = 0; }
+    if (end > count) { end = count; }
+    return (first, end);
+}
+
+# Opens the cells whose middles are inside the outline of the `n` RaastaClearPoint records at `points`, and closes the
+# rest. `cuts` is the address of room for an f64 for each corner: where the sides cross the middle of a row, in order.
+fn _raasta_clear_inside(c: *RaastaClearing, points, n, cuts): i64 {
+    for (var y = 0; y < c.height; y += 1) {
+        var low: f64 = _raasta_clear_low(c, y);
+        var high: f64 = _raasta_clear_high(c, y);
+        var at: f64 = (low + high) / 2.0;      # lit: half way
+        var many = 0;
+        var before: *RaastaClearPoint = _raasta_clear_at(points + (n - 1) * sizeof(RaastaClearPoint));
+        for (var k = 0; k < n; k += 1) {
+            var a: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+            if ((a.y > at) != (before.y > at)) {
+                var cut: f64 = (before.x - a.x) * (at - a.y) / (before.y - a.y) + a.x;
+                var i = many;
+                while (i > 0) {
+                    var held: f64 = load64(cuts + 8 * i - 8);
+                    if (held <= cut) { break; }
+                    store64(cuts + 8 * i, load64(cuts + 8 * i - 8));
+                    i = i - 1;
+                }
+                store64(cuts + 8 * i, load64(&cut));
+                many = many + 1;
+            }
+            before = a;
+        }
+        var row = c.ids + 4 * y * c.width;
+        var passed = 0;                        # the sides that lie to the left
+        for (var x = 0; x < c.width; x += 1) {
+            low = _raasta_clear_low(c, x);
+            high = _raasta_clear_high(c, x);
+            at = (low + high) / 2.0;           # lit: half way
+            while (passed < many) {
+                var next: f64 = load64(cuts + 8 * passed);
+                if (at < next) { break; }
+                passed = passed + 1;
+            }
+            store32(row + 4 * x, _RAASTA_CELL_OPEN * ((many - passed) & 1));
+        }
+    }
+    return 0;
+}
+
+# Whether the segment from (ax, ay) to (bx, by) comes into the box from (lx, ly) to (hx, hy), or touches it.
+#must_use
+fn _raasta_clear_meets(ax: f64, ay: f64, bx: f64, by: f64, lx: f64, ly: f64, hx: f64, hy: f64): i64 {
+    if ((ax < lx && bx < lx) || (ax > hx && bx > hx) || (ay < ly && by < ly) || (ay > hy && by > hy)) { return 0; }
+    var ux: f64 = bx - ax;
+    var uy: f64 = by - ay;
+    var low: f64 = ux * (ly - ay) - uy * (lx - ax);
+    var high: f64 = low;
+    for (var k = 1; k < 4; k += 1) {           # on which side of the segment's line the other corners are
+        var x: f64 = hx;
+        var y: f64 = hy;
+        if (k == 1) { y = ly; }
+        if (k == 3) { x = lx; }
+        var turn: f64 = ux * (y - ay) - uy * (x - ax);
+        if (turn < low) { low = turn; }
+        if (turn > high) { high = turn; }
+    }
+    return low <= 0.0 && high >= 0.0;
+}
+
+# The square of the distance between the same two; 0 when they meet.
+#must_use
+fn _raasta_clear_gap2(ax: f64, ay: f64, bx: f64, by: f64, lx: f64, ly: f64, hx: f64, hy: f64): f64 {
+    if (_raasta_clear_meets(ax, ay, bx, by, lx, ly, hx, hy) == 1) { return 0.0; }
+    var ux: f64 = bx - ax;
+    var uy: f64 = by - ay;
+    var dx: f64 = _raasta_max(_raasta_max(lx - ax, ax - hx), 0.0);
+    var dy: f64 = _raasta_max(_raasta_max(ly - ay, ay - hy), 0.0);
+    var best: f64 = dx * dx + dy * dy;         # from the first end; the other one begins another side
+    var full: f64 = ux * ux + uy * uy;
+    if (full == 0.0) { return best; }
+    for (var k = 0; k < 4; k += 1) {           # and from each corner of the box
+        var x: f64 = lx;
+        var y: f64 = ly;
+        if (k == 1 || k == 2) { x = hx; }
+        if (k > 1) { y = hy; }
+        var t: f64 = ((x - ax) * ux + (y - ay) * uy) / full;
+        t = _raasta_min(_raasta_max(t, 0.0), 1.0);
+        dx = x - (ax + ux * t);
+        dy = y - (ay + uy * t);
+        best = _raasta_min(best, dx * dx + dy * dy);
+    }
+    return best;
+}
+
+# Closes the cells that a side of the outline of the `n` points at `points` runs through.
+fn _raasta_clear_sides(c: *RaastaClearing, points, n): i64 {
+    var b: *RaastaClearPoint = _raasta_clear_at(points + (n - 1) * sizeof(RaastaClearPoint));
+    for (var k = 0; k < n; k += 1) {
+        var a: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+        var x0, x1 = _raasta_clear_span(_raasta_min(a.x, b.x), _raasta_max(a.x, b.x), c.size, c.width);
+        var y0, y1 = _raasta_clear_span(_raasta_min(a.y, b.y), _raasta_max(a.y, b.y), c.size, c.height);
+        for (var y = y0; y < y1; y += 1) {
+            var ly: f64 = _raasta_clear_low(c, y);
+            var hy: f64 = _raasta_clear_high(c, y);
+            if ((a.y < ly && b.y < ly) || (a.y > hy && b.y > hy)) { continue; }
+            for (var x = x0; x < x1; x += 1) {
+                var cell = c.ids + 4 * (y * c.width + x);
+                if (load32(cell) == 0) { continue; }
+                var lx: f64 = _raasta_clear_low(c, x);
+                var hx: f64 = _raasta_clear_high(c, x);
+                if (_raasta_clear_meets(a.x, a.y, b.x, b.y, lx, ly, hx, hy) == 1) { store32(cell, 0); }
+            }
+        }
+        b = a;
+    }
+    return 0;
+}
+
+# Whether (x, y) is inside the outline of the `n` points at `points`: an odd number of its sides lie to the right.
+#must_use
+fn _raasta_clear_holds(points, n, x: f64, y: f64): i64 {
+    var inside = 0;
+    var b: *RaastaClearPoint = _raasta_clear_at(points + (n - 1) * sizeof(RaastaClearPoint));
+    for (var k = 0; k < n; k += 1) {
+        var a: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+        if ((a.y > y) != (b.y > y)) {
+            var cut: f64 = (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x;
+            if (x < cut) { inside = 1 - inside; }
+        }
+        b = a;
+    }
+    return inside;
+}
+
+# Whether the polygon of the `n` points at `points` comes as near to a box as the root of `reach2`.
+#must_use
+fn _raasta_clear_near(points, n, lx: f64, ly: f64, hx: f64, hy: f64, reach2: f64): i64 {
+    if (n > 2 && _raasta_clear_holds(points, n, (lx + hx) / 2.0, (ly + hy) / 2.0) == 1) { return 1; }  # lit: the middle
+    var b: *RaastaClearPoint = _raasta_clear_at(points + (n - 1) * sizeof(RaastaClearPoint));
+    for (var k = 0; k < n; k += 1) {
+        var a: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+        var gap2: f64 = _raasta_clear_gap2(a.x, a.y, b.x, b.y, lx, ly, hx, hy);
+        if (gap2 <= reach2) { return 1; }
+        b = a;
+    }
+    return 0;
+}
+
+# Closes the cells that come nearer than `reach` to a collider of the kind `kind`. Its `n` points are at `points`: a
+# circle's middle, a box's least and greatest corner, or the corners of a polygon.
+fn _raasta_clear_shape(c: *RaastaClearing, kind, points, n, reach: f64): i64 {
+    var low: RaastaClearPoint = *_raasta_clear_at(points);
+    var high: RaastaClearPoint = low;
+    for (var k = 1; k < n; k += 1) {
+        var p: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+        low.x = _raasta_min(low.x, p.x);
+        low.y = _raasta_min(low.y, p.y);
+        high.x = _raasta_max(high.x, p.x);
+        high.y = _raasta_max(high.y, p.y);
+    }
+    var x0, x1 = _raasta_clear_span(low.x - reach, high.x + reach, c.size, c.width);
+    var y0, y1 = _raasta_clear_span(low.y - reach, high.y + reach, c.size, c.height);
+    var reach2: f64 = reach * reach;
+    for (var y = y0; y < y1; y += 1) {
+        var ly: f64 = _raasta_clear_low(c, y);
+        var hy: f64 = _raasta_clear_high(c, y);
+        var dy: f64 = _raasta_max(_raasta_max(low.y - hy, ly - high.y), 0.0);
+        for (var x = x0; x < x1; x += 1) {
+            var cell = c.ids + 4 * (y * c.width + x);
+            if (load32(cell) == 0) { continue; }
+            var lx: f64 = _raasta_clear_low(c, x);
+            var hx: f64 = _raasta_clear_high(c, x);
+            if (kind == RAASTA_COLLIDER_SHAPE_CONVEX_POLY) {
+                if (_raasta_clear_near(points, n, lx, ly, hx, hy, reach2) == 1) { store32(cell, 0); }
+                continue;
+            }
+            var dx: f64 = _raasta_max(_raasta_max(low.x - hx, lx - high.x), 0.0);
+            if (dx * dx + dy * dy <= reach2) { store32(cell, 0); }
+        }
+    }
+    return 0;
+}
+
+# Whether a coordinate of the vector `v` is a NaN.
+#must_use
+fn _raasta_vec2_torn(v: *HVec2f): i64 { return v.x != v.x || v.y != v.y; }
+
+# Puts the vector `v` at the k-th RaastaClearPoint from `points` on, as it is seen from (low_x, low_y).
+fn _raasta_clear_point(points, k, v: *HVec2f, low_x: f64, low_y: f64): i64 {
+    var to: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+    var x: f64 = v.x;
+    var y: f64 = v.y;
+    to.x = x - low_x;
+    to.y = y - low_y;
+    return 0;
+}
+
+# Closes the cells that the collider `s`, grown by `padding`, reaches into, the grid's least corner being (low_x,
+# low_y). `points` is the address of room for as many RaastaClearPoint records as it has corners, and two at least. What
+# has a NaN blocks nothing, and neither does a polygon with a corner that is not finite (ADR 005 row 104). With a
+# padding below 0 a circle and a box become smaller, down to nothing (row 97).
+fn _raasta_clear_collider(c: *RaastaClearing, s: *RaastaColliderShape, padding: f64, low_x: f64, low_y: f64,
+  points): i64 {
+    var reach: f64 = _raasta_max(padding, 0.0);
+    var p = s;
+    if (s.kind == RAASTA_COLLIDER_SHAPE_CIRCLE) {
+        var center: *HVec2f = _raasta_vec2_at(p + offsetof(RaastaColliderShape, center));
+        var radius: f64 = s.radius;
+        reach = radius + padding;
+        if ((reach >= 0.0) == 0 || _raasta_vec2_torn(center) == 1) { return 0; }
+        _raasta_clear_point(points, 0, center, low_x, low_y);
+        return _raasta_clear_shape(c, s.kind, points, 1, reach);
+    }
+    if (s.kind == RAASTA_COLLIDER_SHAPE_AABB) {
+        var low: *HVec2f = _raasta_vec2_at(p + offsetof(RaastaColliderShape, min));
+        var high: *HVec2f = _raasta_vec2_at(p + offsetof(RaastaColliderShape, max));
+        if (_raasta_vec2_torn(low) == 1 || _raasta_vec2_torn(high) == 1) { return 0; }
+        var less: f64 = _raasta_max(-padding, 0.0);
+        _raasta_clear_point(points, 0, low, low_x, low_y);
+        _raasta_clear_point(points, 1, high, low_x, low_y);
+        var a: *RaastaClearPoint = _raasta_clear_at(points);
+        var b: *RaastaClearPoint = _raasta_clear_at(points + sizeof(RaastaClearPoint));
+        a.x = a.x + less;
+        a.y = a.y + less;
+        b.x = b.x - less;
+        b.y = b.y - less;
+        if (a.x > b.x || a.y > b.y) { return 0; }
+        return _raasta_clear_shape(c, s.kind, points, 2, reach);
+    }
+    var n = s.vertices.len;
+    if (n == 0 || _raasta_all_finite(s.vertices.ptr, n) == 0) { return 0; }
+    for (var k = 0; k < n; k += 1) {
+        _raasta_clear_point(points, k, _raasta_vec2_at(s.vertices.ptr + k * sizeof(HVec2f)), low_x, low_y);
+    }
+    return _raasta_clear_shape(c, s.kind, points, n, reach);
+}
+
+# ── the mesh ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `m`, which is empty, the mesh of the ground inside the outline of the `n` HVec2f records at `boundary`, at least
+# three, all finite, and clear of the `many` colliders at `colliders`. The memory that it works in is that of `ids`,
+# `list` and `points`. RAASTA_ERR_OUT_OF_MEMORY leaves `m` with some of it.
+#must_use
+fn _raasta_colliders_bake(m: *RaastaNavMesh, boundary, n, colliders, many, config: *RaastaColliderNavConfig,
+  ids: *RaastaBuf, list: *RaastaBuf, points: *RaastaBuf): i64 {
+    var size: f64 = config.cell_size;
+    var padding: f64 = config.agent_radius;
+    var first: *HVec2f = _raasta_vec2_at(boundary);
+    var low_x: f64 = first.x;
+    var low_y: f64 = first.y;
+    var high_x: f64 = low_x;
+    var high_y: f64 = low_y;
+    var corners = n;                           # the most that anything has
+    for (var k = 1; k < n; k += 1) {
+        var at: *HVec2f = _raasta_vec2_at(boundary + k * sizeof(HVec2f));
+        var x: f64 = at.x;
+        var y: f64 = at.y;
+        low_x = _raasta_min(low_x, x);
+        low_y = _raasta_min(low_y, y);
+        high_x = _raasta_max(high_x, x);
+        high_y = _raasta_max(high_y, y);
+    }
+    for (var k = 0; k < many; k += 1) {
+        var s: *RaastaColliderShape = _raasta_collider_at(colliders + k * sizeof(RaastaColliderShape));
+        if (s.vertices.len > corners) { corners = s.vertices.len; }
+    }
+    var width = _raasta_cells_across(high_x - low_x, size);
+    var height = _raasta_cells_across(high_y - low_y, size);
+    if (width == 0 || height == 0 || _raasta_cells_fit(width, height) == 0) { return RAASTA_ERR_NONE; }
+    var cells = width * height;
+    var e = _raasta_buf_reserve(points, corners, sizeof(RaastaClearPoint) + 8);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(ids, cells, 4); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(list, cells, 4); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var c: RaastaClearing;
+    c.ids = ids.ptr;
+    c.width = width;
+    c.height = height;
+    c.size = size;
+    c.off = _RAASTA_SNAP * size;
+    for (var k = 0; k < n; k += 1) {
+        _raasta_clear_point(points.ptr, k, _raasta_vec2_at(boundary + k * sizeof(HVec2f)), low_x, low_y);
+    }
+    _raasta_clear_inside(&c, points.ptr, n, points.ptr + n * sizeof(RaastaClearPoint));
+    _raasta_clear_sides(&c, points.ptr, n);
+    for (var k = 0; k < many; k += 1) {
+        var s: *RaastaColliderShape = _raasta_collider_at(colliders + k * sizeof(RaastaColliderShape));
+        _raasta_clear_collider(&c, s, padding, low_x, low_y, points.ptr);
+    }
+    var map: RaastaCellMap;
+    map.width = width;
+    map.height = height;
+    map.ids = ids.ptr;
+    map.tops = 0;
+    map.climb = 0.0;
+    _raasta_cells_name(&map, config.min_region_area, list.ptr);
+    return _raasta_cells_mesh(&map, list.ptr, low_x, low_y, size, m);
+}
+
+# Makes `m` the mesh of the walkable ground inside a boundary, in place of what it was: the outline of the `n` HVec2f
+# records at `boundary`, in order and of either winding, with reflex corners or without, less the `many` colliders at
+# `colliders`, a RaastaColliderShape each. Its polygons are rectangles of whole cells, of cost 1 and on layer 0.
+#
+# The mesh has no polygon when the boundary has fewer than three corners or one that is not finite, when the cell size
+# is not finite and above 0 or the radius is a NaN, and when there would be more than 2³¹ − 1 cells.
+# RAASTA_ERR_INVALID_PARAMETER for a count or an area below 0 and for a collider of no known kind, and
+# RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
+#must_use
+fn raasta_navmesh_from_colliders(m: *RaastaNavMesh, boundary, n, colliders, many, config: *RaastaColliderNavConfig,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::collider_nav::navmesh_from_colliders");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0 || many < 0 || config.min_region_area < 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a count of corners, colliders or cells below 0");
+    }
+    for (var k = 0; k < many; k += 1) {
+        var s: *RaastaColliderShape = _raasta_collider_at(colliders + k * sizeof(RaastaColliderShape));
+        if (s.kind < 0 || s.kind >= _RAASTA_COLLIDER_SHAPE_COUNT) {
+            return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a collider of no known shape");
+        }
+    }
+    var made: RaastaNavMesh;
+    raasta_nav_mesh_init(&made, m.polys.owner);
+    var size: f64 = config.cell_size;
+    var padding: f64 = config.agent_radius;
+    var e = RAASTA_ERR_NONE;
+    if (n >= 3 && _raasta_cell_usable(size) == 1 && padding == padding && _raasta_all_finite(boundary, n) == 1) {
+        var ids: RaastaBuf;
+        var list: RaastaBuf;
+        var points: RaastaBuf;
+        raasta_buf_init(&ids, 0);
+        raasta_buf_init(&list, 0);
+        raasta_buf_init(&points, 0);
+        e = _raasta_colliders_bake(&made, boundary, n, colliders, many, config, &ids, &list, &points);
+        raasta_buf_drop(&ids);
+        raasta_buf_drop(&list);
+        raasta_buf_drop(&points);
+    }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_mesh_drop(&made);
+        return _raasta_fail(err, e, "the cells and polygons of a mesh");
+    }
+    raasta_nav_mesh_drop(m);
+    *m = made;
+    return e;
+}
+
+# raasta_navmesh_from_colliders inside the rectangle from `area_min` to `area_max`.
+#must_use
+fn raasta_navmesh_from_colliders_rect(m: *RaastaNavMesh, area_min: *HVec2f, area_max: *HVec2f, colliders, many,
+  config: *RaastaColliderNavConfig, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::collider_nav::navmesh_from_colliders_rect");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var corners: i64[4];
+    var a: *HVec2f = _raasta_vec2_at(&corners);
+    var b: *HVec2f = _raasta_vec2_at(&corners + sizeof(HVec2f));
+    var c: *HVec2f = _raasta_vec2_at(&corners + 2 * sizeof(HVec2f));
+    var d: *HVec2f = _raasta_vec2_at(&corners + 3 * sizeof(HVec2f));
+    *a = *area_min;
+    b.x = area_max.x;
+    b.y = area_min.y;
+    *c = *area_max;
+    d.x = area_min.x;
+    d.y = area_max.y;
+    return raasta_navmesh_from_colliders(m, &corners, 4, colliders, many, config, err);
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the shape as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a kind that is none.
+#must_use
+fn raasta_collider_shape_to_json(s: *RaastaColliderShape, out: *RaastaBuf): i64 {
+    if (s.kind < 0 || s.kind >= _RAASTA_COLLIDER_SHAPE_COUNT) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var p = s;
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, raasta_collider_shape_name(s.kind));
+    e = e | _raasta_buf_cstr(out, "{");
+    if (s.kind == RAASTA_COLLIDER_SHAPE_CIRCLE) {
+        e = e | _raasta_json_put_key(out, "center");
+        e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaColliderShape, center), 2);
+        e = e | _raasta_json_put_key(out, "radius") | _raasta_json_put_f32(out, s.radius);
+    } elif (s.kind == RAASTA_COLLIDER_SHAPE_AABB) {
+        e = e | _raasta_json_put_key(out, "min");
+        e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaColliderShape, min), 2);
+        e = e | _raasta_json_put_key(out, "max");
+        e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaColliderShape, max), 2);
+    } else {
+        e = e | _raasta_json_put_key(out, "vertices");
+        e = e | _raasta_json_put_vectors(out, s.vertices.ptr, s.vertices.len, 2);
+    }
+    e = e | _raasta_buf_cstr(out, "}}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the node `v` as a shape into `s`, which holds nothing.
+fn _raasta_json_collider(r: *RaastaJson, v, s: *RaastaColliderShape): i64 {
+    var p = s;
+    var last = _RAASTA_COLLIDER_SHAPE_COUNT - 1;
+    var kind, payload = _raasta_json_variant(r, v, &raasta_collider_shape_name, 0, last);
+    s.kind = kind;
+    if (kind == RAASTA_COLLIDER_SHAPE_CONVEX_POLY) {
+        payload = _raasta_json_struct(r, payload, 1);
+        var corners: *RaastaBuf = _raasta_collider_corners(s);
+        return _raasta_json_vectors(r, _raasta_json_field(r, payload, 0, "vertices"), 2, corners);
+    }
+    payload = _raasta_json_struct(r, payload, 2);
+    if (kind == RAASTA_COLLIDER_SHAPE_CIRCLE) {
+        var center = _raasta_json_field(r, payload, 0, "center");
+        _raasta_json_f32s(r, center, p + offsetof(RaastaColliderShape, center), 2);
+        s.radius = _raasta_json_f32(r, _raasta_json_field(r, payload, 1, "radius"));
+        return 0;
+    }
+    _raasta_json_f32s(r, _raasta_json_field(r, payload, 0, "min"), p + offsetof(RaastaColliderShape, min), 2);
+    return _raasta_json_f32s(r, _raasta_json_field(r, payload, 1, "max"), p + offsetof(RaastaColliderShape, max), 2);
+}
+
+# Reads the `n` bytes at `p` as serde reads a `ColliderShape`, into the shape at `out`, in place of what it was.
+#must_use
+fn raasta_collider_shape_from_json(out: *RaastaColliderShape, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaColliderShape;
+    raasta_collider_shape_init(&read, out.vertices.owner);
+    _raasta_json_collider(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_collider_shape_drop(&read);
+        return e;
+    }
+    raasta_collider_shape_drop(out);
+    *out = read;
+    return e;
+}
+
+# Appends the settings as serde writes them. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for an area below 0.
+#must_use
+fn raasta_collider_nav_config_to_json(c: *RaastaColliderNavConfig, out: *RaastaBuf): i64 {
+    if (c.min_region_area < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "cell_size");
+    e = e | _raasta_json_put_f32(out, c.cell_size) | _raasta_json_put_key(out, "agent_radius");
+    e = e | _raasta_json_put_f32(out, c.agent_radius) | _raasta_json_put_key(out, "min_region_area");
+    e = e | _raasta_buf_int(out, c.min_region_area) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `ColliderNavConfig`, into the record at `out`.
+#must_use
+fn raasta_collider_nav_config_from_json(out: *RaastaColliderNavConfig, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaColliderNavConfig;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    read.cell_size = _raasta_json_f32(&r, _raasta_json_field(&r, v, 0, "cell_size"));
+    read.agent_radius = _raasta_json_f32(&r, _raasta_json_field(&r, v, 1, "agent_radius"));
+    read.min_region_area = _raasta_json_count(&r, _raasta_json_field(&r, v, 2, "min_region_area"));
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}

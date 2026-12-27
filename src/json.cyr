@@ -30,6 +30,13 @@ fn _raasta_json_put_f32(out: *RaastaBuf, x: f32): i64 {
     return _raasta_buf_append(out, &text, fmt_f32_serde_buf(load32(&x), &text), 1);
 }
 
+# _raasta_json_put_f32 for an f64.
+#must_use
+fn _raasta_json_put_f64(out: *RaastaBuf, x: f64): i64 {
+    var text[_RAASTA_F64_TEXT];
+    return _raasta_buf_append(out, &text, fmt_float_serde_buf(load64(&x), &text), 1);
+}
+
 # Appends the `n` f32s at `p` as an array: a vector, or a list of numbers.
 #must_use
 fn _raasta_json_put_f32s(out: *RaastaBuf, p, n): i64 {
@@ -191,6 +198,18 @@ fn _raasta_json_f32(r: *RaastaJson, v): f32 {
     var wide: f64 = bayan_json_v_float(v);
     if (f64_is_finite(wide) == 0) { _raasta_json_refuse(r, "the number is out of range"); }
     x = f32_parse_n(r.doc + at, bayan_json_v_num_len(v));
+    return x;
+}
+
+# The node `v` as an f64, which is what bayan makes of its text. One past the f64s is refused.
+fn _raasta_json_f64(r: *RaastaJson, v): f64 {
+    var x: f64 = 0.0;                          # lit: no number
+    if (bayan_json_v_num_pos(v) < 0) {
+        _raasta_json_not(r, v, "expected a number");
+        return x;
+    }
+    x = bayan_json_v_float(v);
+    if (f64_is_finite(x) == 0) { _raasta_json_refuse(r, "the number is out of range"); }
     return x;
 }
 

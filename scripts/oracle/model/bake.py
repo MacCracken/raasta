@@ -160,17 +160,17 @@ def clear_cells(boundary, colliders, size, padding, rules=PORT):
         return None
     if not rules.whole_squares:
         return width, height, _by_centres(boundary, colliders, size, padding, width, height, low, rules), low
-    outline, off = _from(boundary, low), SNAP * size
-    if not rules.snapped:
-        off = 0.0
+    outline, off = _from(boundary, low), SNAP * size if rules.snapped else 0.0
 
     def box(x, y):
         return (x * size + off, y * size + off), ((x + 1) * size - off, (y + 1) * size - off)
-
-    def strict(gap):
-        """Without SNAP a square that only touches is clear."""
-        return gap > 0.0 if rules.snapped else gap >= 0.0
-    clear = [_inside(outline, _middle(b)) and strict(_edges_gap2(outline, *b)) for y in range(height) for x in range(width) for b in [box(x, y)]]
+    clear = [_inside(outline, _middle(box(x, y))) for y in range(height) for x in range(width)]
+    for side in _sides(outline) if rules.snapped else ():       # without SNAP a side that only touches a square would close it
+        across = "side", side, 0.0
+        for y in _span(across, 1, size, height):
+            for x in _span(across, 0, size, width):
+                if clear[y * width + x] and _meets(*side, *box(x, y)):
+                    clear[y * width + x] = False
     for shape in colliders:
         shape = _seen_from(low, shape, padding, rules)
         if shape is None:
@@ -190,12 +190,16 @@ def _middle(b):
     return tuple((lo + hi) / 2 for lo, hi in zip(*b))
 
 
+def _sides(poly):
+    return list(zip(poly, poly[-1:] + poly[:-1]))
+
+
 def _seen_from(low, shape, padding, rules):
-    """A collider from the grid's corner, as (kind, points, reach); None when it blocks nothing: what is not a number, and what a
-    negative radius leaves nothing of."""
+    """A collider from the grid's corner, as (kind, points, reach); None when it blocks nothing: what is not a number, a polygon that has
+    no whole outline, and what a negative radius leaves nothing of."""
     kind, *of = shape
     points = [of[0]] if kind == "circle" else list(of[0]) if kind == "poly" else of
-    if any(isnan(c) for p in points for c in p) or not points:
+    if any(isnan(c) or kind == "poly" and not isfinite(c) for p in points for c in p) or not points:
         return None
     points, reach = _from(points, low), max(padding, 0.0)
     if kind == "circle":
@@ -241,27 +245,36 @@ def _reaches(shape, lo, hi, rules):
 def _inside(poly, p):
     """Whether a point is in a polygon of any shape, by the edges to its right. It is never near an edge here."""
     inside, (x, y) = False, p
-    for (ax, ay), (bx, by) in zip(poly, poly[-1:] + poly[:-1]):
+    for (ax, ay), (bx, by) in _sides(poly):
         if (ay > y) != (by > y) and x < (bx - ax) * (y - ay) / (by - ay) + ax:
             inside = not inside
     return inside
 
 
 def _edges_gap2(poly, lo, hi):
-    return min(_edge_gap2(a, b, lo, hi) for a, b in zip(poly, poly[-1:] + poly[:-1]))
+    return min(_edge_gap2(a, b, lo, hi) for a, b in _sides(poly))
+
+
+def _corners(lo, hi):
+    return lo, (hi[0], lo[1]), hi, (lo[0], hi[1])
+
+
+def _meets(a, b, lo, hi):
+    """Whether a segment comes into a box, or touches it."""
+    if any(max(a[k], b[k]) < lo[k] or min(a[k], b[k]) > hi[k] for k in (0, 1)):
+        return False
+    turns = [(b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]) for x, y in _corners(lo, hi)]
+    return min(turns) <= 0.0 <= max(turns)
 
 
 def _edge_gap2(a, b, lo, hi):
     """The square of the distance between a segment and a box, but for the end b, which begins another side; 0 when they meet."""
+    if _meets(a, b, lo, hi):
+        return 0.0
     ux, uy = b[0] - a[0], b[1] - a[1]
-    corners = lo, (hi[0], lo[1]), hi, (lo[0], hi[1])
-    if all(max(a[k], b[k]) >= lo[k] and min(a[k], b[k]) <= hi[k] for k in (0, 1)):
-        sides = [ux * (y - a[1]) - uy * (x - a[0]) for x, y in corners]
-        if min(sides) <= 0.0 <= max(sides):
-            return 0.0
     dx, dy = (max(lo[k] - a[k], a[k] - hi[k], 0.0) for k in (0, 1))
     out, full = dx * dx + dy * dy, ux * ux + uy * uy
-    for x, y in corners if full else ():
+    for x, y in _corners(lo, hi) if full else ():
         t = min(max(((x - a[0]) * ux + (y - a[1]) * uy) / full, 0.0), 1.0)
         dx, dy = x - (a[0] + ux * t), y - (a[1] + uy * t)
         out = min(out, dx * dx + dy * dy)
@@ -336,6 +349,14 @@ class Heightfield:
             if fits(width, depth, rules):
                 self.width, self.depth = width, depth
         self.spans = [[] for _ in range(self.width * self.depth)] if self.width * self.depth < 2 ** 22 else None
+
+    @classmethod
+    def loaded(cls, width, depth, origin, cell_size, cell_height, spans, rules=PORT):
+        """From a file: each column as (min, max, walkable, top or None), in any order. Without its top a span ends with its last voxel."""
+        hf = cls(origin, origin, cell_size, cell_height, rules)
+        hf.width, hf.depth = width, depth
+        hf.spans = [sorted((Span(lo, hi, float(hi) if top is None else top, on) for lo, hi, on, top in column), key=lambda s: s.min) for column in spans]
+        return hf
 
     def spans_at(self, x, z):
         return self.spans[z * self.width + x] if 0 <= x < self.width and 0 <= z < self.depth else []
@@ -414,7 +435,7 @@ class Heightfield:
                         high[1] = max(high[1], top)
                         high[2] = max(high[2], top if walk else -inf)
         for s, high, walk in best.values():
-            s.walkable = walk >= s.top - 1.0 - SNAP or walk >= s.top - reach and high >= s.top - SNAP
+            s.walkable = walk >= s.top - 1.0 - SNAP or -inf < walk >= s.top - reach and high >= s.top - SNAP    # also for a climb without end
 
     def _mark_1_1_0(self, triangles, max_slope):
         for tri in triangles:
@@ -648,6 +669,8 @@ def field_of(triangles, cell_size, cell_height, max_slope, agent_height, agent_r
     corners = [v for t in counted for v in t]
     low = tuple(M.f32(min((v[k] for v in corners if not isnan(v[k])), default=inf) - spare[k]) for k in range(3))
     high = tuple(rules.e(max((v[k] for v in corners if not isnan(v[k])), default=-inf) + spare[k]) for k in range(3))
+    if rules.grid_limited and not fits(*(max(cells_across(high[k] - low[k], cell_size, rules), 1) for k in (0, 2)), rules):
+        return None                                             # the one cell of its heightfield may hold ground, far from the origin (M6)
     hf = Heightfield(low, high, cell_size, cell_height, rules)
     hf.rasterize(triangles)
     hf.mark_walkable_from_triangles(triangles, max_slope, max_climb)

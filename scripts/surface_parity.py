@@ -128,7 +128,7 @@ def check(src, landed, complete=False):
     problems, tally, taken = [], {}, {}
     every = items()
     code = re.sub(r"(?m)^\s*#.*$", "", src)                  # an example in a comment is no span
-    flat = re.sub(r"\s+", " ", code)
+    flat = re.sub(r'" \+ "', "", re.sub(r"\s+", " ", code))    # a text in several pieces is one
     fields = {m[1]: set(re.findall(r"(?m)(?:^|[;,{])\s*(\w+)\s*(?=[:;,}]|$)", re.sub(r"#.*", "", m[2])))
               for m in re.finditer(r"(?m)^\s*(?:public |pub )?struct (\w+)\s*\{([^}]*)\}", code)}
 

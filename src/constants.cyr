@@ -15,8 +15,14 @@ const _RAASTA_FRAC_PI_4 = 0.7853981633974483;
 # √2, Rust's SQRT_2: the length of a diagonal step.
 const _RAASTA_SQRT_2 = 1.4142135623730951;
 
+# √3: the length of a step along three axes.
+const _RAASTA_SQRT_3 = 1.7320508075688772;
+
 # 10⁻⁴: how far apart, in world units, the borders of two polygons may be and still count as one.
 const _RAASTA_BORDER_NEAR = 0.0001;
+
+# 10⁻⁴ of a cell or a voxel: what is nearer than this to a side of one is on it.
+const _RAASTA_SNAP = 0.0001;
 
 # The cosine of 22.5° less 2⁻⁴⁰: the most of an arc that one segment stands for.
 const _RAASTA_COS_STEP = 0.9238795325103772;

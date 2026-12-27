@@ -183,7 +183,7 @@ def columns(rng, rules, t):
         rng.shuffle(tris)
         hf.rasterize(tris)
         slope = M.f32(rng.choice((math.pi / 4, math.pi / 4, .2, 1.2, 2.0, NAN, -1.0)))
-        high = M.from_decimal32(rng.choice(("0", "0.4", "0.9", "2")))
+        high = rng.choice((*map(M.from_decimal32, ("0", "0.4", "0.9", "2")), INF))
         hf.mark_walkable_from_triangles(tris, slope, high)
         says = f"{tris} on {hf.origin} by {hf.cell_size}, {hf.cell_height}, {hf.width}×{hf.depth}, slope {slope}, climb {high}"
         pieces = {}
@@ -211,7 +211,7 @@ def stands_sure(tris, cell, hf, slope, climb):
     for off, slack in product((-SNAP, SNAP), (-SURE, SURE)):
         pieces = [(p[1] + (slack if kind == "walk" else 0), kind) for tri, kind in zip(tris, kinds)
                   for p in [truth.over_cell(tri, cell, hf.origin, hf.cell_size, hf.cell_height, off)] if p]
-        said.add(truth.stands(pieces, max(q(climb), 0) / q(hf.cell_height)) if pieces else None)
+        said.add(truth.stands(pieces, INF if climb == INF else max(q(climb), 0) / q(hf.cell_height)) if pieces else None)
     return said.pop() if len(said) == 1 else None
 
 
@@ -589,6 +589,7 @@ def odd_bakes(rng, rules, t):
     curb = floor + upright(f(4.4), 0.0, f(4.4), 10.0, 0.0, .5)
     says("a curb: lower than the climb", baked(curb, *there), True)
     says("a curb: higher than the climb", baked(curb, *there, max_climb=f(.4)), False)
+    says("a climb without end: over a wall, and not on one that stands alone", [baked(floor + upright(5.0, 0.0, 5.0, 10.0, 0.0, 3.0), *there, max_climb=INF), baked(upright(5.0, 0.0, 5.0, 10.0, 0.0, 3.0), max_climb=INF)], [True, 0])
     says("a wall: from side to side", baked(floor + upright(5.0, 0.0, 5.0, 10.0, 0.0, 3.0), *there), False)
     says("a wall: on the border of two cells it is in both", [baked(floor + upright(5.0, 0.0, 5.0, 10.0, 0.0, 3.0), p) for p in ((4.5, 5.0), (5.5, 5.0), (3.5, 5.0))],
          [False, False, True])
@@ -630,6 +631,7 @@ def odd_bakes(rng, rules, t):
     for extent, size, want in ((1000.0, f(1e-6), (1, 1)), (10.0, 0.0, (1, 1)), (10.0, NAN, (1, 1)), (INF, 1.0, (1, 1)), (3e38, 1e-38, (1, 1)), (10.0, 1.0, (10, 10))):
         made = model.Heightfield((0.0, 0.0, 0.0), (extent, 1.0, extent), size, 1.0, rules)
         says(f"H12: {extent} in cells of {size}", (made.width, made.depth), want)
+    says("H12: a floor of too many cells", [baked(level(a, a, a + 1000.0, a + 1000.0, 0.0), cell_size=f(1e-6)) for a in (0.0, 1000.0, -2000.0)] if rules.grid_limited else [0] * 3, [0] * 3)
     says("H12: one long row", [model.fits(n, 1, rules) for n in (2 ** 40, 2 ** 31, 2 ** 31 - 1)], [False, False, True])
     made = [model.Heightfield((0.0, 0.0, 0.0), (9.0, 9.0, 9.0), a, b, rules) for a, b in ((INF, 1.0), (.5, NAN), (.5, INF), (.5, 2.0))]
     says("no size of a cell or a voxel: 1", [(m.cell_size, m.cell_height, m.width) for m in made], [(1.0, 1.0, 1), (.5, 1.0, 1), (.5, 1.0, 1), (.5, 2.0, 18)])
@@ -671,6 +673,9 @@ def colliders(rules, says):
                                              shut(square, outline=[(0.0, 0.0), (INF, 0.0), (9.0, 9.0), (0.0, 9.0)])], [None] * 3)
     says("no number: a collider", [shut(s) for s in (("circle", (NAN, 1.0), 1.0), ("box", (0.0, NAN), (9.0, 9.0)), ("poly", [(1.0, 1.0), (NAN, 2.0), (1.0, 9.0)]))], [0, 0, 0])
     says("without end: a box", shut(("box", (-INF, 5.0), (INF, INF))), 40 * 30)
+    says("without end: a polygon", [shut(("poly", [(1.0, 1.0), (x, 2.0), (1.0, 9.0)]), pad=p) for x in (INF, -INF) for p in (0.0, 1.0)], [0] * 4)
+    says("without end: a circle, a radius, both", [shut(("circle", (c, 1.0), r), pad=p) for c, r, p in ((INF, 1.0, 0.0), (1.0, INF, 0.0), (1.0, 1.0, INF), (INF, INF, 0.0))], [0, 1600, 1600, 0])
+    says("a boundary that turns back on itself", shut(outline=[(0.0, 0.0), (10.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]), 0)
     says("no cells", [shut(size=s) for s in (0.0, -1.0, NAN, INF, f(1e-30))], [None] * 5)
     says("fewer than three corners", [shut(outline=some) for some in (area[:2], area[::2], [])], [None] * 3)
     says("a box with its corners the wrong way round", [shut(("box", a, b), pad=p) for a, b in (((8.0, 12.0), (12.0, 8.0)), ((12.0, 8.0), (8.0, 12.0))) for p in (0.0, 9.0)], [0] * 4)
@@ -690,6 +695,9 @@ def boxes(rules, says):
         seen.append(dear.least)
     says("the least cost is never over 1", seen, [1.0, .5, 1.0][:len(seen)])
     says("a cell size without end", voxel.NavVolume(1, 1, 1, INF, rules).cell_size, M.from_bits32(0x7F7FFFFF))
+    says("too many cells: none", [voxel.NavVolume(*s, 1.0, rules).size for s in ((2 ** 31 + 1, 0, 1), (2 ** 21, 2 ** 21, 2 ** 21), (2 ** 63, 2, 2), (0, 2 ** 31, 2 ** 31))],
+         [(0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 2 ** 31, 2 ** 31)])
+    says("a cell size from a file", voxel.NavVolume.loaded((1, 1, 1), 2.0 ** -40, [True], [1.0], rules).cell_size, 2.0 ** -40)
     says("no cell size", [voxel.NavVolume(1, 1, 1, s, rules).cell_size for s in (NAN, 0.0, -1.0)], [2.0 ** -23] * 3)
     v.set_cost((1, 1, 1), NAN)
     v.set_cost((0, 1, 1), -4.0)

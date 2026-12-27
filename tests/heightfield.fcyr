@@ -1,0 +1,710 @@
+# heightfield.fcyr — random scenes that are baked, under `cyrius fuzz --poison=ab --bounds`.
+#
+# A scene is made of floors, ceilings, walls and ramps whose corners lie on whole numbers of half cells and half voxels.
+# So whole numbers know what each column holds, where one can stand, what a radius takes and which cells are joined,
+# whatever a cell and a voxel are as f32s. What the bake gives has to be that: every cell of the ground in one polygon,
+# none with a step inside, and neighbours just where one can step across. Documents that were damaged are refused or
+# read, and memory that runs out changes nothing. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh3d.cyr"
+include "src/region_mesh.cyr"
+include "src/heightfield.cyr"
+
+const ROUNDS = 1500;
+const SIDE = 13;                   # cells along a side: ten of the scene, and the spare ones
+const MOST = 169;                  # SIDE times SIDE
+const PARTS = 14;                  # of a scene
+const DEEP = 16;                   # pieces, or spans, of one column
+const NONE = -1000000;             # no height
+
+# What a part of a scene is.
+enum Kind {
+    FLOOR = 0;
+    CEILING = 1;
+    WALL = 2;
+    RAMP = 3;
+}
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # calls that memory was refused to
+var parted = 0;                    # meshes of more than one polygon
+var empty = 0;                     # meshes without any
+var steps = 0;                     # cells beside each other that a step parts
+var several = 0;                   # columns of more than one span
+var shaken = 0;                    # documents that were damaged and read
+var broken = 0;                    # and those that were refused
+
+var cell: f64 = 1.0;               # half a cell, and half a voxel
+var voxel: f64 = 1.0;
+var climb = 0;                     # in half voxels
+var need = 0;                      # the agent's height in voxels
+var reach = 0;                     # his radius in half cells
+var least = 0;
+var steepest = 0;                  # how many half voxels a ramp that can be walked rises in half a cell
+
+var parts = 0;
+var kind: i64[PARTS];
+var x0: i64[PARTS];                # a part lies over the ground from (x0, z0) to (x1, z1)
+var z0: i64[PARTS];
+var x1: i64[PARTS];
+var z1: i64[PARTS];
+var y0: i64[PARTS];                # and from y0 up to y1; a ramp rises along x, or falls
+var y1: i64[PARTS];
+
+var lo: i64[DEEP];                 # the spans of a column, in voxels
+var hi: i64[DEEP];
+var top: i64[DEEP];                # their tops, and those of the ground and of what is no ceiling, in half voxels
+var walk: i64[DEEP];
+var hard: i64[DEEP];
+var spans = 0;
+
+var ground: i64[MOST];             # the height one stands at, in half voxels, or NONE
+var kept: i64[MOST];               # ... that the radius leaves
+var owner: i64[MOST];              # the polygon over a cell, or -1
+var seen: i64[MOST];
+var todo: i64[MOST];
+
+var scene = 0;                     # the address of the triangles
+var facets = 0;
+var mesh: *RaastaNavMesh = 0;
+var field: *RaastaHeightfield = 0;
+var other: *RaastaHeightfield = 0;
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# The smaller and the larger of two numbers.
+fn least_of(a, b): i64 {
+    if (a < b) { return a; }
+    return b;
+}
+
+# See least_of.
+fn most_of(a, b): i64 {
+    if (a > b) { return a; }
+    return b;
+}
+
+# ── the scene ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Puts corner k of the next triangle at (x, y, z), in halves.
+fn corner(k, x, y, z): i64 {
+    var v: *HVec3f = _raasta_facet_corner(scene, facets, k);
+    v.x = f64_from(x) * cell;
+    v.y = f64_from(y) * voxel;
+    v.z = f64_from(z) * cell;
+    return 0;
+}
+
+# Adds a part, and its two triangles: the corners (x0, z0) and (x1, z1) are on both.
+fn part(way, u0, w0, u1, w1, low, high): i64 {
+    var p = parts;
+    kind[p] = way;
+    x0[p] = u0;
+    z0[p] = w0;
+    x1[p] = u1;
+    z1[p] = w1;
+    y0[p] = low;
+    y1[p] = high;
+    parts = parts + 1;
+    for (var second = 0; second < 2; second += 1) {
+        corner(0, u0, low, w0);
+        if (way == WALL) {
+            if (second == 0) {
+                corner(1, u1, low, w1);
+                corner(2, u1, high, w1);
+            } else {
+                corner(1, u1, high, w1);
+                corner(2, u0, high, w0);
+            }
+        } else {
+            var one = 1 + (way == CEILING);    # which of the last two corners comes second, so that it faces up
+            if (second == 0) {
+                corner(one, u0, low, w1);
+                corner(3 - one, u1, high, w1);
+            } else {
+                corner(one, u1, high, w1);
+                corner(3 - one, u1, high, w0);
+            }
+        }
+        facets = facets + 1;
+        if (below(2) == 0) { spin(facets - 1); }
+    }
+    return 0;
+}
+
+# Lets the triangle f begin at its next corner.
+fn spin(f): i64 {
+    var a: HVec3f = *_raasta_facet_corner(scene, f, 0);
+    *_raasta_facet_corner(scene, f, 0) = *_raasta_facet_corner(scene, f, 1);
+    *_raasta_facet_corner(scene, f, 1) = *_raasta_facet_corner(scene, f, 2);
+    *_raasta_facet_corner(scene, f, 2) = a;
+    return 0;
+}
+
+# Makes a scene: often a floor, and then what may stand on it or hang over it.
+fn build(): i64 {
+    parts = 0;
+    facets = 0;
+    if (below(5) != 0) { part(FLOOR, 0, 0, 6 + below(15), 6 + below(15), 0, 0); }
+    for (var k = 1 + below(5); k > 0; k -= 1) {
+        var a = below(18);
+        var b = below(18);
+        var c = a + 1 + below(20 - a);
+        var d = b + 1 + below(20 - b);
+        var y = below(9) * below(2);
+        var way = below(6);
+        if (way < 2) { part(way, a, b, c, d, y, y); }
+        if (way == 2) { part(WALL, a, b, a, d, y, y + 1 + below(12)); }
+        if (way == 3) { part(WALL, a, b, c, b, y, y + 1 + below(12)); }
+        if (way == 4) {                        # a box
+            var high = y + 1 + below(8);
+            part(FLOOR, a, b, c, d, high, high);
+            part(WALL, a, b, a, d, y, high);
+            part(WALL, c, b, c, d, y, high);
+            if (parts + 6 < PARTS) { part(WALL, a, b, c, b, y, high); }
+        }
+        if (way == 5) {                        # a ramp, by whole half voxels
+            var rise = (1 + below(4)) * (c - a);
+            if (rise > 40) { rise = c - a; }
+            if (below(2) == 0) { part(RAMP, a, b, c, d, y, y + rise); }
+            else { part(RAMP, a, b, c, d, y + rise, y); }
+        }
+        if (parts + 5 > PARTS) { break; }
+    }
+    for (var f = facets - 1; f > 0; f -= 1) {  # in any order
+        var g = below(f + 1);
+        for (var k = 0; k < 3; k += 1) {
+            var held: HVec3f = *_raasta_facet_corner(scene, f, k);
+            *_raasta_facet_corner(scene, f, k) = *_raasta_facet_corner(scene, g, k);
+            *_raasta_facet_corner(scene, g, k) = held;
+        }
+    }
+    return 0;
+}
+
+# ── what it is, by whole numbers ────────────────────────────────────────────────────────────────────────────────────
+
+# What the part p has in the cell from (x, z) to (x + 2, z + 2): from `low` to `high`, which are two addresses. 0 when
+# it has nothing there.
+fn inside(p, x, z, low, high): i64 {
+    if (kind[p] == WALL) {
+        if (x0[p] == x1[p]) {
+            if (x0[p] < x || x0[p] > x + 2 || z0[p] >= z + 2 || z1[p] <= z) { return 0; }
+        } elif (z0[p] < z || z0[p] > z + 2 || x0[p] >= x + 2 || x1[p] <= x) {
+            return 0;
+        }
+        store64(low, y0[p]);
+        store64(high, y1[p]);
+        return 1;
+    }
+    if (x0[p] >= x + 2 || x1[p] <= x || z0[p] >= z + 2 || z1[p] <= z) { return 0; }
+    var each = (y1[p] - y0[p]) / (x1[p] - x0[p]);
+    var a = y0[p] + each * (most_of(x, x0[p]) - x0[p]);
+    var b = y0[p] + each * (least_of(x + 2, x1[p]) - x0[p]);
+    store64(low, least_of(a, b));
+    store64(high, most_of(a, b));
+    return 1;
+}
+
+# Works out the spans of the column over (x, z), counted from the voxel below the height `under`.
+fn fill(x, z, under): i64 {
+    spans = 0;
+    for (var p = 0; p < parts; p += 1) {
+        var low = 0;
+        var high = 0;
+        if (inside(p, x, z, &low, &high) == 0) { continue; }
+        low = low - under;
+        high = high - under;
+        var from = low / 2;
+        var to = (high + 1) / 2;
+        if (to <= from) { to = from + 1; }
+        var walked = NONE;
+        var solid = high;
+        if (kind[p] == FLOOR) { walked = high; }
+        if (kind[p] == RAMP) {
+            var each = (y1[p] - y0[p]) / (x1[p] - x0[p]);
+            if (each < 0) { each = -each; }
+            if (each <= steepest) { walked = high; }
+        }
+        if (kind[p] == CEILING) { solid = NONE; }
+        var left = 0;
+        for (var k = 0; k < spans; k += 1) {   # joined with all that it touches
+            if (lo[k] <= to && hi[k] >= from) {
+                from = least_of(from, lo[k]);
+                to = most_of(to, hi[k]);
+                high = most_of(high, top[k]);
+                walked = most_of(walked, walk[k]);
+                solid = most_of(solid, hard[k]);
+                continue;
+            }
+            move(k, left);
+            left = left + 1;
+        }
+        spans = left;
+        while (left > 0) {
+            if (lo[left - 1] < from) { break; }
+            move(left - 1, left);
+            left = left - 1;
+        }
+        lo[left] = from;
+        hi[left] = to;
+        top[left] = high;
+        walk[left] = walked;
+        hard[left] = solid;
+        spans = spans + 1;
+    }
+    return 0;
+}
+
+# Puts the span at place k at place j.
+fn move(k, j): i64 {
+    lo[j] = lo[k];
+    hi[j] = hi[k];
+    top[j] = top[k];
+    walk[j] = walk[k];
+    hard[j] = hard[k];
+    return 0;
+}
+
+# Whether one can stand on the k-th span: before what hangs over it is looked at.
+fn stands(k): i64 {
+    if (walk[k] == NONE) { return 0; }
+    if (walk[k] >= top[k] - 2) { return 1; }
+    return walk[k] >= top[k] - climb && hard[k] == top[k];
+}
+
+# The cell beside the cell i: to the right, to the left, above and below; or -1.
+fn beside(i, way): i64 {
+    if (way == 0 && i % SIDE + 1 < SIDE) { return i + 1; }
+    if (way == 1 && i % SIDE > 0) { return i - 1; }
+    if (way == 2 && i + SIDE < MOST) { return i + SIDE; }
+    if (way == 3 && i >= SIDE) { return i - SIDE; }
+    return -1;
+}
+
+# Whether one can step from the height a to the height b.
+fn climbs(a, b): i64 { return a - b <= climb && b - a <= climb; }
+
+# Whether the squares of the cells i and j, in halves, are nearer than the radius.
+fn near(i, j): i64 {
+    var dx = i % SIDE - j % SIDE;
+    var dz = i / SIDE - j / SIDE;
+    if (dx < 0) { dx = -dx; }
+    if (dz < 0) { dz = -dz; }
+    dx = 2 * most_of(dx - 1, 0);
+    dz = 2 * most_of(dz - 1, 0);
+    return dx * dx + dz * dz < reach * reach;
+}
+
+# Whether an agent has room in the cell i of a grid of `width` by `depth`.
+fn room(i, width, depth): i64 {
+    var many = 0;
+    var far = (reach + 1) / 2;                 # as many cells away as a square can be nearer than the radius
+    if (i % SIDE < far || i / SIDE < far || i % SIDE + far >= width || i / SIDE + far >= depth) { return 0; }
+    for (var j = 0; j < MOST; j += 1) {
+        seen[j] = 1;
+        if (near(i, j) == 0) { continue; }
+        if (ground[j] == NONE) { return 0; }
+        seen[j] = 0;
+        many = many + 1;
+    }
+    var n = 1;
+    todo[0] = i;
+    seen[i] = 1;
+    for (var k = 0; k < n; k += 1) {
+        for (var way = 0; way < 4; way += 1) {
+            var j = beside(todo[k], way);
+            if (j < 0) { continue; }
+            if (seen[j] == 1 || climbs(ground[todo[k]], ground[j]) == 0) { continue; }
+            seen[j] = 1;
+            todo[n] = j;
+            n = n + 1;
+        }
+    }
+    return n == many;
+}
+
+# Takes the ground from the regions of fewer than `least` cells.
+fn drop_small(): i64 {
+    for (var i = 0; i < MOST; i += 1) { seen[i] = 0; }
+    for (var start = 0; start < MOST; start += 1) {
+        if (kept[start] == NONE || seen[start] == 1) { continue; }
+        var n = 1;
+        todo[0] = start;
+        seen[start] = 1;
+        for (var k = 0; k < n; k += 1) {
+            for (var way = 0; way < 4; way += 1) {
+                var j = beside(todo[k], way);
+                if (j < 0) { continue; }
+                if (kept[j] == NONE || seen[j] == 1 || climbs(kept[todo[k]], kept[j]) == 0) { continue; }
+                seen[j] = 1;
+                todo[n] = j;
+                n = n + 1;
+            }
+        }
+        if (n < least) {
+            for (var k = 0; k < n; k += 1) { kept[todo[k]] = NONE; }
+        }
+    }
+    return 0;
+}
+
+# ── judging ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Holds a heightfield that is filled and marked to the columns, whose grid begins at (left, front), `under` being its
+# lowest height; and works out the ground, before and after the radius.
+fn columns(left, front, under, width, depth): i64 {
+    for (var i = 0; i < MOST; i += 1) {
+        ground[i] = NONE;
+        kept[i] = NONE;
+        if (i % SIDE >= width || i / SIDE >= depth) { continue; }
+        fill(left + 2 * (i % SIDE), front + 2 * (i / SIDE), under);
+        several = several + (spans > 1);
+        var p, n = raasta_heightfield_spans_at(field, i % SIDE, i / SIDE);
+        if (n != spans) { return expect(0, "as many spans as there are"); }
+        for (var k = 0; k < n; k += 1) {
+            var s: *RaastaHeightSpan = _raasta_span_at(p + k * sizeof(RaastaHeightSpan));
+            if (s.min_y != lo[k] || s.max_y != hi[k]) { return expect(0, "a span of these voxels"); }
+            if (f64_abs(s.top - f64_from(top[k]) * 0.5) > 0.0001) { return expect(0, "... with this top"); }
+            var on = stands(k);
+            if (s.walkable != on) { return expect(0, "... on which one can stand, or not"); }
+            if (on == 1 && k + 1 < n) { on = lo[k + 1] - hi[k] >= need; }
+            if (on == 1 && ground[i] == NONE) { ground[i] = top[k]; }
+        }
+    }
+    for (var i = 0; i < MOST; i += 1) {
+        if (ground[i] == NONE) { continue; }
+        if (reach == 0 || room(i, width, depth) == 1) { kept[i] = ground[i]; }
+    }
+    return drop_small();
+}
+
+# The whole number of cells that `x` is from `low`, in half cells, or -1 when it is none.
+fn whole(x: f64, low): i64 {
+    var k: f64 = x / (2.0 * cell) - f64_from(low) / 2.0;
+    var n = f64_to(f64_floor(k + 0.5));
+    if (f64_abs(k - f64_from(n)) > 0.001 || n < 0 || n > SIDE) { return -1; }
+    return n;
+}
+
+# Holds the mesh to the ground.
+fn judge(left, front): i64 {
+    for (var i = 0; i < MOST; i += 1) { owner[i] = -1; }
+    for (var k = 0; k < mesh.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, k);
+        var a: *HVec2f = _raasta_vec2_at(p.vertices.ptr);
+        var b: *HVec2f = _raasta_vec2_at(p.vertices.ptr + 16);
+        var u0 = whole(a.x, left);
+        var w0 = whole(a.y, front);
+        var u1 = whole(b.x, left);
+        var w1 = whole(b.y, front);
+        if (p.id != k || u0 < 0 || w0 < 0 || u1 <= u0 || w1 <= w0) { return expect(0, "a polygon of whole cells"); }
+        for (var i = 0; i < (u1 - u0) * (w1 - w0); i += 1) {
+            var at = (w0 + i / (u1 - u0)) * SIDE + u0 + i % (u1 - u0);
+            if (owner[at] >= 0) { return expect(0, "no cell twice"); }
+            owner[at] = k;
+        }
+    }
+    for (var i = 0; i < MOST; i += 1) {
+        if ((owner[i] >= 0) != (kept[i] != NONE)) { return expect(0, "the cells one can stand in, and no others"); }
+    }
+    for (var i = 0; i < MOST; i += 1) {
+        for (var way = 0; way < 4; way += 1) {
+            var j = beside(i, way);
+            if (j < 0 || owner[i] < 0) { continue; }
+            if (owner[j] < 0) { continue; }
+            var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, owner[i]);
+            var there = _raasta_ids_have(_raasta_nav_poly_beside(p), owner[j]);
+            var can = climbs(kept[i], kept[j]);
+            steps = steps + 1 - can;
+            if (owner[i] == owner[j]) { there = 1; }
+            if (there != can) { return expect(0, "neighbours where one can step across, all along"); }
+        }
+    }
+    for (var k = 0; k < mesh.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, k);
+        for (var j = 0; j < p.neighbors.len; j += 1) {
+            var id = load64(p.neighbors.ptr + 8 * j);
+            if (j > 0 && load64(p.neighbors.ptr + 8 * j - 8) >= id) { return expect(0, "neighbours in order"); }
+            var found = 0;
+            for (var i = 0; i < MOST && found == 0; i += 1) {
+                if (owner[i] != k) { continue; }
+                for (var way = 0; way < 4; way += 1) {
+                    var n = beside(i, way);
+                    if (n < 0) { continue; }
+                    found = found | (owner[n] == id);
+                }
+            }
+            if (found == 0) { return expect(0, "... and no others"); }
+        }
+    }
+    return 0;
+}
+
+# ── rounds ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The side of a cell or a voxel, as a decimal.
+fn decimal(k): f64 {
+    if (k == 0) { return 0.1; }
+    if (k == 1) { return 0.3; }
+    if (k == 2) { return 0.2; }
+    if (k == 3) { return 0.25; }
+    if (k == 4) { return 0.7; }
+    if (k == 5) { return 1.5; }
+    return 0.004;
+}
+
+# Settings that lie on halves, and a scene.
+fn choose(config: *RaastaHeightfieldConfig): i64 {
+    cell = decimal(below(7)) / 2.0;
+    voxel = decimal(below(7)) / 2.0;
+    climb = below(7);
+    need = below(5);
+    reach = below(6) * below(2);
+    least = below(5);
+    config.cell_size = 2.0 * cell;
+    config.cell_height = 2.0 * voxel;
+    config.agent_height = f64_from(2 * need) * voxel;
+    config.agent_radius = f64_from(reach) * cell;
+    config.max_climb = f64_from(climb) * voxel;
+    config.min_region_area = least;
+    # Between two rises, so that no ramp is just as steep.
+    steepest = below(5);
+    var rise: f64 = (f64_from(steepest) + 0.5) * voxel / cell;
+    config.max_slope = f64_atan(rise);
+    return build();
+}
+
+# One scene, whole and in its steps.
+fn round(): i64 {
+    var config: RaastaHeightfieldConfig;
+    choose(&config);
+    var had = mesh.polys.len;
+    var points = mesh.points.ptr;
+    if (below(3) == 0) { fl_fail_after(below(16)); }
+    var e = raasta_bake_navmesh_from_geometry(mesh, scene, facets, &config, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(mesh.polys.len == had && mesh.points.ptr == points, "a bake without memory changes nothing");
+        e = raasta_bake_navmesh_from_geometry(mesh, scene, facets, &config, 0);
+    }
+    expect(e == RAASTA_ERR_NONE, "a bake");
+    var left = 1000;
+    var front = 1000;
+    var under = 1000;
+    var right = 0;
+    var back = 0;
+    for (var p = 0; p < parts; p += 1) {
+        left = least_of(left, x0[p]);
+        front = least_of(front, z0[p]);
+        under = least_of(under, least_of(y0[p], y1[p]));
+        right = most_of(right, x1[p]);
+        back = most_of(back, z1[p]);
+    }
+    left = left - 2;
+    front = front - 2;
+    under = under - 2;
+    step_by_step(&config, left, front, under, right + 2, back + 2);
+    parted = parted + (mesh.polys.len > 1);
+    empty = empty + (mesh.polys.len == 0);
+    judge(left, front);
+    return 0;
+}
+
+# Makes the same by hand: a heightfield whose filling may fail and go on, which goes through a document, and is baked.
+fn step_by_step(config: *RaastaHeightfieldConfig, left, front, under, right, back): i64 {
+    var a: HVec3f;
+    var b: HVec3f;
+    # A cell and a voxel from the least f32s of the scene, as the bake has it.
+    a.x = f64_from(left + 2) * cell;
+    a.y = f64_from(under + 2) * voxel;
+    a.z = f64_from(front + 2) * cell;
+    var x: f64 = a.x;
+    var y: f64 = a.y;
+    var z: f64 = a.z;
+    var size: f64 = config.cell_size;
+    var height: f64 = config.cell_height;
+    a.x = x - size;
+    a.y = y - height;
+    a.z = z - size;
+    b.x = f64_from(right) * cell;
+    b.y = 0.0;
+    b.z = f64_from(back) * cell;
+    var e = raasta_heightfield_new(field, &a, &b, config.cell_size, config.cell_height);
+    var tries = 0;
+    while (tries < 40) {
+        if (below(2) == 0) { fl_fail_after(below(4)); }
+        e = e | raasta_heightfield_rasterize_triangles(field, scene, facets, 0);
+        fl_fail_after(0 - 1);
+        if (e != RAASTA_ERR_OUT_OF_MEMORY) { break; }
+        refusals = refusals + 1;
+        e = RAASTA_ERR_NONE;
+        tries = tries + 1;
+    }
+    expect(e == RAASTA_ERR_NONE && tries < 40, "a heightfield is filled in the end");
+    e = raasta_heightfield_mark_walkable_from_triangles_climb(field, scene, facets, config.max_slope,
+      config.max_climb, 0);
+    columns(left, front, under, field.width, field.depth);
+    documents();
+    raasta_heightfield_filter_clearance(other, config.agent_height);
+    if (below(3) == 0) { fl_fail_after(below(3)); }
+    e = e | raasta_heightfield_erode_walkable_climb(other, config.agent_radius, config.max_climb, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        e = raasta_heightfield_erode_walkable_climb(other, config.agent_radius, config.max_climb, 0);
+    }
+    var made: RaastaNavMesh;
+    raasta_nav_mesh_init(&made, 0);
+    e = e | raasta_bake_from_heightfield(&made, other, config, 0);
+    var one: RaastaBuf;
+    var two: RaastaBuf;
+    raasta_buf_init(&one, 0);
+    raasta_buf_init(&two, 0);
+    e = e | raasta_nav_mesh_to_bytes(&made, &one) | raasta_nav_mesh_to_bytes(mesh, &two);
+    expect(e == RAASTA_ERR_NONE && one.len == two.len, "the same mesh step by step");
+    if (one.len == two.len) { expect(memeq(one.ptr, two.ptr, one.len), "... to the last bit"); }
+    raasta_buf_drop(&one);
+    raasta_buf_drop(&two);
+    raasta_nav_mesh_drop(&made);
+    return 0;
+}
+
+# Changes, drops or doubles a few bytes of `b`.
+fn damage(b: *RaastaBuf): i64 {
+    for (var more = 1 + below(2); more > 0 && b.len > 1; more -= 1) {
+        var i = below(b.len);
+        var way = below(4);
+        if (way == 0) {
+            store8(b.ptr + i, load8("[]{},:\"-0123456789.eE+nul " + below(26)));
+        } elif (way == 1) {
+            for (var k = i; k + 1 < b.len; k += 1) { store8(b.ptr + k, load8(b.ptr + k + 1)); }
+            b.len = b.len - 1;
+        } else {
+            store8(b.ptr + i, load8(b.ptr + below(b.len)));
+        }
+    }
+    return 0;
+}
+
+# Makes `other` what the document of `field` says, after one whose bytes were changed.
+fn documents(): i64 {
+    var file: RaastaBuf;
+    var text: RaastaBuf;
+    var any: RaastaHeightfield;
+    raasta_buf_init(&file, 0);
+    raasta_buf_init(&text, 0);
+    raasta_heightfield_init(&any, 0);
+    expect(raasta_heightfield_to_json(field, &file) == RAASTA_ERR_NONE, "a document");
+    if (below(3) == 0) { fl_fail_after(below(6)); }
+    var e = raasta_heightfield_from_json(other, file.ptr, file.len, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        e = raasta_heightfield_from_json(other, file.ptr, file.len, 0);
+    }
+    e = e | raasta_heightfield_to_json(other, &text);
+    var same = e == RAASTA_ERR_NONE && text.len == file.len;
+    if (same == 1) { same = memeq(text.ptr, file.ptr, file.len); }
+    expect(same, "a document is read as it was written");
+    if (below(4) == 0) {
+        damage(&file);
+        e = raasta_heightfield_from_json(&any, file.ptr, file.len, 0);
+        if (e == RAASTA_ERR_NONE) {            # only that every call ends well is known then
+            shaken = shaken + 1;
+            var m: RaastaNavMesh;
+            var config: RaastaHeightfieldConfig;
+            raasta_nav_mesh_init(&m, 0);
+            raasta_heightfield_config_default(&config);
+            e = raasta_heightfield_rasterize_triangles(&any, scene, facets, 0);
+            e = e | raasta_heightfield_mark_walkable_from_triangles(&any, scene, facets, 1.0, 0);
+            raasta_heightfield_filter_clearance(&any, 1.0);
+            e = e | raasta_heightfield_erode_walkable(&any, 1.0, 0);
+            e = e | raasta_bake_from_heightfield(&m, &any, &config, 0);
+            expect(e == RAASTA_ERR_NONE, "any heightfield is baked");
+            raasta_nav_mesh_drop(&m);
+        } else {
+            broken = broken + 1;
+            expect(e == RAASTA_ERR_DESERIALIZE && any.columns.ptr == 0, "what cannot be read changes nothing");
+        }
+    }
+    raasta_heightfield_drop(&any);
+    raasta_buf_drop(&file);
+    return raasta_buf_drop(&text);
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    var f: RaastaHeightfield;
+    var g: RaastaHeightfield;
+    mesh = &m;
+    field = &f;
+    other = &g;
+    scene = alloc(2 * PARTS * 36);
+    raasta_nav_mesh_init(mesh, 0);
+    raasta_heightfield_init(field, 0);
+    raasta_heightfield_init(other, 0);
+    for (var i = 0; i < ROUNDS; i += 1) { round(); }
+    raasta_nav_mesh_drop(mesh);
+    raasta_heightfield_drop(field);
+    raasta_heightfield_drop(other);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(parted > ROUNDS / 3 && empty > ROUNDS / 20 && steps > ROUNDS && several > ROUNDS, "every kind of mesh");
+    expect(refusals > ROUNDS / 2 && shaken > ROUNDS / 100 && broken > ROUNDS / 20, "... and of document");
+    if (bad > 0) {
+        var counts: i64[7];
+        counts[0] = parted;
+        counts[1] = empty;
+        counts[2] = steps;
+        counts[3] = several;
+        counts[4] = refusals;
+        counts[5] = shaken;
+        counts[6] = broken;
+        for (var k = 0; k < 7; k += 1) {
+            print_num(counts[k]);
+            println(" parted, empty, steps, several, refusals, shaken or broken, in this order");
+        }
+        return 1;
+    }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

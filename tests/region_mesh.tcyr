@@ -1,0 +1,296 @@
+# region_mesh.tcyr — cells made into a mesh: 1.1.0's tests of region_mesh.rs, and what the port adds, which is the
+# regions that the cells find themselves, sides that are parted, and memory that can run out. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh_carve.cyr"
+include "src/mesh_erode.cyr"
+include "src/smooth.cyr"
+include "src/region_mesh.cyr"
+
+const ROOM = 64;                                           # cells that a drawing may have
+
+var mesh: *RaastaNavMesh = 0;
+var map: *RaastaCellMap = 0;
+var ids: u32[ROOM];
+var list: u32[ROOM];
+var tops: f64[ROOM];
+
+# Makes `p` the point (x, y).
+fn put(p: *HVec2f, x: f64, y: f64): i64 {
+    p.x = x;
+    p.y = y;
+    return 0;
+}
+
+# Lays the cells that `text` draws, `w` in a row and the first row the lowest: `.` is closed, a digit is the height of
+# the ground. All open ones are in the region 1. `size` is a cell's side, and with `level` no height is asked for.
+fn lay(text: cstring, w, climb: f64, level): i64 {
+    var n = strlen(text);
+    map.width = w;
+    map.height = n / w;
+    map.ids = &ids;
+    map.tops = &tops;
+    map.climb = climb;
+    if (level == 1) { map.tops = 0; }
+    for (var i = 0; i < n; i += 1) {
+        var c = load8(text + i);
+        ids[i] = c != 46;
+        tops[i] = F64_NAN;
+        if (c != 46) { tops[i] = f64_from(c - 48); }
+    }
+    return n;
+}
+
+# Makes the mesh of the cells as they are. Returns how many polygons it has.
+fn make(size: f64): i64 {
+    raasta_nav_mesh_new(mesh);
+    assert_eq(_raasta_cells_mesh(map, &list, 0.0, 0.0, size, mesh), RAASTA_ERR_NONE, "a mesh of cells");
+    return raasta_nav_mesh_poly_count(mesh);
+}
+
+# Lets the cells find their regions, and makes the mesh of those with at least `least` cells.
+fn found(text: cstring, w, climb: f64, least): i64 {
+    var n = lay(text, w, climb, 0);
+    for (var i = 0; i < n; i += 1) {
+        if (ids[i] == 1) { ids[i] = _RAASTA_CELL_OPEN; }
+    }
+    _raasta_cells_name(map, least, &list);
+    return make(1.0);
+}
+
+# The area of all polygons.
+fn area(): f64 {
+    var twice: f64 = 0.0;
+    for (var k = 0; k < mesh.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, k);
+        for (var i = 0; i < p.vertices.len; i += 1) {
+            var a: *HVec2f = _raasta_vec2_at(p.vertices.ptr + 8 * i);
+            var b: *HVec2f = _raasta_vec2_at(p.vertices.ptr + 8 * ((i + 1) % p.vertices.len));
+            var ax: f64 = a.x;
+            var ay: f64 = a.y;
+            var bx: f64 = b.x;
+            var by: f64 = b.y;
+            twice = twice + ax * by - ay * bx;
+        }
+    }
+    return twice * 0.5;
+}
+
+# The polygon that holds (x, y), or -1.
+fn at(x: f64, y: f64): i64 {
+    var p: HVec2f;
+    put(&p, x, y);
+    return raasta_nav_mesh_find_poly_at(mesh, &p);
+}
+
+# How many polygons the path from (ax, ay) to (bx, by) has; 0 for none. It is left in `path`.
+fn way(path: *RaastaBuf, ax: f64, ay: f64, bx: f64, by: f64): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, ax, ay);
+    put(&b, bx, by);
+    var e = raasta_nav_mesh_find_path(mesh, &a, &b, path, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a search");
+    return path.len;
+}
+
+# Whether the polygon a lists b as its neighbour.
+fn beside(a, b): i64 {
+    var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, a);
+    for (var k = 0; k < p.neighbors.len; k += 1) {
+        if (load64(p.neighbors.ptr + 8 * k) == b) { return 1; }
+    }
+    return 0;
+}
+
+# region_mesh.rs, each `#[test]` of it, both by the heights and without any.
+fn ported() {
+    test_group("1.1.0's tests of region_mesh.rs");
+    var path: RaastaBuf;
+    var portals: RaastaBuf;
+    raasta_buf_init(&path, 0);
+    raasta_buf_init(&portals, 0);
+    for (var level = 0; level < 2; level += 1) {
+        # rust src/region_mesh.rs: full_grid_is_one_rectangle
+        lay("000000000000", 4, 0.0, level);
+        assert(make(2.0) == 1 && area() == 48.0, "a full grid is one rectangle");
+        # rust src/region_mesh.rs: hole_is_excluded_and_ring_is_connected
+        lay("000000...00...000000", 5, 0.0, level);
+        assert(make(1.0) == 4 && area() == 14.0, "a row below, two columns and a row above");
+        assert(at(2.5, 1.5) == -1 && way(&path, 0.5, 0.5, 4.5, 3.5) == 3, "nothing in the hole, and a way round it");
+        # rust src/region_mesh.rs: corner_contact_is_not_a_neighbor
+        lay("0..0", 2, 0.0, level);
+        assert(make(1.0) == 2 && beside(0, 1) == 0 && beside(1, 0) == 0, "a corner is no border");
+        # rust src/region_mesh.rs: t_junction_neighbors_are_linked
+        lay("00000.000.", 5, 0.0, level);
+        assert(make(1.0) == 2 && beside(0, 1) == 1 && beside(1, 0) == 1, "a part of a side is one");
+        assert_eq(way(&path, 0.5, 0.5, 2.5, 1.5), 2, "... that a path crosses");
+        var a: HVec2f;
+        var b: HVec2f;
+        put(&a, 0.5, 0.5);
+        put(&b, 2.5, 1.5);
+        var e = raasta_extract_portals(mesh, path.ptr, path.len, &a, &b, &portals, 0);
+        assert(e == RAASTA_ERR_NONE && portals.len > 0, "... and that is a portal");
+        # rust src/region_mesh.rs: different_regions_are_kept_separate
+        lay("0000", 4, 0.0, level);
+        ids[2] = 2;
+        ids[3] = 2;
+        assert(make(1.0) == 2 && beside(0, 1) == 0, "two regions side by side stay two");
+        # rust src/region_mesh.rs: empty_grid_is_empty_mesh
+        lay("", 1, 0.0, level);
+        assert_eq(make(1.0), 0, "no cells");
+        lay("...", 3, 0.0, level);
+        assert_eq(make(1.0), 0, "none that is open");
+    }
+    # rust src/region_mesh.rs: seams_are_neither_merged_nor_linked
+    lay("266355444", 3, 1.0, 0);                           # one cannot step from the first column to the second below
+    assert(make(1.0) > 1 && area() == 9.0, "a cliff with a way round it covers all");
+    for (var y = 0; y < 2; y += 1) {
+        var l = at(0.5, f64_from(y) + 0.5);
+        var r = at(1.5, f64_from(y) + 0.5);
+        assert(l >= 0 && r >= 0 && l != r && beside(l, r) == 0, "the two sides of it are not beside each other");
+    }
+    assert(way(&path, 0.5, 0.5, 1.5, 0.5) > 2, "... and one walks round");
+    # rust src/region_mesh.rs: partially_connected_edges_are_split
+    lay("33223344", 4, 1.0, 0);
+    make(1.0);
+    var low = at(2.5, 0.5);
+    var high = at(2.5, 1.5);
+    assert(low >= 0 && high >= 0 && low != high && beside(low, high) == 0, "rows that part are two");
+    assert_eq(at(0.5, 0.5), at(0.5, 1.5), "... and one where they do not");
+    assert(way(&path, 3.5, 0.5, 3.5, 1.5) > 2, "... by which one gets from the one to the other");
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&portals);
+    return 0;
+}
+
+# Regions that the cells find themselves, by steps they can climb, and the ones that are too small.
+fn regions() {
+    test_group("the regions of cells");
+    assert(found("000000000", 3, 0.0, 9) == 1 && ids[8] == 1, "one of all cells");
+    assert_eq(found("000000000", 3, 0.0, 10), 0, "... which is too small for ten");
+    assert(ids[0] == 0 && ids[4] == 0 && ids[8] == 0, "... and closed then");
+    assert(found("00.00.....00", 3, 0.0, 1) == 2 && ids[0] == 1 && ids[10] == 2, "by the first cell of each");
+    assert(found("00.00.....00", 3, 0.0, 3) == 1 && ids[0] == 1 && ids[10] == 0, "the smaller one goes");
+    assert(found("0...0.....00", 3, 0.0, 2) == 1 && ids[0] == 0 && ids[4] == 0 && ids[10] == 1, "numbers start anew");
+    assert(found("012345678", 9, 1.0, 1) == 1 && ids[8] == 1, "a stair is one region, and one polygon");
+    assert(found("012345678", 9, 0.5, 1) == 9 && ids[8] == 9, "... or as many as steps");
+    assert(beside(0, 1) == 0 && beside(7, 8) == 0, "... none beside another");
+    assert(found("0123", 1, 1.0, 1) == 1 && found("0123", 1, 0.5, 1) == 4, "a stair along a column");
+    assert(found("0123", 1, F64_NAN, 1) == 4 && found("0909", 2, F64_INFINITY, 1) == 1, "no climb, and any");
+    # The most neighbours that a rectangle has: a cell each, all round.
+    assert_eq(found(".0.0..00000..0.0.", 1, 0.0, 1), 5, "in one column");
+    assert_eq(found("0.0.0.000000.0.0.0", 6, 0.0, 1), 7, "teeth above and below");
+    var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, 3);
+    var rising = p.neighbors.len == 6;
+    for (var k = 1; k < p.neighbors.len; k += 1) {
+        rising = rising && load64(p.neighbors.ptr + 8 * k) > load64(p.neighbors.ptr + 8 * k - 8);
+    }
+    assert_eq(rising, 1, "the middle row has six neighbours, in order");
+    return 0;
+}
+
+# What a run of cells had is not kept for the next one, and there is room for every neighbour.
+fn runs() {
+    test_group("one run after another");
+    assert_eq(found("353422", 2, 1.0, 1), 5, "a run at the edge that follows one beside a cliff");
+    # A row of sixty cells with a row on either side whose cells are all apart: each is a neighbour of it.
+    var wide: u32[180];
+    var room: u32[180];
+    var high: f64[180];
+    for (var i = 0; i < 180; i += 1) {
+        wide[i] = _RAASTA_CELL_OPEN;
+        high[i] = 5.0;
+        if (i / 60 != 1) { high[i] = 4.0 + 2.0 * f64_from(i % 2); }
+    }
+    map.width = 60;
+    map.height = 3;
+    map.ids = &wide;
+    map.tops = &high;
+    map.climb = 1.0;
+    _raasta_cells_name(map, 1, &room);
+    raasta_nav_mesh_drop(mesh);
+    assert_eq(_raasta_cells_mesh(map, &room, 0.0, 0.0, 1.0, mesh), RAASTA_ERR_NONE, "a long row");
+    var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, 60);
+    assert(mesh.polys.len == 121 && p.neighbors.len == 120, "... with a hundred and twenty neighbours");
+    assert(load64(p.neighbors.ptr) == 0 && load64(p.neighbors.ptr + 952) == 120, "... from the first to the last");
+    return 0;
+}
+
+# How many cells there may be, and what is a cell.
+fn limits() {
+    test_group("how many cells");
+    assert(_raasta_cells_across(10.0, 1.0) == 10 && _raasta_cells_across(10.1, 1.0) == 11, "a part of one is one");
+    assert(_raasta_cells_across(0.0, 1.0) == 0 && _raasta_cells_across(-3.0, 1.0) == 0, "none of nothing");
+    assert_eq(_raasta_cells_across(F64_NAN, 1.0), 0, "... nor of what is no number");
+    assert(_raasta_cells_across(F64_INFINITY, 1.0) > _RAASTA_CELLS_MAX, "too many without end");
+    var far = 4611686018427387904;
+    assert(_raasta_cells_across(1.0, 0.000000000000000000000001) == far, "no more than 2⁶²");
+    assert(_raasta_cells_fit(_RAASTA_CELLS_MAX, 1) == 1 && _raasta_cells_fit(1, _RAASTA_CELLS_MAX) == 1, "the most");
+    var over = _RAASTA_CELLS_MAX + 1;
+    assert(_raasta_cells_fit(over, 1) == 0 && _raasta_cells_fit(1, over) == 0, "more");
+    assert(_raasta_cells_fit(65536, 32768) == 0 && _raasta_cells_fit(65535, 32768) == 1, "more by both sides");
+    assert(_raasta_cells_fit(far, far) == 0 && _raasta_cells_fit(4294967296, 4294967296) == 0, "a product that wraps");
+    assert(_raasta_cell_usable(1.0) == 1 && _raasta_cell_usable(0.0) == 0 && _raasta_cell_usable(-1.0) == 0, "a side");
+    assert(_raasta_cell_usable(F64_NAN) == 0 && _raasta_cell_usable(F64_INFINITY) == 0, "... that is a number");
+    return 0;
+}
+
+# Memory that runs out leaves nothing behind.
+fn memory() {
+    test_group("memory that runs out");
+    var refused = 0;
+    var e = RAASTA_ERR_OUT_OF_MEMORY;
+    lay("0.0.0.000000.0.0.0", 6, 0.0, 1);
+    raasta_nav_mesh_drop(mesh);
+    var live = fl_live_count();
+    for (var n = 0; n < 40 && e != RAASTA_ERR_NONE; n += 1) {
+        raasta_nav_mesh_drop(mesh);
+        assert_eq(fl_live_count(), live, "every block is given back");
+        fl_fail_after(n);
+        e = _raasta_cells_mesh(map, &list, 0.0, 0.0, 1.0, mesh);
+        fl_fail_after(-1);
+        refused = refused + (e == RAASTA_ERR_OUT_OF_MEMORY);
+    }
+    assert(e == RAASTA_ERR_NONE && refused > 4 && mesh.polys.len == 7, "it works with enough of it");
+    return 0;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    var c: RaastaCellMap;
+    mesh = &m;
+    map = &c;
+    raasta_nav_mesh_init(mesh, 0);
+    ported();
+    regions();
+    runs();
+    limits();
+    memory();
+    raasta_nav_mesh_drop(mesh);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

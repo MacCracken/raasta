@@ -97,6 +97,10 @@ fn _par_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
     if (tiled >= 0) { return tiled; }
     var layered = _par_layered_through(fp, fn_len, p, n, out);
     if (layered >= 0) { return layered; }
+    var baked = _par_baked_through(fp, fn_len, p, n, out);
+    if (baked >= 0) { return baked; }
+    var volume = _par_volume_through(fp, fn_len, p, n, out);
+    if (volume >= 0) { return volume; }
     if (_par_eq(fp, fn_len, "serde_json::from_str<NavPoly3D>") == 1) { return _par_solid_through(1, p, n, out); }
     if (_par_eq(fp, fn_len, "serde_json::from_str<NavMesh3D>") == 1) { return _par_solid_through(0, p, n, out); }
     if (fn_len > 25 && memeq(fp, "serde_json::from_str<Nav", 24) == 1) {

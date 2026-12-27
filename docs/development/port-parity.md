@@ -582,6 +582,41 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## The bakers and voxel volumes, M6
+
+**The model was corrected first**, in two answers that were wrong and two that were not asked about:
+
+- **A climb without end** let one stand on the top of a wall where no slope that can be walked is near: the model compared −∞ with −∞. The port had it right at the first replay, and one golden row showed the difference. The sweep `columns` asks for that climb now, and with the old
+  model it finds 102 columns wrong of 1,886.
+- **A grid of too many cells** became the heightfield of one column, as 1.1.0's documentation has it, "from which nothing is baked". That holds near the origin alone: farther out the spare cell round the scene is less than the step between two f32s, and the one column has ground in it. A floor
+  from 1,000 to 2,000 in cells of 10⁻⁶ gave a polygon without area. A whole bake gives the empty mesh now.
+- A polygon collider with a corner at infinity blocks nothing, as one with a NaN does (ADR 005 row 104); and a volume from a file keeps a cell size below 2⁻²³, as 1.1.0 does.
+
+**The method of the port differs from the model's in three places**, each of which leaves every answer as it is, and golden rows and whole numbers hold them to that. The middle of a row is asked once which sides of the outline cross it, for all of its cells. A rectangle finds its
+neighbours by going round it, where the model sorts rectangles by their sides. And erosion looks at runs of ground in a row: a disc is clear when each of its rows can be walked along and so can the column through its middle; only where that fails are its cells gone over one by one.
+
+The first replay agreed on every row of `region_mesh` and `collider_nav`, and on all of `heightfield` but the one above, once the replay read indices rightly. In `voxel` a missing pair of parentheses kept steps from going down or left: `&` does not bind tighter than `|` in Cyrius.
+
+**The fuzzers judge by whole numbers.** Scenes and colliders lie on half cells and half voxels, and cells of 0.1, 0.3 or 0.7 are off by a hair as f32s, so every rule about what only touches is asked all the time. With their own seeds and 46 to 90 others they found no wrong answer. One question was wrongly put: whether a box
+that a radius below 0 leaves without a width still blocks. By the f32s that are given it is a line or nothing at all, and the port, the model and the truth all judge by these (row 97). Twenty-four other seeds of the generators, 94,872 rows, are all alike too.
+
+**Speed.** On the busy host, by the fastest runs: `collider_nav_20x20` in 0.079 ms, where 1.1.0 took 0.029; `heightfield_bake_20x20` in 0.31, against 0.14; `heightfield_bake_obstacles` in 1.02, against 0.28. The first form took half as long again. What is left is cutting triangles to cells, twice, as 1.1.0 does.
+
+**Planted faults: 1,889 of 2,023 are caught** in the four modules and in what `json` and `logging` gained, by the golden rows, the suites and the fuzzers: every simple change of every line. An untouched copy passes. One does not compile, and the 133 that are left change no answer that any row shows:
+
+- most move a tie, or take away a quick look before an exact one, a hint, or a check that is made again elsewhere;
+- nine take away a trace span, which `surface_parity.py` asks for;
+- some give the sign of a zero, the room that is asked for beyond what is needed, or the spare column at a grid's edge, which nothing stands in.
+
+The first round left 196 of 2,030. **Some twenty were gaps**, and are closed: records made over memory that held something; an index equal to the count, in each of its three places; a copy of a heightfield without spans when there is no memory; the last voxel met exactly; triangles too far away for their cell to have a number;
+a row with a hundred and twenty neighbours; a polygon with three sides to one side of a point; the reasons that refusals give; and documents cut off when memory runs out. Seven lines did nothing, and are gone.
+
+
+**Do the sweeps see a fault?** 648, made in the same way in the model without 1.1.0's own branches: 509 are found by a share of each sweep, and golden rows see 63 more, most of them rectangles that cover the ground but are cut smaller than they need be. Seventy-six change nothing: ties, quick looks, and steps that are made again.
+
+**The gate** objected twice at the first run, both times to the tests. A bench expected 21 polygons round its colliders, where the port and the model have 19. And the step that runs every suite with the spans compiled in took 1.1.0's own warning for a difference and for a warning of the compiler: it knows that one line now, and the test of it moved to
+`logging.tcyr`, which always has the spans. All else passed on x86_64, PE (wine) and aarch64 (qemu), and the groups that look at what changed passed at the second run. 600,856 sweep cases with 0 wrong, each of the 77 repairs needed, and 46 of 46 planted faults caught.
+
 ## Meshes in layers, M5 part 3
 
 **The model was corrected first.** A path goes over no polygon that is nowhere, for want of corners or with one that is no number. In a flat mesh, in space and over tiles its distance sees to that, which is no number either. A connection between layers costs what it says, and so led up to such a polygon and on

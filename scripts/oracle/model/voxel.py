@@ -30,10 +30,17 @@ def distance_3d(a, b, rules=PORT):
     return e(e(hi + e(e(two - 1.0) * mid)) + e(e(three - two) * lo))
 
 
+def fits(*sides):
+    """Whether a volume may have these sides: a cell's coordinate is an i32, and their number an i64."""
+    return max(sides) <= 2 ** 31 and sides[0] * sides[1] * sides[2] < 2 ** 63
+
+
 class NavVolume:
     def __init__(self, width, height, depth, cell_size=1.0, rules=PORT):
         """A cell size that is NaN or below f32's epsilon is the epsilon; an infinite one the largest f32, as a grid's."""
         size = EPSILON if isnan(cell_size) else max(cell_size, EPSILON)
+        if not fits(width, height, depth):
+            width = height = depth = 0
         self.size, self.rules = (width, height, depth), rules
         self.cell_size = min(size, F32_MAX) if rules.f64 else size
         n = width * height * depth
@@ -42,8 +49,9 @@ class NavVolume:
 
     @classmethod
     def loaded(cls, size, cell_size, is_open, costs, rules=PORT):
-        """From a file. `null` is an infinite cost (row 24); one below 0 is 0, as where it is set."""
-        v = cls(*size, cell_size, rules)
+        """From a file, with its cell size as it is there. `null` is an infinite cost (row 24); one below 0 is 0, as where it is set."""
+        v = cls(*size, 1.0, rules)
+        v.cell_size = cell_size
         v.open, v.costs = list(is_open), [max(c, 0.0) if rules.cost_checked else c for c in costs]
         v._recount()
         return v

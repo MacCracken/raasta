@@ -1,0 +1,384 @@
+# voxel.fcyr — random volumes that are changed and asked for paths, under `cyrius fuzz --poison=ab --bounds`.
+#
+# What the volume holds is kept in tables beside it, and what the cheapest way to every voxel costs is worked out by
+# going over all steps until nothing changes. A volume that is saved and loaded has to go the same ways. Documents that
+# were damaged are refused or read, and memory that runs out changes nothing. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/voxel.cyr"
+
+const ROUNDS = 700;
+const MOST = 150;                  # voxels
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # calls that memory was refused to
+var ways = 0;                      # paths of more than one voxel
+var none = 0;                      # searches without a path
+var bent = 0;                      # paths that are longer than open ground would need
+var read = 0;                      # damaged documents that could be read
+var broken = 0;                    # and those that could not
+
+var w = 0;
+var h = 0;
+var d = 0;
+var open: i64[MOST];
+var toll: f64[MOST];
+var least: f64[MOST];              # what the cheapest way to it costs
+
+var v: *RaastaNavVolume = 0;
+var other: *RaastaNavVolume = 0;
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var again_path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var before: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var after: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# The index of a voxel, or -1 outside.
+fn at(x, y, z): i64 {
+    if (x < 0 || y < 0 || z < 0 || x >= w || y >= h || z >= d) { return -1; }
+    return (z * h + y) * w + x;
+}
+
+# Whether the voxel is there and open.
+fn free(x, y, z): i64 {
+    var i = at(x, y, z);
+    if (i < 0) { return 0; }
+    return open[i];
+}
+
+# What a step costs from the voxel i to the one that is (dx, dy, dz) away, or infinity.
+fn price(i, dx, dy, dz): f64 {
+    var x = i % w;
+    var y = i / w % h;
+    var z = i / (w * h);
+    for (var part = 1; part < 8; part += 1) {
+        if (free(x + dx * (part & 1), y + dy * ((part >> 1) & 1), z + dz * (part >> 2)) == 0) { return F64_INFINITY; }
+    }
+    return f64_sqrt(f64_from(dx * dx + dy * dy + dz * dz)) * toll[at(x + dx, y + dy, z + dz)];
+}
+
+# Works out what the cheapest way from the voxel i to every other costs.
+fn relax(i): i64 {
+    for (var k = 0; k < w * h * d; k += 1) { least[k] = F64_INFINITY; }
+    least[i] = 0.0;
+    var more = 1;
+    while (more == 1) {
+        more = 0;
+        for (var a = 0; a < w * h * d; a += 1) {
+            if (least[a] == F64_INFINITY || open[a] == 0) { continue; }
+            for (var k = 0; k < 27; k += 1) {
+                if (k == 13) { continue; }
+                var dx = k % 3 - 1;
+                var dy = k / 3 % 3 - 1;
+                var dz = k / 9 - 1;
+                var cost: f64 = least[a] + price(a, dx, dy, dz);
+                if (cost == F64_INFINITY) { continue; }
+                var b = a + dx + w * (dy + h * dz);
+                if (cost < least[b]) {
+                    least[b] = cost;
+                    more = 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+# A cost, of the kind of this volume.
+fn some_cost(kind): f64 {
+    if (kind == 0) { return 1.0; }
+    if (kind == 1) { return f64_from(1 + below(12)) * 0.25; }
+    if (kind == 2 && below(3) == 0) { return F64_INFINITY; }
+    if (kind == 3 && below(4) == 0) { return 0.0; }
+    if (kind == 4 && below(2) == 0) { return 0.0625; }
+    return 1.0;
+}
+
+# Changes a voxel, and now and then one outside.
+fn edit(kind): i64 {
+    var x = below(w + 2) - 1;
+    var y = below(h + 2) - 1;
+    var z = below(d + 2) - 1;
+    if (below(4) != 0) {
+        x = below(w);
+        y = below(h);
+        z = below(d);
+    }
+    var i = at(x, y, z);
+    if (below(3) == 0) {
+        var on = below(3) * 5;
+        raasta_nav_volume_set_navigable(v, x, y, z, on);
+        if (i >= 0) { open[i] = on != 0; }
+        return 0;
+    }
+    var cost: f64 = some_cost(kind);
+    if (below(9) == 0) { cost = -3.0; }
+    var odd = below(9) == 0;
+    if (odd == 1) { cost = F64_NAN; }
+    raasta_nav_volume_set_cost(v, x, y, z, cost);
+    if (i < 0 || odd == 1) { return 0; }
+    if (cost < 0.0) { cost = 0.0; }
+    toll[i] = cost;
+    return 0;
+}
+
+# Holds the volume to the tables.
+fn compare(): i64 {
+    var low: f64 = 1.0;
+    var many = 0;
+    for (var i = 0; i < w * h * d; i += 1) {
+        var cost: f64 = raasta_nav_volume_cost(v, i % w, i / w % h, i / (w * h));
+        expect(cost == toll[i], "a cost");
+        expect(raasta_nav_volume_is_navigable(v, i % w, i / w % h, i / (w * h)) == open[i], "an open voxel");
+        if (toll[i] < low) {
+            low = toll[i];
+            many = 0;
+        }
+        many = many + (toll[i] == low || (toll[i] > 1.0 && low == 1.0));
+    }
+    var held: f64 = v.min_cost;
+    return expect(held == low && v.min_cost_cells == many, "the least cost and how many have it");
+}
+
+# The index of the k-th voxel of the path.
+fn step(k): i64 {
+    var p: *RaastaVoxelPos = _raasta_voxel_pos_at(path.ptr + k * sizeof(RaastaVoxelPos));
+    return at(p.x, p.y, p.z);
+}
+
+# Looks for a path between two voxels, and judges it.
+fn search(): i64 {
+    var a: RaastaVoxelPos;
+    var b: RaastaVoxelPos;
+    var i = below(w * h * d);
+    var j = below(w * h * d);
+    var out = below(30) == 0;
+    var e = raasta_voxel_pos_new(&a, i % w, i / w % h, i / (w * h));
+    e = e | raasta_voxel_pos_new(&b, j % w, j / w % h, j / (w * h) + out * d);
+    path.len = 0;
+    var missed = 0;
+    if (below(3) == 0) { fl_fail_after(below(9)); }
+    e = e | raasta_nav_volume_find_path(v, &a, &b, &path, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        missed = path.len;
+        e = raasta_nav_volume_find_path(v, &a, &b, &path, 0);
+    }
+    expect(e == RAASTA_ERR_NONE && missed == 0, "a search, whose path stays when it has no memory");
+    e = raasta_nav_volume_find_path(other, &a, &b, &again_path, 0);
+    var same = e == RAASTA_ERR_NONE && again_path.len == path.len;
+    if (same == 1 && path.len > 0) { same = memeq(path.ptr, again_path.ptr, path.len * sizeof(RaastaVoxelPos)); }
+    expect(same, "the same way through a volume that was saved and loaded");
+    if (out == 1 || open[i] == 0 || open[j] == 0) { return expect(path.len == 0, "no path to a closed voxel"); }
+    if (i == j) { return expect(path.len == 1 && step(0) == i, "a path to where one is"); }
+    relax(i);
+    if (least[j] == F64_INFINITY) {
+        none = none + 1;
+        return expect(path.len == 0, "no path where there is none");
+    }
+    ways = ways + 1;
+    if (path.len < 2) { return expect(0, "a path where there is one"); }
+    expect(step(0) == i && step(path.len - 1) == j, "... from the start to the goal");
+    var cost: f64 = 0.0;
+    for (var k = 1; k < path.len; k += 1) {
+        var from = step(k - 1);
+        var to = step(k);
+        if (from < 0 || to < 0) { return expect(0, "... inside"); }
+        var dx = to % w - from % w;
+        var dy = to / w % h - from / w % h;
+        var dz = to / (w * h) - from / (w * h);
+        if (dx * dx > 1 || dy * dy > 1 || dz * dz > 1 || from == to) { return expect(0, "... step by step"); }
+        cost = cost + price(from, dx, dy, dz);
+    }
+    bent = bent + (path.len - 1 > raasta_voxel_pos_chebyshev_distance(&a, &b));
+    return expect(cost <= least[j] + (least[j] + 1.0) * 0.000000000001, "... and none is cheaper");
+}
+
+# Whether the two have the same document.
+fn same(a: *RaastaNavVolume, b: *RaastaNavVolume): i64 {
+    before.len = 0;
+    after.len = 0;
+    if (raasta_nav_volume_to_json(a, &before) != RAASTA_ERR_NONE) { return 0; }
+    if (raasta_nav_volume_to_json(b, &after) != RAASTA_ERR_NONE) { return 0; }
+    return before.len == after.len && memeq(before.ptr, after.ptr, before.len) == 1;
+}
+
+# Changes, drops or doubles a few bytes of `b`.
+fn damage(b: *RaastaBuf): i64 {
+    for (var more = 1 + below(3); more > 0 && b.len > 1; more -= 1) {
+        var i = below(b.len);
+        var kind = below(4);
+        if (kind == 0) {
+            store8(b.ptr + i, load8("[]{},:\"-0123456789.eE+nul " + below(26)));
+        } elif (kind == 1) {
+            for (var k = i; k + 1 < b.len; k += 1) { store8(b.ptr + k, load8(b.ptr + k + 1)); }
+            b.len = b.len - 1;
+        } else {
+            store8(b.ptr + i, load8(b.ptr + below(b.len)));
+        }
+    }
+    return 0;
+}
+
+# Makes `other` what the document of `v` says, which it must be again.
+fn save(): i64 {
+    var file: RaastaBuf;
+    raasta_buf_init(&file, 0);
+    expect(raasta_nav_volume_to_json(v, &file) == RAASTA_ERR_NONE, "a document");
+    raasta_nav_volume_drop(other);
+    if (below(3) == 0) { fl_fail_after(below(6)); }
+    var e = raasta_nav_volume_from_json(other, file.ptr, file.len, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(other.costs.ptr == 0 && other.navigable.ptr == 0, "a read without memory changes nothing");
+        e = raasta_nav_volume_from_json(other, file.ptr, file.len, 0);
+    }
+    expect(e == RAASTA_ERR_NONE && same(v, other) == 1, "a document is read as it was written");
+    var a: f64 = v.min_cost;
+    var b: f64 = other.min_cost;
+    expect(a == b && v.min_cost_cells == other.min_cost_cells, "... with its least cost");
+    raasta_buf_drop(&file);
+    return 0;
+}
+
+# Reads a document whose bytes were changed: only that every call ends well is known then.
+fn spoil(): i64 {
+    var file: RaastaBuf;
+    var any: RaastaNavVolume;
+    raasta_buf_init(&file, 0);
+    raasta_nav_volume_init(&any, 0);
+    expect(raasta_nav_volume_to_json(v, &file) == RAASTA_ERR_NONE, "a document");
+    damage(&file);
+    var e = raasta_nav_volume_from_json(&any, file.ptr, file.len, 0);
+    if (e == RAASTA_ERR_NONE) {
+        read = read + 1;
+        var a: RaastaVoxelPos;
+        var b: RaastaVoxelPos;
+        e = raasta_voxel_pos_new(&a, 0, 0, 0) | raasta_voxel_pos_new(&b, any.width - 1, any.height - 1, any.depth - 1);
+        e = e | raasta_nav_volume_find_path(&any, &a, &b, &again_path, 0);
+        expect(e == RAASTA_ERR_NONE, "a search through any volume");
+        raasta_nav_volume_drop(other);
+        e = raasta_nav_volume_clone(other, &any);
+        expect(e == RAASTA_ERR_NONE && same(&any, other) == 1, "... and a copy");
+    } else {
+        broken = broken + 1;
+        expect(e == RAASTA_ERR_DESERIALIZE && any.costs.ptr == 0, "what cannot be read changes nothing");
+    }
+    raasta_nav_volume_drop(&any);
+    raasta_buf_drop(&file);
+    return 0;
+}
+
+# Begins a volume of another size.
+fn begin(): i64 {
+    w = 1 + below(6);
+    h = 1 + below(5);
+    d = 1 + below(5);
+    if (below(6) == 0) {
+        w = 66 + below(8);
+        h = 1 + below(2);
+        d = 1;
+    }
+    var had = v.costs.len;
+    if (below(3) == 0) { fl_fail_after(below(3)); }
+    var e = raasta_nav_volume_new(v, w, h, d, 1.5);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(v.costs.len == had, "a volume without memory is as it was");
+        e = raasta_nav_volume_new(v, w, h, d, 1.5);
+    }
+    expect(e == RAASTA_ERR_NONE, "a new volume");
+    for (var i = 0; i < w * h * d; i += 1) {
+        open[i] = 1;
+        toll[i] = 1.0;
+    }
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var a: RaastaNavVolume;
+    var b: RaastaNavVolume;
+    v = &a;
+    other = &b;
+    raasta_nav_volume_init(v, 0);
+    raasta_nav_volume_init(other, 0);
+    for (var i = 0; i < ROUNDS; i += 1) {
+        begin();
+        var kind = below(5);
+        var solid = below(4) * 9;
+        for (var k = 0; k < w * h * d; k += 1) {
+            if (below(100) < solid) {
+                raasta_nav_volume_set_navigable(v, k % w, k / w % h, k / (w * h), 0);
+                open[k] = 0;
+            }
+        }
+        for (var turn = 0; turn < 3; turn += 1) {
+            for (var k = below(60); k > 0; k -= 1) { edit(kind); }
+            compare();
+            save();
+            for (var k = 0; k < 3; k += 1) { search(); }
+        }
+        spoil();
+    }
+    raasta_nav_volume_drop(v);
+    raasta_nav_volume_drop(other);
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&again_path);
+    raasta_buf_drop(&before);
+    raasta_buf_drop(&after);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(ways > 2 * ROUNDS && none > ROUNDS / 8 && bent > ROUNDS / 2, "every kind of path");
+    expect(refusals > ROUNDS && read > ROUNDS / 20 && broken > ROUNDS / 4, "... and of document");
+    if (bad > 0) {
+        var counts: i64[6];
+        counts[0] = ways;
+        counts[1] = none;
+        counts[2] = bent;
+        counts[3] = refusals;
+        counts[4] = read;
+        counts[5] = broken;
+        for (var k = 0; k < 6; k += 1) {
+            print_num(counts[k]);
+            println(" ways, none, bent, refusals, read or broken, in this order");
+        }
+        return 1;
+    }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

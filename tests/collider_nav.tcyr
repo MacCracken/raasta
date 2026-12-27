@@ -1,0 +1,628 @@
+# collider_nav.tcyr — the mesh round colliders: 1.1.0's tests of collider_nav.rs, and what the port adds, which is
+# refusals, walls that are thinner than a cell, and memory that is owned, can run out, and is given back. Values are
+# parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh_carve.cyr"
+include "src/mesh_erode.cyr"
+include "src/smooth.cyr"
+include "src/smooth_round.cyr"
+include "src/region_mesh.cyr"
+include "src/collider_nav.cyr"
+
+const MOST = 16;                                           # corners or colliders
+
+var mesh: *RaastaNavMesh = 0;
+var config: *RaastaColliderNavConfig = 0;
+var ring: i64[MOST];                                       # the boundary
+var corners = 0;
+var shapes = 0;                                            # the address of MOST colliders
+var many = 0;
+var out: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };             # a document
+
+# Makes `p` the point (x, y).
+fn put(p: *HVec2f, x: f64, y: f64): i64 {
+    p.x = x;
+    p.y = y;
+    return 0;
+}
+
+# The collider at place k.
+fn shape(k): *RaastaColliderShape { return _raasta_collider_at(shapes + k * sizeof(RaastaColliderShape)); }
+
+# Begins again: cells of `size`, colliders grown by `radius`, no corner and no collider.
+fn anew(size: f64, radius: f64): i64 {
+    config.cell_size = size;
+    config.agent_radius = radius;
+    config.min_region_area = 1;
+    corners = 0;
+    many = 0;
+    return 0;
+}
+
+# Adds a corner to the boundary.
+fn corner(x: f64, y: f64): i64 {
+    put(&ring + 8 * corners, x, y);
+    corners = corners + 1;
+    return 0;
+}
+
+# Makes the boundary the square from (0, 0) on with sides of `size`.
+fn square(size: f64): i64 {
+    corners = 0;
+    corner(0.0, 0.0);
+    corner(size, 0.0);
+    corner(size, size);
+    return corner(0.0, size);
+}
+
+# Adds a disc.
+fn disc(x: f64, y: f64, radius: f64): i64 {
+    var c: HVec2f;
+    put(&c, x, y);
+    many = many + 1;
+    return raasta_collider_shape_circle(shape(many - 1), &c, radius);
+}
+
+# Adds a box.
+fn box(x0: f64, y0: f64, x1: f64, y1: f64): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, x0, y0);
+    put(&b, x1, y1);
+    many = many + 1;
+    return raasta_collider_shape_aabb(shape(many - 1), &a, &b);
+}
+
+# Adds the polygon with four corners at x0 and x1, y0 and y1.
+fn block(x0: f64, y0: f64, x1: f64, y1: f64): i64 {
+    var four: i64[4];
+    put(&four, x0, y0);
+    put(&four + 8, x1, y0);
+    put(&four + 16, x1, y1);
+    put(&four + 24, x0, y1);
+    many = many + 1;
+    return raasta_collider_shape_convex_poly(shape(many - 1), &four, 4);
+}
+
+# Bakes. Returns how many polygons there are.
+fn bake(): i64 {
+    var e = raasta_navmesh_from_colliders(mesh, &ring, corners, shapes, many, config, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a bake");
+    return raasta_nav_mesh_poly_count(mesh);
+}
+
+# How many cells the mesh covers.
+fn cells(): i64 {
+    var all: f64 = 0.0;
+    if (mesh.polys.len > 0) {
+        var last: *RaastaPolyShape = _raasta_mesh_shape(mesh, mesh.polys.len - 1);
+        all = last.upto;
+    }
+    var size: f64 = config.cell_size;
+    return f64_to(all / (size * size) + 0.5);
+}
+
+# The polygon that holds (x, y), or -1.
+fn at(x: f64, y: f64): i64 {
+    var p: HVec2f;
+    put(&p, x, y);
+    return raasta_nav_mesh_find_poly_at(mesh, &p);
+}
+
+# How many polygons the path from (ax, ay) to (bx, by) has; 0 for none.
+fn way(ax: f64, ay: f64, bx: f64, by: f64): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    var path: RaastaBuf;
+    put(&a, ax, ay);
+    put(&b, bx, by);
+    raasta_buf_init(&path, 0);
+    assert_eq(raasta_nav_mesh_find_path(mesh, &a, &b, &path, 0), RAASTA_ERR_NONE, "a search");
+    var n = path.len;
+    raasta_buf_drop(&path);
+    return n;
+}
+
+# Whether every polygon is convex and counter-clockwise, has its place for an id, and is a neighbour of its neighbours.
+fn sound(): i64 {
+    for (var k = 0; k < mesh.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, k);
+        if (p.id != k || p.vertices.len != 4) { return 0; }
+        for (var i = 0; i < 4; i += 1) {
+            var a: *HVec2f = _raasta_vec2_at(p.vertices.ptr + 8 * i);
+            var b: *HVec2f = _raasta_vec2_at(p.vertices.ptr + 8 * ((i + 1) % 4));
+            if (_raasta_turn(a, b, _raasta_vec2_at(p.vertices.ptr + 8 * ((i + 2) % 4))) < 0) { return 0; }
+        }
+        for (var i = 0; i < p.neighbors.len; i += 1) {
+            var q: *RaastaNavPoly = raasta_nav_mesh_get_poly(mesh, load64(p.neighbors.ptr + 8 * i));
+            if (q == 0) { return 0; }
+            var back = 0;
+            for (var j = 0; j < q.neighbors.len; j += 1) { back = back + (load64(q.neighbors.ptr + 8 * j) == k); }
+            if (back != 1) { return 0; }
+        }
+    }
+    return 1;
+}
+
+# collider_nav.rs, the tests that a mesh is made.
+fn ported() {
+    test_group("1.1.0's tests of collider_nav.rs");
+    # rust src/collider_nav.rs: empty_boundary
+    anew(0.5, 0.0);
+    assert_eq(bake(), 0, "no boundary");
+    # rust src/collider_nav.rs: simple_rect_no_colliders
+    anew(1.0, 0.0);
+    square(20.0);
+    assert(bake() == 1 && cells() == 400, "a rectangle without colliders");
+    # rust src/collider_nav.rs: rect_with_circle_collider
+    disc(10.0, 10.0, 3.0);
+    assert(bake() > 1 && cells() < 400, "with a disc");
+    # rust src/collider_nav.rs: with_agent_radius
+    var free = cells();
+    config.agent_radius = 1.0;
+    assert(bake() > 1 && cells() < free, "for an agent of a radius");
+    # rust src/collider_nav.rs: rect_with_aabb_collider
+    anew(1.0, 0.0);
+    square(20.0);
+    box(8.0, 8.0, 12.0, 12.0);
+    assert(bake() == 4 && cells() == 400 - 16, "with a box");
+    # rust src/collider_nav.rs: convex_poly_collider
+    many = 0;
+    block(8.0, 8.0, 12.0, 12.0);
+    assert(bake() == 4 && cells() == 400 - 16, "with the same as a polygon");
+    # rust src/collider_nav.rs: rect_convenience
+    config.agent_radius = 7.0;
+    raasta_collider_nav_config_default(config);
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, 0.0, 0.0);
+    put(&b, 10.0, 10.0);
+    var e = raasta_navmesh_from_colliders_rect(mesh, &a, &b, 0, 0, config, 0);
+    assert(e == RAASTA_ERR_NONE && mesh.polys.len == 1 && cells() == 400, "inside a rectangle");
+    # rust src/collider_nav.rs: collider_config_default
+    var size: f64 = config.cell_size;
+    var radius: f64 = config.agent_radius;
+    assert(size == 0.5 && radius == 0.0 && config.min_region_area == 4, "the default");
+    # rust src/collider_nav.rs: full_coverage_collider_blocks_all
+    anew(1.0, 0.0);
+    square(5.0);
+    box(-1.0, -1.0, 6.0, 6.0);
+    assert_eq(bake(), 0, "a box over all of it");
+    # rust src/collider_nav.rs: point_in_polygon_basic
+    var ten: f64[8];
+    for (var k = 0; k < 8; k += 1) { ten[k] = 0.0; }
+    ten[2] = 10.0;
+    ten[4] = 10.0;
+    ten[5] = 10.0;
+    ten[7] = 10.0;
+    assert(_raasta_clear_holds(&ten, 4, 5.0, 5.0) == 1 && _raasta_clear_holds(&ten, 4, 15.0, 5.0) == 0, "in a square");
+    # rust src/collider_nav.rs: zero_cell_size_returns_empty_mesh
+    anew(1.0, 0.0);
+    square(10.0);
+    var no: f64[5];
+    no[0] = 0.0;
+    no[1] = -1.0;
+    no[2] = F64_NAN;
+    no[3] = F64_INFINITY;
+    no[4] = 0.000000000000000000000000000001;
+    for (var k = 0; k < 5; k += 1) {
+        config.cell_size = no[k];
+        assert_eq(bake(), 0, "a cell of no size, or too many cells");
+    }
+    return 0;
+}
+
+# collider_nav.rs, the regressions of its audit.
+fn ported_shapes() {
+    test_group("1.1.0's tests of holes and corners");
+    # rust src/collider_nav.rs: circle_collider_leaves_a_hole
+    anew(1.0, 0.0);
+    square(20.0);
+    disc(10.0, 10.0, 3.0);
+    bake();
+    assert(sound() == 1 && at(10.0, 10.0) == -1 && at(11.5, 9.0) == -1, "the disc is a hole");
+    assert(at(2.0, 10.0) >= 0 && at(18.0, 10.0) >= 0 && at(10.0, 2.0) >= 0, "the ground round it is there");
+    var a: HVec2f;
+    var b: HVec2f;
+    var path: RaastaBuf;
+    var portals: RaastaBuf;
+    var string: RaastaBuf;
+    raasta_buf_init(&path, 0);
+    raasta_buf_init(&portals, 0);
+    raasta_buf_init(&string, 0);
+    put(&a, 2.0, 10.0);
+    put(&b, 18.0, 10.0);
+    var e = raasta_nav_mesh_find_path(mesh, &a, &b, &path, 0);
+    e = e | raasta_extract_portals(mesh, path.ptr, path.len, &a, &b, &portals, 0);
+    e = e | raasta_funnel_portals(portals.ptr, portals.len, 0.0, &string, 0, 0);
+    assert(e == RAASTA_ERR_NONE && string.len > 2, "a string round it");
+    for (var k = 0; k + 1 < string.len; k += 1) {
+        var p: *HVec2f = _raasta_vec2_at(string.ptr + 8 * k);
+        var q: *HVec2f = _raasta_vec2_at(string.ptr + 8 * k + 8);
+        var x: f64 = p.x;
+        var y: f64 = p.y;
+        var u: f64 = q.x;
+        var v: f64 = q.y;
+        x = (x + u) / 2.0 - 10.0;
+        y = (y + v) / 2.0 - 10.0;
+        assert(x * x + y * y > 6.25, "... that keeps clear of the disc");
+    }
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&portals);
+    raasta_buf_drop(&string);
+    # rust src/collider_nav.rs: concave_boundary_is_not_filled_in
+    anew(1.0, 0.0);
+    corner(0.0, 0.0);
+    corner(20.0, 0.0);
+    corner(20.0, 10.0);
+    corner(10.0, 10.0);
+    corner(10.0, 20.0);
+    corner(0.0, 20.0);
+    bake();
+    assert(sound() == 1 && at(15.0, 15.0) == -1 && at(5.0, 15.0) >= 0 && at(15.0, 5.0) >= 0, "an L");
+    assert(way(5.0, 18.0, 18.0, 5.0) > 1 && cells() == 300, "... with a way round its corner");
+    # rust src/collider_nav.rs: open_rectangle_is_a_single_polygon
+    anew(1.0, 0.0);
+    square(20.0);
+    assert(bake() == 1 && at(0.2, 19.8) == 0, "an open rectangle is one polygon");
+    return 0;
+}
+
+# What 1.1.0's cell centres let through.
+fn walls() {
+    test_group("whole squares");
+    anew(0.5, 0.0);
+    square(20.0);
+    box(-1.0, 10.05, 21.0, 10.45);
+    assert(bake() == 2 && way(10.0, 1.0, 10.0, 19.0) == 0 && cells() == 1560, "a wall thinner than a cell");
+    many = 0;
+    box(-1.0, 10.0, 21.0, 10.0);
+    assert(bake() == 1 && cells() == 1600, "one between two cells, without a width");
+    config.agent_radius = 0.1;
+    assert(bake() == 2 && cells() == 1520 && way(10.0, 1.0, 10.0, 19.0) == 0, "... that an agent does not pass");
+    anew(0.1, 0.0);
+    square(10.0);
+    assert(bake() == 1 && cells() == 10000, "a hundred tenths are ten");
+    anew(1.0, 0.0);
+    corner(0.0, 0.0);
+    corner(10.0, 0.0);
+    corner(0.0, 10.0);
+    assert(bake() > 1 && cells() == 45, "half a square, without the cells on its slope");
+    # A radius goes round a corner, and takes from a disc and a box but not from a polygon.
+    anew(1.0, 2.8);
+    square(20.0);
+    box(10.0, 10.0, 10.0, 10.0);
+    bake();
+    assert(at(7.5, 7.5) >= 0 && at(8.5, 7.5) == -1 && at(9.5, 7.5) == -1, "round corners");
+    anew(0.5, -1.0);
+    square(20.0);
+    box(8.0, 8.0, 12.0, 12.0);
+    bake();
+    assert_eq(cells(), 1600 - 16, "a smaller box");
+    many = 0;
+    block(8.0, 8.0, 12.0, 12.0);
+    bake();
+    assert_eq(cells(), 1600 - 64, "a polygon is as it is");
+    many = 0;
+    disc(10.0, 10.0, 1.0);
+    bake();
+    assert_eq(cells(), 1600, "a point where four cells meet");
+    config.agent_radius = -3.0;
+    assert(bake() == 1 && cells() == 1600, "less than nothing of a disc");
+    # A polygon that is not convex blocks what it holds: three sides lie to the right of its left leg.
+    var cup: i64[8];
+    put(&cup, 0.0, 0.0);
+    put(&cup + 8, 10.0, 0.0);
+    put(&cup + 16, 10.0, 10.0);
+    put(&cup + 24, 7.0, 10.0);
+    put(&cup + 32, 7.0, 3.0);
+    put(&cup + 40, 3.0, 3.0);
+    put(&cup + 48, 3.0, 10.0);
+    put(&cup + 56, 0.0, 10.0);
+    anew(1.0, 0.0);
+    square(12.0);
+    assert_eq(raasta_collider_shape_convex_poly(shape(0), &cup, 8), RAASTA_ERR_NONE, "a cup");
+    many = 1;
+    bake();
+    assert(cells() == 144 - 72 && at(1.5, 5.5) == -1 && at(5.5, 5.5) >= 0 && at(8.5, 5.5) == -1, "... holds its walls");
+    # What is no number.
+    anew(0.5, 0.0);
+    square(10.0);
+    disc(F64_NAN, 5.0, 2.0);
+    disc(5.0, 5.0, F64_NAN);
+    box(F64_NAN, 0.0, 10.0, 10.0);
+    box(6.0, 6.0, 4.0, 4.0);
+    block(1.0, 1.0, F64_INFINITY, 9.0);
+    block(1.0, F64_NAN, 9.0, 9.0);
+    assert_eq(raasta_collider_shape_convex_poly(shape(many), &ring, 0), RAASTA_ERR_NONE, "a polygon without corners");
+    many = many + 1;
+    assert(bake() == 1 && cells() == 400, "none of these blocks anything");
+    config.agent_radius = F64_NAN;
+    assert_eq(bake(), 0, "a radius that is no number");
+    config.agent_radius = 0.0;
+    corner(F64_INFINITY, 5.0);
+    assert_eq(bake(), 0, "a boundary without end");
+    corners = 2;
+    assert_eq(bake(), 0, "two corners");
+    # Small ground is left out.
+    anew(1.0, 0.0);
+    square(10.0);
+    box(3.0, -1.0, 4.0, 11.0);
+    config.min_region_area = 30;
+    assert(bake() == 2 && cells() == 90, "both sides of a wall");
+    config.min_region_area = 31;
+    assert(bake() == 1 && cells() == 60 && at(1.0, 1.0) == -1, "the smaller one is left out");
+    config.min_region_area = 61;
+    assert_eq(bake(), 0, "... and then the other");
+    return 0;
+}
+
+# 1 when `err` has the code `e` and that text. It is forgotten then.
+fn refused(err: *RaastaError, e, code, why: cstring): i64 {
+    var good = e == code && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    if (good == 0) {
+        str_print(str_new(err.msg.ptr, err.msg.len));
+        println("");
+    }
+    raasta_error_drop(err);
+    return good;
+}
+
+# What is refused, with the mesh as it was.
+fn refusals() {
+    test_group("what is refused");
+    var err: RaastaError;
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    raasta_error_init(&err, 0);
+    anew(1.0, 0.0);
+    square(5.0);
+    disc(2.0, 2.0, 0.5);
+    var had = bake();
+    var why = "a count of corners, colliders or cells below 0";
+    var e = raasta_navmesh_from_colliders(mesh, &ring, -1, shapes, 1, config, &err);
+    assert(refused(&err, e, bad, why) == 1 && mesh.polys.len == had, "fewer corners than none");
+    e = raasta_navmesh_from_colliders(mesh, &ring, 4, shapes, -1, config, &err);
+    assert(refused(&err, e, bad, why) == 1 && mesh.polys.len == had, "fewer colliders");
+    config.min_region_area = -1;
+    e = raasta_navmesh_from_colliders(mesh, &ring, 4, shapes, 1, config, &err);
+    assert(refused(&err, e, bad, why) == 1 && mesh.polys.len == had, "fewer cells");
+    out.len = 3;
+    assert(raasta_collider_nav_config_to_json(config, &out) == bad && out.len == 3, "... which have no document");
+    config.min_region_area = 0;
+    for (var k = -1; k < 4; k += 4) {
+        var s: *RaastaColliderShape = shape(0);
+        s.kind = k;
+        var a: *HVec2f = _raasta_vec2_at(&ring);
+        e = raasta_navmesh_from_colliders_rect(mesh, a, _raasta_vec2_at(&ring + 16), shapes, 1, config, &err);
+        assert(refused(&err, e, bad, "a collider of no known shape") == 1 && mesh.polys.len == had, "a kind of none");
+        assert(raasta_collider_shape_to_json(s, &out) == bad && out.len == 3, "... has no document");
+        s.kind = 0;
+    }
+    disc(1.0, 1.0, 1.0);
+    e = raasta_collider_shape_convex_poly(shape(1), &ring, -1);
+    var s1: *RaastaColliderShape = shape(1);
+    assert(e == bad && s1.kind == RAASTA_COLLIDER_SHAPE_CIRCLE && s1.radius == 1.0, "a polygon of fewer corners");
+    assert(memeq(raasta_collider_shape_name(0), "Circle", 7) == 1, "a disc's name");
+    assert(memeq(raasta_collider_shape_name(1), "Aabb", 5) == 1, "a box's");
+    assert(memeq(raasta_collider_shape_name(2), "ConvexPoly", 11) == 1, "a polygon's");
+    assert(memeq(raasta_collider_shape_name(3), "Unknown", 8) == 1, "that of none");
+    return 0;
+}
+
+# 1 when the shape's document is `doc`.
+fn written(s: *RaastaColliderShape, doc: cstring): i64 {
+    out.len = 0;
+    if (raasta_collider_shape_to_json(s, &out) != RAASTA_ERR_NONE || out.len != strlen(doc)) { return 0; }
+    return memeq(out.ptr, doc, out.len);
+}
+
+# Documents, and shapes that are made of other ones.
+fn documents() {
+    test_group("documents and copies");
+    # rust src/collider_nav.rs: collider_shape_serde_roundtrip
+    anew(1.0, 0.0);
+    disc(5.0, 5.0, 2.0);
+    var s: *RaastaColliderShape = shape(0);
+    var round = "{\"Circle\":{\"center\":[5.0,5.0],\"radius\":2.0}}";
+    assert_eq(written(s, round), 1, "a disc's document");
+    square(2.0);
+    assert_eq(raasta_collider_shape_convex_poly(s, &ring, 3), RAASTA_ERR_NONE, "a polygon in its place");
+    var three = "{\"ConvexPoly\":{\"vertices\":[[0.0,0.0],[2.0,0.0],[2.0,2.0]]}}";
+    assert_eq(written(s, three), 1, "its document");
+    var e = raasta_collider_shape_from_json(s, round, strlen(round), 0);
+    var x: f64 = s.center.x;
+    var r: f64 = s.radius;
+    assert(e == RAASTA_ERR_NONE && s.kind == 0 && x == 5.0 && r == 2.0 && s.vertices.ptr == 0, "... is read");
+    e = raasta_collider_shape_from_json(s, three, strlen(three), 0);
+    assert(e == RAASTA_ERR_NONE && written(s, three) == 1, "a polygon in the place of that");
+    # A new record is a disc of nothing, whatever was there before.
+    var other: RaastaColliderShape;
+    memset(&other, 0xAB, sizeof(RaastaColliderShape));
+    raasta_collider_shape_init(&other, 0);
+    assert_eq(written(&other, "{\"Circle\":{\"center\":[0.0,0.0],\"radius\":0.0}}"), 1, "a new disc");
+    other.kind = RAASTA_COLLIDER_SHAPE_AABB;
+    assert_eq(written(&other, "{\"Aabb\":{\"min\":[0.0,0.0],\"max\":[0.0,0.0]}}"), 1, "... and nothing of a box");
+    # A copy has corners of its own, and one can be made of what a shape has itself.
+    e = raasta_collider_shape_clone(&other, s);
+    raasta_collider_shape_drop(s);
+    assert(e == RAASTA_ERR_NONE && written(&other, three) == 1, "a copy outlives it");
+    assert(s.kind == 0 && s.vertices.ptr == 0 && s.radius == 0.0, "one that is dropped is a disc of nothing");
+    e = raasta_collider_shape_convex_poly(&other, other.vertices.ptr + 8, 2);
+    assert(e == RAASTA_ERR_NONE && other.vertices.len == 2, "a polygon of two of its own corners");
+    var p = &other;
+    raasta_collider_shape_aabb(&other, _raasta_vec2_at(other.vertices.ptr), _raasta_vec2_at(other.vertices.ptr + 8));
+    assert_eq(written(&other, "{\"Aabb\":{\"min\":[2.0,0.0],\"max\":[2.0,2.0]}}"), 1, "a box of them");
+    assert(other.vertices.ptr == 0 && other.vertices.len == 0, "... which has none itself");
+    raasta_collider_shape_circle(&other, _raasta_vec2_at(p + offsetof(RaastaColliderShape, max)), 1.5);
+    assert_eq(written(&other, "{\"Circle\":{\"center\":[2.0,2.0],\"radius\":1.5}}"), 1, "a disc about its corner");
+    x = other.max.x;
+    assert_eq(x == 0.0, 1, "... with nothing left of the box");
+    raasta_collider_shape_drop(&other);
+    # What cannot be read changes nothing.
+    var err: RaastaError;
+    var bad = RAASTA_ERR_DESERIALIZE;
+    raasta_error_init(&err, 0);
+    e = raasta_collider_shape_from_json(s, three, strlen(three), 0);
+    var odd = "{\"ConvexPoly\":{\"vertices\":[[1,2],[3]]}}";
+    e = raasta_collider_shape_from_json(s, odd, strlen(odd), &err);
+    var why = "vertices: expected an array of its length";
+    assert(refused(&err, e, bad, why) == 1 && written(s, three) == 1, "a corner");
+    odd = "{\"Box\":{}}";
+    e = raasta_collider_shape_from_json(s, odd, strlen(odd), &err);
+    assert(refused(&err, e, bad, "no variant has that name") == 1 && written(s, three) == 1, "another shape");
+    raasta_collider_nav_config_default(config);
+    out.len = 0;
+    e = raasta_collider_nav_config_to_json(config, &out);
+    var told = "{\"cell_size\":0.5,\"agent_radius\":0.0,\"min_region_area\":4}";
+    assert(e == RAASTA_ERR_NONE && out.len == strlen(told) && memeq(out.ptr, told, out.len) == 1, "the settings");
+    config.min_region_area = 9;
+    odd = "{\"cell_size\":0.25,\"agent_radius\":1}";
+    e = raasta_collider_nav_config_from_json(config, odd, strlen(odd), &err);
+    assert(refused(&err, e, bad, "min_region_area: missing") == 1 && config.min_region_area == 9, "one is not there");
+    e = raasta_collider_nav_config_from_json(config, out.ptr, out.len, &err);
+    assert(e == RAASTA_ERR_NONE && config.min_region_area == 4, "all are");
+    raasta_error_drop(&err);
+    return 0;
+}
+
+var given = 0;                                             # blocks that count_alloc gave
+
+# An allocator that counts.
+fn count_alloc(state, n): i64 {
+    given = given + 1;
+    return fl_alloc(n);
+}
+
+# Its other half.
+fn count_free(state, p): i64 { return fl_free(p); }
+
+# Memory that runs out, and whose it is.
+fn memory() {
+    test_group("memory");
+    anew(1.0, 0.0);
+    square(20.0);
+    disc(10.0, 10.0, 3.0);
+    block(2.0, 2.0, 4.0, 5.0);
+    var had = bake();
+    var points = mesh.points.ptr;
+    var err: RaastaError;
+    raasta_error_init(&err, bump_allocator());
+    var live = fl_live_count();
+    var refusals = 0;
+    var e = RAASTA_ERR_OUT_OF_MEMORY;
+    many = 0;
+    for (var n = 0; n < 60 && e != RAASTA_ERR_NONE; n += 1) {
+        fl_fail_after(n);
+        e = raasta_navmesh_from_colliders(mesh, &ring, corners, shapes, many, config, &err);
+        fl_fail_after(-1);
+        if (e == RAASTA_ERR_NONE) { break; }
+        refusals = refusals + 1;
+        assert(mesh.polys.len == had && mesh.points.ptr == points && fl_live_count() == live, "the mesh is as it was");
+        assert_eq(refused(&err, e, RAASTA_ERR_OUT_OF_MEMORY, "the cells and polygons of a mesh"), 1, "... and why");
+    }
+    assert(e == RAASTA_ERR_NONE && refusals > 5 && mesh.polys.len == 1, "it works with enough of it");
+    # A shape of a polygon, a copy and one that is read.
+    var s: RaastaColliderShape;
+    var other: RaastaColliderShape;
+    var told = "{\"ConvexPoly\":{\"vertices\":[[1,2],[3,4],[5,9]]}}";
+    raasta_collider_shape_init(&s, 0);
+    fl_fail_after(0);
+    e = raasta_collider_shape_convex_poly(&s, &ring, 4);
+    fl_fail_after(-1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && s.kind == 0 && s.vertices.ptr == 0, "no memory for a polygon");
+    e = raasta_collider_shape_convex_poly(&s, &ring, 4);
+    fl_fail_after(0);
+    e = e | raasta_collider_shape_clone(&other, &s);
+    fl_fail_after(-1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && other.kind == 0 && other.vertices.ptr == 0, "... nor for its copy");
+    for (var n = 0; n < 3; n += 1) {
+        fl_fail_after(n);
+        e = raasta_collider_shape_from_json(&s, told, strlen(told), 0);
+        fl_fail_after(-1);
+        if (e == RAASTA_ERR_NONE) { break; }
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && s.vertices.len == 4, "... nor for what is read");
+    }
+    assert(e == RAASTA_ERR_NONE && s.vertices.len == 3, "with enough of it");
+    raasta_collider_shape_drop(&s);
+    # A document that there is no memory for leaves the text as it was.
+    for (var k = 0; k < 2; k += 1) {
+        for (var allowed = 0; allowed < 20; allowed += 1) {
+            var text: RaastaBuf;
+            raasta_buf_init(&text, 0);
+            e = _raasta_buf_cstr(&text, "[1,");
+            fl_fail_after(allowed);
+            if (k == 0) { e = e | raasta_collider_shape_to_json(shape(1), &text); }
+            if (k == 1) { e = e | raasta_collider_nav_config_to_json(config, &text); }
+            fl_fail_after(-1);
+            var kept = text.len == 3;
+            raasta_buf_drop(&text);
+            if (e == RAASTA_ERR_NONE) { break; }
+            assert(e == RAASTA_ERR_OUT_OF_MEMORY && kept == 1, "a text that is cut off is taken back");
+        }
+        assert_eq(e, RAASTA_ERR_NONE, "... and whole with enough memory");
+    }
+    # Records and meshes draw from their own allocator.
+    var a = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    raasta_collider_shape_init(&s, a);
+    e = raasta_collider_shape_convex_poly(&s, &ring, 4);
+    e = e | raasta_collider_shape_from_json(&s, told, strlen(told), 0);
+    e = e | raasta_collider_shape_clone(&other, &s);
+    assert(e == RAASTA_ERR_NONE && given == 3 && s.vertices.owner == a && other.vertices.owner == a, "its own memory");
+    raasta_collider_shape_drop(&s);
+    raasta_collider_shape_drop(&other);
+    assert_eq(s.vertices.owner == a, 1, "... also when it is dropped");
+    var m: RaastaNavMesh;
+    raasta_nav_mesh_init(&m, a);
+    for (var k = 0; k < 2; k += 1) {
+        e = raasta_navmesh_from_colliders(&m, &ring, corners * (1 - k), shapes, 0, config, 0);
+        assert(e == RAASTA_ERR_NONE && m.polys.owner == a && m.links.owner == a, "a mesh keeps its own");
+    }
+    raasta_nav_mesh_drop(&m);
+    return 0;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaNavMesh;
+    var c: RaastaColliderNavConfig;
+    mesh = &m;
+    config = &c;
+    shapes = alloc(MOST * sizeof(RaastaColliderShape));
+    for (var k = 0; k < MOST; k += 1) { raasta_collider_shape_init(shape(k), 0); }
+    raasta_nav_mesh_init(mesh, 0);
+    ported();
+    ported_shapes();
+    walls();
+    refusals();
+    documents();
+    memory();
+    for (var k = 0; k < MOST; k += 1) { raasta_collider_shape_drop(shape(k)); }
+    raasta_nav_mesh_drop(mesh);
+    raasta_buf_drop(&out);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

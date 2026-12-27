@@ -1,0 +1,489 @@
+# voxel.tcyr — volumes of voxels: 1.1.0's tests of voxel.rs, and what the port adds, which is refusals, a least cost
+# that rises again, sizes that are too large, and memory that is owned, can run out, and is given back. Values are
+# parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/voxel.cyr"
+
+const HUGE = 9223372036854775807;                          # the most an i64 counts
+
+var v: *RaastaNavVolume = 0;
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };            # the last path
+var out: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };             # a document
+
+# Makes `v` a volume of these sides, in cells of `size`.
+fn anew(width, height, depth, size: f64): i64 {
+    assert_eq(raasta_nav_volume_new(v, width, height, depth, size), RAASTA_ERR_NONE, "a volume");
+    return 0;
+}
+
+# Closes a voxel.
+fn shut(x, y, z): i64 { return raasta_nav_volume_set_navigable(v, x, y, z, 0); }
+
+# How many voxels the path from (ax, ay, az) to (bx, by, bz) has, 0 for none. It is left in `path`.
+fn way(ax, ay, az, bx, by, bz): i64 {
+    var a: RaastaVoxelPos;
+    var b: RaastaVoxelPos;
+    var e = raasta_voxel_pos_new(&a, ax, ay, az) | raasta_voxel_pos_new(&b, bx, by, bz);
+    e = e | raasta_nav_volume_find_path(v, &a, &b, &path, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a search");
+    return path.len;
+}
+
+# The k-th voxel of the path.
+fn step(k): *RaastaVoxelPos { return _raasta_voxel_pos_at(path.ptr + k * sizeof(RaastaVoxelPos)); }
+
+# Whether the k-th voxel of the path is (x, y, z).
+fn is(k, x, y, z): i64 {
+    var p: *RaastaVoxelPos = step(k);
+    return p.x == x && p.y == y && p.z == z;
+}
+
+# Whether every step of the path goes to a voxel around, past open ones only.
+fn whole(): i64 {
+    for (var k = 1; k < path.len; k += 1) {
+        var a: *RaastaVoxelPos = step(k - 1);
+        var b: *RaastaVoxelPos = step(k);
+        if (raasta_voxel_pos_chebyshev_distance(a, b) != 1) { return 0; }
+        for (var part = 0; part < 8; part += 1) {
+            var x = a.x + (b.x - a.x) * (part & 1);
+            var y = a.y + (b.y - a.y) * ((part >> 1) & 1);
+            var z = a.z + (b.z - a.z) * (part >> 2);
+            if (raasta_nav_volume_is_navigable(v, x, y, z) == 0) { return 0; }
+        }
+    }
+    return 1;
+}
+
+# What the path costs.
+fn price(): f64 {
+    var all: f64 = 0.0;
+    for (var k = 1; k < path.len; k += 1) {
+        var a: *RaastaVoxelPos = step(k - 1);
+        var b: *RaastaVoxelPos = step(k);
+        var axes = (a.x != b.x) + (a.y != b.y) + (a.z != b.z);
+        var c: f64 = raasta_nav_volume_cost(v, b.x, b.y, b.z);
+        all = all + f64_sqrt(f64_from(axes)) * c;
+    }
+    return all;
+}
+
+# voxel.rs, the tests of paths.
+fn ported_paths() {
+    test_group("1.1.0's tests of paths through volumes");
+    # rust src/voxel.rs: basic_3d_path
+    anew(10, 10, 10, 1.0);
+    assert(way(0, 0, 0, 5, 5, 5) == 6 && is(0, 0, 0, 0) == 1 && is(5, 5, 5, 5) == 1, "five steps along three axes");
+    # rust src/voxel.rs: same_start_goal
+    anew(5, 5, 5, 1.0);
+    assert(way(2, 2, 2, 2, 2, 2) == 1 && is(0, 2, 2, 2) == 1, "to where one is");
+    # rust src/voxel.rs: blocked_path
+    anew(3, 1, 1, 1.0);
+    shut(1, 0, 0);
+    assert_eq(way(0, 0, 0, 2, 0, 0), 0, "a wall in a row");
+    # rust src/voxel.rs: vertical_movement
+    anew(1, 1, 5, 1.0);
+    assert_eq(way(0, 0, 0, 0, 0, 4), 5, "along z");
+    for (var k = 0; k < 5; k += 1) { assert_eq(is(k, 0, 0, k), 1, "... one after another"); }
+    # rust src/voxel.rs: not_navigable_start_goal
+    anew(5, 5, 5, 1.0);
+    shut(0, 0, 0);
+    assert_eq(way(0, 0, 0, 4, 4, 4), 0, "from a closed voxel");
+    anew(5, 5, 5, 1.0);
+    shut(4, 4, 4);
+    assert_eq(way(0, 0, 0, 4, 4, 4), 0, "to one");
+    # rust src/voxel.rs: voxel_1x1x1
+    anew(1, 1, 1, 1.0);
+    assert(way(0, 0, 0, 0, 0, 0) == 1 && is(0, 0, 0, 0) == 1, "in the only voxel");
+    # rust src/voxel.rs: voxel_cost_aware
+    anew(10, 1, 10, 1.0);
+    for (var z = 1; z < 10; z += 1) { raasta_nav_volume_set_cost(v, 5, 0, z, 1000.0); }
+    assert(way(0, 0, 5, 9, 0, 5) > 0 && whole() == 1, "past a dear wall");
+    for (var k = 0; k < path.len; k += 1) {
+        var p: *RaastaVoxelPos = step(k);
+        assert(p.x != 5 || p.z == 0, "... at its cheap end");
+    }
+    # rust src/voxel.rs: voxel_all_blocked
+    anew(3, 3, 3, 1.0);
+    for (var i = 1; i < 26; i += 1) { shut(i % 3, i / 3 % 3, i / 9); }
+    assert_eq(way(0, 0, 0, 2, 2, 2), 0, "with all shut but the ends");
+    # rust src/voxel.rs: voxel_large_volume
+    anew(20, 20, 20, 1.0);
+    assert(way(0, 0, 0, 19, 19, 19) == 20 && is(0, 0, 0, 0) == 1 && is(19, 19, 19, 19) == 1, "through a large one");
+    # rust src/voxel.rs: diagonal_moves_do_not_cut_corners
+    anew(2, 2, 1, 1.0);
+    shut(1, 0, 0);
+    shut(0, 1, 0);
+    assert_eq(way(0, 0, 0, 1, 1, 0), 0, "between two solid voxels");
+    anew(2, 2, 2, 1.0);
+    shut(1, 1, 0);
+    assert(way(0, 0, 0, 1, 1, 1) > 2 && whole() == 1, "past one");
+    # rust src/voxel.rs: find_path_optimal_with_cheap_cells
+    anew(10, 3, 1, 1.0);
+    for (var x = 0; x < 10; x += 1) { raasta_nav_volume_set_cost(v, x, 2, 0, 0.1); }
+    assert(way(0, 0, 0, 9, 0, 0) > 0 && price() < 5.0 && whole() == 1, "by a cheap row");
+    return 0;
+}
+
+# voxel.rs, the rest.
+fn ported_rest() {
+    test_group("1.1.0's tests of volumes");
+    var at: HVec3f;
+    var a: RaastaVoxelPos;
+    var b: RaastaVoxelPos;
+    # rust src/voxel.rs: world_voxel_conversion_roundtrip
+    anew(10, 10, 10, 2.0);
+    assert_eq(raasta_voxel_pos_new(&a, 3, 5, 7), RAASTA_ERR_NONE, "a voxel");
+    raasta_nav_volume_voxel_to_world(v, &a, &at);
+    var there = raasta_nav_volume_world_to_voxel(v, &at, &b);
+    assert(there == 1 && raasta_voxel_pos_eq(&a, &b) == 1, "its middle is in it");
+    assert(at.x == 7.0 && at.y == 11.0 && at.z == 15.0, "... at (7, 11, 15)");
+    # rust src/voxel.rs: serde_roundtrip
+    anew(4, 4, 4, 0.5);
+    shut(1, 1, 1);
+    raasta_nav_volume_set_cost(v, 2, 2, 2, 3.0);
+    out.len = 0;
+    var e = raasta_nav_volume_to_json(v, &out);
+    anew(1, 1, 1, 9.0);
+    e = e | raasta_nav_volume_from_json(v, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && raasta_nav_volume_width(v) == 4 && raasta_nav_volume_height(v) == 4, "its sides");
+    var size: f64 = raasta_nav_volume_cell_size(v);
+    var cost: f64 = raasta_nav_volume_cost(v, 2, 2, 2);
+    assert(raasta_nav_volume_depth(v) == 4 && size == 0.5 && cost == 3.0, "... and what it holds");
+    assert(raasta_nav_volume_is_navigable(v, 1, 1, 1) == 0 && raasta_nav_volume_is_navigable(v, 0, 0, 0) == 1, "open");
+    # rust src/voxel.rs: voxel_cell_size_clamped
+    anew(5, 5, 5, 0.0);
+    at.x = 1.0;
+    at.y = 1.0;
+    at.z = 1.0;
+    size = raasta_nav_volume_cell_size(v);
+    assert(raasta_nav_volume_world_to_voxel(v, &at, &a) == 1 && size == _RAASTA_F32_EPSILON && a.x == 8388608, "none");
+    # rust src/voxel.rs: huge_dimensions_do_not_panic
+    anew(HUGE, 2, 2, 1.0);
+    assert(raasta_nav_volume_width(v) == 0 && raasta_nav_volume_is_navigable(v, 0, 0, 0) == 0, "too many voxels");
+    # rust src/voxel.rs: deserialize_validates_buffers
+    var none = "{\"width\":4,\"height\":4,\"depth\":4,\"cell_size\":1.0,\"navigable\":[],\"costs\":[]}";
+    assert_eq(raasta_nav_volume_from_json(v, none, strlen(none), 0), RAASTA_ERR_DESERIALIZE, "no voxels for its sides");
+    anew(4, 4, 4, 1.0);
+    out.len = 0;
+    e = raasta_nav_volume_to_json(v, &out) | raasta_nav_volume_from_json(v, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && raasta_nav_volume_is_navigable(v, 3, 3, 3) == 1, "as many as they ask for");
+    return 0;
+}
+
+# Whether the least cost is `least`, and `many` voxels have it.
+fn least(want: f64, many): i64 {
+    var held: f64 = v.min_cost;
+    return held == want && v.min_cost_cells == many;
+}
+
+# Costs, and the least of them.
+fn costs() {
+    test_group("costs");
+    anew(3, 2, 1, 1.0);
+    assert_eq(least(1.0, 6), 1, "six of one");
+    raasta_nav_volume_set_cost(v, 0, 0, 0, 0.5);
+    raasta_nav_volume_set_cost(v, 1, 0, 0, 0.5);
+    assert_eq(least(0.5, 2), 1, "two of a half");
+    raasta_nav_volume_set_cost(v, 1, 0, 0, 0.5);
+    assert_eq(least(0.5, 2), 1, "... the one of them once more");
+    raasta_nav_volume_set_cost(v, 0, 0, 0, 0.75);
+    assert_eq(least(0.5, 1), 1, "one that rises");
+    raasta_nav_volume_set_cost(v, 1, 0, 0, 7.0);
+    assert_eq(least(0.75, 1), 1, "... and the other: the next is the least");
+    raasta_nav_volume_set_cost(v, 0, 0, 0, 3.0);
+    assert_eq(least(1.0, 6), 1, "none under one, and what is over it counts as one");
+    raasta_nav_volume_set_cost(v, 0, 0, 0, F32_NAN);
+    raasta_nav_volume_set_cost(v, 9, 0, 0, 0.0);
+    raasta_nav_volume_set_cost(v, 0, 0, -1, 0.0);
+    var held: f64 = raasta_nav_volume_cost(v, 0, 0, 0);
+    assert(held == 3.0 && least(1.0, 6) == 1, "a NaN, and voxels outside");
+    raasta_nav_volume_set_cost(v, 0, 0, 0, -4.0);
+    held = raasta_nav_volume_cost(v, 0, 0, 0);
+    assert(held == 0.0 && least(0.0, 1) == 1, "less than nothing is nothing");
+    held = raasta_nav_volume_cost(v, 0, 2, 0);
+    assert_eq(held == F64_INFINITY, 1, "there is no getting outside");
+    # A volume that was cheap for a while, and one that is read, go the same way.
+    anew(4, 4, 4, 1.0);
+    raasta_nav_volume_set_cost(v, 0, 0, 0, 0.0);
+    raasta_nav_volume_set_cost(v, 0, 0, 0, 1.0);
+    assert_eq(least(1.0, 64), 1, "the least cost rises again");
+    # Infinity closes a voxel to a path, but not to its start.
+    anew(3, 1, 1, 1.0);
+    raasta_nav_volume_set_cost(v, 1, 0, 0, F32_INFINITY);
+    assert(way(0, 0, 0, 2, 0, 0) == 0 && way(0, 0, 0, 1, 0, 0) == 0, "none leads over it or to it");
+    assert(way(1, 0, 0, 2, 0, 0) == 2 && way(1, 0, 0, 1, 0, 0) == 1, "one leads from it");
+    # Open and closed, and nothing beside the volume.
+    raasta_nav_volume_set_navigable(v, 1, 0, 0, 0);
+    raasta_nav_volume_set_navigable(v, 3, 0, 0, 0);
+    raasta_nav_volume_set_navigable(v, 0, -1, 0, 0);
+    raasta_nav_volume_set_navigable(v, 1, 0, 0, 7);
+    var open = 0;
+    for (var x = -1; x < 4; x += 1) { open = open + raasta_nav_volume_is_navigable(v, x, 0, 0); }
+    assert(open == 3 && raasta_nav_volume_is_navigable(v, 0, 1, 0) == 0, "three open voxels");
+    assert_eq(load64(v.navigable.ptr), -1, "... and the bits behind them as they were");
+    return 0;
+}
+
+# 1 when `err` has the code `e` and that text. It is forgotten then.
+fn refused(err: *RaastaError, e, code, why: cstring): i64 {
+    var good = e == code && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    if (good == 0) {
+        str_print(str_new(err.msg.ptr, err.msg.len));
+        println("");
+    }
+    raasta_error_drop(err);
+    return good;
+}
+
+# 1 when the document `doc` is refused as a volume for that reason, and changes nothing.
+fn unread(doc: cstring, why: cstring): i64 {
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    var had = v.costs.ptr;
+    var e = raasta_nav_volume_from_json(v, doc, strlen(doc), &err);
+    return refused(&err, e, RAASTA_ERR_DESERIALIZE, why) && v.costs.ptr == had && v.width == 3;
+}
+
+# Positions, sizes and documents at their ends.
+fn limits() {
+    test_group("where it ends");
+    var a: RaastaVoxelPos;
+    var b: RaastaVoxelPos;
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    var low = _RAASTA_I32_MIN;
+    var high = _RAASTA_I32_MAX;
+    assert_eq(raasta_voxel_pos_new(&a, low, high, low), RAASTA_ERR_NONE, "the ends of the i32s");
+    assert(a.x == low && a.y == high && a.z == low, "... are held");
+    for (var k = 0; k < 6; k += 1) {
+        var odd = low - 1;
+        if (k % 2 == 1) { odd = high + 1; }
+        var e = raasta_voxel_pos_new(&a, (k / 2 == 0) * odd, (k / 2 == 1) * odd, (k / 2 == 2) * odd);
+        assert(e == bad && a.x == low && a.y == high, "a coordinate that is none");
+    }
+    assert_eq(raasta_voxel_pos_new(&b, high, low, low), RAASTA_ERR_NONE, "another corner");
+    var far = high - low;
+    assert_eq(raasta_voxel_pos_chebyshev_distance(&a, &b), far, "from end to end");
+    var d: f64 = raasta_voxel_pos_distance_3d(&a, &b);
+    assert(d > 6074000500.0 && d < 6074001500.0, "... which is √2 times as long");
+    for (var k = 0; k < 6; k += 1) {                       # 1, 2 and 4 in every order
+        var x = 1 + (k / 2 == 1) + 3 * (k / 2 == 2);
+        var y = 1 + (k == 0 || k == 5) + 3 * (k == 1 || k == 3);
+        var z = 8 / (x * y);
+        var e2 = raasta_voxel_pos_new(&a, 0, 0, 0) | raasta_voxel_pos_new(&b, x, -y, z);
+        d = raasta_voxel_pos_distance_3d(&a, &b);
+        assert(e2 == RAASTA_ERR_NONE && x * y * z == 8 && d > 5.1462 && d < 5.1463, "1 of √3, 1 of √2 and 2 of 1");
+        assert(raasta_voxel_pos_chebyshev_distance(&a, &b) == 4 && raasta_voxel_pos_eq(&a, &b) == 0, "... four steps");
+    }
+    for (var k = 0; k < 3; k += 1) {                       # another voxel in one coordinate
+        var e = raasta_voxel_pos_new(&a, 4, 5, 6) | raasta_voxel_pos_new(&b, 4 + (k == 0), 5 + (k == 1), 6 + (k == 2));
+        assert(e == RAASTA_ERR_NONE && raasta_voxel_pos_eq(&a, &b) == 0, "one that differs is another");
+    }
+    raasta_nav_volume_drop(v);
+    d = raasta_nav_volume_cell_size(v);
+    assert(d == 1.0 && raasta_nav_volume_width(v) == 0, "one that is dropped has voxels of 1, and none");
+    var fresh: RaastaNavVolume;
+    memset(&fresh, 0xAB, sizeof(RaastaNavVolume));
+    raasta_nav_volume_init(&fresh, 0);
+    d = fresh.cell_size;
+    assert(d == 1.0 && fresh.min_cost == 1.0 && fresh.min_cost_cells == 0 && fresh.depth == 0, "... as a new one");
+    # Sizes: below 0, too long for a coordinate, and more voxels than can be counted.
+    anew(3, 1, 1, 1.0);
+    for (var k = 0; k < 3; k += 1) {
+        var e = raasta_nav_volume_new(v, 1 - 2 * (k == 0), 1 - 2 * (k == 1), 1 - 2 * (k == 2), 1.0);
+        assert(e == bad && v.width == 3 && v.costs.len == 3, "a side below 0");
+    }
+    anew(0, 2147483648, 2147483648, 1.0);
+    assert(v.height == 2147483648 && v.costs.len == 0 && way(0, 0, 0, 0, 0, 0) == 0, "long sides without a voxel");
+    anew(2147483648, 0, 0, 1.0);
+    assert_eq(raasta_nav_volume_width(v), 2147483648, "... along x");
+    anew(0, 1, 2147483649, 1.0);
+    assert(v.height == 0 && v.depth == 0, "a side that is too long");
+    anew(2097152, 2097152, 2097152, 1.0);
+    assert(v.width == 0 && v.height == 0, "2⁶³ voxels");
+    var e3 = raasta_nav_volume_new(v, 2097152, 2097152, 2097151, 1.0);
+    assert(e3 == RAASTA_ERR_OUT_OF_MEMORY && v.width == 0, "... and as many as can be counted, but not held");
+    # Places: a NaN is in no voxel, and the last ones hold all that is farther.
+    anew(3, 1, 1, 0.1);
+    var at: HVec3f;
+    for (var k = 0; k < 3; k += 1) {
+        at.x = 0.3;
+        at.y = -F32_INFINITY;
+        at.z = 1000000000000.0;
+        a.x = 77;
+        if (k == 0) { at.x = F32_NAN; }
+        if (k == 1) { at.y = F32_NAN; }
+        if (k == 2) { at.z = F32_NAN; }
+        assert(raasta_nav_volume_world_to_voxel(v, &at, &a) == 0 && a.x == 77, "a NaN is in none");
+    }
+    at.z = 1000000000000.0;
+    assert(raasta_nav_volume_world_to_voxel(v, &at, &a) == 1 && a.y == low && a.z == high, "the last voxels");
+    # Documents.
+    anew(3, 1, 1, 1.0);
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    var told = "{\"x\":1,\"y\":-2,\"z\":3}";
+    out.len = 0;
+    var e4 = raasta_voxel_pos_from_json(&a, told, strlen(told), 0) | raasta_voxel_pos_to_json(&a, &out);
+    assert(e4 == RAASTA_ERR_NONE && out.len == strlen(told) && memeq(out.ptr, told, out.len) == 1, "its document");
+    e4 = raasta_voxel_pos_from_json(&a, "[1,2]", 5, &err);
+    assert(refused(&err, e4, RAASTA_ERR_DESERIALIZE, "z: missing") == 1 && a.y == -2, "one without a z");
+    var many = "NavVolume: a side has more than 2147483648 voxels, or there are too many";
+    assert_eq(unread("[2147483649,0,1,1,[],[]]", many), 1, "a side that is too long");
+    assert_eq(unread("[2,1,1,1,[],[1,1]]", "NavVolume: navigable has not one word for every 64 voxels"), 1, "no bits");
+    assert_eq(unread("[2,1,1,1,[1],[1]]", "NavVolume: costs has not one for every voxel"), 1, "one cost for two");
+    assert_eq(unread("[1,1,1,0,[1],[1]]", "NavVolume: the cell size must be finite and positive"), 1, "no size");
+    assert_eq(unread("[1,1,1,1,[1],[true]]", "costs: expected a number"), 1, "no cost");
+    var low_cost = "[3,1,1,1e-9,[5],[1,-2,null]]";
+    e4 = raasta_nav_volume_from_json(v, low_cost, strlen(low_cost), 0);
+    var size: f64 = v.cell_size;
+    var second: f64 = raasta_nav_volume_cost(v, 1, 0, 0);
+    var third: f64 = raasta_nav_volume_cost(v, 2, 0, 0);
+    assert(e4 == RAASTA_ERR_NONE && size < 0.000000002 && least(0.0, 1) == 1, "its size and least cost");
+    assert(second == 0.0 && third == F64_INFINITY && raasta_nav_volume_is_navigable(v, 1, 0, 0) == 0, "... and voxels");
+    return 0;
+}
+
+var given = 0;                                             # blocks that count_alloc gave
+
+# An allocator that counts.
+fn count_alloc(state, n): i64 {
+    given = given + 1;
+    return fl_alloc(n);
+}
+
+# Its other half.
+fn count_free(state, p): i64 { return fl_free(p); }
+
+# The calls that need memory, one by one. `other` is a record for a copy, `far` one for a path.
+fn try(k, other: *RaastaNavVolume, far: *RaastaBuf): i64 {
+    if (k == 0) { return raasta_nav_volume_new(v, 40, 40, 40, 1.0); }
+    if (k == 1) { return raasta_nav_volume_clone(other, v); }
+    if (k == 2) { return raasta_nav_volume_from_json(v, out.ptr, out.len, 0); }
+    var a: RaastaVoxelPos;
+    var b: RaastaVoxelPos;
+    var e = raasta_voxel_pos_new(&a, 0, 0, 0) | raasta_voxel_pos_new(&b, 5, 5, 5);
+    return e | raasta_nav_volume_find_path(v, &a, &b, far, 0);
+}
+
+# Memory that runs out, and whose it is.
+fn memory() {
+    test_group("memory");
+    var other: RaastaNavVolume;
+    var far: RaastaBuf;
+    anew(6, 6, 6, 1.0);
+    shut(1, 1, 1);
+    raasta_nav_volume_set_cost(v, 2, 2, 2, 0.5);
+    raasta_buf_drop(&out);
+    var e = raasta_nav_volume_to_json(v, &out);
+    raasta_buf_init(&far, 0);
+    var live = fl_live_count();
+    for (var k = 0; k < 4; k += 1) {
+        var refusals = 0;
+        var good = 1;
+        if (k == 0) { anew(6, 6, 6, 1.0); }
+        for (var allowed = 0; allowed < 60; allowed += 1) {
+            var held = v.costs.ptr;
+            memset(&other, 0xAB, sizeof(RaastaNavVolume));
+            fl_fail_after(allowed);
+            e = try(k, &other, &far);
+            fl_fail_after(-1);
+            if (e == RAASTA_ERR_NONE) { break; }
+            refusals = refusals + 1;
+            good = good && e == RAASTA_ERR_OUT_OF_MEMORY && fl_live_count() == live && far.len == 0;
+            good = good && v.width == 6 && v.costs.len == 216;
+            if (k > 0) { good = good && v.costs.ptr == held; }
+            if (k == 1) { good = good && other.costs.ptr == 0 && other.navigable.ptr == 0 && other.width == 0; }
+        }
+        assert(good == 1 && refusals > 0 && e == RAASTA_ERR_NONE, "a call without memory changes nothing");
+        if (k == 0) { assert_eq(raasta_nav_volume_from_json(v, out.ptr, out.len, 0), RAASTA_ERR_NONE, "it is back"); }
+        if (k == 1) {
+            assert(other.width == 6 && raasta_nav_volume_is_navigable(&other, 1, 1, 1) == 0, "a copy");
+            raasta_nav_volume_set_navigable(&other, 1, 1, 1, 1);
+            assert_eq(raasta_nav_volume_is_navigable(v, 1, 1, 1), 0, "... has voxels of its own");
+            raasta_nav_volume_drop(&other);
+            assert(other.width == 0 && other.costs.ptr == 0 && other.min_cost_cells == 0, "... and none when dropped");
+        }
+    }
+    assert_eq(far.len > 5, 1, "a path past a solid voxel");
+    var err: RaastaError;
+    var from: RaastaVoxelPos;
+    raasta_error_init(&err, bump_allocator());             # so that it has a text when nothing else has memory
+    e = raasta_voxel_pos_new(&from, 0, 0, 0);
+    fl_fail_after(0);
+    e = raasta_nav_volume_find_path(v, &from, &from, &far, &err);
+    fl_fail_after(-1);
+    assert_eq(refused(&err, e, RAASTA_ERR_OUT_OF_MEMORY, "a search through a volume"), 1, "... and why there is none");
+    e = raasta_voxel_pos_new(&from, -2147483648, -2147483648, -2147483648);     # whose text is a long one
+    for (var k = 0; k < 2; k += 1) {
+        for (var allowed = 0; allowed < 20; allowed += 1) {
+            var text: RaastaBuf;
+            raasta_buf_init(&text, 0);
+            e = _raasta_buf_cstr(&text, "[1,");
+            fl_fail_after(allowed);
+            if (k == 0) { e = e | raasta_nav_volume_to_json(v, &text); }
+            if (k == 1) { e = e | raasta_voxel_pos_to_json(&from, &text); }
+            fl_fail_after(-1);
+            var kept = text.len == 3;
+            raasta_buf_drop(&text);
+            if (e == RAASTA_ERR_NONE) { break; }
+            assert(e == RAASTA_ERR_OUT_OF_MEMORY && kept == 1, "a text that is cut off is taken back");
+        }
+        assert_eq(e, RAASTA_ERR_NONE, "... and whole with enough memory");
+    }
+    raasta_buf_drop(&far);
+    # A search that fails leaves the path that was there; one that finds nothing does not.
+    way(0, 0, 0, 0, 0, 1);
+    shut(5, 5, 5);
+    assert_eq(way(0, 0, 0, 5, 5, 5), 0, "none to a closed one");
+    # Records draw from their own allocator.
+    raasta_nav_volume_drop(v);
+    live = fl_live_count();
+    var a = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    raasta_nav_volume_init(v, a);
+    for (var turn = 0; turn < 2; turn += 1) {
+        anew(3 + 9 * turn, 3, 3, 1.0);
+        assert(v.navigable.owner == a && v.costs.owner == a, "a volume's memory");
+        e = raasta_nav_volume_from_json(v, out.ptr, out.len, 0) | raasta_nav_volume_clone(&other, v);
+        assert(e == RAASTA_ERR_NONE && v.navigable.owner == a && other.costs.owner == a, "... one read, a copy");
+        raasta_nav_volume_drop(&other);
+    }
+    raasta_nav_volume_drop(v);
+    assert(given >= 8 && fl_live_count() == live && v.costs.owner == a, "nothing of it is left");
+    return raasta_nav_volume_init(v, 0);
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var volume: RaastaNavVolume;
+    v = &volume;
+    raasta_nav_volume_init(v, 0);
+    ported_paths();
+    ported_rest();
+    costs();
+    limits();
+    memory();
+    raasta_nav_volume_drop(v);
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&out);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

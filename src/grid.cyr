@@ -177,13 +177,17 @@ fn _raasta_nav_grid_shape(g: *RaastaNavGrid, width, height, cell_size: f32): i64
     return 0;
 }
 
+# Whether `size` can be the side of a cell: finite and above 0.
+#must_use
+fn _raasta_cell_usable(size: f64): i64 { return size > 0.0 && size < F64_INFINITY; }
+
 # RAASTA_ERR_NONE when a grid may have this size, and else the code of what is wrong, with 1.1.0's text for it. Sides of
 # at most 2³¹ have a product far below 2⁶³.
 #must_use
 fn _raasta_grid_checked(width, height, cell_size: f32, err: *RaastaError): i64 {
     if (width < 0 || height < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a grid's side below 0"); }
     var size: f64 = cell_size;
-    if (f64_is_finite(size) == 0 || size <= 0.0) { return _raasta_invalid_cell_size(err, cell_size); }
+    if (_raasta_cell_usable(size) == 0) { return _raasta_invalid_cell_size(err, cell_size); }
     if (width <= _RAASTA_GRID_SIDE && height <= _RAASTA_GRID_SIDE) { return RAASTA_ERR_NONE; }
     return _raasta_grid_overflow(err, width, height);
 }

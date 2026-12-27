@@ -1,5 +1,5 @@
-# logging.tcyr — RAASTA_LOG and the spans (D14, ADR 005 rows 13, 110 and 111). It compiles them in whatever the command
-# line says.
+# logging.tcyr — RAASTA_LOG and the spans (D14, ADR 005 rows 13, 110 and 111), and 1.1.0's one event, which is
+# heightfield.rs's. It compiles them in whatever the command line says.
 #
 # The golden rows are the level that each RAASTA_LOG value and each default gives, from the model of
 # tracing-subscriber's filter (scripts/oracle/model/logfilter.py); tests/parity_core.cyr replays them.
@@ -8,7 +8,24 @@
 #define RAASTA_LOGGING
 #endif
 
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
 include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh3d.cyr"
+include "src/region_mesh.cyr"
+include "src/heightfield.cyr"
 include "tests/parity_core.cyr"
 
 # What sakshi passed on since the last forget(): how many, and the text of all, each after its level and a colon.
@@ -216,6 +233,59 @@ fn spans_balance() {
     return 0;
 }
 
+# Marks the ground of the `n` triangles at `scene` on a heightfield that they fill, at the level `level`. What sakshi
+# passed on is left in `trail`.
+fn marked(scene, n, level): i64 {
+    var h: RaastaHeightfield;
+    var low: HVec3f;
+    var high: HVec3f;
+    low.x = 0.0;
+    low.y = 0.0;
+    low.z = 0.0;
+    high.x = 4.0;
+    high.y = 4.0;
+    high.z = 4.0;
+    raasta_heightfield_init(&h, 0);
+    sakshi_set_level(SK_FATAL);
+    var e = raasta_heightfield_new(&h, &low, &high, 1.0, 0.5) | raasta_heightfield_rasterize_triangles(&h, scene, n, 0);
+    forget(level);
+    e = e | raasta_heightfield_mark_walkable_from_triangles(&h, scene, n, _RAASTA_FRAC_PI_4, 0);
+    raasta_heightfield_drop(&h);
+    return assert_eq(e, RAASTA_ERR_NONE, "a heightfield is marked");
+}
+
+# A scene that is wound the wrong way round is told of, in 1.1.0's words, and no other is.
+fn turned() {
+    test_group("a scene that faces down");
+    # Two floors that face up, a wall, and another floor: three corners each, of three digits.
+    var scene = alloc(4 * 36);
+    var at = "000004404" + "004404000" + "000400430" + "000004400";
+    for (var i = 0; i < 36; i += 1) {
+        var x: f32 = f64_from(load8(at + i) - 48);
+        store32(scene + 4 * i, load32(&x));
+    }
+    marked(scene, 3, SK_WARN);
+    assert_eq(seen, 0, "nothing is told of floors that face up");
+    for (var k = 0; k < 2; k += 1) {                       # their last two corners in the other order
+        var corner: HVec3f = *_raasta_vec3_at(scene + 36 * k + 12);
+        *_raasta_vec3_at(scene + 36 * k + 12) = *_raasta_vec3_at(scene + 36 * k + 24);
+        *_raasta_vec3_at(scene + 36 * k + 24) = corner;
+    }
+    marked(scene, 3, SK_WARN);
+    var text = "2:raasta::heightfield: no upward-facing walkable triangles but 2 face down; is the winding reversed? ";
+    text = want_of(text, "(v1 - v0) x (v2 - v0) must point up ");
+    assert_streq(&trail, text, "two that face down");
+    marked(scene, 4, SK_WARN);
+    assert_eq(seen, 0, "... nor when one can be walked");
+    marked(scene + 72, 1, SK_WARN);
+    assert_eq(seen, 0, "... nor when none could");
+    marked(scene, 3, SK_ERROR);
+    assert_eq(seen, 0, "... nor when nobody listens");
+    marked(scene, 3, SK_INFO);
+    assert_eq(seen, 3, "at info it stands inside the function's span");
+    return 0;
+}
+
 # Runs the suite.
 fn main(): i64 {
     alloc_init();
@@ -224,6 +294,7 @@ fn main(): i64 {
     calls_traced();
     spans();
     spans_balance();
+    turned();
     test_group("golden levels");
     assert_eq(_par_file("tests/golden/logging.tsv") > 0, 1, "tests/golden/logging.tsv");
     _par_summary();

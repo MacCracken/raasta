@@ -1,0 +1,589 @@
+# voxel.cyr — navigation volumes: boxes of voxels for agents that fly or swim, what each voxel costs, and paths through
+# them.
+# spec: voxel.rs
+#
+# A voxel is (x, y, z), and its index (z·height + y)·width + x. A step leads to any of the 26 voxels around, and one
+# along two or three axes cuts no corner: every voxel that it could have gone by has to be open too. A voxel off the
+# volume is closed, costs infinity, and is passed over by every edit.
+#
+# Places are worked out in f64 and rounded once where one is stored, as for a grid (ADR 007).
+
+# A voxel of a volume, or one beside it.
+struct RaastaVoxelPos { x: i32; y: i32; z: i32; }
+
+# The address p as a voxel.
+#must_use
+#inline
+fn _raasta_voxel_pos_at(p): *RaastaVoxelPos { return p; }
+
+# Writes the voxel (x, y, z) to `out`. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a coordinate that is no
+# i32.
+#must_use
+fn raasta_voxel_pos_new(out: *RaastaVoxelPos, x, y, z): i64 {
+    if (x < _RAASTA_I32_MIN || x > _RAASTA_I32_MAX || y < _RAASTA_I32_MIN || y > _RAASTA_I32_MAX) {
+        return RAASTA_ERR_INVALID_PARAMETER;
+    }
+    if (z < _RAASTA_I32_MIN || z > _RAASTA_I32_MAX) { return RAASTA_ERR_INVALID_PARAMETER; }
+    out.x = x;
+    out.y = y;
+    out.z = z;
+    return RAASTA_ERR_NONE;
+}
+
+# 1 when the two are the same voxel: Rust's `==`.
+#must_use
+fn raasta_voxel_pos_eq(a: *RaastaVoxelPos, b: *RaastaVoxelPos): i64 {
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
+# The steps from one voxel to the other over open ground. It is exact, where 1.1.0's i32 can overflow (ADR 005 row 100).
+#must_use
+fn raasta_voxel_pos_chebyshev_distance(a: *RaastaVoxelPos, b: *RaastaVoxelPos): i64 {
+    var most = _raasta_apart(a.x, b.x);
+    if (_raasta_apart(a.y, b.y) > most) { most = _raasta_apart(a.y, b.y); }
+    if (_raasta_apart(a.z, b.z) > most) { most = _raasta_apart(a.z, b.z); }
+    return most;
+}
+
+# The length of the shortest way from one voxel to the other by steps of the lengths 1, √2 and √3, over open ground.
+#must_use
+fn raasta_voxel_pos_distance_3d(a: *RaastaVoxelPos, b: *RaastaVoxelPos): f32 {
+    var d: f64 = _raasta_steps_3d(_raasta_apart(a.x, b.x), _raasta_apart(a.y, b.y), _raasta_apart(a.z, b.z));
+    var once: f32 = d;
+    return once;
+}
+
+# That length over `dx`, `dy` and `dz` voxels, none below 0: as many steps along three axes as the least of them, then
+# along two up to the middle one, and along one up to the greatest.
+#must_use
+fn _raasta_steps_3d(dx, dy, dz): f64 {
+    var low = dx;
+    var high = dy;
+    if (dx > dy) {
+        low = dy;
+        high = dx;
+    }
+    var middle = dz;
+    if (dz < low) {
+        middle = low;
+        low = dz;
+    } elif (dz > high) {
+        middle = high;
+        high = dz;
+    }
+    var least: f64 = f64_from(low);
+    var between: f64 = f64_from(middle);
+    var most: f64 = f64_from(high);
+    var two: f64 = _RAASTA_SQRT_2;
+    var three: f64 = _RAASTA_SQRT_3;
+    return most + (two - 1.0) * between + (three - two) * least;
+}
+
+# Appends the voxel as serde writes it.
+#must_use
+fn raasta_voxel_pos_to_json(p: *RaastaVoxelPos, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "x") | _raasta_buf_int(out, p.x);
+    e = e | _raasta_json_put_key(out, "y") | _raasta_buf_int(out, p.y);
+    e = e | _raasta_json_put_key(out, "z") | _raasta_buf_int(out, p.z) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `VoxelPos`, into the record at `out`.
+#must_use
+fn raasta_voxel_pos_from_json(out: *RaastaVoxelPos, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaVoxelPos;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    read.x = _raasta_json_i32(&r, _raasta_json_field(&r, v, 0, "x"));
+    read.y = _raasta_json_i32(&r, _raasta_json_field(&r, v, 1, "y"));
+    read.z = _raasta_json_i32(&r, _raasta_json_field(&r, v, 2, "z"));
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# ── the volume ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A volume of `width` by `height` by `depth` voxels. `navigable` has a bit for each, 1 for an open one, in 64-bit words;
+# `costs` an f32 for each, what a step of length 1 into it costs. `min_cost` is the least of them, or 1 when that is
+# less, which keeps every estimate of a search from being too long, and `min_cost_cells` counts the voxels that hold it,
+# a cost over 1 taken as 1.
+#
+# Call raasta_nav_volume_init on a new record before anything else, and raasta_nav_volume_drop when done with it.
+struct RaastaNavVolume {
+    width;
+    height;
+    depth;
+    cell_size: f32;
+    navigable: RaastaBuf;
+    costs: RaastaBuf;
+    min_cost: f32;
+    min_cost_cells;
+}
+
+# The words' buffer inside `v`.
+#must_use
+#inline
+fn _raasta_nav_volume_words(v: *RaastaNavVolume): *RaastaBuf {
+    var p = v;
+    return p + offsetof(RaastaNavVolume, navigable);
+}
+
+# The costs' buffer inside `v`.
+#must_use
+#inline
+fn _raasta_nav_volume_costs(v: *RaastaNavVolume): *RaastaBuf {
+    var p = v;
+    return p + offsetof(RaastaNavVolume, costs);
+}
+
+# Gives `v` its size, without a cost below 1. Its voxels are the caller's.
+fn _raasta_nav_volume_shape(v: *RaastaNavVolume, width, height, depth, cell_size: f32): i64 {
+    v.width = width;
+    v.height = height;
+    v.depth = depth;
+    v.cell_size = cell_size;
+    v.min_cost = 1.0;
+    v.min_cost_cells = v.costs.len;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `v` a volume without voxels, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_nav_volume_init(v: *RaastaNavVolume, owner): i64 {
+    raasta_buf_init(_raasta_nav_volume_words(v), owner);
+    raasta_buf_init(_raasta_nav_volume_costs(v), owner);
+    return _raasta_nav_volume_shape(v, 0, 0, 0, 1.0);
+}
+
+# Frees the voxels and leaves `v` as raasta_nav_volume_init does, with the same owner.
+fn raasta_nav_volume_drop(v: *RaastaNavVolume): i64 {
+    raasta_buf_drop(_raasta_nav_volume_words(v));
+    raasta_buf_drop(_raasta_nav_volume_costs(v));
+    return _raasta_nav_volume_shape(v, 0, 0, 0, 1.0);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_nav_volume_init does.
+#must_use
+fn raasta_nav_volume_clone(dst: *RaastaNavVolume, src: *RaastaNavVolume): i64 {
+    raasta_nav_volume_init(dst, src.navigable.owner);
+    var words: RaastaBuf;
+    var costs: RaastaBuf;
+    var e = _raasta_buf_clone(&words, _raasta_nav_volume_words(src), 8);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    e = _raasta_buf_clone(&costs, _raasta_nav_volume_costs(src), 4);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&words);
+        return e;
+    }
+    *dst = *src;
+    dst.navigable = words;
+    dst.costs = costs;
+    return e;
+}
+
+# How many voxels a volume of these sides has, or -1 when it cannot be: a side has more than 2³¹, past which a voxel's
+# coordinate is no i32, or they are more than an i64 counts (ADR 005 row 112).
+#must_use
+fn _raasta_nav_volume_cells(width, height, depth): i64 {
+    if (width > _RAASTA_GRID_SIDE || height > _RAASTA_GRID_SIDE || depth > _RAASTA_GRID_SIDE) { return -1; }
+    if (width == 0 || height == 0 || depth == 0) { return 0; }
+    if (depth > 9223372036854775807 / (width * height)) { return -1; }
+    return width * height * depth;
+}
+
+# Makes `v` a volume of `width` by `height` by `depth` open voxels of cost 1, in place of what it was. The cell size is
+# `cell_size` where that is finite and at least 2⁻²³, the largest f32 for infinity, and 2⁻²³ for the rest. A volume that
+# has a side of more than 2³¹ voxels, or more of them than an i64 counts, is one without voxels, in which nothing is
+# found. RAASTA_ERR_INVALID_PARAMETER for a negative side, and RAASTA_ERR_OUT_OF_MEMORY, leave `v` as it was.
+#must_use
+fn raasta_nav_volume_new(v: *RaastaNavVolume, width, height, depth, cell_size: f32): i64 {
+    if (width < 0 || height < 0 || depth < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var cells = _raasta_nav_volume_cells(width, height, depth);
+    if (cells < 0) {
+        cells = 0;
+        width = 0;
+        height = 0;
+        depth = 0;
+    }
+    var words = (cells + 63) >> 6;
+    var e = _raasta_buf_reserve(_raasta_nav_volume_words(v), words, 8);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_nav_volume_costs(v), cells, 4); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    v.navigable.len = words;
+    v.costs.len = cells;
+    _raasta_fill_words(v.navigable.ptr, -1, words);
+    var one: f32 = 1.0;
+    for (var i = 0; i < cells; i += 1) { store32(v.costs.ptr + 4 * i, load32(&one)); }
+    return _raasta_nav_volume_shape(v, width, height, depth, _raasta_cell_size(cell_size));
+}
+
+# The voxels along x.
+#must_use
+fn raasta_nav_volume_width(v: *RaastaNavVolume): i64 { return v.width; }
+
+# The voxels along y.
+#must_use
+fn raasta_nav_volume_height(v: *RaastaNavVolume): i64 { return v.height; }
+
+# The voxels along z.
+#must_use
+fn raasta_nav_volume_depth(v: *RaastaNavVolume): i64 { return v.depth; }
+
+# The side of a voxel, in the world's units.
+#must_use
+fn raasta_nav_volume_cell_size(v: *RaastaNavVolume): f32 { return v.cell_size; }
+
+# The index of the voxel (x, y, z), or -1 off the volume.
+#must_use
+fn _raasta_nav_volume_index(v: *RaastaNavVolume, x, y, z): i64 {
+    if (x < 0 || y < 0 || z < 0 || x >= v.width || y >= v.height || z >= v.depth) { return -1; }
+    return (z * v.height + y) * v.width + x;
+}
+
+# Opens the voxel (x, y, z) when `navigable` is not 0, and closes it otherwise.
+fn raasta_nav_volume_set_navigable(v: *RaastaNavVolume, x, y, z, navigable): i64 {
+    var i = _raasta_nav_volume_index(v, x, y, z);
+    if (i < 0) { return 0; }
+    var at = v.navigable.ptr + 8 * (i >> 6);
+    var bit = 1 << (i & 63);
+    var word = load64(at) | bit;
+    if (navigable == 0) { word = word ^ bit; }
+    store64(at, word);
+    return 0;
+}
+
+# 1 when the voxel (x, y, z) is in the volume and open.
+#must_use
+fn raasta_nav_volume_is_navigable(v: *RaastaNavVolume, x, y, z): i64 {
+    var i = _raasta_nav_volume_index(v, x, y, z);
+    if (i < 0) { return 0; }
+    return (load64(v.navigable.ptr + 8 * (i >> 6)) >> (i & 63)) & 1;
+}
+
+# What a volume stores for the cost `cost`: at least 0.
+#must_use
+fn _raasta_voxel_cost(cost: f32): f32 {
+    var c: f64 = cost;
+    var none: f32 = 0.0;
+    if (c < 0.0) { return none; }
+    return cost;
+}
+
+# Sets what a step into the voxel (x, y, z) costs, for each unit of its length: less than 0 counts as 0, a NaN is
+# ignored, and infinity makes it one that no path enters.
+fn raasta_nav_volume_set_cost(v: *RaastaNavVolume, x, y, z, cost: f32): i64 {
+    var i = _raasta_nav_volume_index(v, x, y, z);
+    var asked: f64 = cost;
+    if (i < 0 || asked != asked) { return 0; }
+    var at = v.costs.ptr + 4 * i;
+    var held: f32 = load32(at);
+    var stored: f32 = _raasta_voxel_cost(cost);
+    store32(at, load32(&stored));
+    var old: f64 = held;
+    var new: f64 = stored;
+    var least: f64 = v.min_cost;
+    var one: f64 = 1.0;                        # lit: the most that a least cost is
+    if (old > one) { old = one; }
+    if (new > one) { new = one; }
+    if (new < least) {
+        v.min_cost = new;
+        v.min_cost_cells = 1;
+        return 0;
+    }
+    v.min_cost_cells = v.min_cost_cells + (new == least) - (old == least);
+    if (v.min_cost_cells == 0) { _raasta_nav_volume_weigh(v); }             # the last voxel that held it has risen
+    return 0;
+}
+
+# Finds the least cost anew, from every voxel.
+fn _raasta_nav_volume_weigh(v: *RaastaNavVolume): i64 {
+    var least: f64 = 1.0;
+    var many = 0;
+    for (var i = 0; i < v.costs.len; i += 1) {
+        var held: f32 = load32(v.costs.ptr + 4 * i);
+        var c: f64 = held;
+        if (c > 1.0) { c = 1.0; }
+        if (c < least) {
+            least = c;
+            many = 0;
+        }
+        many = many + (c == least);
+    }
+    v.min_cost = least;
+    v.min_cost_cells = many;
+    return 0;
+}
+
+# The cost of the voxel (x, y, z); infinity off the volume.
+#must_use
+fn raasta_nav_volume_cost(v: *RaastaNavVolume, x, y, z): f32 {
+    var i = _raasta_nav_volume_index(v, x, y, z);
+    var c: f32 = F32_INFINITY;
+    if (i >= 0) { c = load32(v.costs.ptr + 4 * i); }
+    return c;
+}
+
+# ── places in the world ─────────────────────────────────────────────────────────────────────────────────────────────
+
+# Writes the middle of the voxel `pos`, in the volume or outside, to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_nav_volume_voxel_to_world(v: *RaastaNavVolume, pos: *RaastaVoxelPos, out: *HVec3f): i64 {
+    var size: f64 = v.cell_size;
+    out.x = _raasta_cell_centre(pos.x, size);
+    out.y = _raasta_cell_centre(pos.y, size);
+    out.z = _raasta_cell_centre(pos.z, size);
+    return RAASTA_ERR_NONE;
+}
+
+# Writes the voxel that holds the position `world`, in the volume or outside, to `out`; a position between two is in the
+# later one, and one past the i32s in the last there is. Returns 1, or 0 with `out` as it was when a coordinate is a
+# NaN, which is in no voxel.
+#must_use
+fn raasta_nav_volume_world_to_voxel(v: *RaastaNavVolume, world: *HVec3f, out: *RaastaVoxelPos): i64 {
+    var x: f64 = world.x;
+    var y: f64 = world.y;
+    var z: f64 = world.z;
+    var size: f64 = v.cell_size;
+    if (x != x || y != y || z != z) { return 0; }
+    out.x = _raasta_cell_along(x, size);
+    out.y = _raasta_cell_along(y, size);
+    out.z = _raasta_cell_along(z, size);
+    return 1;
+}
+
+# ── paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The voxels around one, and itself in the middle, are numbered from 0 to 26 in the order in which 1.1.0 looks at them:
+# along x first, then along y and then along z. What a step to one of them needs is a bit for each voxel that has to be
+# open: all that lie between the two, the last with them.
+struct RaastaVoxelSteps { needs: i64[27]; lengths: f64[27]; }
+
+# Fills `s`.
+fn _raasta_voxel_steps(s: *RaastaVoxelSteps): i64 {
+    for (var k = 0; k < 27; k += 1) {
+        var dx = k % 3 - 1;
+        var dy = k / 3 % 3 - 1;
+        var dz = k / 9 - 1;
+        var needs = 0;
+        for (var part = 1; part < 8; part += 1) {
+            needs = needs | 1 << (13 + dx * (part & 1) + 3 * dy * ((part >> 1) & 1) + 9 * dz * (part >> 2));
+        }
+        var axes = dx * dx + dy * dy + dz * dz;
+        var length: f64 = 1.0;
+        if (axes == 2) { length = _RAASTA_SQRT_2; }
+        if (axes == 3) { length = _RAASTA_SQRT_3; }
+        s.needs[k] = needs;
+        s.lengths[k] = length;
+    }
+    return 0;
+}
+
+# Which of the voxels around (x, y, z) are open, by their numbers, a bit for each.
+#must_use
+fn _raasta_nav_volume_around(v: *RaastaNavVolume, x, y, z): i64 {
+    var words = v.navigable.ptr;
+    var open = 0;
+    for (var dz = -1; dz <= 1; dz += 1) {
+        if (z + dz < 0 || z + dz >= v.depth) { continue; }
+        for (var dy = -1; dy <= 1; dy += 1) {
+            if (y + dy < 0 || y + dy >= v.height) { continue; }
+            var i = ((z + dz) * v.height + y + dy) * v.width + x;
+            var row = ((load64(words + 8 * (i >> 6)) >> (i & 63)) & 1) << 1;
+            if (x > 0) { row = row | ((load64(words + 8 * ((i - 1) >> 6)) >> ((i - 1) & 63)) & 1); }
+            if (x + 1 < v.width) { row = row | (((load64(words + 8 * ((i + 1) >> 6)) >> ((i + 1) & 63)) & 1) << 2); }
+            open = open | row << (12 + 3 * dy + 9 * dz);
+        }
+    }
+    return open;
+}
+
+# What is left to go from (x, y, z) to the voxel `goal` at the least, `least` being the least cost.
+#must_use
+fn _raasta_voxel_left(x, y, z, goal: *RaastaVoxelPos, least: f64): f64 {
+    var d: f64 = _raasta_steps_3d(_raasta_apart(x, goal.x), _raasta_apart(y, goal.y), _raasta_apart(z, goal.z));
+    return d * least;
+}
+
+# Walks on from the voxel with the index i to those around it: each that is not closed and can be reached at a lower
+# cost than before gets that cost and goes on the open list.
+#must_use
+fn _raasta_nav_volume_expand(v: *RaastaNavVolume, q: *RaastaSearch, s: *RaastaVoxelSteps, i,
+  goal: *RaastaVoxelPos): i64 {
+    var w = v.width;
+    var h = v.height;
+    var x = i % w;
+    var y = i / w % h;
+    var z = i / (w * h);
+    var open = _raasta_nav_volume_around(v, x, y, z);
+    var costs = q.cost.ptr;
+    var closed = q.closed.ptr;
+    var least: f64 = v.min_cost;
+    var here: f64 = load64(costs + 8 * i);
+    var list: *RaastaBuf = _raasta_search_list(q);
+    for (var k = 0; k < 27; k += 1) {
+        var needs = s.needs[k];
+        if (k == 13 || (open & needs) != needs) { continue; }
+        var dx = k % 3 - 1;
+        var dy = k / 3 % 3 - 1;
+        var dz = k / 9 - 1;
+        var j = i + dx + w * (dy + h * dz);
+        if (load8(closed + j) == 1) { continue; }
+        var held: f32 = load32(v.costs.ptr + 4 * j);
+        var price: f64 = held;
+        var length: f64 = s.lengths[k];
+        var there: f64 = here + length * price;
+        var old: f64 = load64(costs + 8 * j);
+        if ((there < old) == 0) { continue; }
+        store64(costs + 8 * j, load64(&there));
+        store64(q.from.ptr + 8 * j, i + 1);
+        var left: f64 = _raasta_voxel_left(x + dx, y + dy, z + dz, goal, least);
+        var e = _raasta_heap_push(list, there + left, j);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Searches from the voxel with the index `from`, which is open, until `to`, that of the open voxel `goal`, is closed, or
+# all that can be reached is: `q.found` says which.
+#must_use
+fn _raasta_nav_volume_search(v: *RaastaNavVolume, q: *RaastaSearch, from, to, start: *RaastaVoxelPos,
+  goal: *RaastaVoxelPos): i64 {
+    var e = _raasta_search_blank(q, v.costs.len);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var s: RaastaVoxelSteps;
+    _raasta_voxel_steps(&s);
+    var nothing: f64 = 0.0;
+    var least: f64 = v.min_cost;
+    store64(q.cost.ptr + 8 * from, load64(&nothing));
+    store64(q.from.ptr + 8 * from, 0);
+    var left: f64 = _raasta_voxel_left(start.x, start.y, start.z, goal, least);
+    e = _raasta_heap_push(_raasta_search_list(q), left, from);
+    while (e == RAASTA_ERR_NONE) {
+        var i = _raasta_search_next(q);
+        if (i < 0) { return e; }
+        if (i == to) {
+            q.found = 1;
+            return e;
+        }
+        e = _raasta_nav_volume_expand(v, q, &s, i, goal);
+    }
+    return e;
+}
+
+# Writes the way that `q` found to the voxel with the index `to`, a RaastaVoxelPos for each voxel, to `path`.
+#must_use
+fn _raasta_nav_volume_trace(v: *RaastaNavVolume, q: *RaastaSearch, to, path: *RaastaBuf): i64 {
+    var many = 0;
+    for (var i = to + 1; i != 0; i = load64(q.from.ptr + 8 * i - 8)) { many = many + 1; }
+    var e = _raasta_buf_reserve(path, many, sizeof(RaastaVoxelPos));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var k = many;
+    for (var i = to + 1; i != 0; i = load64(q.from.ptr + 8 * i - 8)) {
+        k = k - 1;
+        var p: *RaastaVoxelPos = _raasta_voxel_pos_at(path.ptr + k * sizeof(RaastaVoxelPos));
+        p.x = (i - 1) % v.width;
+        p.y = (i - 1) / v.width % v.height;
+        p.z = (i - 1) / (v.width * v.height);
+    }
+    path.len = many;
+    return e;
+}
+
+# Writes the cheapest path from `start` to `goal` to `path`, a RaastaVoxelPos for each voxel, both among them. A step
+# costs its length, 1, √2 or √3, times the cost of the voxel that it enters. A path without voxels means that there is
+# none: one of the two is closed or off the volume, or nothing leads there. RAASTA_ERR_OUT_OF_MEMORY leaves `path` as it
+# was.
+#must_use
+fn raasta_nav_volume_find_path(v: *RaastaNavVolume, start: *RaastaVoxelPos, goal: *RaastaVoxelPos, path: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::voxel::find_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (raasta_nav_volume_is_navigable(v, start.x, start.y, start.z) == 0
+      || raasta_nav_volume_is_navigable(v, goal.x, goal.y, goal.z) == 0) {
+        path.len = 0;
+        return RAASTA_ERR_NONE;
+    }
+    var from = _raasta_nav_volume_index(v, start.x, start.y, start.z);
+    var to = _raasta_nav_volume_index(v, goal.x, goal.y, goal.z);
+    var q: RaastaSearch;
+    _raasta_search_init(&q, 0);
+    var e = _raasta_nav_volume_search(v, &q, from, to, start, goal);
+    if (e == RAASTA_ERR_NONE) {
+        if (q.found == 1) { e = _raasta_nav_volume_trace(v, &q, to, path); } else { path.len = 0; }
+    }
+    _raasta_search_drop(&q);
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a search through a volume"); }
+    return e;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the volume as serde writes it. An infinite cost is `null`.
+#must_use
+fn raasta_nav_volume_to_json(v: *RaastaNavVolume, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "width") | _raasta_buf_int(out, v.width);
+    e = e | _raasta_json_put_key(out, "height") | _raasta_buf_int(out, v.height);
+    e = e | _raasta_json_put_key(out, "depth") | _raasta_buf_int(out, v.depth);
+    e = e | _raasta_json_put_key(out, "cell_size") | _raasta_json_put_f32(out, v.cell_size);
+    e = e | _raasta_json_put_key(out, "navigable") | _raasta_json_put_u64s(out, v.navigable.ptr, v.navigable.len);
+    e = e | _raasta_json_put_key(out, "costs") | _raasta_json_put_f32s(out, v.costs.ptr, v.costs.len);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `NavVolume`, into the record at `out`, in place of what it was, and
+# refuses what does not fit together as 1.1.0 does. A `null` cost is infinity (ADR 005 row 24), and one below 0 is 0
+# (row 101).
+#must_use
+fn raasta_nav_volume_from_json(out: *RaastaNavVolume, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var words: RaastaBuf;
+    var costs: RaastaBuf;
+    raasta_buf_init(&words, out.navigable.owner);
+    raasta_buf_init(&costs, out.costs.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 6);
+    var width = _raasta_json_count(&r, _raasta_json_field(&r, v, 0, "width"));
+    var height = _raasta_json_count(&r, _raasta_json_field(&r, v, 1, "height"));
+    var depth = _raasta_json_count(&r, _raasta_json_field(&r, v, 2, "depth"));
+    var cell_size: f32 = _raasta_json_f32(&r, _raasta_json_field(&r, v, 3, "cell_size"));
+    _raasta_json_u64s(&r, _raasta_json_field(&r, v, 4, "navigable"), &words);
+    _raasta_json_numbers(&r, _raasta_json_field(&r, v, 5, "costs"), &costs, 1);
+    if (r.code == RAASTA_ERR_NONE) {
+        r.name = "NavVolume";
+        var cells = _raasta_nav_volume_cells(width, height, depth);
+        var size: f64 = cell_size;
+        if (cells < 0) {
+            _raasta_json_refuse(&r, "a side has more than 2147483648 voxels, or there are too many");
+        } elif (words.len != (cells + 63) >> 6) {
+            _raasta_json_refuse(&r, "navigable has not one word for every 64 voxels");
+        } elif (costs.len != cells) {
+            _raasta_json_refuse(&r, "costs has not one for every voxel");
+        } elif (_raasta_cell_usable(size) == 0) {
+            _raasta_json_refuse(&r, "the cell size must be finite and positive");
+        }
+    }
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_buf_drop(&words);
+        raasta_buf_drop(&costs);
+        return e;
+    }
+    raasta_nav_volume_drop(out);
+    out.navigable = words;
+    out.costs = costs;
+    _raasta_nav_volume_shape(out, width, height, depth, cell_size);
+    for (var i = 0; i < costs.len; i += 1) {
+        var held: f32 = load32(costs.ptr + 4 * i);
+        var c: f32 = _raasta_voxel_cost(held);
+        store32(costs.ptr + 4 * i, load32(&c));
+    }
+    _raasta_nav_volume_weigh(out);
+    return e;
+}
