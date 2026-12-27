@@ -4,7 +4,7 @@
 # scripts/oracle/sweep.py. The builds run one at a time, as each refreshes lib/; the programs side by side. Every log is in
 # build/probes/.
 #
-#   bash scripts/probes/run.sh              # the gated checks
+#   bash scripts/probes/run.sh              # the gated checks (TARGETS="elf pe" for some of the platforms, ELF first: the others are held to it)
 #   bash scripts/probes/run.sh --timing     # the costs only, P1's, P5's and P6's: one pinned core, fifteen processes of each
 #                                           # (RUNS=n for another number). It wants a quiet host: read the load it prints
 set -u
@@ -12,6 +12,7 @@ cd "$(dirname "$0")/../.." || exit 2
 OUT=build/probes
 mkdir -p "$OUT"
 RUNS=${RUNS:-15}
+TARGETS=${TARGETS:-elf aarch64 pe}
 export WINEDEBUG=-all
 ulimit -c 0
 fail=0
@@ -44,7 +45,7 @@ fi
 for p in p1 p5 p6; do { python3 -I -B scripts/probes/${p}_model.py > "$OUT/$p-model.txt"; echo $? > "$OUT/$p-model.rc"; } & done
 checked=""
 for p in p1:p1_lang p5:p5_orient p6:p6_loops; do
-    for t in elf aarch64 pe; do
+    for t in $TARGETS; do
         name=${p%%:*}
         case $t in
             elf) flags=""; bin=$name ;;
@@ -80,6 +81,6 @@ for c in $checked; do
     grep '^model ' "$OUT/$name-$t.txt" | cmp -s - "$OUT/$name-model.txt" || { echo "FAIL: $name's model lines on $t differ from ${name}_model.py's"; fail=1; }
     cmp -s "$OUT/$name-elf.txt" "$OUT/$name-$t.txt" || { echo "FAIL: $name's output on $t differs from ELF's"; fail=1; }
 done
-python3 -I -B scripts/probes/p3_files.py || fail=1
+python3 -I -B scripts/probes/p3_files.py --targets "${TARGETS// /,}" || fail=1
 [ "$fail" -eq 0 ] && echo "probes: all pass"
 exit "$fail"

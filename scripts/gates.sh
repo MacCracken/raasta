@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # raasta — the full gate run (port plan §5 step 4, §7): the lock, the reference and its ledgers, the truth gate, the build, the
-# suites on three targets, the probes, hygiene, then benches, fuzzing, coverage and the audit. CI runs all of it, in two halves.
+# suites on three targets, the probes, hygiene, then benches, fuzzing, coverage and the audit. CI runs all of it, a job for each platform
+# and for each kind of check (.github/workflows/ci.yml).
 #
 #   bash scripts/gates.sh                    # everything: about three minutes on 16 threads; logs in build/gates/
-#   bash scripts/gates.sh --only suites      # some groups, by comma: reference truth build suites probes hygiene last
-#   bash scripts/gates.sh --without truth    # all but some
+#   bash scripts/gates.sh --only suites      # some groups, by comma: reference truth sweeps build suites probes hygiene last
+#   bash scripts/gates.sh --without truth,sweeps    # all but some
+#   bash scripts/gates.sh --on aarch64       # what runs on a platform, on some of them alone, by comma: elf aarch64 pe
+#   bash scripts/gates.sh ... --plan         # say what would run, a line each, and run nothing
+#
+# `build`, `suites` and `probes` go by platform. What needs no platform but the host's, the bundles' check, the guides' code and the spans,
+# goes with elf. A platform by itself runs the plain ELF suites and probes too, since its answers have to equal theirs.
 #
 # Only a run of everything ends with "every gate passed"; a run of some says which.
 #
@@ -23,20 +29,38 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 2
-GROUPS_ALL="reference truth build suites probes hygiene last"
-usage() { echo "usage: bash scripts/gates.sh [--only|--without <group>,...], the groups being: $GROUPS_ALL"; exit 2; }
+GROUPS_ALL="reference truth sweeps build suites probes hygiene last"
+TARGETS_ALL="elf aarch64 pe"
+usage() {
+    echo "usage: bash scripts/gates.sh [--only|--without <group>,...] [--on <platform>,...] [--plan]"
+    echo "the groups: $GROUPS_ALL; the platforms: $TARGETS_ALL"
+    exit 2
+}
 CHOSEN=" $GROUPS_ALL "
-if [ $# -gt 0 ]; then
-    [ $# -eq 2 ] && [ -n "$2" ] || usage
+TARGETS=$TARGETS_ALL
+PLAN=0
+among() { local x; for x in $1; do [[ " $2 " == *" $x "* ]] || usage; done; } # among <words> <the words there are>
+while [ $# -gt 0 ]; do
+    if [ "$1" = --plan ]; then PLAN=1; shift; continue; fi
+    [ $# -ge 2 ] && [ -n "${2//,/}" ] || usage
     asked=" ${2//,/ } "
-    for g in $asked; do [[ " $GROUPS_ALL " == *" $g "* ]] || usage; done
     case $1 in
-        --only) CHOSEN=$asked ;;
-        --without) for g in $asked; do CHOSEN=${CHOSEN/ $g / }; done ;;
+        --only) among "$asked" "$GROUPS_ALL"; CHOSEN=$asked ;;
+        --without) among "$asked" "$GROUPS_ALL"; for g in $asked; do CHOSEN=${CHOSEN/ $g / }; done ;;
+        --on) among "$asked" "$TARGETS_ALL"; TARGETS=; for t in $TARGETS_ALL; do [[ $asked != *" $t "* ]] || TARGETS="$TARGETS $t"; done; TARGETS=${TARGETS# } ;;
         *) usage ;;
     esac
-fi
+    shift 2
+done
 group() { [[ $CHOSEN == *" $1 "* ]]; }
+on() { [[ " $TARGETS " == *" $1 "* ]]; }
+if [ $PLAN -eq 1 ]; then
+    for g in $GROUPS_ALL; do
+        group "$g" || continue
+        case $g in build | suites | probes) for t in $TARGETS; do echo "$g on $t"; done ;; *) echo "$g" ;; esac
+    done
+    exit 0
+fi
 
 OUT=$ROOT/build/gates
 mkdir -p "$OUT"
@@ -125,12 +149,12 @@ stop_if_failed() {
 
 echo "=== raasta gates at $(git rev-parse --short HEAD 2> /dev/null): $(cyrius version 2>&1 | head -1), $(python3 --version)"
 if group build || group suites || group probes; then
-    for tool in qemu-aarch64 wine; do
-        command -v "$tool" > /dev/null || { echo "gates.sh: $tool is required (these run on three targets)"; exit 2; }
+    for tool in $(on aarch64 && echo qemu-aarch64) $(on pe && echo wine); do
+        command -v "$tool" > /dev/null || { echo "gates.sh: $tool is required (these run on: $TARGETS)"; exit 2; }
     done
     # A wine prefix of the gate's own, made once and kept: two PE runs once died in the one that other work on the host shares.
     export WINEPREFIX=${RAASTA_WINEPREFIX:-$ROOT/build/wine}
-    if [ ! -e "$WINEPREFIX/system.reg" ]; then
+    if on pe && [ ! -e "$WINEPREFIX/system.reg" ]; then
         echo "=== making a wine prefix in $WINEPREFIX"
         WINEDLLOVERRIDES='mscoree=;mshtml=' wine wineboot --init > "$OUT/wineboot.log" 2>&1 || { tail -5 "$OUT/wineboot.log"; exit 2; }
         if command -v wineserver > /dev/null; then wineserver -w; fi
@@ -143,19 +167,25 @@ STAGED0=$(staged)
 run deps-locked '^--locked: lib/ and cyrius\.lock are exactly what the tags resolve$' cyrius deps --locked
 stop_if_failed "lib/ or cyrius.lock is not what the pin resolves, and a build would write over it"
 
-# ── truth: the solvers held to a second method, and the model held to the solvers (plan §3.1) ───────────────────────
+# ── truth, sweeps: the solvers held to a second method, and the model held to the solvers (plan §3.1) ───────────────
 TRUTH=0
-if group truth; then
+if group truth || group sweeps; then
     truth() { # one after another, since each fills the cores it is given
-        do_step truth-check nice -n 10 $PY scripts/oracle/truth_check.py --self-test --jobs "$JOBS"
-        do_step sweep nice -n 10 $PY scripts/oracle/sweep.py --jobs "$JOBS"
-        do_step sweep-undo nice -n 10 $PY scripts/oracle/sweep.py --undo --first --jobs "$JOBS"
+        if group truth; then
+            do_step truth-check nice -n 10 $PY scripts/oracle/truth_check.py --self-test --jobs "$JOBS"
+        fi
+        if group sweeps; then
+            do_step sweep nice -n 10 $PY scripts/oracle/sweep.py --jobs "$JOBS"
+            do_step sweep-undo nice -n 10 $PY scripts/oracle/sweep.py --undo --first --jobs "$JOBS"
+        fi
     }
     TRUTH=1
     truth &
-    BG+=('truth-check|^truth_check --self-test: ([1-9][0-9]*) of \1 planted faults caught$')
-    BG+=('sweep|^sweep: [1-9][0-9,]* cases, 0 wrong, 0 errors; ')
-    BG+=('sweep-undo|^sweep --undo: ([1-9][0-9]*) of \1 repairs are needed$')
+    if group truth; then BG+=('truth-check|^truth_check --self-test: ([1-9][0-9]*) of \1 planted faults caught$'); fi
+    if group sweeps; then
+        BG+=('sweep|^sweep: [1-9][0-9,]* cases, 0 wrong, 0 errors; ')
+        BG+=('sweep-undo|^sweep --undo: ([1-9][0-9]*) of \1 repairs are needed$')
+    fi
 fi
 
 # ── reference: the spec's record, the corpus, and what is accounted for ─────────────────────────────────────────────
@@ -199,7 +229,7 @@ spans_are() { # <step> [<number>]: its output opens so many spans, and closes as
 }
 modules=$(find src -name '*.cyr' ! -name main.cyr | wc -l)
 if group build; then
-    for t in elf aarch64 pe; do
+    for t in $TARGETS; do
         for_target $t build/gates/raasta
         run "build-$t" 'OK \(' cyrius build "${flag[@]}" src/main.cyr "$exe"
         clean "build-$t"
@@ -208,10 +238,12 @@ if group build; then
     if [ "$modules" -eq 0 ]; then
         skip "the bundle and its consumer (no module has landed: src/ holds the entry alone)"
     else
-        run distlib-check 'current: dist/raasta-parallel\.cyr' cyrius distlib --all --check
-        grep -aq 'current: dist/raasta\.cyr' "$OUT/steps/distlib-check.out" || fail "distlib-check (it did not look at both)" "$OUT/steps/distlib-check.out"
-        # It only warns of a name that nothing defines, and a consumer would meet it at a call.
-        ! grep -aq 'undefined' "$OUT/steps/distlib-check.out" || fail "distlib-check (the bundle uses a name nothing defines)" "$OUT/steps/distlib-check.out"
+        if on elf; then
+            run distlib-check 'current: dist/raasta-parallel\.cyr' cyrius distlib --all --check
+            grep -aq 'current: dist/raasta\.cyr' "$OUT/steps/distlib-check.out" || fail "distlib-check (it did not look at both)" "$OUT/steps/distlib-check.out"
+            # It only warns of a name that nothing defines, and a consumer would meet it at a call.
+            ! grep -aq 'undefined' "$OUT/steps/distlib-check.out" || fail "distlib-check (the bundle uses a name nothing defines)" "$OUT/steps/distlib-check.out"
+        fi
         # The bundle as a consumer takes it: included alone, built without a warning, and run, without spans and with them.
         cat > "$OUT/consumer.cyr" << 'EOF'
 include "dist/raasta.cyr"
@@ -253,7 +285,7 @@ fn main() {
 var r = main();
 sys_exit_group(r);
 EOF
-        for t in elf aarch64 pe; do
+        for t in $TARGETS; do
             for_target $t build/gates/consumer
             run "consumer-$t-build" 'OK \(' cyrius build "${flag[@]}" build/gates/consumer.cyr "$exe"
             clean "consumer-$t-build"
@@ -278,7 +310,7 @@ EOF
     # The examples, on the bundle as a consumer builds them: no warning, and on each target the output that the model gives.
     for e in docs/examples/*.expected; do
         e=$(basename "$e" .expected)
-        for t in elf aarch64 pe; do
+        for t in $TARGETS; do
             for_target $t "build/gates/$e"
             run "example-$e-$t-build" 'OK \(' cyrius build "${flag[@]}" "docs/examples/$e.cyr" "$exe"
             clean "example-$e-$t-build"
@@ -288,15 +320,21 @@ EOF
             fi
         done
     done
-    run doc-code-self-test '^doc_code --self-test: ([1-9]) of \1 cases pass$' $PY scripts/doc_code.py . --self-test
-    run doc-code '^doc code: [1-9][0-9]* blocks and [1-9][0-9]* manifests, 0 problems$' $PY scripts/doc_code.py .
+    if on elf; then
+        run doc-code-self-test '^doc_code --self-test: ([1-9]) of \1 cases pass$' $PY scripts/doc_code.py . --self-test
+        run doc-code '^doc code: [1-9][0-9]* blocks and [1-9][0-9]* manifests, 0 problems$' $PY scripts/doc_code.py .
+    fi
 fi
 
 # ── suites: ELF, aarch64 (qemu) and PE (wine), each plain and with --bounds ─────────────────────────────────────────
 if group suites; then
     suites=$(find tests -name '*.tcyr' | wc -l)
     told() { tr -d '\r' < "$1" | grep -avE '^note:|^ +note:'; } # a log less the compiler's own notes
-    for t in elf elf-bounds aarch64 aarch64-bounds win win-bounds; do
+    kinds=elf # what the others are held to
+    if on elf; then kinds="$kinds elf-bounds"; fi
+    if on aarch64; then kinds="$kinds aarch64 aarch64-bounds"; fi
+    if on pe; then kinds="$kinds win win-bounds"; fi
+    for t in $kinds; do
         flag=()
         case $t in aarch64* | win*) flag+=("--${t%-bounds}") ;; esac
         case $t in *-bounds) flag+=(--bounds) ;; esac
@@ -312,19 +350,24 @@ if group suites; then
     done
     # The suites again with the spans compiled in: each is built, on every way out of its function, and no result changes. What is
     # more than without them are the spans, and 1.1.0's one event.
-    run test-logging "^$suites passed, 0 failed\$" cyrius test -D RAASTA_LOGGING
-    clean test-logging
-    spans_are test-logging
-    if ! diff <(told "$OUT/steps/test-elf.out") <(told "$OUT/steps/test-logging.out" | grep -avE '\[(ENTER|EXIT)\] raasta::|\[WARN\] raasta::heightfield: no upward-facing') > "$OUT/steps/test-logging.diff"; then
-        fail "test-logging (its output differs from ELF's)" "$OUT/steps/test-logging.diff"
+    if on elf; then
+        run test-logging "^$suites passed, 0 failed\$" cyrius test -D RAASTA_LOGGING
+        clean test-logging
+        spans_are test-logging
+        if ! diff <(told "$OUT/steps/test-elf.out") <(told "$OUT/steps/test-logging.out" | grep -avE '\[(ENTER|EXIT)\] raasta::|\[WARN\] raasta::heightfield: no upward-facing') > "$OUT/steps/test-logging.diff"; then
+            fail "test-logging (its output differs from ELF's)" "$OUT/steps/test-logging.diff"
+        fi
     fi
 fi
 
 # ── probes: P1, P3, P5 and P6, and the correctly rounded functions (P2), on three targets ───────────────────────────
 if group probes; then
-    run probes '^probes: all pass$' bash scripts/probes/run.sh
-    run cr-verify '^cr_verify: [1-9][0-9,]* arguments on each of 3 targets, 0 problems$' $PY scripts/oracle/cr_verify.py --quick
-    run cr-verify-self-test '^cr_verify --self-test: the changed bit was reported in ([1-9]) of \1 functions$' $PY scripts/oracle/cr_verify.py --self-test
+    held=$TARGETS; on elf || held="elf $TARGETS" # what a platform prints is held to ELF's, and its bits to MPFR's too
+    run probes '^probes: all pass$' env TARGETS="$held" bash scripts/probes/run.sh
+    run cr-verify "^cr_verify: [1-9][0-9,]* arguments on each of $(wc -w <<< "$held") targets, 0 problems\$" $PY scripts/oracle/cr_verify.py --quick --targets "${held// /,}"
+    if on elf; then
+        run cr-verify-self-test '^cr_verify --self-test: the changed bit was reported in ([1-9]) of \1 functions$' $PY scripts/oracle/cr_verify.py --self-test
+    fi
 fi
 if group hygiene; then
     run hygiene '^hygiene: [1-9][0-9]* files .* 0 failures$' bash scripts/hygiene.sh
@@ -359,4 +402,5 @@ if [ "${#FAILED[@]}" -gt 0 ]; then
 fi
 left=
 for g in $GROUPS_ALL; do group "$g" || left="$left $g"; done
+if group build || group suites || group probes; then for t in $TARGETS_ALL; do on "$t" || left="$left $t"; done; fi
 if [ -n "$left" ]; then echo "=== passed, without:$left"; else echo "=== every gate passed"; fi

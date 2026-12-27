@@ -39,6 +39,12 @@ while read -r f; do
     grep -q 'fl_poison_enable()' "$f" || fail "$f calls fl_live_count and never fl_poison_enable: it counts nothing"
 done < <(grep -l 'fl_live_count()' tests/*.tcyr tests/*.fcyr)
 cyrius vet src/main.cyr > /dev/null 2>&1 || fail "vet src/main.cyr"
+# The jobs of CI are together the whole gate: each group, and each platform of those that go by one.
+planned=$(sed -n 's/^ *gates: "\(.*\)"$/\1/p' .github/workflows/ci.yml | while read -r args; do
+    read -ra words <<< "$args"
+    bash scripts/gates.sh "${words[@]}" --plan || echo "gates.sh does not know: $args"
+done | LC_ALL=C sort)
+[ "$planned" = "$(bash scripts/gates.sh --plan | LC_ALL=C sort)" ] || fail "ci.yml: its jobs are not the whole gate, each part once: $(LC_ALL=C comm -3 <(echo "$planned") <(bash scripts/gates.sh --plan | LC_ALL=C sort) | tr -s '\t\n' ' ')"
 # The parallel bundle is the library with one module more (ADR 003).
 modules_of() { awk -v "of=$1" '/^\[/ { on = $0 == of } on && /^ +"src\// { print $1 }' cyrius.cyml; }
 [ "$(modules_of '[lib.parallel]')" = "$(modules_of '[lib]')"$'\n''"src/parallel.cyr",' ] || fail "cyrius.cyml: [lib.parallel] is not [lib] with src/parallel.cyr"

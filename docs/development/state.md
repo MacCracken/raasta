@@ -49,7 +49,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M7: `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo` and `crowd`: all that moves | done 2026-12-26 |
 | M8: `parallel`, `debug_draw` and `soorat`: batches on several threads, debug drawing, and the overlays | done 2026-12-26 |
 | M9: the integration and doc tests, the examples, the guides and the release files | done 2026-12-27 (b5c16dc). **M9 is complete** |
-| `VERSION` 2.0.0, by the maintainer's word | done 2026-12-27, to be committed and tagged. Every group of the gate passes on this tree |
+| `VERSION` 2.0.0, by the maintainer's word | done 2026-12-27 (a11c20d), tagged and released on the same day |
 
 The split of M0 to M4 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
 written** (plan §5).
@@ -556,6 +556,12 @@ written** (plan §5).
 - **In the gate** 53 of 53 planted faults are caught, four of them new.
 - **M9 is complete.** `VERSION` followed on the same day, by the maintainer's word: "Set VERSION to 2.0.0, date the changelog, rebuild both bundles".
 
+### After the release, 2026-12-27
+
+- **2.0.0 is released**: tagged at a11c20d, and the release workflow published it.
+- **CI is split by platform**, at the maintainer's word. One job ran all three platforms, the probes, the benches and the fuzzers one after another, and took up to 16 minutes. Now seven jobs run at once, each with only the tools that it needs: Linux x86_64, Linux aarch64 (qemu), Windows (wine), the reference and hygiene, the solvers, the sweeps, and the benches, fuzzers and
+  coverage. `gates.sh --on <platform>` runs one platform alone, with ELF's plain run beside it, since the others' answers are held to it. `gates.sh --plan` says what would run, and hygiene holds the jobs of `ci.yml` to the whole of it. Together they run the 94 steps that one run has.
+
 ## Open questions
 
 None.
@@ -611,7 +617,7 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-**The tag `2.0.0`**, which is the maintainer's; then the zugot recipe, which needs the checksum of the released tarball, and the page in agnosticos. After it the audit and its repairs, and only then the bridges, 2.1.0 (plan §12).
+The zugot recipe, by the checksum of the released tarball, and the page in agnosticos. After them the audit and its repairs, and only then the bridges, 2.1.0 (plan §12).
 
 Floors above each other are `multilayer`'s: `RaastaPathCorridor` works on one mesh, whose polygons are taken to lie side by side (row 142).
 

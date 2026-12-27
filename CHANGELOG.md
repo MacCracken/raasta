@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Changed
+- **CI runs a job for each platform**, all at once: Linux x86_64, Linux aarch64 and Windows, and beside them the reference and hygiene, the solvers, the sweeps, and the benches, fuzzers and coverage. One job did all of the platforms one after another before, in up to 16 minutes. `scripts/gates.sh --on <platform>` runs one platform alone, and hygiene holds the jobs together to the whole gate. The library is the same
+
 ## [2.0.0] — 2026-12-27
 
 The port of the Rust crate 1.1.0 to Cyrius ([port plan](docs/development/raasta-port-plan.md)): every public item, test, benchmark and example but the bridges, accurate by two gates, and the same to the bit on x86_64, aarch64 and Windows.

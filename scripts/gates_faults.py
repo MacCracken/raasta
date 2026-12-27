@@ -6,7 +6,7 @@
 
 The maintainer's tree is only read, but for build/, which git ignores: there each copy has a folder of its own, with a link to ../hisab
 beside it. It runs the one group of the gate that the fault belongs to. A group that refuses its copy with nothing planted would
-refuse every fault, so each group first has to pass as it is. In a copy, the truth group is held to a few of its sweeps: that its
+refuse every fault, so each group first has to pass as it is. In a copy, the truth and sweeps groups are held to a few of theirs: that its
 checks see what is wrong in the solvers and the model is `truth_check.py --self-test`'s and `sweep.py --undo`'s to show.
 """
 import argparse
@@ -58,6 +58,7 @@ FAULTS = [
     ("hygiene", "nothing", [], None),
     ("last", "nothing", [], None),
     ("truth", "nothing", FEW, None),
+    ("sweeps", "nothing", FEW, None),
     ("build", "nothing but a new module", [*module(), ("$", None, "cyrius distlib --all")], None),
 
     ("hygiene", "a vendored file that was edited", [("lib/string.cyr", END, "# edited\n")], "deps-locked"),
@@ -121,6 +122,7 @@ FAULTS = [
     ("hygiene", "an abort path in a module", module(MODULE.replace("    return", "    if (side < 0.0) { panic(\"no\"); }\n    return")), "hygiene"),
     ("hygiene", "a module that includes another", module('include "src/main.cyr"\n\n' + MODULE), "hygiene"),
     ("hygiene", "a module that one bundle lacks", [("cyrius.cyml", '    "src/soorat.cyr",\n    "src/parallel.cyr",\n', '    "src/parallel.cyr",\n')], "hygiene"),
+    ("hygiene", "a platform that no job of CI runs", [(".github/workflows/ci.yml", "build,suites,probes --on pe", "build,suites,probes --on elf")], "hygiene"),
     ("hygiene", "a step that says nothing and exits 0", [("scripts/hygiene.sh", "set -u\n", "exit 0\n")], "hygiene (no verdict"),
     ("hygiene", "a step that writes into lib/", [("scripts/hygiene.sh", "set -u\n", "set -u\necho '# written' >> lib/string.cyr\n")], "lib/ or cyrius.lock changed"),
     ("hygiene", "a step that stages", [("$", None, "git init -q ."), ("scripts/hygiene.sh", "set -u\n", "set -u\ngit add README.md\n")], "the run changed what is staged"),
@@ -131,8 +133,8 @@ FAULTS = [
     ("last", "public functions that no test runs", [("src/idle.cyr", None, IDLE)], "coverage"),
 
     ("truth", "a solver that is wrong", [*FEW, ("scripts/oracle/truth/orca.py", "import ", "import nothing_of_the_kind, ")], "truth-check"),
-    ("truth", "a model without one of its repairs", [*FEW, ("scripts/oracle/model/rules.py", "PORT = Rules()", "PORT = Rules(hpa_scaled=False)")], "sweep "),
-    ("truth", "a repair that nothing shows to be needed", [*FEW, ("scripts/oracle/model/rules.py", "return replace(PORT, **{name: False})", "return PORT")],
+    ("sweeps", "a model without one of its repairs", [*FEW, ("scripts/oracle/model/rules.py", "PORT = Rules()", "PORT = Rules(hpa_scaled=False)")], "sweep "),
+    ("sweeps", "a repair that nothing shows to be needed", [*FEW, ("scripts/oracle/model/rules.py", "return replace(PORT, **{name: False})", "return PORT")],
      "sweep-undo"),
 ]
 

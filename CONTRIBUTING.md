@@ -73,8 +73,9 @@ wine, and CI runs the same script:
 
 ```bash
 bash scripts/gates.sh                   # everything; only this ends with "every gate passed"
-bash scripts/gates.sh --only suites     # some groups, by comma: reference truth build suites probes hygiene last
-bash scripts/gates.sh --without truth   # all but the solvers and sweeps, which take most of the time
+bash scripts/gates.sh --only suites     # some groups, by comma: reference truth sweeps build suites probes hygiene last
+bash scripts/gates.sh --without truth,sweeps    # all but the solvers and sweeps, which take most of the time
+bash scripts/gates.sh --only build,suites,probes --on aarch64    # one platform alone: elf, aarch64 or pe
 python3 -I -B scripts/gates_faults.py   # after a change to a gate: plants faults in copies, and each must be refused
 ```
 
