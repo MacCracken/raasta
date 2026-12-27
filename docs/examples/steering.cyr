@@ -1,0 +1,74 @@
+# steering.cyr — seek, arrive, obstacles, and several made one: 1.1.0's examples/steering.rs.
+#
+#   cyrius build docs/examples/steering.cyr build/steering && ./build/steering
+#
+# It prints steering.expected, which scripts/oracle/gen.py writes from the reference model.
+
+include "dist/raasta.cyr"
+include "docs/examples/shared.cyr"
+
+# Adds a steering output's velocity to the line, behind its name.
+fn say_velocity(name: cstring, out: *RaastaSteerOutput): i64 {
+    say(name);
+    say(" velocity ");
+    return say_pair(out.velocity.x, out.velocity.y, 2);
+}
+
+# Steers from one place in four ways.
+fn main(): i64 {
+    alloc_init();
+    var position: HVec2f;
+    var target: HVec2f;
+    var behavior: RaastaSteerBehavior;
+    put(&position, 10.0, 10.0);
+
+    var seek: RaastaSteerOutput;
+    raasta_steer_behavior_seek(&behavior, put(&target, 50.0, 50.0));
+    var e = raasta_compute_steer(&behavior, &position, 5.0, &seek);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    say_velocity("Seek:  ", &seek);
+    end_line();
+
+    # Slower and slower over the last five metres
+    var arrive: RaastaSteerOutput;
+    raasta_steer_behavior_arrive(&behavior, put(&target, 12.0, 12.0), 5.0);
+    e = raasta_compute_steer(&behavior, &position, 5.0, &arrive);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    say_velocity("Arrive:", &arrive);
+    say(", speed ");
+    say_fixed(raasta_steer_output_speed(&arrive), 2);
+    end_line();
+
+    # A disc dead ahead, which is passed on the right
+    var rock: RaastaObstacle;
+    var velocity: HVec2f;
+    var avoid: RaastaSteerOutput;
+    rock.center.x = 15.0;
+    rock.center.y = 10.0;
+    rock.radius = 2.0;
+    e = raasta_avoid_obstacles(&position, put(&velocity, 1.0, 0.0), &rock, 1, 10.0, 5.0, &avoid);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    say_velocity("Avoid: ", &avoid);
+    end_line();
+
+    # Both at once, and to keep clear counts three times as much
+    var both: RaastaWeightedSteer[2];
+    var blended: RaastaSteerOutput;
+    weigh(&both, &seek, 1.0);
+    weigh(&both + sizeof(RaastaWeightedSteer), &avoid, 3.0);
+    e = raasta_blend_weighted(&both, 2, 5.0, &blended);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    say_velocity("Blend: ", &blended);
+    end_line();
+    return 0;
+}
+
+# Makes `w` the output `out` with a weight.
+fn weigh(w: *RaastaWeightedSteer, out: *RaastaSteerOutput, weight: f64): i64 {
+    w.output = *out;
+    w.weight = weight;
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

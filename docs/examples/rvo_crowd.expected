@@ -1,0 +1,21 @@
+Initial positions:
+  Agent 0: (10.00, 0.00)
+  Agent 1: (7.07, 7.07)
+  Agent 2: (0.00, 10.00)
+  Agent 3: (-7.07, 7.07)
+  Agent 4: (-10.00, 0.00)
+  Agent 5: (-7.07, -7.07)
+  Agent 6: (-0.00, -10.00)
+  Agent 7: (7.07, -7.07)
+
+After 5 seconds of simulation:
+  Agent 0: (2.35, -0.00)
+  Agent 1: (1.66, 1.66)
+  Agent 2: (0.00, 2.35)
+  Agent 3: (-1.66, 1.66)
+  Agent 4: (-2.35, 0.00)
+  Agent 5: (-1.66, -1.66)
+  Agent 6: (-0.00, -2.35)
+  Agent 7: (1.66, -1.66)
+
+Minimum inter-agent distance: 1.80 (radius sum = 1.0)

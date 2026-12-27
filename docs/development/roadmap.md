@@ -1,8 +1,8 @@
 # Raasta Roadmap
 
-> **The port to Cyrius is under way** (M0 began 2026-12-22). 1.1.0 is the final Rust release; it stays on crates.io and receives no new
-> features. The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md), and progress is in [`state.md`](state.md). Nothing under
-> *Future* folds into the port (D17).
+> **The port to Cyrius is done** (M0 to M9, 2026-12-22 to 2026-12-27), and is 2.0.0. 1.1.0 is the final Rust release; it stays on crates.io and
+> receives no new features. The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md), and progress is in [`state.md`](state.md). Nothing
+> under *Future* went into the port (D17).
 
 ## 2.0.0 — the Cyrius port
 
@@ -36,7 +36,7 @@ Demand-gated — features added when consumers need them.
 - [ ] Predictive avoidance (velocity obstacles with time-to-collision ranking)
 - [ ] Navigation event system (path invalidated, waypoint reached, corridor breach)
 - [ ] WebAssembly target validation + optimization
-- [ ] C FFI bindings for non-Rust consumers
+- [ ] C FFI bindings for consumers in other languages
 
 ## Released (Rust)
 

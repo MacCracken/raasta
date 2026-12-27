@@ -1,0 +1,311 @@
+# integration.tcyr — 1.1.0's integration tests and the code of its documentation, on the bundle as a consumer takes it:
+# these call public names alone.
+
+include "dist/raasta.cyr"
+
+# Puts (x, y) at `out`.
+fn put(out: *HVec2f, x: f64, y: f64): *HVec2f {
+    out.x = x;
+    out.y = y;
+    return out;
+}
+
+# The address p as a point.
+fn point(p): *HVec2f { return p; }
+
+# The address p as a cell.
+fn cell(p): *RaastaGridPos { return p; }
+
+# The first and the last cell of a path are these.
+fn leads(path: *RaastaBuf, from: *RaastaGridPos, to: *RaastaGridPos): i64 {
+    if (path.len == 0) { return 0; }
+    var last = path.ptr + (path.len - 1) * sizeof(RaastaGridPos);
+    return raasta_grid_pos_eq(cell(path.ptr), from) == 1 && raasta_grid_pos_eq(cell(last), to) == 1;
+}
+
+# How far (x, y) is from p.
+fn far(p: *HVec2f, x: f64, y: f64): f64 {
+    var px: f64 = p.x;
+    var py: f64 = p.y;
+    return f64_sqrt((px - x) * (px - x) + (py - y) * (py - y));
+}
+
+# Adds a square with sides of `size`, its lowest corner at (x, 0), as polygon `id`, beside the `n` polygons at `beside`.
+fn square(m: *RaastaNavMesh, id, x: f64, size: f64, beside, n): i64 {
+    var corners: f32[8];
+    var poly: RaastaNavPoly;
+    corners[0] = x;
+    corners[1] = 0.0;
+    corners[2] = x + size;
+    corners[3] = 0.0;
+    corners[4] = x + size;
+    corners[5] = size;
+    corners[6] = x;
+    corners[7] = size;
+    raasta_nav_poly_init(&poly, 0);
+    poly.id = id;
+    var e = raasta_nav_poly_set(&poly, &corners, 4, beside, n);
+    if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_add_poly(m, &poly, 0); }
+    raasta_nav_poly_drop(&poly);
+    return assert_eq(e, RAASTA_ERR_NONE, "a square joins the mesh");
+}
+
+# rust tests/integration.rs: grid_pathfinding_end_to_end, grid_flow_field_end_to_end, smooth_grid_path
+fn grids() {
+    test_group("grids");
+    var grid: RaastaNavGrid;
+    var path: RaastaBuf;
+    var field: RaastaBuf;
+    var from = RaastaGridPos { 0, 0 };
+    var to = RaastaGridPos { 19, 19 };
+    raasta_nav_grid_init(&grid, 0);
+    raasta_buf_init(&path, 0);
+    raasta_buf_init(&field, 0);
+    assert_eq(raasta_nav_grid_new(&grid, 20, 20, 1.0), RAASTA_ERR_NONE, "a grid");
+    for (var y = 0; y < 18; y += 1) { raasta_nav_grid_set_walkable(&grid, 10, y, 0); }     # a wall with a gap
+    var e = raasta_nav_grid_find_path(&grid, &from, &to, &path, 0);
+    assert(e == RAASTA_ERR_NONE && leads(&path, &from, &to) == 1, "a path from corner to corner");
+    var open = 1;
+    for (var k = 0; k < path.len; k += 1) {
+        var p: *RaastaGridPos = cell(path.ptr + k * sizeof(RaastaGridPos));
+        open = open & raasta_nav_grid_is_walkable(&grid, p.x, p.y);
+    }
+    assert_eq(open, 1, "... over open cells alone");
+
+    e = raasta_nav_grid_new(&grid, 10, 10, 1.0);
+    to.x = 9;
+    to.y = 9;
+    e = e | raasta_nav_grid_flow_field(&grid, &to, &field, 0);
+    assert(e == RAASTA_ERR_NONE && field.len == 100, "a flow field");
+    var still = 0;
+    for (var k = 0; k < field.len; k += 1) {
+        var step: *RaastaGridPos = cell(field.ptr + k * sizeof(RaastaGridPos));
+        if (step.x == 0 && step.y == 0) { still = still + 1; }
+    }
+    var goal: *RaastaGridPos = cell(field.ptr + 99 * sizeof(RaastaGridPos));
+    assert(still == 1 && goal.x == 0 && goal.y == 0, "every cell has a step, but for the goal");
+
+    e = raasta_nav_grid_find_path(&grid, &from, &to, &path, 0);
+    var n = path.len;
+    var world = alloc(n * sizeof(HVec2f));
+    var smooth: RaastaBuf;
+    raasta_buf_init(&smooth, 0);
+    for (var k = 0; k < n; k += 1) {
+        var at = path.ptr + k * sizeof(RaastaGridPos);
+        raasta_nav_grid_grid_to_world(&grid, cell(at), point(world + k * sizeof(HVec2f)));
+    }
+    e = e | raasta_funnel_smooth(world, n, &smooth, 0);
+    assert(e == RAASTA_ERR_NONE && smooth.len > 1 && smooth.len <= n, "a smoothed path has no more points");
+    var last = smooth.ptr + (smooth.len - 1) * sizeof(HVec2f);
+    assert_eq(memeq(smooth.ptr, world, 8), 1, "... and begins where the path does");
+    assert_eq(memeq(last, world + (n - 1) * sizeof(HVec2f), 8), 1, "... and ends where it does");
+    raasta_buf_drop(&smooth);
+    raasta_buf_drop(&field);
+    raasta_buf_drop(&path);
+    return raasta_nav_grid_drop(&grid);
+}
+
+# rust tests/integration.rs: navmesh_pathfinding_end_to_end, corridor_smooth_pipeline, heightfield_to_navmesh_pipeline
+fn meshes() {
+    test_group("meshes");
+    var mesh: RaastaNavMesh;
+    var path: RaastaBuf;
+    var from: HVec2f;
+    var to: HVec2f;
+    var beside: i64[2];
+    raasta_nav_mesh_init(&mesh, 0);
+    raasta_buf_init(&path, 0);
+    beside[0] = 1;
+    square(&mesh, 0, 0.0, 2.0, &beside, 1);                # a corridor of three
+    beside[0] = 0;
+    beside[1] = 2;
+    square(&mesh, 1, 2.0, 2.0, &beside, 2);
+    beside[0] = 1;
+    square(&mesh, 2, 4.0, 2.0, &beside, 1);
+    var e = raasta_nav_mesh_find_path(&mesh, put(&from, 1.0, 1.0), put(&to, 5.0, 1.0), &path, 0);
+    assert(e == RAASTA_ERR_NONE && path.len == 3, "a path over three polygons");
+    assert(load64(path.ptr) == 0 && load64(path.ptr + 8) == 1 && load64(path.ptr + 16) == 2, "... in their order");
+
+    raasta_nav_mesh_new(&mesh);
+    beside[0] = 1;
+    square(&mesh, 0, 0.0, 10.0, &beside, 1);
+    beside[0] = 0;
+    square(&mesh, 1, 10.0, 10.0, &beside, 1);
+    var corridor: RaastaPathCorridor;
+    var found = 0;
+    raasta_path_corridor_init(&corridor, 0);
+    e = raasta_path_corridor_find(&corridor, &mesh, put(&from, 5.0, 5.0), put(&to, 15.0, 5.0), &found, 0);
+    assert(e == RAASTA_ERR_NONE && found == 1, "a corridor");
+    e = raasta_path_corridor_smooth_path(&corridor, &mesh, 0.0, &path, 0, 0);
+    assert(e == RAASTA_ERR_NONE && path.len == 2, "... whose string is straight");
+    assert(far(point(path.ptr), 5.0, 5.0) == 0.0 && far(point(path.ptr + 8), 15.0, 5.0) == 0.0, "... from end to end");
+    raasta_path_corridor_drop(&corridor);
+    raasta_buf_drop(&path);
+
+    var floor: f32[18];                                    # two triangles that face up: 20 by 20, at the height 0
+    for (var k = 0; k < 18; k += 1) { floor[k] = 0.0; }
+    floor[3] = 20.0;
+    floor[5] = 20.0;
+    floor[6] = 20.0;
+    floor[14] = 20.0;
+    floor[15] = 20.0;
+    floor[17] = 20.0;
+    var config: RaastaHeightfieldConfig;
+    raasta_heightfield_config_default(&config);
+    config.cell_size = 1.0;
+    config.cell_height = 0.5;
+    config.agent_height = 2.0;
+    config.agent_radius = 0.0;
+    config.min_region_area = 1;
+    e = raasta_bake_navmesh_from_geometry(&mesh, &floor, 2, &config, 0);
+    assert(e == RAASTA_ERR_NONE && raasta_nav_mesh_poly_count(&mesh) == 1, "a floor of two triangles is one polygon");
+    return raasta_nav_mesh_drop(&mesh);
+}
+
+# rust tests/integration.rs: path_result_types, dstar_dynamic_navigation
+fn paths() {
+    test_group("paths");
+    var result: RaastaPathResult;
+    var ends: f32[4];
+    ends[0] = 0.0;
+    ends[1] = 0.0;
+    ends[2] = 3.0;
+    ends[3] = 4.0;
+    raasta_path_result_init(&result, 0);
+    assert_eq(raasta_path_result_found(&result, &ends, 2, 0), RAASTA_ERR_NONE, "a result");
+    assert(result.status == RAASTA_PATH_STATUS_FOUND && raasta_path_result_is_found(&result) == 1, "... that is found");
+    assert(result.length == 5.0, "... of length 5");
+    raasta_path_result_not_found(&result);
+    assert_eq(raasta_path_result_is_found(&result), 0, "and one that is not");
+    raasta_path_result_drop(&result);
+
+    var grid: RaastaNavGrid;
+    var search: RaastaDStarLite;
+    var path: RaastaBuf;
+    var from = RaastaGridPos { 0, 0 };
+    var to = RaastaGridPos { 19, 19 };
+    raasta_nav_grid_init(&grid, 0);
+    raasta_dstar_lite_init(&search, 0);
+    raasta_buf_init(&path, 0);
+    var e = raasta_nav_grid_new(&grid, 20, 20, 1.0) | raasta_dstar_lite_new(&search, &grid, &from, &to, 0);
+    e = e | raasta_dstar_lite_compute_path(&search, &grid, 0) | raasta_dstar_lite_path(&search, &grid, &path, 0);
+    assert(e == RAASTA_ERR_NONE && path.len == 20, "D* Lite goes straight across an open grid");
+    for (var y = 0; y < 10; y += 1) {                      # where the agent was going to go
+        var shut = RaastaGridPos { 10, 0 };
+        shut.y = y;
+        raasta_nav_grid_set_walkable(&grid, 10, y, 0);
+        e = e | raasta_dstar_lite_update_cell(&search, &grid, &shut, 0);
+    }
+    e = e | raasta_dstar_lite_compute_path(&search, &grid, 0) | raasta_dstar_lite_path(&search, &grid, &path, 0);
+    assert(e == RAASTA_ERR_NONE && leads(&path, &from, &to) == 1, "... and round a wall that appears");
+    raasta_buf_drop(&path);
+    raasta_dstar_lite_drop(&search);
+    return raasta_nav_grid_drop(&grid);
+}
+
+# rust tests/integration.rs: steering_follow_path, formation_movement
+fn motion() {
+    test_group("motion");
+    var at: HVec2f;
+    var target: HVec2f;
+    var seek: RaastaSteerBehavior;
+    var out: RaastaSteerOutput;
+    var way: f32[6];
+    way[0] = 5.0;
+    way[1] = 0.0;
+    way[2] = 5.0;
+    way[3] = 5.0;
+    way[4] = 10.0;
+    way[5] = 5.0;
+    put(&at, 0.0, 0.0);
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < 3; k += 1) {
+        put(&target, way[2 * k], way[2 * k + 1]);
+        raasta_steer_behavior_seek(&seek, &target);
+        for (var tick = 0; tick < 100 && far(&at, target.x, target.y) >= 0.5; tick += 1) {
+            e = e | raasta_compute_steer(&seek, &at, 1.0, &out);
+            var x: f64 = at.x;
+            var y: f64 = at.y;
+            var vx: f64 = out.velocity.x;
+            var vy: f64 = out.velocity.y;
+            put(&at, x + vx * 0.1, y + vy * 0.1);
+        }
+    }
+    assert(e == RAASTA_ERR_NONE && far(&at, 10.0, 5.0) < 0.5, "an agent seeks its way along a path");
+
+    var shape: RaastaFormationShape;
+    var group: RaastaFormation;
+    var ahead: HVec2f;
+    raasta_formation_shape_init(&shape, 0);
+    raasta_formation_init(&group, 0);
+    raasta_formation_shape_line(&shape, 2.0);
+    e = raasta_formation_new(&group, &shape);
+    raasta_formation_update_leader(&group, put(&at, 10.0, 10.0), put(&ahead, 1.0, 0.0));
+    e = e | raasta_formation_slot_position(&group, 0, &target);
+    assert(e == RAASTA_ERR_NONE && far(&target, 10.0, 10.0) < 0.01, "the leader has the first slot");
+    var moving = 0;
+    put(&at, 0.0, 0.0);
+    for (var k = 1; k < 5; k += 1) {
+        e = e | raasta_formation_steer_to_slot(&group, &at, k, 5.0, &out);
+        moving = moving + (raasta_steer_output_speed(&out) > 0.0);
+    }
+    assert(e == RAASTA_ERR_NONE && moving == 4, "the others go to theirs");
+    raasta_formation_drop(&group);
+    return raasta_formation_shape_drop(&shape);
+}
+
+# The code of 1.1.0's documentation.
+# rust src/lib.rs: doc 20
+# rust src/mesh.rs: doc 1514
+fn documentation() {
+    test_group("the documentation's code");
+    var grid: RaastaNavGrid;
+    var path: RaastaBuf;
+    var from = RaastaGridPos { 0, 0 };
+    var to = RaastaGridPos { 9, 9 };
+    raasta_nav_grid_init(&grid, 0);
+    raasta_buf_init(&path, 0);
+    var e = raasta_nav_grid_new(&grid, 10, 10, 1.0);
+    raasta_nav_grid_set_walkable(&grid, 5, 3, 0);          # place a wall
+    e = e | raasta_nav_grid_find_path(&grid, &from, &to, &path, 0);
+    assert(e == RAASTA_ERR_NONE && path.len > 0, "a path past a wall");
+    raasta_buf_drop(&path);
+    raasta_nav_grid_drop(&grid);
+
+    var mesh: RaastaNavMesh;
+    var carver: RaastaObstacleCarver;
+    var disc: RaastaCarveShape;
+    var middle: HVec2f;
+    var id = 0;
+    var gone = 0;
+    raasta_nav_mesh_init(&mesh, 0);
+    raasta_obstacle_carver_init(&carver, 0);
+    square(&mesh, 0, 0.0, 10.0, 0, 0);
+    raasta_carve_shape_circle(&disc, put(&middle, 5.0, 5.0), 3.0);
+    e = raasta_obstacle_carver_add_obstacle(&carver, &mesh, &disc, &id, 0);
+    assert(e == RAASTA_ERR_NONE && raasta_obstacle_carver_is_blocked(&carver, 0) == 1, "an obstacle blocks a polygon");
+    e = raasta_obstacle_carver_remove_obstacle(&carver, &mesh, id, &gone, 0);
+    assert(e == RAASTA_ERR_NONE && gone == 1, "... it is taken out");
+    assert_eq(raasta_obstacle_carver_is_blocked(&carver, 0), 0, "... and the polygon is free");
+    raasta_obstacle_carver_drop(&carver);
+    return raasta_nav_mesh_drop(&mesh);
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    grids();
+    meshes();
+    paths();
+    motion();
+    documentation();
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

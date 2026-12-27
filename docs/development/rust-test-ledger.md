@@ -5,7 +5,7 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**718 of 744 tests, 55 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**730 of 744 tests, 55 of 55 benches, 4 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
@@ -17,7 +17,7 @@
 | M6 | 72 of 72 | 3 of 3 |  |
 | M7 | 145 of 145 | 9 of 9 |  |
 | M8 | 32 of 32 |  |  |
-| M9 | 0 of 12 |  | 0 of 4 |
+| M9 | 12 of 12 |  | 4 of 4 |
 | held | 0 of 14 |  |  |
 
 | File | Name | Milestone | Ported by |
@@ -754,18 +754,18 @@
 | `src/voxel.rs` | `huge_dimensions_do_not_panic` | M6 | `tests/voxel.tcyr:170` |
 | `src/voxel.rs` | `deserialize_validates_buffers` | M6 | `tests/voxel.tcyr:173` |
 | `src/voxel.rs` | `find_path_optimal_with_cheap_cells` | M6 | `tests/voxel.tcyr:130` |
-| `tests/integration.rs` | `grid_pathfinding_end_to_end` | M9 | — |
-| `tests/integration.rs` | `navmesh_pathfinding_end_to_end` | M9 | — |
-| `tests/integration.rs` | `grid_flow_field_end_to_end` | M9 | — |
-| `tests/integration.rs` | `path_result_types` | M9 | — |
-| `tests/integration.rs` | `steering_follow_path` | M9 | — |
-| `tests/integration.rs` | `smooth_grid_path` | M9 | — |
-| `tests/integration.rs` | `dstar_dynamic_navigation` | M9 | — |
-| `tests/integration.rs` | `heightfield_to_navmesh_pipeline` | M9 | — |
-| `tests/integration.rs` | `formation_movement` | M9 | — |
-| `tests/integration.rs` | `corridor_smooth_pipeline` | M9 | — |
-| `src/lib.rs` | `doc 20` | M9 | — |
-| `src/mesh.rs` | `doc 1514` | M9 | — |
+| `tests/integration.rs` | `grid_pathfinding_end_to_end` | M9 | `tests/integration.tcyr:53` |
+| `tests/integration.rs` | `navmesh_pathfinding_end_to_end` | M9 | `tests/integration.tcyr:108` |
+| `tests/integration.rs` | `grid_flow_field_end_to_end` | M9 | `tests/integration.tcyr:53` |
+| `tests/integration.rs` | `path_result_types` | M9 | `tests/integration.tcyr:165` |
+| `tests/integration.rs` | `steering_follow_path` | M9 | `tests/integration.tcyr:206` |
+| `tests/integration.rs` | `smooth_grid_path` | M9 | `tests/integration.tcyr:53` |
+| `tests/integration.rs` | `dstar_dynamic_navigation` | M9 | `tests/integration.tcyr:165` |
+| `tests/integration.rs` | `heightfield_to_navmesh_pipeline` | M9 | `tests/integration.tcyr:108` |
+| `tests/integration.rs` | `formation_movement` | M9 | `tests/integration.tcyr:206` |
+| `tests/integration.rs` | `corridor_smooth_pipeline` | M9 | `tests/integration.tcyr:108` |
+| `src/lib.rs` | `doc 20` | M9 | `tests/integration.tcyr:258` |
+| `src/mesh.rs` | `doc 1514` | M9 | `tests/integration.tcyr:259` |
 | `benches/benchmarks.rs` | `grid_astar_10x10` | M2 | `tests/grid.bcyr:114` |
 | `benches/benchmarks.rs` | `grid_astar_50x50` | M2 | `tests/grid.bcyr:124` |
 | `benches/benchmarks.rs` | `grid_astar_100x100` | M2 | `tests/grid.bcyr:174` |
@@ -821,7 +821,7 @@
 | `benches/benchmarks.rs` | `tiled_path_8x8_tiles_long` | M5 | `tests/tiled.bcyr:150` |
 | `benches/benchmarks.rs` | `tiled_path_32x32_tiles_short` | M5 | `tests/tiled.bcyr:155` |
 | `benches/benchmarks.rs` | `partial_path_50x50_blocked` | M2 | `tests/grid.bcyr:156` |
-| `examples/basic.rs` | `main` | M9 | — |
-| `examples/navmesh.rs` | `main` | M9 | — |
-| `examples/rvo_crowd.rs` | `main` | M9 | — |
-| `examples/steering.rs` | `main` | M9 | — |
+| `examples/basic.rs` | `main` | M9 | `docs/examples/basic.cyr` |
+| `examples/navmesh.rs` | `main` | M9 | `docs/examples/navmesh.cyr` |
+| `examples/rvo_crowd.rs` | `main` | M9 | `docs/examples/rvo_crowd.cyr` |
+| `examples/steering.rs` | `main` | M9 | `docs/examples/steering.cyr` |

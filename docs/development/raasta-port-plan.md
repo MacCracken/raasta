@@ -545,7 +545,7 @@ Compiling the first takes 0.25 s and the second 0.71 s.
 |---|---|---|---|---|---|
 | L1 | hisab | f32 vectors as records, with no allocation; `Vec2` first; each operation in f64 and rounded once | `hisab/docs/development/issues/archived/2026-12-02-no-f32-value-type-vector-tier.md`, from sharira; raasta's needs added 2026-12-20 | none needed | **closed in 3.6.0**: `HVec2f`, `HVec3f`, `hvec2f_*`, `hvec3f_*`. They cover every vector operation 1.1.0 uses but one, the component-wise `abs` of a normal in `mesh3d` (L4). Each result is the f32 nearest the exact value, which is stricter than what was asked |
 | L2 | hisab | the exact sign of a 2D orientation as a public function, safe on several threads | `hisab/docs/development/issues/archived/2026-12-20-exact-orientation-sign-is-private.md`, filed for raasta | none needed | **closed in 3.6.0**: `orient2d_sign`. It gives the right sign for §3.2's counterexample on three targets, and refuses a NaN. That it holds from several threads was hisab's measurement, and P5 confirms it on three targets |
-| L3 | hisab | a small bundle with the f32 vectors and `orient2d_sign` alone, for the 1.8 MB above | `hisab/docs/development/issues/2026-12-21-no-small-bundle-for-the-f32-vectors-and-orient2d-sign.md`, filed for raasta | none needed | **open, for later; blocks nothing.** An application can name the six modules in its own `[deps.hisab]` today: 524,824 bytes on aarch64 where the bundle gives 2,228,760. The migration guide says so |
+| L3 | hisab | a small bundle with the f32 vectors and `orient2d_sign` alone, for the 1.8 MB above | `hisab/docs/development/issues/2026-12-21-no-small-bundle-for-the-f32-vectors-and-orient2d-sign.md`, filed for raasta | none needed | **open, for later; blocks nothing.** An application can name the seven modules in its own `[deps.hisab]` today (six until M8's colours asked for `vecglam`): 1,704,896 bytes on aarch64 for a path over a grid, where the bundle gives 3,343,296. The migration guide has the manifest, and the gate builds it |
 | L4 | hisab | component-wise `abs` for the value-type vectors | `hisab/docs/development/issues/2026-12-21-no-component-wise-abs-for-value-type-vectors.md`, filed for raasta | three scalar `abs` in `mesh3d`, marked `UPSTREAM(L4)` | **open, for later; blocks nothing** |
 
 ---
@@ -583,6 +583,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-27**: the maintainer: "Do step 1, then stop: M9". M9 is done but for `VERSION`: the integration and doc tests, the four examples, the migration and usage guides, and the release workflow. A consumer
+  has to name hisab before raasta in its manifest, for a defect of the compiler's ([`port-parity.md`](port-parity.md)).
 - **2026-12-26**: the maintainer: "Do step 1, then stop: M8". M8 is done, in one part: batches on several threads, debug drawing and the overlays. It brought up no choice of method. Its differences from
   1.1.0 are rows 160 to 165. D6 is amended: the parallel bundle holds the whole library, since a bundle has to compile by itself.
 - **2026-12-26**: the maintainer: "Do step 1, then stop: M7", and on E9: "Push harder when close", by the formula "Add up, linear". M7 is done, in one part: steering, blending, following, agents, formations, ORCA

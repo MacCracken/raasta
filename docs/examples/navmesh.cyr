@@ -1,0 +1,88 @@
+# navmesh.cyr — a navmesh baked from an outline, a path over it, and its bytes: 1.1.0's examples/navmesh.rs.
+#
+#   cyrius build docs/examples/navmesh.cyr build/navmesh && ./build/navmesh
+#
+# It prints navmesh.expected, which scripts/oracle/gen.py writes from the reference model.
+
+include "dist/raasta.cyr"
+include "docs/examples/shared.cyr"
+
+# Bakes a mesh of an L, finds a path, and writes and reads the mesh.
+fn main(): i64 {
+    alloc_init();
+    var mesh: RaastaNavMesh;
+    var path: RaastaBuf;
+    var bytes: RaastaBuf;
+    raasta_nav_mesh_init(&mesh, 0);
+    raasta_buf_init(&path, 0);
+    raasta_buf_init(&bytes, 0);
+
+    # The corners of an L, counter-clockwise
+    var boundary: f32[12];
+    var corner = &boundary;
+    put(corner, 0.0, 0.0);
+    put(corner + 8, 20.0, 0.0);
+    put(corner + 16, 20.0, 10.0);
+    put(corner + 24, 10.0, 10.0);
+    put(corner + 32, 10.0, 20.0);
+    put(corner + 40, 0.0, 20.0);
+    var e = raasta_nav_mesh_bake(&mesh, &boundary, 6, 0);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    say("Baked navmesh: ");
+    say_count(raasta_nav_mesh_poly_count(&mesh));
+    say(" polygons");
+    end_line();
+
+    # The start lies on the border of both polygons, so the path begins in the one that has the goal too.
+    var start: HVec2f;
+    var goal: HVec2f;
+    e = raasta_nav_mesh_find_path(&mesh, put(&start, 5.0, 5.0), put(&goal, 5.0, 15.0), &path, 0);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    if (path.len == 0) {
+        println("No path found!");
+    } else {
+        say("Path found through ");
+        say_count(path.len);
+        say(" polygons:");
+        end_line();
+    }
+    for (var i = 0; i < path.len; i += 1) {
+        var id = load64(path.ptr + 8 * i);                 # the ids of the polygons, a word each
+        var poly: *RaastaNavPoly = raasta_nav_mesh_get_poly(&mesh, id);
+        if (poly == 0) { continue; }
+        var c: HVec2f;
+        raasta_nav_poly_centroid(poly, &c);
+        say("  [");
+        say_count(i);
+        say("] poly ");
+        say_count(id);
+        say(" — centroid ");
+        say_pair(c.x, c.y, 1);
+        end_line();
+    }
+
+    # Its bytes, which 1.x reads and writes too
+    e = raasta_nav_mesh_to_bytes(&mesh, &bytes);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    end_line();
+    say("Serialized: ");
+    say_count(bytes.len);
+    say(" bytes");
+    end_line();
+    var loaded: RaastaNavMesh;
+    raasta_nav_mesh_init(&loaded, 0);
+    e = raasta_nav_mesh_from_bytes(&loaded, bytes.ptr, bytes.len, 0);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    say("Deserialized: ");
+    say_count(raasta_nav_mesh_poly_count(&loaded));
+    say(" polygons");
+    end_line();
+    raasta_nav_mesh_drop(&loaded);
+    raasta_buf_drop(&bytes);
+    raasta_buf_drop(&path);
+    raasta_nav_mesh_drop(&mesh);
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -1,6 +1,6 @@
 # Contributing to Raasta
 
-Raasta is being ported from Rust to Cyrius ([port plan](docs/development/raasta-port-plan.md)). The Rust crate 1.1.0 is frozen
+Raasta was ported from Rust to Cyrius in 2.0.0 ([port plan](docs/development/raasta-port-plan.md)). The Rust crate 1.1.0 is frozen
 in `rust-old/` as the functional spec: it is read as text, never edited, compiled or run.
 
 ## Getting Started
@@ -86,6 +86,7 @@ python3 -I -B scripts/surface_parity.py .              # --list says what each i
 python3 -I -B scripts/rust_test_ledger.py .            # writes the ledger; --check only compares
 python3 -I -B scripts/upstream_ledger.py --check
 python3 -I -B scripts/doc_links.py .
+python3 -I -B scripts/doc_code.py .                    # the code and the manifests in the README and the guides
 python3 -I -B scripts/oracle/spec_facts.py --check .
 python3 -I -B scripts/oracle/gen.py --check .
 python3 -I -B scripts/oracle/gen.py --digests .

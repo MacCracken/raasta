@@ -24,8 +24,9 @@ dce = true
 stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "fnptr", "result", "math", "ganita", "float_text", "freelist", "bayan", "sakshi", "io"]
 
 # The f32 vector records and the exact orientation sign (D9, ADR 007). A production dependency: a consumer's own `cyrius
-# deps` brings it. The whole bundle and not single modules, because one program resolves hisab once: a library that named a
-# few modules and came first would leave the next one without the rest (port plan §5 step 3).
+# deps` brings it, but behind raasta, whose records need it in front, so a consumer names it first (the migration guide).
+# The whole bundle and not single modules, because one program resolves hisab once: a library that named a few modules and
+# came first would leave the next one without the rest (port plan §5 step 3).
 [deps.hisab]
 git = "https://github.com/MacCracken/hisab.git"
 tag = "3.6.0"

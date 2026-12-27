@@ -95,8 +95,8 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 | `rvo` | 2,183 | A, B, S | half-planes of pairs that meet, part, touch, overlap or share a spot; the best velocity for sets of half-planes, parallel, contradictory, out of reach and none, with limits from 0 to infinity; groups through ticks: rings, crossings, squeezes, piles, many small cells, and agents that are nowhere; and the two types' documents |
 | `crowd` | 1,062 | A, S | the same groups with cells that hold too many, at every density; and how many share a cell, on borders that a quotient cannot tell |
 | `debug_draw` | 813 | A, B | lines and points: meshes, those without corners or with bad ones among them; paths; grids of any size of cell, their open and closed cells, and flow fields that are whole, too short and too long, with steps of any length; and the three types' documents |
-| `soorat` | 1,048 | A, B | the five overlays of the same meshes, paths and fields, of crowds, and of clusters, over their own grid and over others; and their documents |
+| `soorat` | 1,072 | A, B | the five overlays of the same meshes, paths and fields, of crowds, and of clusters, over their own grid and over others; and their documents |
 | `parallel` | 456 | S | batches by each of the seven functions, on open, walled and dear ground and over meshes, some of whose requests have no path: the answers of the serial model in order, from three threads |
 
-`tests/parity.tcyr` replays every module that `modules.txt` lists but `logging`, which is `tests/logging.tcyr`'s, and fails on a row it does not know. `gen.py` also writes two files that are
-committed: `src/constants.cyr` and `tests/parity_const.cyr`.
+`tests/parity.tcyr` replays every module that `modules.txt` lists but `logging`, which is `tests/logging.tcyr`'s, and fails on a row it does not know. `gen.py` also writes files that are
+committed: `src/constants.cyr`, `tests/parity_const.cyr`, and what each example prints, `docs/examples/*.expected`, by the model (`emit/examples.py`).

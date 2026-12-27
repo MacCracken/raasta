@@ -582,6 +582,30 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## The release, M9
+
+**A consumer's first try failed.** Every suite and the gate's own consumer build in this repository, whose manifest names hisab, and so none had seen it: a project that names raasta alone does not build. `cyrius deps` resolves hisab, since raasta's manifest asks for it, and `cyrius build` puts it before the program, but behind raasta, and `struct field type 'HVec2f' is
+declared after its use`. An `include "lib/hisab.cyr"` in the bundle does not help, and that is a defect of the compiler's. Its guide says that a second include of the same file is skipped. But when a file that is included includes another, and the program itself includes that other one further down, it is the *first* that is skipped. In three files:
+
+```
+lib/zed.cyr     struct Zed { x: f32; }
+lib/uses.cyr    include "lib/zed.cyr"
+                struct Uses { z: Zed; }
+the program     include "lib/uses.cyr"
+                include "lib/zed.cyr"
+```
+
+`cycc` says that `Zed` is declared after its use, in 6.7.5 to 6.7.9 and in 6.7.24; without the program's own second line it builds. So a consumer names hisab before raasta, as badal's users do, and every manifest in the documents does so. `scripts/doc_code.py` builds each of them as a project, and its self-test has one in the wrong order,
+which must fail: when that self-test complains, the compiler is repaired, and the advice can go.
+
+**Two more claims were wrong when they were tried.** The plan has six modules of hisab that a consumer can name in place of its bundle. M8's colours are `HVec4f`s, so `vecglam` is needed too, and the leaf `ganita`. With them a path over a grid takes 1,704,896 bytes on aarch64 where the bundle gives 3,343,296, and 1,723,904 on PE where it gives 3,377,152. The gate builds that manifest too.
+
+**The examples** print what 1.1.0's print, line for line, with the port's answers. In `navmesh` the start lies on the border of the two polygons of an L, and so the path has one polygon, the one that holds the goal too (row 53).
+
+**Every literal of the spec is accounted for.** `literals.py --complete` names 29 that appear in no ported file. Each was read: they are thresholds that register rows take away (45, 47, 69, 77, 90, 93 and 165 among them), or stand in a function that all modules share, or are generated constants.
+
+**The gate** passed on the finished tree, on x86_64, PE (wine) and aarch64 (qemu): 688,635 sweep cases with 0 wrong, each of the 78 repairs needed, 128 of 128 faults in the solvers caught, and 53 of 53 in the gate itself.
+
 ## Around the core, M8
 
 **What had no truth yet.** P4 had looked at the lengths along a path and at nothing else of these modules. So the truth came first here too: the edges of cells as exact rationals, arrows at 256 bits, the rectangle of a cluster from the cells that are in it, and what joins two from every step over their border. Its second method works in decimals and from the clusters' corners.

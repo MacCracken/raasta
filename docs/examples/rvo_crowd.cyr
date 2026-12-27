@@ -1,0 +1,88 @@
+# rvo_crowd.cyr — agents on a ring that all want to go to its middle, and keep clear of each other: 1.1.0's
+# examples/rvo_crowd.rs.
+#
+#   cyrius build docs/examples/rvo_crowd.cyr build/rvo_crowd && ./build/rvo_crowd
+#
+# It prints rvo_crowd.expected, which scripts/oracle/gen.py writes from the reference model.
+
+include "dist/raasta.cyr"
+include "docs/examples/shared.cyr"
+
+const AGENTS = 8;
+
+# Agent k of the group.
+fn agent(sim: *RaastaRvoSimulation, k): *RaastaRvoAgent {
+    var p = raasta_rvo_simulation_agent(sim, k);
+    return p;
+}
+
+# Prints where everybody is.
+fn say_agents(sim: *RaastaRvoSimulation): i64 {
+    for (var k = 0; k < AGENTS; k += 1) {
+        var a: *RaastaRvoAgent = agent(sim, k);
+        say("  Agent ");
+        say_count(k);
+        say(": ");
+        say_pair(a.position.x, a.position.y, 2);
+        end_line();
+    }
+    return 0;
+}
+
+# Puts them on the ring, lets five seconds pass, and measures how near two came.
+fn main(): i64 {
+    alloc_init();
+    var sim: RaastaRvoSimulation;
+    raasta_rvo_simulation_init(&sim, 0);
+    var e = raasta_rvo_simulation_new(&sim, 2.0);          # each looks two seconds ahead
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var k = 0; k < AGENTS; k += 1) {
+        var angle: f64 = 6.283185307179586 * f64_from(k) / f64_from(AGENTS);
+        var at: HVec2f;
+        put(&at, ganita_f64_cos_cr(angle) * 10.0, ganita_f64_sin_cr(angle) * 10.0);
+        var a: RaastaRvoAgent;
+        var idx = 0;
+        raasta_rvo_agent_new(&a, &at, 0.5, 2.0);           # half a metre across, two metres a second
+        e = raasta_rvo_simulation_add_agent(&sim, &a, &idx);
+        if (e != RAASTA_ERR_NONE) { return e; }
+        var x: f64 = at.x;
+        var y: f64 = at.y;
+        var away: f64 = f64_sqrt(x * x + y * y);
+        var wish: HVec2f;
+        put(&wish, -x / away * 2.0, -y / away * 2.0);      # to the middle, at full speed
+        e = raasta_rvo_simulation_set_preferred_velocity(&sim, idx, &wish);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+
+    println("Initial positions:");
+    say_agents(&sim);
+    for (var tick = 0; tick < 100; tick += 1) {
+        e = raasta_rvo_simulation_step(&sim, 0.05);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    end_line();
+    println("After 5 seconds of simulation:");
+    say_agents(&sim);
+
+    var least: f64 = F64_INFINITY;
+    for (var i = 0; i < AGENTS; i += 1) {
+        for (var j = i + 1; j < AGENTS; j += 1) {
+            var a: *RaastaRvoAgent = agent(&sim, i);
+            var b: *RaastaRvoAgent = agent(&sim, j);
+            var dx: f64 = a.position.x - b.position.x;
+            var dy: f64 = a.position.y - b.position.y;
+            var far: f64 = f64_sqrt(dx * dx + dy * dy);
+            if (far < least) { least = far; }
+        }
+    }
+    end_line();
+    say("Minimum inter-agent distance: ");
+    say_fixed(least, 2);
+    say(" (radius sum = 1.0)");
+    end_line();
+    raasta_rvo_simulation_drop(&sim);
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

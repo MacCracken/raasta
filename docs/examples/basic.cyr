@@ -1,0 +1,59 @@
+# basic.cyr — a path over a grid with walls: 1.1.0's examples/basic.rs.
+#
+#   cyrius build docs/examples/basic.cyr build/basic && ./build/basic
+#
+# It prints basic.expected, which scripts/oracle/gen.py writes from the reference model.
+
+include "dist/raasta.cyr"
+include "docs/examples/shared.cyr"
+
+# The address p as a cell.
+fn cell(p): *RaastaGridPos { return p; }
+
+# Finds a path from one corner to the other and prints it.
+fn main(): i64 {
+    alloc_init();
+    var grid: RaastaNavGrid;
+    var path: RaastaBuf;
+    raasta_nav_grid_init(&grid, 0);                        # 0: memory from the freelist
+    raasta_buf_init(&path, 0);
+
+    # A grid of 20 by 20 cells, and two walls
+    var e = raasta_nav_grid_new(&grid, 20, 20, 1.0);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var y = 0; y < 15; y += 1) { raasta_nav_grid_set_walkable(&grid, 10, y, 0); }
+    for (var x = 5; x < 20; x += 1) { raasta_nav_grid_set_walkable(&grid, x, 15, 0); }
+
+    var start = RaastaGridPos { 0, 0 };
+    var goal = RaastaGridPos { 19, 19 };
+    e = raasta_nav_grid_find_path(&grid, &start, &goal, &path, 0);
+    if (e != RAASTA_ERR_NONE) { return e; }                # only when memory runs out
+    if (path.len == 0) {
+        println("No path found!");
+    } else {
+        say("Path found! ");
+        say_count(path.len);
+        say(" steps");
+        end_line();
+    }
+    for (var i = 0; i < path.len; i += 1) {
+        var pos: *RaastaGridPos = cell(path.ptr + i * sizeof(RaastaGridPos));
+        var world: HVec2f;
+        raasta_nav_grid_grid_to_world(&grid, pos, &world);
+        say("  [");
+        say_count(i);
+        say("] grid(");
+        say_count(pos.x);
+        say(", ");
+        say_count(pos.y);
+        say(") -> world");
+        say_pair(world.x, world.y, 1);
+        end_line();
+    }
+    raasta_buf_drop(&path);
+    raasta_nav_grid_drop(&grid);
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

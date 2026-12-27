@@ -71,6 +71,7 @@ FAULTS = [
     # The bridge is held until 2.1.0 (D19): this is a fault only until it has landed.
     ("reference", "a module said to have landed", [("scripts/oracle/milestones.py", "LANDED = [", 'LANDED = ["bridge.rs", ')], "surface-parity"),
     ("reference", "a test that nothing ports", [("tests/parallel.tcyr", "# rust src/parallel.rs: parallel_many_requests", "# parallel_many_requests")], "test-ledger "),
+    ("reference", "an example that is gone", [("$", None, "rm docs/examples/steering.cyr")], "test-ledger "),
     ("reference", "a test that ports nothing of the spec", [("tests/raasta.tcyr", "# The stdlib links.", "# rust src/grid.rs: no_such_test")], "test-ledger "),
     ("reference", "a ledger that is not current", [("docs/development/rust-test-ledger.md", "of 744 tests", "of 745 tests")], "test-ledger "),
     ("reference", "a Rust time that was not recorded", [("docs/benchmarks-rust-v-cyrius.md", "| 5,652 |", "| 5,562 |")], "test-ledger "),
@@ -93,6 +94,9 @@ FAULTS = [
     ("build", "a parallel bundle that was edited", [("dist/raasta-parallel.cyr", END, "# edited\n")], "distlib-check"),
     ("build", "a batch that leaves out every second request", [("src/parallel.cyr", "atomic_fetch_add(next, 1)", "atomic_fetch_add(next, 2)"), ("$", None, "cyrius distlib --all")],
      "parallel-elf "),
+    ("build", "an example that prints something else", [("docs/examples/basic.cyr", "Path found! ", "Path found: ")], "example-basic-elf (its output"),
+    ("build", "code in a guide that does not hold", [("README.md", "if (path.len != 1) { return 1; }", "if (path.len != 2) { return 1; }")], "doc-code "),
+    ("build", "a manifest that brings hisab too late", [("README.md", "modules = [\"dist/hisab.cyr\"]\n\n[deps.raasta]", "modules = [\"dist/hisab.cyr\"]\nscope = \"test\"\n\n[deps.raasta]")], "doc-code "),
     ("build", "a bundle that does not read RAASTA_LOG", [("src/logging.cyr", "getenv(\"RAASTA_LOG\")", "0"), ("$", None, "cyrius distlib --all")], "logging-elf "),
     ("build", "a span that stays open", [("src/logging.cyr", "    defer { sakshi_span_exit_at(SK_INFO); }\n    return _raasta_log_level;", "    return _raasta_log_level;"),
                                          ("$", None, "cyrius distlib --all")], "logging-elf (2 spans open and 1 close"),

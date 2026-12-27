@@ -8,7 +8,8 @@
 
 Generated and committed:
 - src/constants.cyr: what Rust's std gives 1.1.0. 1.1.0's own constants join with the modules that use them;
-- tests/parity_const.cyr, which reads each constant back for the replay.
+- tests/parity_const.cyr, which reads each constant back for the replay;
+- docs/examples/*.expected, what each example prints (emit/examples.py).
 No Rust is run.
 
 The golden modules, one tests/golden/<name>.tsv each, replayed by tests/parity.tcyr, and `logging` by tests/logging.tcyr. modules.txt lists them:
@@ -35,6 +36,7 @@ sys.path.insert(0, str(HERE))
 
 from emit import batch as emit_batch, dstar as emit_dstar, grid as emit_grid, grid_search as emit_search, incremental as emit_incremental  # noqa: E402
 from emit import draw as emit_draw  # noqa: E402
+from emit import examples as emit_examples  # noqa: E402
 from emit import heightfield as emit_heightfield  # noqa: E402
 from emit import hpa as emit_hpa, influence as emit_influence, json as emit_json, logging as emit_logging, path as emit_path, query as emit_query  # noqa: E402
 from emit import collider_nav as emit_colliders  # noqa: E402
@@ -234,7 +236,8 @@ def text_rows():
 # ── files ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 # Every committed generated file: path → its text's maker. literals.py reads this table.
-COMMITTED = {"src/constants.cyr": constants_file, "tests/parity_const.cyr": parity_const}
+COMMITTED = {"src/constants.cyr": constants_file, "tests/parity_const.cyr": parity_const,
+             **{f"docs/examples/{n}.expected": lambda n=n: emit_examples.text(n) for n in emit_examples.NAMES}}
 MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json.emit, emit_path.emit, emit_logging.emit, emit_grid.emit,
            emit_search.emit, emit_query.emit, emit_influence.emit, emit_dstar.emit, emit_incremental.emit, emit_batch.emit, emit_hpa.emit,
            emit_triangulate.emit, emit_mesh.emit, emit_offmesh.emit, emit_mesh_search.emit, emit_mesh_carve.emit,

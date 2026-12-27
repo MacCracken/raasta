@@ -1,0 +1,52 @@
+# shared.cyr — what the examples share: a line that the say_* functions build up and end_line prints, with Rust's number
+# formats.
+
+var _say_line: i64[32];                                    # 256 bytes
+var _say_len = 0;
+
+# Adds `n` bytes to the line.
+fn _say_bytes(p, n): i64 {
+    if (_say_len + n > 255) { return 0; }
+    memcpy(&_say_line + _say_len, p, n);
+    _say_len = _say_len + n;
+    return 0;
+}
+
+# Adds a text.
+fn say(s: cstring): i64 { return _say_bytes(s, strlen(s)); }
+
+# Adds x with `places` decimals: Rust's `{:.2}`.
+fn say_fixed(x: f64, places): i64 {
+    var text[400];
+    return _say_bytes(&text, fmt_float_fixed_buf(load64(&x), &text, places));
+}
+
+# Adds the two numbers, `(x, y)`, with `places` decimals.
+fn say_pair(x: f64, y: f64, places): i64 {
+    say("(");
+    say_fixed(x, places);
+    say(", ");
+    say_fixed(y, places);
+    return say(")");
+}
+
+# Adds a whole number.
+fn say_count(n): i64 {
+    var text[24];
+    return _say_bytes(&text, fmt_int_buf(n, &text));
+}
+
+# Prints the line and starts another.
+fn end_line(): i64 {
+    store8(&_say_line + _say_len, 0);
+    println(&_say_line);
+    _say_len = 0;
+    return 0;
+}
+
+# Puts (x, y) at `out`, and returns it.
+fn put(out: *HVec2f, x: f64, y: f64): *HVec2f {
+    out.x = x;
+    out.y = y;
+    return out;
+}

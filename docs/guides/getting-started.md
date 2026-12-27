@@ -1,7 +1,6 @@
-# Getting started with raasta
+# Working on raasta
 
-Raasta is mid-port from Rust to Cyrius. What has landed so far is the foundation the navigation modules stand on, and the 2D
-grid with A\* and its variants. This guide covers building the tree, finding a first path, and adding a module. The Rust crate's guides are in [`rust-old/docs/guides/`](../../rust-old/docs/guides/).
+This guide covers building the tree, where things are, and adding a module. To use the library, read [Using raasta](usage.md) and the [migration guide](migration-2.0.md).
 
 ## Build
 
@@ -16,34 +15,20 @@ With `-D RAASTA_LOGGING`, a build has 1.1.0's spans, and `RAASTA_LOG=info` shows
 
 The corpus is generated and never committed, so a fresh checkout has none, and `tests/parity.tcyr` fails until it is written.
 
-## A first path
+The [examples](../examples/) run as they are from the root of this repository:
 
-```cyrius
-include "dist/raasta.cyr"
-
-fn main(): i64 {
-    alloc_init();
-    var grid: RaastaNavGrid;
-    var path: RaastaBuf;
-    raasta_nav_grid_init(&grid, 0);                    # 0: memory from the freelist
-    raasta_buf_init(&path, 0);
-    var e = raasta_nav_grid_try_new(&grid, 8, 8, 1.0, 0);
-    raasta_nav_grid_block_rect(&grid, 4, 0, 4, 6);     # a wall with a gap at its end
-    var start = RaastaGridPos { 0, 0 };
-    var goal = RaastaGridPos { 7, 0 };
-    if (e == RAASTA_ERR_NONE) { e = raasta_nav_grid_find_path(&grid, &start, &goal, &path, 0); }
-    print_num(path.len);                               # its cells, both ends counted; 0 when there is no path
-    println("");
-    raasta_buf_drop(&path);
-    raasta_nav_grid_drop(&grid);
-    return e;
-}
-
-var r = main();
-sys_exit_group(r);
+```sh
+cyrius build docs/examples/basic.cyr build/basic && ./build/basic
 ```
 
-`path` holds `RaastaGridPos` records. A function that allocates returns a `RAASTA_ERR_*` code, and "no path" is no error.
+| Example | Shows |
+|---|---|
+| `basic` | a grid with walls, and a path over it |
+| `navmesh` | a mesh baked from an outline, a path over it, and its bytes |
+| `rvo_crowd` | eight agents who all want to go to the same place |
+| `steering` | seek, arrive, an obstacle, and several made one |
+
+Each prints its `.expected` file, which comes from the reference model, and the gates compare the two on three targets.
 
 ## Layout
 

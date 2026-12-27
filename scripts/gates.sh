@@ -174,9 +174,9 @@ if group reference; then
     beside literals-self-test 'cases pass$' $PY scripts/literals.py --self-test
     beside literals '^literals --check: .* 0 problems$' $PY scripts/literals.py --check .
     beside surface-self-test 'ok \(' $PY scripts/surface_parity.py --self-test
-    beside surface-parity '^surface parity: .* 0 problems$' $PY scripts/surface_parity.py .
+    beside surface-parity '^surface parity: .* 0 problems$' $PY scripts/surface_parity.py . --complete
     beside test-ledger-self-test 'ok \(' $PY scripts/rust_test_ledger.py --self-test
-    beside test-ledger '^rust test ledger: .* 0 problems$' $PY scripts/rust_test_ledger.py . --check
+    beside test-ledger '^rust test ledger: .* 0 problems$' $PY scripts/rust_test_ledger.py . --complete
     beside upstream-self-test 'ok \(' $PY scripts/upstream_ledger.py --self-test
     beside upstream-ledger '^upstream ledger: [1-9][0-9]* rows, 0 problems' $PY scripts/upstream_ledger.py --check
     beside doc-links-self-test 'ok \(' $PY scripts/doc_links.py --self-test
@@ -275,6 +275,21 @@ EOF
             spans_are "logging-$t-off" 0
         done
     fi
+    # The examples, on the bundle as a consumer builds them: no warning, and on each target the output that the model gives.
+    for e in docs/examples/*.expected; do
+        e=$(basename "$e" .expected)
+        for t in elf aarch64 pe; do
+            for_target $t "build/gates/$e"
+            run "example-$e-$t-build" 'OK \(' cyrius build "${flag[@]}" "docs/examples/$e.cyr" "$exe"
+            clean "example-$e-$t-build"
+            run "example-$e-$t" '.' "${how[@]}" "$exe"
+            if ! diff <(tr -d '\r' < "$OUT/steps/example-$e-$t.out") "docs/examples/$e.expected" > "$OUT/steps/example-$e-$t.diff"; then
+                fail "example-$e-$t (its output is not docs/examples/$e.expected)" "$OUT/steps/example-$e-$t.diff"
+            fi
+        done
+    done
+    run doc-code-self-test '^doc_code --self-test: ([1-9]) of \1 cases pass$' $PY scripts/doc_code.py . --self-test
+    run doc-code '^doc code: [1-9][0-9]* blocks and [1-9][0-9]* manifests, 0 problems$' $PY scripts/doc_code.py .
 fi
 
 # ── suites: ELF, aarch64 (qemu) and PE (wine), each plain and with --bounds ─────────────────────────────────────────

@@ -12,7 +12,7 @@ differs.
 ## Decision
 
 Every observable difference from 1.1.0 has a row here. An item of 1.1.0's public surface with neither a Cyrius counterpart
-nor a row fails the surface gate. `docs/guides/migration-2.0.md` (M9) is written from this register. The classes are in the
+nor a row fails the surface gate. [The migration guide](../guides/migration-2.0.md) is written from this register. The classes are in the
 [port plan](../development/raasta-port-plan.md) §6.1.
 
 ### The API

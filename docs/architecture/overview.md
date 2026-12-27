@@ -2,10 +2,10 @@
 
 > Raasta — navigation and pathfinding for the AGNOS ecosystem
 
-Raasta is mid-port from Rust to Cyrius. This page gives the Cyrius library's planned modules, then the map of the Rust 1.1.0 crate they
-are ported from. What has landed is in [`state.md`](../development/state.md).
+Raasta was ported from Rust to Cyrius in 2.0.0. This page gives the Cyrius library's modules, then the map of the Rust 1.1.0 crate that they
+are ported from.
 
-## Module map: Cyrius 2.0.0 (planned)
+## Module map: Cyrius 2.0.0
 
 One bundle, `dist/raasta.cyr`; and `dist/raasta-parallel.cyr`, the same with `parallel`, for programs that want threads
 ([ADR 003](../adr/003-feature-gated-parallel.md)). The order is the dependency order in `cyrius.cyml` `[lib]`, and no `src/` file includes another.

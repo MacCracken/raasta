@@ -48,7 +48,7 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M6: `region_mesh`, `collider_nav`, `heightfield` and `voxel`: meshes from colliders and from triangles, and volumes | done 2026-12-26 |
 | M7: `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo` and `crowd`: all that moves | done 2026-12-26 |
 | M8: `parallel`, `debug_draw` and `soorat`: batches on several threads, debug drawing, and the overlays | done 2026-12-26 |
-| M9 | — |
+| M9: the integration and doc tests, the examples, the guides and the release files | done 2026-12-27. `VERSION` waits for the maintainer |
 
 The split of M0 to M4 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
 written** (plan §5).
@@ -544,12 +544,24 @@ written** (plan §5).
 - **Planted faults**: 646 of 666, and the other 20 change no answer. In the model the sweeps find 33 of 37; the other four are in what computes as 1.1.0 does. In the gate 49 of 49. See [`port-parity.md`](port-parity.md).
 - **M8 is complete**: all 101 items of its surface and all 32 of its tests. **With it every module of 1.1.0 is ported but the bridge**, which is held (D19).
 
+### M9, 2026-12-27
+
+- **Tests**: `integration.tcyr` has 1.1.0's ten integration tests and the code of its documentation, on the bundle and by public names alone.
+- **Examples**: 1.1.0's four, in `docs/examples/`. `scripts/oracle/emit/examples.py` writes what each prints from the model, and the gate compares it on three targets.
+- **Guides**: [migrating from 1.x](../guides/migration-2.0.md), written from the register, and [using raasta](../guides/usage.md), in the place of 1.1.0's usage guide. `scripts/doc_code.py` builds and runs all 15 pieces of code in the README and the guides, and builds the three manifests there as projects of their own.
+- **A consumer names hisab first.** The first try as a consumer did not build: `cyrius deps` brings hisab along, but behind raasta, whose records need it in front. See [`port-parity.md`](port-parity.md).
+- **The release workflow** is falak's: the source tarball, both bundles with their sidecars, and `SHA256SUMS`; a tag that is not `VERSION`, or without a section in the CHANGELOG, is refused.
+- **Complete**: the gate asks for the whole surface (951 of 951 items, and the bridge's 12 held), all 730 tests that are not the bridge's, all 55 bench twins and all four examples.
+- **In the gate** 53 of 53 planted faults are caught, four of them new.
+- **M9 is complete** but for `VERSION`.
+
 ## Open questions
 
 None.
 
 ## Filed upstream
 
+- **Not filed**: cyrius reads a file's include only at the last place that names it at top level, against its guide ([`port-parity.md`](port-parity.md), M9). It is why a consumer has to name hisab first.
 - **hisab**: L3, a small bundle for the f32 vectors and `orient2d_sign`; L4, component-wise `abs` (plan §10). Uncommitted in
   that repo. Neither blocks the port.
 
@@ -565,8 +577,8 @@ None.
 
 ## Tests
 
-Forty suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (66,535 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523), `hpa.tcyr` (211), `triangulate.tcyr` (104), `mesh.tcyr` (479), `offmesh.tcyr` (207), `mesh_search.tcyr` (361), `mesh_carve.tcyr` (281), `mesh_erode.tcyr` (165), `smooth.tcyr` (192), `corridor.tcyr` (214), `mesh3d.tcyr` (516), `tiled.tcyr` (3,312), `multilayer.tcyr` (451), `region_mesh.tcyr` (104), `collider_nav.tcyr` (147), `heightfield.tcyr` (897), `voxel.tcyr` (181), `steer.tcyr` (238), `blend.tcyr` (69), `agent.tcyr` (140), `formation.tcyr` (218), `rvo.tcyr` (2,524), `crowd.tcyr` (171), `debug_draw.tcyr` (73), `soorat.tcyr` (236), `parallel.tcyr` (283) and `logging.tcyr` (550 golden rows and 69 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+Forty-one suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (66,535 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523), `hpa.tcyr` (211), `triangulate.tcyr` (104), `mesh.tcyr` (479), `offmesh.tcyr` (207), `mesh_search.tcyr` (361), `mesh_carve.tcyr` (281), `mesh_erode.tcyr` (165), `smooth.tcyr` (192), `corridor.tcyr` (214), `mesh3d.tcyr` (516), `tiled.tcyr` (3,312), `multilayer.tcyr` (451), `region_mesh.tcyr` (104), `collider_nav.tcyr` (147), `heightfield.tcyr` (897), `voxel.tcyr` (181), `steer.tcyr` (238), `blend.tcyr` (69), `agent.tcyr` (140), `formation.tcyr` (218), `rvo.tcyr` (2,524), `crowd.tcyr` (171), `debug_draw.tcyr` (73), `soorat.tcyr` (236), `parallel.tcyr` (283), `integration.tcyr` (35, on the bundle) and `logging.tcyr` (550 golden rows and 69 assertions). `raasta.fcyr` fuzzes the foundation with memory that
 runs out, `json.fcyr` damages 105,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition. `grid_theta.fcyr` does the same for sight, legs and the paths at any angle over 4,000 more. `grid_flow.fcyr` holds the fields over 6,000 grids to least costs found by trying every step, and `influence.fcyr` keeps 3,000 maps
 beside a plain list of their values. `dstar.fcyr` changes 3,000 grids under an agent that moves, and holds each path and step to a plain solver. `batch.fcyr` runs 900 rounds of searches and batches over maps that change,
 with memory that runs out, and holds each answer to a plain solver. `hpa.fcyr` asks for paths over 1,300 graphs while their maps change, and holds each to what can be walked now. `triangulate.fcyr` cuts 12,000 outlines, simple and tangled, and joins
@@ -581,7 +593,7 @@ that a point's string is the shortest, and that an agent's keeps the distance th
 `draw.fcyr` draws on 700 grids and measures each arrow and square, holds clusters and what joins them to a walk over all cells, and damages 4,200 documents of six types. `parallel.fcyr` works on 2,400 batches of up to 48 requests with 1 to 9 threads, a third of them with memory that runs out, and holds each answer to the search made by itself.
 `raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr`, `hpa.bcyr`, `triangulate.bcyr`, `mesh.bcyr`, `mesh_search.bcyr`, `mesh_carve.bcyr`, `mesh_erode.bcyr`, `smooth.bcyr`, `tiled.bcyr`, `bake.bcyr` and `motion.bcyr` hold the bench twins.
 
-The Rust test ledger stands at 718 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). All 55 benches have their twins.
+The Rust test ledger stands at 730 of 744 (732 unit, 10 integration, 2 doc); the other 14 are the bridge's, which is held (D19). All 55 benches have their twins, and all four examples their counterparts.
 
 ## Dependencies
 
@@ -598,7 +610,7 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M9, the release of 2.0.0 (plan §7), on the maintainer's word: 1.1.0's ten integration tests and two doc tests, the four examples, `docs/guides/migration-2.0.md`, the release workflow, and `VERSION`.
+**2.0.0**: `VERSION`, the date in the CHANGELOG and the bundles' headers, with the maintainer's word; then the tag, which is the maintainer's; then the zugot recipe, which needs the checksum of the released tarball, and the page in agnosticos. After it the audit and its repairs, and only then the bridges, 2.1.0 (plan §12).
 
 Floors above each other are `multilayer`'s: `RaastaPathCorridor` works on one mesh, whose polygons are taken to lie side by side (row 142).
 
