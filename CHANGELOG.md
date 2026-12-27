@@ -4,9 +4,9 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [2.0.0] — 2026-12-27
 
-The port of the Rust crate 1.1.0 to Cyrius ([port plan](docs/development/raasta-port-plan.md)), which ships as 2.0.0: every public item, test, benchmark and example but the bridges, accurate by two gates, and the same to the bit on x86_64, aarch64 and Windows. `VERSION` stays at 1.1.0 until the maintainer sets it.
+The port of the Rust crate 1.1.0 to Cyrius ([port plan](docs/development/raasta-port-plan.md)): every public item, test, benchmark and example but the bridges, accurate by two gates, and the same to the bit on x86_64, aarch64 and Windows.
 
 ### Breaking
 

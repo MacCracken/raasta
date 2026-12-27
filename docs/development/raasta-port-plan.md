@@ -583,6 +583,7 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-27**: the maintainer: "Set VERSION to 2.0.0, date the changelog, rebuild both bundles". Done. The tag, the zugot recipe and the agnosticos page follow, and then the audit.
 - **2026-12-27**: the maintainer: "Do step 1, then stop: M9". M9 is done but for `VERSION`: the integration and doc tests, the four examples, the migration and usage guides, and the release workflow. A consumer
   has to name hisab before raasta in its manifest, for a defect of the compiler's ([`port-parity.md`](port-parity.md)).
 - **2026-12-26**: the maintainer: "Do step 1, then stop: M8". M8 is done, in one part: batches on several threads, debug drawing and the overlays. It brought up no choice of method. Its differences from
