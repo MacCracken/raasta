@@ -1,0 +1,257 @@
+# blend.tcyr — several steering outputs made one: 1.1.0's tests of blend.rs, and what the port adds, which is refusals,
+# weights of any size and sign, and documents. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/steer.cyr"
+include "src/blend.cyr"
+
+const MOST = 9;                                            # entries a list may have
+
+var plain = 0;                                             # MOST of RaastaWeightedSteer
+var ranked = 0;                                            # MOST of RaastaPrioritizedSteer
+var n = 0;                                                 # how many are in both
+var said: i64[2];                                          # the last answer
+var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The last answer.
+fn last(): *RaastaSteerOutput { return &said; }
+
+# Appends the output (x, y) with a priority and a weight to both lists.
+fn add(x: f64, y: f64, priority, weight: f64): i64 {
+    var a: *RaastaWeightedSteer = _raasta_weighted_at(plain + n * sizeof(RaastaWeightedSteer));
+    var b: *RaastaPrioritizedSteer = _raasta_prioritized_at(ranked + n * sizeof(RaastaPrioritizedSteer));
+    a.output.velocity.x = x;
+    a.output.velocity.y = y;
+    a.weight = weight;
+    b.output = a.output;
+    b.priority = priority;
+    b.weight = weight;
+    n = n + 1;
+    return 0;
+}
+
+# Whether the last answer is (x, y), but for a hair.
+fn is(x: f64, y: f64): i64 {
+    var gx: f64 = last().velocity.x;
+    var gy: f64 = last().velocity.y;
+    return f64_abs(gx - x) < 0.000001 && f64_abs(gy - y) < 0.000001;
+}
+
+# Blends the list by weight, and empties it.
+fn weigh(most: f64): i64 {
+    raasta_steer_output_new(last(), 7.0, 7.0);
+    var e = raasta_blend_weighted(plain, n, most, last());
+    n = 0;
+    return assert_eq(e, RAASTA_ERR_NONE, "a blend by weight");
+}
+
+# Blends the list by priority, and empties it.
+fn rank(most: f64, least: f64): i64 {
+    raasta_steer_output_new(last(), 7.0, 7.0);
+    var e = raasta_blend_priority(ranked, n, most, least, last());
+    n = 0;
+    return assert_eq(e, RAASTA_ERR_NONE, "a blend by priority");
+}
+
+# blend.rs's tests of weights.
+fn ported_weights() {
+    test_group("1.1.0's tests of weights");
+    # rust src/blend.rs: blend_empty, blend_single, blend_equal_weights, blend_unequal_weights
+    weigh(5.0);
+    assert_eq(is(0.0, 0.0), 1, "nothing");
+    add(3.0, 4.0, 0, 1.0);
+    weigh(10.0);
+    assert_eq(is(3.0, 4.0), 1, "one alone");
+    add(4.0, 0.0, 0, 1.0);
+    add(0.0, 4.0, 0, 1.0);
+    weigh(10.0);
+    assert_eq(is(2.0, 2.0), 1, "two alike");
+    add(10.0, 0.0, 0, 3.0);
+    add(0.0, 10.0, 0, 1.0);
+    weigh(100.0);
+    assert_eq(is(7.5, 2.5), 1, "one with three times the say");
+    # rust src/blend.rs: blend_clamps_to_max_speed, blend_zero_weights, blend_opposing_forces_cancel
+    add(100.0, 0.0, 0, 1.0);
+    weigh(5.0);
+    assert_eq(is(5.0, 0.0), 1, "held to the speed");
+    add(10.0, 0.0, 0, 0.0);
+    weigh(5.0);
+    assert_eq(is(0.0, 0.0), 1, "no weight");
+    add(5.0, 0.0, 0, 1.0);
+    add(-5.0, 0.0, 0, 1.0);
+    weigh(10.0);
+    assert_eq(is(0.0, 0.0), 1, "two against each other");
+    return 0;
+}
+
+# blend.rs's tests of priorities.
+fn ported_priorities() {
+    test_group("1.1.0's tests of priorities");
+    # rust src/blend.rs: priority_empty, priority_high_overrides_low, priority_falls_through
+    rank(5.0, 0.1);
+    assert_eq(is(0.0, 0.0), 1, "nothing");
+    add(5.0, 0.0, 0, 1.0);
+    add(0.0, 5.0, 1, 1.0);
+    rank(10.0, 0.1);
+    assert_eq(is(5.0, 0.0), 1, "the first goes first");
+    add(0.0, 0.0, 0, 1.0);
+    add(0.0, 5.0, 1, 1.0);
+    rank(10.0, 0.1);
+    assert_eq(is(0.0, 5.0), 1, "unless it asks for nothing");
+    # rust src/blend.rs: priority_same_level_blended, blend_priority_zero_threshold_falls_through_idle_group
+    add(4.0, 0.0, 0, 1.0);
+    add(0.0, 4.0, 0, 1.0);
+    rank(10.0, 0.1);
+    assert_eq(is(2.0, 2.0), 1, "two of one priority");
+    add(0.0, 0.0, 0, 1.0);
+    add(0.0, 5.0, 1, 1.0);
+    rank(10.0, 0.0);
+    assert_eq(is(0.0, 5.0), 1, "nothing is not more than a threshold of 0");
+    return 0;
+}
+
+# What the port adds.
+fn port_only() {
+    test_group("weights and priorities of any kind");
+    add(3.0, 4.0, 0, 0.00000001);
+    weigh(9.0);
+    assert_eq(is(3.0, 4.0), 1, "a small weight is one");
+    add(3.0, 4.0, 0, 1.0);
+    add(1.0, 4.0, 0, -1.0);
+    weigh(9.0);
+    assert_eq(is(0.0, 0.0), 1, "weights that add up to 0 say nothing");
+    add(3.0, 4.0, 0, 1.0);
+    add(1.0, 4.0, 0, -2.0);
+    weigh(9.0);
+    assert_eq(is(-1.0, 4.0), 1, "... and to less than 0 they do");
+    add(0.0, 0.0, 0, 1.0);
+    weigh(-1.0);
+    assert_eq(is(0.0, 0.0), 1, "no velocity is none at any limit");
+    var top = 4294967295;
+    add(9.0, 1.0, 0, 1.0);
+    add(0.0, 1.0, 1, 1.0);
+    rank(3.0, 3.0);
+    assert(is(0.0, 1.0) == 0, "a threshold at the limit can be passed");
+    add(1.0, 0.0, 3, 1.0);
+    add(2.0, 0.0, 1, 1.0);
+    add(3.0, 0.0, top, 1.0);
+    add(4.0, 0.0, 0, 1.0);
+    rank(9.0, 5.0);
+    assert_eq(is(3.0, 0.0), 1, "when none is fast enough it is the last");
+    add(1.0, 0.0, 3, 1.0);
+    add(6.0, 0.0, 1, 1.0);
+    add(7.0, 0.0, top, 1.0);
+    add(4.0, 0.0, 0, 1.0);
+    rank(9.0, 5.0);
+    assert_eq(is(6.0, 0.0), 1, "and else the first that is, in whatever order they come");
+    add(5.0, 0.0, 0, 1.0);
+    add(6.0, 0.0, 1, 1.0);
+    rank(9.0, 5.0);
+    assert_eq(is(6.0, 0.0), 1, "just the threshold is not more than it");
+    add(5.0, 0.0, 0, 1.0);
+    add(6.0, 0.0, 1, 0.0);
+    rank(9.0, 5.0);
+    assert_eq(is(0.0, 0.0), 1, "a last one without weight");
+    return 0;
+}
+
+# What is refused, with the answer left as it was.
+fn refusals() {
+    test_group("refusals");
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    raasta_steer_output_new(last(), 7.0, 8.0);
+    assert(raasta_blend_weighted(plain, -1, 5.0, last()) == bad && is(7.0, 8.0) == 1, "fewer than none");
+    assert(raasta_blend_priority(ranked, -1, 5.0, 1.0, last()) == bad && is(7.0, 8.0) == 1, "... by priority");
+    for (var k = 0; k < 2; k += 1) {
+        add(1.0, 1.0, 0, 1.0);
+        add(1.0, 1.0, 4294967296 * k - (k == 0), 1.0);
+        assert(raasta_blend_priority(ranked, 2, 5.0, 1.0, last()) == bad && is(7.0, 8.0) == 1,
+            "a priority that is no u32");
+        text.len = 0;
+        var second = _raasta_prioritized_at(ranked + sizeof(RaastaPrioritizedSteer));
+        assert(raasta_prioritized_steer_to_json(second, &text) == bad && text.len == 0, "... has no document");
+        n = 0;
+    }
+    return 0;
+}
+
+# Both records through their documents, with too little memory at first.
+fn documents() {
+    test_group("documents");
+    # rust src/blend.rs: blend_weighted_serde_roundtrip, blend_priority_serde_roundtrip
+    var a: RaastaWeightedSteer;
+    var b: RaastaPrioritizedSteer;
+    var err: RaastaError;
+    raasta_error_init(&err, bump_allocator());
+    var one = "{\"output\":{\"velocity\":[1.0,2.0]},\"weight\":0.5}";
+    var two = "{\"output\":{\"velocity\":[1.0,2.0]},\"priority\":3,\"weight\":0.5}";
+    a.weight = 9.0;
+    b.priority = 9;
+    fl_fail_after(0);
+    var e = raasta_weighted_steer_from_json(&a, one, strlen(one), &err);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && a.weight == 9.0, "no memory to read it with");
+    e = raasta_prioritized_steer_from_json(&b, two, strlen(two), &err);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && b.priority == 9, "... with a priority");
+    fl_fail_after(-1);
+    e = raasta_weighted_steer_from_json(&a, two, strlen(two), 0);
+    assert(e == RAASTA_ERR_NONE && a.weight == 0.5 && a.output.velocity.y == 2.0,
+        "what it does not know it passes over");
+    e = raasta_prioritized_steer_from_json(&b, one, strlen(one), &err);
+    assert(e == RAASTA_ERR_DESERIALIZE && b.priority == 9, "one without a priority is refused");
+    e = raasta_prioritized_steer_from_json(&b, two, strlen(two), 0);
+    assert(e == RAASTA_ERR_NONE && b.priority == 3 && b.weight == 0.5 && b.output.velocity.x == 1.0,
+        "and one with it read");
+    for (var room = 0; room < 3; room += 1) {
+        raasta_buf_drop(&text);
+        fl_fail_after(room);
+        e = raasta_weighted_steer_to_json(&a, &text);
+        fl_fail_after(-1);
+        assert(e == RAASTA_ERR_NONE || text.len == 0, "half of it is not left");
+        assert(room > 0 || e == RAASTA_ERR_OUT_OF_MEMORY, "no memory to write it to");
+        raasta_buf_drop(&text);
+        fl_fail_after(room);
+        e = raasta_prioritized_steer_to_json(&b, &text);
+        fl_fail_after(-1);
+        assert(e == RAASTA_ERR_NONE || text.len == 0, "... with a priority");
+        assert(room > 0 || e == RAASTA_ERR_OUT_OF_MEMORY, "... nor memory for that");
+    }
+    text.len = 0;
+    e = raasta_weighted_steer_to_json(&a, &text);
+    assert(e == RAASTA_ERR_NONE && text.len == strlen(one) && memeq(text.ptr, one, text.len) == 1, "it is written");
+    text.len = 0;
+    e = raasta_prioritized_steer_to_json(&b, &text);
+    assert(e == RAASTA_ERR_NONE && text.len == strlen(two) && memeq(text.ptr, two, text.len) == 1,
+        "... and so is that");
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&text, 0);
+    plain = alloc(MOST * sizeof(RaastaWeightedSteer));
+    ranked = alloc(MOST * sizeof(RaastaPrioritizedSteer));
+    ported_weights();
+    ported_priorities();
+    port_only();
+    refusals();
+    documents();
+    raasta_buf_drop(&text);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

@@ -2,7 +2,7 @@
 
 > **ACCEPTED, 2026-12-21**: the maintainer took D1–D21 (§0.2) and E1–E8 (§3.4) as proposed. Drafted 2026-12-20, and reviewed
 > 2026-12-21 against hisab 3.6.0 and cyrius 6.7.24 (§14). **M0 began on 2026-12-22**; [`state.md`](state.md) says how far it is.
-> Nothing upstream holds any milestone. E9 was found afterwards and is open; M7 needs it. E10–E14 were accepted on 2026-12-22, and E15–E19 on 2026-12-23. E20–E23
+> Nothing upstream holds any milestone. E9 was found afterwards, and decided on 2026-12-26. E10–E14 were accepted on 2026-12-22, and E15–E19 on 2026-12-23. E20–E23
 > were found on 2026-12-23 and accepted on 2026-12-25. E24 to E27 were found and accepted on 2026-12-24. So were E28 and E29.
 >
 > **The goal**, in the maintainer's words (2026-12-20): "Rust is taken as functionality and features - accuracy is the
@@ -244,7 +244,7 @@ measured again. The rates are the audit's.
 | S3 | the infeasible case | several answers are equally good; list order picks | an agent squeezed from both sides darts 2 m/s one way | the one nearest the preferred velocity: modelled in P4 |
 | S5 | positions of `Agent` and `RvoAgent` | add small steps in f32 | §3.2 | f64 state (D1) |
 | S6 | `avoid_obstacles` | a box test, documented as a ray | full force for an obstacle the ray misses | the ray |
-| S7 | `separation` | divides its own weighting out | the same force at 0.1 m and 4.9 m, documented as stronger when closer | **choice E9**, open |
+| S7 | `separation` | divides its own weighting out | the same force at 0.1 m and 4.9 m, documented as stronger when closer | **choice E9** |
 | S9–S13, S17 | blending, formations, crowds | fixed thresholds; no checks | a weight of 1e-8 gives no force; a zero cell size puts the whole crowd in one cell | relative tests; refused |
 | S16 | speed limit | f32 | 53 m/s over a limit of 2 on an adversarial set | f64: at most 1.1e-6 |
 
@@ -281,7 +281,7 @@ consumer sees gets a row in ADR 005 and a line in the migration guide.
 | E6 | Does walking to an off-mesh link cost anything? Its two end points are never read | **Yes**: the walk to its start and from its end is charged | free, as now |
 | E7 | Behaviour that is simple but does what it says: `evade` at equal speed gives no force; `Agent` reaches one waypoint a tick; `max_force` acts as a second speed limit | **Ported as it is**, and documented. Better forms come in 2.x | change it in 2.0.0 |
 | E8 | How long is a Theta\* shortcut? The documentation says "any-angle", but the code charges the grid length | **Its straight-line length**, as the published algorithm does. Routes get shorter, and turn at other cells | the grid length, documented |
-| E9 | **Open; needed by M7.** Does `separation` push harder when a neighbour is closer? The documentation says so, but the total is always `max_force`: closeness only weighs the direction among several neighbours | *Proposed:* **as it is, with the sentence corrected**, like E7. No document gives a formula for the size, so a new one would be invented here | scale the force by nearness, by a formula the maintainer picks |
+| E9 | Does `separation` push harder when a neighbour is closer? The documentation says so, but the total is always `max_force`: closeness only weighs the direction among several neighbours | **Yes** (2026-12-26). Each neighbour pushes with `max_force·(1 − distance/radius)`; the pushes add up, to `max_force` at most. Of three formulas the maintainer took the one that is steady at the radius and where neighbours balance | as it is, with the sentence corrected, which was proposed; the nearest neighbour alone deciding the size; the inverse square, with one more argument |
 
 **Found by P4 on the grids, and accepted by the maintainer, 2026-12-22.** Each changes a method or a meaning. The model has
 the accepted form, and 1.1.0's as an option. The measured differences are rows 38 to 42 of [ADR 005](../adr/005-port-api-divergences.md).
@@ -583,6 +583,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-26**: the maintainer: "Do step 1, then stop: M7", and on E9: "Push harder when close", by the formula "Add up, linear". M7 is done, in one part: steering, blending, following, agents, formations, ORCA
+  and crowds. Its differences from 1.1.0 are rows 153 to 159, beside rows 75 to 86 of P4. Three answers of the model were wrong and are corrected ([`port-parity.md`](port-parity.md)).
 - **2026-12-26**: the maintainer: "Do step 1, then stop: M6". M6 is done, in one part: cells made into polygons, colliders, heightfields and voxel volumes. It brought up no choice. Its
   differences from 1.1.0 are rows 150 to 152, how answers and refusals come out, beside rows 87 to 104 of P4. Two answers of the model were wrong and are corrected ([`port-parity.md`](port-parity.md)).
 - **2026-12-26**: M5's third part is done, and with it M5: the mesh in layers. It brought up no choice. Its differences from 1.1.0 are rows 147, how answers and refusals come out;

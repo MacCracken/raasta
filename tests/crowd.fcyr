@@ -1,0 +1,369 @@
+# crowd.fcyr — random crowds, and random half-planes, under `cyrius fuzz --poison=ab --bounds`.
+#
+# Each agent's neighbours are found again by looking at all, and its velocity is held against rivals: points about it,
+# in every direction, on each line and at each corner of two. None may keep to the lines better, or as well and be
+# nearer to what is wanted. How many share a cell is counted again too. Memory that runs out moves nobody, and a copy
+# goes the same way. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/steer.cyr"
+include "src/blend.cyr"
+include "src/follow.cyr"
+include "src/agent.cyr"
+include "src/rvo.cyr"
+include "src/crowd.cyr"
+
+const ROUNDS = 420;
+const MOST = 26;                   # agents
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var kinds: i64[8];                 # how often each kind of answer came up
+var planes: f64[78];               # three for each line that an agent keeps to: its normal, and its distance from 0
+var many = 0;                      # how many lines
+var group: *RaastaRvoSimulation = 0;
+var crowd: *RaastaCrowdSimulation = 0;
+var held: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };            # the agents before a step
+
+# The address p as a group.
+fn group_at(p): *RaastaRvoSimulation { return p; }
+
+# The address p as a crowd.
+fn crowd_at(p): *RaastaCrowdSimulation { return p; }
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# One in -n to n, in quarters.
+fn about(n): f64 { return f64_from(below(8 * n + 1) - 4 * n) / 4.0; }
+
+# Counts a broken promise, and says which the first few times.
+fn expect(kept, what: cstring): i64 {
+    if (kept == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Appends the line n·v ≥ c to the list, for a normal of any length but 0.
+fn line(nx: f64, ny: f64, c: f64): i64 {
+    var size: f64 = f64_sqrt(nx * nx + ny * ny);
+    planes[3 * many] = nx / size;
+    planes[3 * many + 1] = ny / size;
+    planes[3 * many + 2] = c / size;
+    many = many + 1;
+    return 0;
+}
+
+# The most by which (x, y) breaks a line, or 0.
+fn broken(x: f64, y: f64): f64 {
+    var worst: f64 = 0.0;
+    for (var k = 0; k < many; k += 1) {
+        var nx: f64 = planes[3 * k];
+        var ny: f64 = planes[3 * k + 1];
+        var c: f64 = planes[3 * k + 2];
+        worst = _raasta_max(worst, c - nx * x - ny * y);
+    }
+    return worst;
+}
+
+# How far the velocity (x, y) is from being beaten by the rival (rx, ry): above 0 the rival is better.
+fn beaten(x: f64, y: f64, rx: f64, ry: f64, wx: f64, wy: f64, limit: f64): i64 {
+    if (f64_sqrt(rx * rx + ry * ry) > limit) { return 0; }
+    var room: f64 = 0.000001 * (1.0 + f64_abs(x) + f64_abs(y));
+    var mine: f64 = broken(x, y);
+    var its: f64 = broken(rx, ry);
+    if (its < mine - 4.0 * room) { return 1; }
+    if (its > _raasta_max(mine - 4.0 * room, 0.0)) { return 0; }           # it may only be nearer by breaking more
+    var far: f64 = f64_sqrt((x - wx) * (x - wx) + (y - wy) * (y - wy));
+    var near: f64 = f64_sqrt((rx - wx) * (rx - wx) + (ry - wy) * (ry - wy));
+    return near < far - 40.0 * room;
+}
+
+# Holds the velocity (x, y) against its rivals.
+fn judge(x: f64, y: f64, wx: f64, wy: f64, limit: f64): i64 {
+    if (f64_is_finite(x) == 0 || f64_is_finite(y) == 0) { return expect(0, "a velocity is a number"); }
+    var size: f64 = f64_sqrt(x * x + y * y);
+    expect(size <= limit * 1.0000002, "no faster than the limit");
+    var worst: f64 = broken(x, y);
+    var free = worst <= 0.000004 * (1.0 + size);
+    kinds[free] = kinds[free] + 1;
+    var better = beaten(x, y, wx, wy, wx, wy, limit) + beaten(x, y, 0.0, 0.0, wx, wy, limit);
+    var want: f64 = f64_sqrt(wx * wx + wy * wy);
+    if (want > 0.0 && f64_is_finite(limit) == 1) {
+        better = better + beaten(x, y, wx / want * limit * 0.9999999, wy / want * limit * 0.9999999, wx, wy, limit);
+    }
+    for (var k = 0; k < 16; k += 1) {                      # about it, near and far
+        var up, over = _raasta_sin_cos(_RAASTA_TAU * f64_from(k) / 16.0);
+        var step: f64 = 0.001;
+        while (step < 9.0) {
+            better = better + beaten(x, y, x + step * over, y + step * up, wx, wy, limit);
+            step = step * 8.0;
+        }
+    }
+    for (var k = 0; k < many; k += 1) {                    # the nearest to what is wanted on each line, and corners
+        var nx: f64 = planes[3 * k];
+        var ny: f64 = planes[3 * k + 1];
+        var c: f64 = planes[3 * k + 2] + 0.000002;
+        var off: f64 = c - nx * wx - ny * wy;
+        better = better + beaten(x, y, wx + nx * off, wy + ny * off, wx, wy, limit);
+        for (var j = 0; j < k; j += 1) {
+            var mx: f64 = planes[3 * j];
+            var my: f64 = planes[3 * j + 1];
+            var b: f64 = planes[3 * j + 2] + 0.000002;
+            var turn: f64 = nx * my - ny * mx;
+            if (f64_abs(turn) < 0.001) { continue; }
+            better = better + beaten(x, y, (c * my - b * ny) / turn, (nx * b - mx * c) / turn, wx, wy, limit);
+        }
+    }
+    return expect(better == 0, "no rival is better");
+}
+
+# The k-th agent of the group.
+fn one_of(k): *RaastaRvoAgent { return _raasta_rvo_agent_at(raasta_rvo_simulation_agent(group, k)); }
+
+# The k-th agent before the step.
+fn old(k): *RaastaRvoAgent { return _raasta_rvo_agent_at(held.ptr + k * sizeof(RaastaRvoAgent)); }
+
+# Fills the list with the lines that agent i keeps to, found by looking at all.
+fn surround(i, n, tau: f64, far: f64, dt: f64): i64 {
+    var a: *RaastaRvoAgent = old(i);
+    many = 0;
+    if (_raasta_rvo_placed(a) == 0) { return 0; }
+    for (var k = 0; k < n; k += 1) {
+        var b: *RaastaRvoAgent = old(k);
+        if (k == i || _raasta_rvo_placed(b) == 0) { continue; }
+        var dx: f64 = b.position.x - a.position.x;
+        var dy: f64 = b.position.y - a.position.y;
+        if (dx * dx + dy * dy > far * far) { continue; }
+        var got: RaastaOrcaLine;
+        var at: HVec2d;
+        var order: f64 = 1.0;
+        if (k < i) { order = -1.0; }
+        _raasta_half_plane(a, b, 1.0 / tau, 1.0 / dt, order, &got, &at);
+        if (f64_is_finite(got.c) == 1) { line(got.x, got.y, got.c); }
+    }
+    if (many > 0) { kinds[2] = kinds[2] + 1; }
+    return 0;
+}
+
+# How many agents were in the cell of agent i, whose side is a power of 2.
+fn count(i, n, size: f64): i64 {
+    var a: *RaastaRvoAgent = old(i);
+    var all = 0;
+    if (_raasta_rvo_placed(a) == 0) { return 0; }
+    for (var k = 0; k < n; k += 1) {
+        var b: *RaastaRvoAgent = old(k);
+        if (_raasta_rvo_placed(b) == 0) { continue; }
+        var there = f64_floor(b.position.x / size) == f64_floor(a.position.x / size);
+        if (there == 1 && f64_floor(b.position.y / size) == f64_floor(a.position.y / size)) { all = all + 1; }
+    }
+    return all;
+}
+
+# Adds a random agent. Some have no limit, some want nothing that is a number, and some are nowhere.
+fn join(ground, spot): i64 {
+    var a: RaastaRvoAgent;
+    var p: HVec2f;
+    p.x = about(ground);
+    p.y = about(ground);
+    if (spot == 1) {
+        p.x = 0.5;
+        p.y = 0.5;
+    }
+    var most: f64 = f64_from(1 + below(8)) / 2.0;
+    if (below(12) == 0) { most = F64_INFINITY; }
+    if (below(12) == 0) { most = 0.0; }
+    raasta_rvo_agent_new(&a, &p, f64_from(1 + below(6)) / 8.0, most);
+    a.velocity.x = about(2);
+    a.velocity.y = about(2);
+    a.preferred_velocity.x = about(3);
+    a.preferred_velocity.y = about(3);
+    if (below(40) == 0) { a.preferred_velocity.y = F64_NAN; }
+    if (below(40) == 0) { a.position.x = F64_NAN; }
+    if (below(40) == 0) { a.velocity.x = F64_INFINITY; }
+    if (crowd != 0) { return raasta_crowd_simulation_add_agent(crowd, &a, 0); }
+    return raasta_rvo_simulation_add_agent(group, &a, 0);
+}
+
+# One step of whichever it is.
+fn go(dt: f32): i64 {
+    if (crowd != 0) { return raasta_crowd_simulation_step(crowd, dt); }
+    return raasta_rvo_simulation_step(group, dt);
+}
+
+# A group or a crowd for a few steps. Every step is tried with too little memory first.
+fn run(round): i64 {
+    var plain: RaastaRvoSimulation;
+    var full: RaastaCrowdSimulation;
+    var again: RaastaRvoSimulation;
+    raasta_rvo_simulation_init(&plain, 0);
+    raasta_crowd_simulation_init(&full, 0);
+    var tau: f32 = f64_from(1 + below(6)) / 2.0;
+    var wide: f64 = tau;
+    var far: f64 = f64_from(1 << below(5));
+    var side: f64 = f64_from(1 << below(4)) / 2.0;
+    var most: f64 = f64_from(below(4));
+    var e = RAASTA_ERR_NONE;
+    crowd = 0;
+    group = &plain;
+    if ((round & 1) == 1) {
+        crowd = &full;
+        e = raasta_crowd_simulation_new(crowd, tau, side, most);
+        group = _raasta_crowd_group(crowd);
+        far = wide * 20.0;
+    } else {
+        e = raasta_rvo_simulation_with_neighbor_dist(group, tau, far);
+    }
+    var n = below(MOST);
+    if (below(3) == 0) { n = below(5); }
+    var ground = 1 + below(8);
+    for (var k = 0; k < n; k += 1) { e = e | join(ground, below(9) == 0); }
+    expect(e == RAASTA_ERR_NONE, "a group");
+    for (var turn = 0; turn < 3; turn += 1) {
+        var dt: f32 = f64_from(1 + below(16)) / 64.0;
+        var span: f64 = dt;
+        held.len = 0;
+        e = _raasta_buf_append(&held, group.agents.ptr, n, sizeof(RaastaRvoAgent));
+        fl_fail_after(below(6));
+        var s = go(dt);
+        fl_fail_after(-1);
+        if (s != RAASTA_ERR_NONE) {
+            var stay = memeq(held.ptr, group.agents.ptr, n * sizeof(RaastaRvoAgent));
+            expect(s == RAASTA_ERR_OUT_OF_MEMORY && stay == 1, "without memory nobody moves");
+            kinds[3] = kinds[3] + 1;
+            s = go(dt);
+        }
+        expect(e == RAASTA_ERR_NONE && s == RAASTA_ERR_NONE, "a step");
+        for (var i = 0; i < n; i += 1) {
+            surround(i, n, wide, far, span);
+            var a: *RaastaRvoAgent = old(i);
+            var b: *RaastaRvoAgent = one_of(i);
+            var share: f64 = 1.0;
+            if (crowd != 0) {
+                var here = count(i, n, side);
+                expect(_raasta_crowd_count(crowd, a.position.x, a.position.y) == here,
+                    "as many as there are in a cell");
+                if (f64_from(here) > most) {
+                    share = most / f64_from(here);
+                    kinds[4] = kinds[4] + 1;
+                }
+            }
+            var wx: f64 = a.preferred_velocity.x;
+            var wy: f64 = a.preferred_velocity.y;
+            wx = wx * share;
+            wy = wy * share;
+            if (f64_is_finite(wx) == 0 || f64_is_finite(wy) == 0) {
+                wx = 0.0;
+                wy = 0.0;
+            }
+            var vx: f64 = b.velocity.x;
+            var vy: f64 = b.velocity.y;
+            var limit: f64 = a.max_speed;
+            judge(vx, vy, wx, wy, limit);
+            if (_raasta_rvo_placed(a) == 1) {
+                var right = b.position.x == a.position.x + vx * span && b.position.y == a.position.y + vy * span;
+                expect(right, "each moves by its velocity");
+            }
+        }
+        if (crowd == 0) {
+            e = raasta_rvo_simulation_clone(&again, group);
+            e = e | raasta_rvo_simulation_step(&again, dt) | raasta_rvo_simulation_step(group, dt);
+            var same = memeq(again.agents.ptr, group.agents.ptr, n * sizeof(RaastaRvoAgent));
+            expect(e == RAASTA_ERR_NONE && same == 1, "a copy goes the same way");
+            raasta_rvo_simulation_drop(&again);
+        }
+    }
+    raasta_rvo_simulation_drop(&plain);
+    return raasta_crowd_simulation_drop(&full);
+}
+
+# Half-planes of whole numbers: any way, against each other, and some that say nothing.
+fn solve(): i64 {
+    var rules: f32[48];
+    var n = below(9);
+    var limit: f64 = f64_from(below(9));
+    if (below(4) == 0) { limit = F64_INFINITY; }
+    if (below(9) == 0) { limit = 1000000000000.0; }
+    many = 0;
+    for (var k = 0; k < n; k += 1) {
+        var h: *RaastaHalfPlane = _raasta_half_plane_at(&rules + k * sizeof(RaastaHalfPlane));
+        var nx: f64 = about(2);
+        var ny: f64 = about(2);
+        if (limit > 9.0) {                                 # without a limit only what no far corner can answer
+            nx = f64_from(below(3) - 1);
+            ny = 0.0;
+            if (nx == 0.0) { ny = f64_from(2 * below(2) - 1); }
+        }
+        var px: f64 = about(4);
+        var py: f64 = about(4);
+        h.point.x = px;
+        h.point.y = py;
+        h.normal.x = nx;
+        h.normal.y = ny;
+        if (below(20) == 0) {
+            h.point.x = F64_NAN;
+            continue;
+        }
+        if (nx != 0.0 || ny != 0.0) { line(nx, ny, nx * px + ny * py); }
+    }
+    var want: HVec2f;
+    var got: HVec2f;
+    var wx: f64 = about(5);
+    var wy: f64 = about(5);
+    want.x = wx;
+    want.y = wy;
+    fl_fail_after(below(4));
+    var e = raasta_solve_velocity(&rules, n, &want, limit, &got);
+    fl_fail_after(-1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        kinds[5] = kinds[5] + 1;
+        e = raasta_solve_velocity(&rules, n, &want, limit, &got);
+    }
+    expect(e == RAASTA_ERR_NONE, "a velocity");
+    if (limit > 9.0) { kinds[6] = kinds[6] + 1; }
+    var gx: f64 = got.x;
+    var gy: f64 = got.y;
+    return judge(gx, gy, wx, wy, limit);
+}
+
+# Runs the rounds.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&held, 0);
+    for (var k = 0; k < 8; k += 1) { kinds[k] = 0; }
+    for (var round = 0; round < ROUNDS; round += 1) {
+        run(round);
+        for (var k = 0; k < 20; k += 1) { solve(); }
+    }
+    raasta_buf_drop(&held);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    for (var k = 0; k < 7; k += 1) {
+        expect(kinds[k] > ROUNDS / 2, "every kind of answer comes up");
+        if (bad > 0) {
+            print_num(kinds[k]);
+            println(" of a kind");
+        }
+    }
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

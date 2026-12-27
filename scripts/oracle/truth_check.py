@@ -1571,12 +1571,12 @@ def closed_forms(rng):
             assert lies_along(motion.cohesion(p, many, s), mean, F(s)) and lies_along(motion.alignment(p, many, s), mean, F(s))
             push = [Decimal(0), Decimal(0)]
             for m in many:
-                g = away(p, m)
-                full = sum(x * x for x in g)
-                if full.sqrt() < 3 and any(g):
-                    push = [x + y / full for x, y in zip(push, g)]
+                full = sum(x * x for x in away(p, m)).sqrt()
+                if 0 < full < 3:
+                    push = [x + (3 - full) / 3 * (y / full) for x, y in zip(push, away(p, m))]
+            full = sum(x * x for x in push).sqrt()
             got = motion.separation(p, many, 3., s)
-            assert lies_along(got, push, F(s)) if any(push) else not any(map(float, got))
+            assert all(close(dec(x), dec(s) * y / max(full, 1)) for x, y in zip(got, push))
 
             weights = [(vec(4), rng.randint(0, 2), M.f32(rng.choice((0, .5, 1, 1e-8, 3)))) for _ in range(rng.randint(1, 5))]
             def blend(of):
@@ -1652,10 +1652,11 @@ def closed_forms(rng):
     for got in (motion.seek(still, still, 1.), motion.pursuit(still, (1., 0.), still, 0.), motion.alignment(still, [], 1.),
                 motion.blend_weighted([((1., 2.), 1.), ((3., 4.), -1.)], 5.), motion.avoid(still, still, [], 1., 1.)[0]):
         assert not any(map(float, got))
-    # Two neighbours that balance each other but for two steps of an f32: half of what is left is below 2⁻²³, and is the answer.
-    for steps, size in ((2, F(1, 2 ** 23) / (1 + F(2, 2 ** 23))), (3, 4)):
-        got = motion.separation(still, [(1., 0.), (-1. - steps * 2. ** -23, 0.)], 5., 4.)
-        assert [float(c) for c in got] == [-float(size), 0]
+    # One neighbour at half the radius gives half the force, two that balance each other but for a hair a hair, and three on one side no
+    # more than all of it.
+    for many, size in (([(2.5, 0.)], 2), ([(1., 0.), (-1. - 2. ** -20, 0.)], F(4, 5 * 2 ** 20)), ([(1., 0.)] * 3, 4), ([(5., 0.)], 0), ([(2. ** -23, 0.)], 0)):
+        got = motion.separation(still, many, 5., 4.)
+        assert [float(c) for c in got] == [-float(size), 0], (many, [float(c) for c in got])
     return n
 
 
@@ -2149,9 +2150,9 @@ FAULTS = (
     ("mesh.py", "if not all(on_border(*bend) for bend in bends):", "if False:", "false_strings"),
     ("mesh.py", "if turn < 0:\n            raise", "if False:\n            raise", "false_strings"),
     ("motion.py", "return tuple(R.Real(c * q(speed) / slow) for c in d)", "return _towards(d, q(speed))", "closed_forms"),
-    ("motion.py", "[p + c / _len2(d) for", "[p + c for", "closed_forms"),
-    ("motion.py", "push = [p / max(near, 1) for p in push]", "pass", "closed_forms"),
-    ("motion.py", "if _len2(push) > NEAR ** 2 else tuple(map(R.Real, push))", "if _len2(push) > NEAR ** 2 else STILL", "closed_forms"),
+    ("motion.py", " - R.Real(1 / reach)", "", "closed_forms"),
+    ("motion.py", "if whole > 1 else p * q(force)", "if whole > 0 else p * q(force)", "closed_forms"),
+    ("motion.py", "p * q(force) / whole if whole > 1", "p * q(force) if whole > 1", "closed_forms"),
     ("motion.py", "hits.append((t, -1 if across >= 0 else 1))", "hits.append((t, 1 if across >= 0 else -1))", "closed_forms"),
     ("motion.py", "out, half, n = out + half * (n & 1), half / 2, n >> 1", "out, half, n = out + half * (n & 1), half / 2, n >> 2", "closed_forms"),
     ("orca.py", "violation(lines, v) - over, ", "", "orca_speeds"),

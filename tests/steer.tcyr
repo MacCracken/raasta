@@ -1,0 +1,550 @@
+# steer.tcyr — steering in the plane and in space: 1.1.0's tests of steer.rs and steer3d.rs, and what the port adds,
+# which is refusals, pushes that grow with nearness (E9), and documents that memory runs out for. Values are
+# parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/steer.cyr"
+include "src/steer3d.cyr"
+
+var out: *RaastaSteerOutput = 0;                           # the last answer
+var solid: *RaastaSteerOutput3D = 0;                       # ... in space
+var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var some: f32[64];                                         # points, or obstacles
+var many = 0;                                              # how many f32s are in it
+
+# The address p as an output.
+fn out_at(p): *RaastaSteerOutput { return p; }
+
+# The address p as an output in space.
+fn solid_at(p): *RaastaSteerOutput3D { return p; }
+
+# The address p as a point in space.
+fn place_at(p): *HVec3f { return p; }
+
+# The point (x, y), in memory that stays.
+fn at(x: f64, y: f64): *HVec2f {
+    var p: *HVec2f = _raasta_vec2_at(alloc(sizeof(HVec2f)));
+    p.x = x;
+    p.y = y;
+    return p;
+}
+
+# The point (x, y, z), in memory that stays.
+fn place(x: f64, y: f64, z: f64): *HVec3f {
+    var p: *HVec3f = place_at(alloc(sizeof(HVec3f)));
+    p.x = x;
+    p.y = y;
+    p.z = z;
+    return p;
+}
+
+# Appends the number x to the list, or empties the list first.
+fn put(x: f64, first): i64 {
+    if (first == 1) { many = 0; }
+    var once: f32 = x;
+    store32(&some + 4 * many, load32(&once));
+    many = many + 1;
+    return 0;
+}
+
+# Whether x is no farther than `room` from y.
+fn near(x: f64, y: f64, room: f64): i64 { return f64_abs(x - y) <= room; }
+
+# The last answer's parts, and its speed.
+fn vx(): f64 {
+    var x: f64 = out.velocity.x;
+    return x;
+}
+
+# See vx.
+fn vy(): f64 {
+    var y: f64 = out.velocity.y;
+    return y;
+}
+
+# See vx.
+fn speed(): f64 {
+    var s: f64 = raasta_steer_output_speed(out);
+    return s;
+}
+
+# Whether the last answer is (x, y), but for a hair.
+fn is(x: f64, y: f64): i64 { return near(vx(), x, 0.000001) == 1 && near(vy(), y, 0.000001) == 1; }
+
+# Steers from (px, py) to (tx, ty) in the way `kind`.
+fn go(kind, tx: f64, ty: f64, slow: f64, px: f64, py: f64, most: f64): i64 {
+    var b: RaastaSteerBehavior;
+    if (kind == RAASTA_STEER_BEHAVIOR_SEEK) { raasta_steer_behavior_seek(&b, at(tx, ty)); }
+    if (kind == RAASTA_STEER_BEHAVIOR_FLEE) { raasta_steer_behavior_flee(&b, at(tx, ty)); }
+    if (kind == RAASTA_STEER_BEHAVIOR_ARRIVE) { raasta_steer_behavior_arrive(&b, at(tx, ty), slow); }
+    return assert_eq(raasta_compute_steer(&b, at(px, py), most, out), RAASTA_ERR_NONE, "it steers");
+}
+
+# steer.rs's tests of the three ways.
+fn ported_ways() {
+    test_group("1.1.0's tests of steering to a point");
+    # rust src/steer.rs: seek_toward_target, flee_from_target, arrive_full_speed, arrive_slow_down, arrive_at_target
+    go(0, 10.0, 0.0, 0.0, 0.0, 0.0, 5.0);
+    assert_eq(is(5.0, 0.0), 1, "it seeks");
+    go(1, 10.0, 0.0, 0.0, 0.0, 0.0, 5.0);
+    assert_eq(is(-5.0, 0.0), 1, "it flees");
+    go(2, 100.0, 0.0, 10.0, 0.0, 0.0, 5.0);
+    assert_eq(near(speed(), 5.0, 0.0), 1, "it arrives, from far away at full speed");
+    go(2, 5.0, 0.0, 10.0, 0.0, 0.0, 10.0);
+    assert_eq(near(speed(), 5.0, 0.0), 1, "... and at half of it from half the slow radius");
+    go(2, 5.0, 5.0, 10.0, 5.0, 5.0, 10.0);
+    assert_eq(is(0.0, 0.0), 1, "... and stops there");
+    # rust src/steer.rs: seek_at_target, flee_at_target, seek_diagonal, flee_negative_coords
+    go(0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0);
+    assert_eq(is(0.0, 0.0), 1, "nothing to seek");
+    go(1, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0);
+    assert_eq(is(0.0, 0.0), 1, "no way to flee");
+    go(0, 10.0, 10.0, 0.0, 0.0, 0.0, 1.0);
+    assert(near(speed(), 1.0, 0.0000001) == 1 && vx() == vy(), "along the diagonal");
+    go(1, -10.0, -10.0, 0.0, 0.0, 0.0, 5.0);
+    assert(vx() > 0.0 && vy() > 0.0 && near(speed(), 5.0, 0.000001) == 1, "away from below 0");
+    # rust src/steer.rs: arrive_at_slow_radius_boundary, steer_output_speed, steer_output_zero_speed
+    go(2, 10.0, 0.0, 10.0, 0.0, 0.0, 10.0);
+    assert_eq(near(speed(), 10.0, 0.0), 1, "at the slow radius the speed is whole");
+    raasta_steer_output_new(out, 3.0, 4.0);
+    assert_eq(near(speed(), 5.0, 0.0), 1, "the speed of (3, 4)");
+    raasta_steer_output_default(out);
+    assert_eq(is(0.0, 0.0), 1, "no velocity");
+    raasta_steer_output_from_vec2(out, at(5.0, 12.0));
+    assert_eq(near(speed(), 13.0, 0.0), 1, "and that of a vector");
+    return 0;
+}
+
+# Asks for the push of the obstacles in the list, for an agent at (0, 0) that goes along +x.
+fn pass(): i64 {
+    var none = at(0.0, 0.0);
+    var ahead = at(1.0, 0.0);
+    return assert_eq(raasta_avoid_obstacles(none, ahead, &some, many / 3, 10.0, 5.0, out), RAASTA_ERR_NONE, "it looks");
+}
+
+# Appends an obstacle to the list, or makes it the only one.
+fn rock(x: f64, y: f64, radius: f64, first): i64 {
+    put(x, first);
+    put(y, 0);
+    return put(radius, 0);
+}
+
+# steer.rs's tests of obstacles.
+fn ported_obstacles() {
+    test_group("1.1.0's tests of obstacles");
+    # rust src/steer.rs: avoid_no_obstacles, avoid_obstacle_ahead, avoid_obstacle_behind, avoid_obstacle_far_lateral
+    many = 0;
+    pass();
+    assert_eq(is(0.0, 0.0), 1, "nothing is there");
+    rock(5.0, 0.5, 1.0, 1);
+    pass();
+    assert(vx() == 0.0 && vy() < 0.0, "a rock ahead, to the left");
+    rock(-5.0, 0.0, 1.0, 1);
+    pass();
+    assert_eq(is(0.0, 0.0), 1, "one behind");
+    rock(5.0, 10.0, 1.0, 1);
+    pass();
+    assert_eq(is(0.0, 0.0), 1, "one far aside");
+    # rust src/steer.rs: avoid_nearer_obstacle_preferred, avoid_urgency_scales_with_distance, avoid_beyond_look_ahead
+    rock(3.0, 0.5, 1.0, 1);
+    pass();
+    var alone: f64 = vy();
+    rock(8.0, 0.5, 1.0, 1);
+    rock(3.0, 0.5, 1.0, 0);
+    pass();
+    assert_eq(near(vy(), alone, 0.0), 1, "of two the nearer");
+    rock(2.0, 0.5, 1.0, 1);
+    pass();
+    var close: f64 = speed();
+    rock(9.0, 0.5, 1.0, 1);
+    pass();
+    assert(close > speed() && speed() > 0.0, "a near one pushes harder");
+    rock(15.0, 0.0, 1.0, 1);
+    pass();
+    assert_eq(is(0.0, 0.0), 1, "one past the end of the ray");
+    # rust src/steer.rs: avoid_zero_velocity
+    rock(5.0, 0.0, 1.0, 1);
+    var still = at(0.0, 0.0);
+    assert_eq(raasta_avoid_obstacles(still, still, &some, 1, 10.0, 5.0, out), RAASTA_ERR_NONE, "one that stands");
+    assert_eq(is(0.0, 0.0), 1, "... has no ray");
+    return 0;
+}
+
+# steer.rs's tests of pursuit, wandering and flocks.
+fn ported_flocks() {
+    test_group("1.1.0's tests of pursuit, wandering and flocks");
+    var none = at(0.0, 0.0);
+    # rust src/steer.rs: pursuit_intercepts, evade_flees_predicted, wander_produces_movement, wander_stationary_agent
+    raasta_pursuit(at(0.0, -5.0), at(5.0, 0.0), at(1.0, 0.0), 5.0, out);
+    assert(vx() > vy() && vy() > 0.0, "ahead of the target");
+    raasta_evade(none, at(5.0, 0.0), at(-1.0, 0.0), 5.0, out);
+    assert_eq(is(-5.0, 0.0), 1, "away from where it will be");
+    raasta_wander(none, at(1.0, 0.0), 5.0, 2.0, 1.0, 0.5, out);
+    assert(speed() > 4.99 && vy() > 0.0, "it wanders");
+    raasta_wander(none, none, 5.0, 2.0, 1.0, 0.0, out);
+    assert_eq(is(5.0, 0.0), 1, "... from a standstill too");
+    # rust src/steer.rs: separation_pushes_apart, separation_one_neighbor, separation_no_neighbors
+    put(1.0, 1);
+    put(0.0, 0);
+    put(-1.0, 0);
+    put(0.0, 0);
+    var e = raasta_separation(none, &some, 2, 5.0, 10.0, out);
+    assert(e == RAASTA_ERR_NONE && is(0.0, 0.0) == 1, "neighbours on both sides");
+    e = raasta_separation(none, &some, 1, 5.0, 10.0, out);
+    assert(e == RAASTA_ERR_NONE && is(-8.0, 0.0) == 1, "one neighbour");
+    e = raasta_separation(none, 0, 0, 5.0, 10.0, out);
+    assert(e == RAASTA_ERR_NONE && is(0.0, 0.0) == 1, "nobody");
+    # rust src/steer.rs: separation_out_of_range, alignment_matches_heading, alignment_no_neighbors
+    put(100.0, 1);
+    put(0.0, 0);
+    e = raasta_separation(none, &some, 1, 5.0, 10.0, out);
+    assert(e == RAASTA_ERR_NONE && is(0.0, 0.0) == 1, "out of range");
+    put(3.0, 1);
+    put(0.0, 0);
+    put(3.0, 0);
+    put(0.0, 0);
+    e = raasta_alignment(at(1.0, 0.0), &some, 2, 5.0, out);
+    assert(e == RAASTA_ERR_NONE && is(5.0, 0.0) == 1, "to the others' heading");
+    e = raasta_alignment(at(1.0, 0.0), 0, 0, 5.0, out);
+    assert(e == RAASTA_ERR_NONE && is(0.0, 0.0) == 1, "without others");
+    # rust src/steer.rs: cohesion_toward_center, cohesion_no_neighbors, pursuit_evade_zero_speed_is_finite
+    put(10.0, 1);
+    put(0.0, 0);
+    put(10.0, 0);
+    put(10.0, 0);
+    e = raasta_cohesion(none, &some, 2, 5.0, out);
+    assert(e == RAASTA_ERR_NONE && near(vx(), 2.0 * vy(), 0.000001) == 1 && vy() > 0.0, "to the middle of the others");
+    e = raasta_cohesion(none, 0, 0, 5.0, out);
+    assert(e == RAASTA_ERR_NONE && is(0.0, 0.0) == 1, "without others");
+    for (var k = 0; k < 4; k += 1) {
+        raasta_steer_output_new(out, 7.0, 7.0);
+        var rate: f64 = 0.0;
+        if (k == 3) { rate = F64_NAN; }
+        if (k < 2) { raasta_pursuit(none, at(5.0, 0.0), at(1.0 - f64_from(k), 0.0), rate, out); }
+        if (k > 1) { raasta_evade(none, at(5.0, 0.0), at(3.0 - f64_from(k), 0.0), rate, out); }
+        assert_eq(is(0.0, 0.0), 1, "without a speed there is no velocity");
+    }
+    return 0;
+}
+
+# Steers in space from (0, 0, 0).
+fn rise(kind, x: f64, y: f64, z: f64, slow: f64, most: f64): i64 {
+    var b: RaastaSteerBehavior3D;
+    if (kind == RAASTA_STEER_BEHAVIOR_3D_SEEK) { raasta_steer_behavior_3d_seek(&b, place(x, y, z)); }
+    if (kind == RAASTA_STEER_BEHAVIOR_3D_FLEE) { raasta_steer_behavior_3d_flee(&b, place(x, y, z)); }
+    if (kind == RAASTA_STEER_BEHAVIOR_3D_ARRIVE) { raasta_steer_behavior_3d_arrive(&b, place(x, y, z), slow); }
+    return assert_eq(raasta_compute_steer_3d(&b, place(0.0, 0.0, 0.0), most, solid), RAASTA_ERR_NONE, "it steers");
+}
+
+# steer3d.rs's tests.
+fn ported_space() {
+    test_group("1.1.0's tests of steering in space");
+    # rust src/steer3d.rs: seek_3d, flee_3d, arrive_3d_full_speed, arrive_3d_slow_down, arrive_3d_at_target
+    rise(0, 10.0, 0.0, 0.0, 0.0, 5.0);
+    assert(solid.velocity.x == 5.0 && solid.velocity.y == 0.0 && solid.velocity.z == 0.0, "it seeks");
+    rise(1, 10.0, 0.0, 0.0, 0.0, 5.0);
+    assert(solid.velocity.x == -5.0, "it flees");
+    rise(2, 100.0, 0.0, 0.0, 10.0, 5.0);
+    assert(raasta_steer_output_3d_speed(solid) == 5.0, "it arrives, from far away at full speed");
+    rise(2, 5.0, 0.0, 0.0, 10.0, 10.0);
+    assert(raasta_steer_output_3d_speed(solid) == 5.0, "... and at half of it from half the slow radius");
+    rise(2, 0.0, 0.0, 0.0, 5.0, 10.0);
+    assert(raasta_steer_output_3d_speed(solid) == 0.0, "... and stops there");
+    # rust src/steer3d.rs: seek_3d_diagonal, steer_output_3d_speed
+    rise(0, 1.0, 1.0, 1.0, 0.0, 1.0);
+    var s: f64 = raasta_steer_output_3d_speed(solid);
+    var same = solid.velocity.x == solid.velocity.y && solid.velocity.y == solid.velocity.z;
+    assert(same == 1 && near(s, 1.0, 0.0000001) == 1, "along the diagonal");
+    raasta_steer_output_3d_new(solid, 3.0, 4.0, 0.0);
+    assert(raasta_steer_output_3d_speed(solid) == 5.0, "the speed of (3, 4, 0)");
+    raasta_steer_output_3d_from_vec3(solid, place(2.0, 3.0, 6.0));
+    assert(raasta_steer_output_3d_speed(solid) == 7.0, "and of (2, 3, 6)");
+    raasta_steer_output_3d_default(solid);
+    assert(raasta_steer_output_3d_speed(solid) == 0.0, "and of none");
+    return 0;
+}
+
+# The push of a neighbour at (x, 0), from the left.
+fn push(x: f64, radius: f64): f64 {
+    put(x, 1);
+    put(0.0, 0);
+    raasta_steer_output_new(out, 7.0, 7.0);
+    assert_eq(raasta_separation(at(0.0, 0.0), &some, 1, radius, 8.0, out), RAASTA_ERR_NONE, "a push");
+    return -vx();
+}
+
+# E9: separation is the stronger the nearer a neighbour is.
+fn nearness() {
+    test_group("a neighbour pushes the harder the nearer it is");
+    var last: f64 = 8.0;
+    for (var k = 1; k < 16; k += 1) {
+        var x: f64 = f64_from(k) / 4.0;
+        var got: f64 = push(x, 4.0);
+        assert(got < last && near(got, 8.0 - 2.0 * x, 0.0) == 1, "it falls evenly");
+        last = got;
+    }
+    assert(push(4.0, 4.0) == 0.0 && push(4.5, 4.0) == 0.0, "to nothing at the radius");
+    assert(push(0.0, 4.0) == 0.0 && push(0.0000001, 4.0) == 0.0, "one on the same spot has no direction");
+    assert(push(1.0, 0.0) == 0.0 && push(1.0, -4.0) == 0.0 && push(1.0, F64_NAN) == 0.0,
+        "nor is there a push without a radius");
+    assert(push(1.0, F64_INFINITY) == 8.0, "within any distance all push whole");
+    for (var k = 0; k < 12; k += 1) { put(3.0 * f64_from((k + 1) & 1), k == 0); }
+    var e = raasta_separation(at(0.0, 0.0), &some, 6, 4.0, 8.0, out);
+    assert(e == RAASTA_ERR_NONE && is(-8.0, 0.0) == 1, "six on one side push no harder than one may");
+    put(1.0, 1);
+    put(0.0, 0);
+    put(-1.01, 0);
+    put(0.0, 0);
+    e = raasta_separation(at(0.0, 0.0), &some, 2, 4.0, 8.0, out);
+    assert(e == RAASTA_ERR_NONE && near(vx(), -0.02, 0.000001) == 1, "two that all but balance all but give no push");
+    e = raasta_separation(at(0.0, 0.0), &some, 1, 4.0, -8.0, out);
+    assert(e == RAASTA_ERR_NONE && is(6.0, 0.0) == 1, "a force below 0 draws near");
+    return 0;
+}
+
+# What is written where there is nothing to say, over memory that held something.
+fn blanks() {
+    test_group("no velocity, and no slow radius");
+    var v: HVec2d;
+    v.x = 7.0;
+    v.y = 7.0;
+    _raasta_steer_along(0.0, 0.0, 5.0, &v);
+    assert(v.x == 0.0 && v.y == 0.0, "nowhere to go");
+    v.x = 7.0;
+    v.y = 7.0;
+    _raasta_avoid(0.0, 0.0, at(0.0, 0.0), 0, 0, 5.0, 5.0, &v);
+    assert(v.x == 0.0 && v.y == 0.0, "nothing to avoid");
+    rock(0.5, 0.0, 1.0, 1);
+    var e = raasta_avoid_obstacles(at(0.0, 0.0), at(1.0, 0.0), &some, 1, 0.0, 5.0, out);
+    assert(e == RAASTA_ERR_NONE && vx() == 0.0 && vy() == 0.0, "who does not look ahead avoids nothing");
+    rock(5.0, 0.0, 0.0, 1);
+    pass();
+    assert(vx() == 0.0 && vy() == -2.5, "an obstacle may be a point");
+    var b: RaastaSteerBehavior;
+    var c: RaastaSteerBehavior3D;
+    memset(&b, 0x55, sizeof(RaastaSteerBehavior));
+    memset(&c, 0x55, sizeof(RaastaSteerBehavior3D));
+    raasta_steer_behavior_flee(&b, at(1.0, 2.0));
+    raasta_steer_behavior_3d_flee(&c, place(1.0, 2.0, 3.0));
+    assert(b.slow_radius == 0.0 && c.slow_radius == 0.0, "one that flees has no slow radius");
+    var doc = "{\"Flee\":{\"target\":[1.0,2.0]}}";
+    b.slow_radius = 7.0;
+    e = raasta_steer_behavior_from_json(&b, doc, strlen(doc), 0);
+    assert(e == RAASTA_ERR_NONE && b.slow_radius == 0.0, "... nor has one that is read");
+    doc = "{\"Unknown\":{\"target\":[1.0,2.0]}}";
+    e = raasta_steer_behavior_from_json(&b, doc, strlen(doc), 0);
+    assert(e == RAASTA_ERR_DESERIALIZE && b.kind == RAASTA_STEER_BEHAVIOR_FLEE, "a kind that is none is not read");
+    raasta_wander(at(0.0, 0.0), at(0.0, _RAASTA_F32_EPSILON), 5.0, 2.0, 0.0, 0.0, out);
+    assert(vx() == 5.0 && vy() == 0.0, "one that all but stands looks along +x");
+    raasta_wander(at(0.0, 0.0), at(0.0, 2.0 * _RAASTA_F32_EPSILON), 5.0, 2.0, 0.0, 0.0, out);
+    assert_eq(is(0.0, 5.0), 1, "... and one that moves where it goes");
+    return 0;
+}
+
+# What the port refuses, with the answer left as it was.
+fn refusals() {
+    test_group("refusals");
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    var p = at(1.0, 2.0);
+    var b: RaastaSteerBehavior;
+    var c: RaastaSteerBehavior3D;
+    raasta_steer_behavior_seek(&b, p);
+    raasta_steer_behavior_3d_seek(&c, place(1.0, 2.0, 3.0));
+    raasta_steer_output_new(out, 7.0, 8.0);
+    raasta_steer_output_3d_new(solid, 7.0, 8.0, 9.0);
+    for (var kind = -1; kind < 4; kind += 4) {
+        b.kind = kind;
+        c.kind = kind;
+        text.len = 0;
+        assert(raasta_compute_steer(&b, p, 1.0, out) == bad && is(7.0, 8.0) == 1, "a kind that is none");
+        var e = raasta_compute_steer_3d(&c, place(0.0, 0.0, 0.0), 1.0, solid);
+        assert(e == bad && solid.velocity.z == 9.0, "... in space");
+        assert(raasta_steer_behavior_to_json(&b, &text) == bad && text.len == 0, "... has no document");
+        assert(raasta_steer_behavior_3d_to_json(&c, &text) == bad && text.len == 0, "... in space");
+        assert_streq(raasta_steer_behavior_name(kind), "Unknown", "... and no name");
+    }
+    assert(raasta_separation(p, &some, -1, 5.0, 1.0, out) == bad && is(7.0, 8.0) == 1, "fewer than no neighbours");
+    assert(raasta_alignment(p, &some, -1, 5.0, out) == bad && is(7.0, 8.0) == 1, "... to align with");
+    assert(raasta_cohesion(p, &some, -1, 5.0, out) == bad && is(7.0, 8.0) == 1, "... to join");
+    var e = raasta_avoid_obstacles(p, p, &some, -1, 5.0, 1.0, out);
+    assert(e == bad && is(7.0, 8.0) == 1, "fewer than no obstacles");
+    return 0;
+}
+
+# Whether two behaviours are equal both ways round.
+fn alike(a: *RaastaSteerBehavior, b: *RaastaSteerBehavior): i64 {
+    var one = raasta_steer_behavior_eq(a, b);
+    assert_eq(raasta_steer_behavior_eq(b, a), one, "the other way round it is the same");
+    return one;
+}
+
+# See alike.
+fn alike_3d(a: *RaastaSteerBehavior3D, b: *RaastaSteerBehavior3D): i64 {
+    var one = raasta_steer_behavior_3d_eq(a, b);
+    assert_eq(raasta_steer_behavior_3d_eq(b, a), one, "the other way round it is the same");
+    return one;
+}
+
+# Rust's `==`.
+fn equality() {
+    test_group("equality");
+    var a: RaastaSteerBehavior;
+    var b: RaastaSteerBehavior;
+    raasta_steer_behavior_seek(&a, at(1.0, 2.0));
+    raasta_steer_behavior_seek(&b, at(1.0, 2.0));
+    b.slow_radius = 5.0;
+    assert_eq(alike(&a, &b), 1, "one that seeks has no slow radius");
+    raasta_steer_behavior_flee(&b, at(1.0, 2.0));
+    assert_eq(alike(&a, &b), 0, "another kind");
+    raasta_steer_behavior_seek(&b, at(3.0, 2.0));
+    assert_eq(alike(&a, &b), 0, "another x");
+    raasta_steer_behavior_seek(&b, at(1.0, 3.0));
+    assert_eq(alike(&a, &b), 0, "another y");
+    raasta_steer_behavior_arrive(&a, at(1.0, 2.0), 5.0);
+    raasta_steer_behavior_arrive(&b, at(1.0, 2.0), 6.0);
+    assert_eq(alike(&a, &b), 0, "another slow radius");
+    raasta_steer_behavior_arrive(&b, at(1.0, 2.0), 5.0);
+    assert_eq(alike(&a, &b), 1, "the same one");
+    var c: RaastaSteerBehavior3D;
+    var d: RaastaSteerBehavior3D;
+    for (var k = 0; k < 7; k += 1) {
+        raasta_steer_behavior_3d_arrive(&c, place(1.0, 2.0, 3.0), 4.0);
+        raasta_steer_behavior_3d_arrive(&d, place(1.0, 2.0, 3.0), 4.0);
+        if (k == 0) { d.target.x = 9.0; }
+        if (k == 1) { d.target.y = 9.0; }
+        if (k == 2) { d.target.z = 9.0; }
+        if (k == 3) { d.slow_radius = 9.0; }
+        if (k == 4) { raasta_steer_behavior_3d_flee(&d, place(1.0, 2.0, 3.0)); }
+        if (k == 5) {
+            raasta_steer_behavior_3d_seek(&c, place(1.0, 2.0, 3.0));
+            raasta_steer_behavior_3d_seek(&d, place(1.0, 2.0, 3.0));
+            d.slow_radius = 9.0;
+        }
+        assert_eq(alike_3d(&c, &d), k > 4, "in space: all but the last two differ");
+    }
+    var o: RaastaObstacle;
+    var p: RaastaObstacle;
+    for (var k = 0; k < 4; k += 1) {
+        o.center = *at(1.0, 2.0);
+        o.radius = 3.0;
+        p = o;
+        if (k == 0) { p.center.x = 9.0; }
+        if (k == 1) { p.center.y = 9.0; }
+        if (k == 2) { p.radius = 9.0; }
+        assert(raasta_obstacle_eq(&o, &p) == (k == 3) && raasta_obstacle_eq(&p, &o) == (k == 3), "obstacles");
+    }
+    return 0;
+}
+
+# Writes record `what` to the text.
+fn write(what, p): i64 {
+    if (what == 0) { return raasta_steer_behavior_to_json(p, &text); }
+    if (what == 1) { return raasta_steer_output_to_json(p, &text); }
+    if (what == 2) { return raasta_obstacle_to_json(p, &text); }
+    if (what == 3) { return raasta_steer_behavior_3d_to_json(p, &text); }
+    return raasta_steer_output_3d_to_json(p, &text);
+}
+
+# Reads record `what` from the document.
+fn read(what, p, doc: cstring, err: *RaastaError): i64 {
+    var n = strlen(doc);
+    if (what == 0) { return raasta_steer_behavior_from_json(p, doc, n, err); }
+    if (what == 1) { return raasta_steer_output_from_json(p, doc, n, err); }
+    if (what == 2) { return raasta_obstacle_from_json(p, doc, n, err); }
+    if (what == 3) { return raasta_steer_behavior_3d_from_json(p, doc, n, err); }
+    return raasta_steer_output_3d_from_json(p, doc, n, err);
+}
+
+# The document of record `what`.
+fn document(what): cstring {
+    if (what == 0) { return "{\"Arrive\":{\"target\":[1.0,2.0],\"slow_radius\":5.0}}"; }
+    if (what == 1) { return "{\"velocity\":[3.0,4.0]}"; }
+    if (what == 2) { return "{\"center\":[1.0,2.0],\"radius\":3.0}"; }
+    if (what == 3) { return "{\"Arrive\":{\"target\":[1.0,2.0,3.0],\"slow_radius\":5.0}}"; }
+    return "{\"velocity\":[1.0,2.0,3.0]}";
+}
+
+# The five types through their documents, with too little memory at first.
+fn documents() {
+    test_group("documents");
+    # rust src/steer.rs: steer_serde_roundtrip, obstacle_serde_roundtrip, steer_output_serde_roundtrip
+    # rust src/steer3d.rs: steer_3d_serde_roundtrip, steer_output_3d_serde_roundtrip
+    var record: i64[8];
+    var kept: i64[8];
+    var err: RaastaError;
+    raasta_error_init(&err, bump_allocator());
+    for (var what = 0; what < 5; what += 1) {
+        var doc = document(what);
+        memset(&record, 0x55, 64);
+        kept[0] = 0;
+        memcpy(&kept, &record, 64);
+        for (var room = 0; room < 2; room += 1) {
+            fl_fail_after(room - 2 * room * (room == 1));
+            var e = read(what, &record, doc, &err);
+            fl_fail_after(-1);
+            if (room == 0) {
+                assert(e == RAASTA_ERR_OUT_OF_MEMORY && memeq(&record, &kept, 64) == 1, "no memory to read it with");
+            } else {
+                assert_eq(e, RAASTA_ERR_NONE, "it is read");
+            }
+        }
+        memcpy(&kept, &record, 64);
+        assert_eq(read(what, &record, "{\"velocity\":7}", &err), RAASTA_ERR_DESERIALIZE, "another is refused");
+        assert_eq(memeq(&record, &kept, 64), 1, "... and changes nothing");
+        for (var room = 0; room < 3; room += 1) {
+            raasta_buf_drop(&text);
+            fl_fail_after(room);
+            var e = write(what, &record);
+            fl_fail_after(-1);
+            assert(e == RAASTA_ERR_NONE || (e == RAASTA_ERR_OUT_OF_MEMORY && text.len == 0), "half of it is not left");
+            assert(room > 0 || e == RAASTA_ERR_OUT_OF_MEMORY, "no memory to write it to");
+        }
+        raasta_buf_drop(&text);
+        var e = _raasta_buf_cstr(&text, "0123456789012345");
+        fl_fail_after(0);
+        e = write(what, &record);
+        fl_fail_after(-1);
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && text.len == 16, "... nor behind another text");
+        text.len = 0;
+        assert_eq(write(what, &record), RAASTA_ERR_NONE, "it is written");
+        assert(text.len == strlen(doc) && memeq(text.ptr, doc, text.len) == 1, "... and the same");
+    }
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&text, 0);
+    var p = alloc(sizeof(RaastaSteerOutput));
+    var q = alloc(sizeof(RaastaSteerOutput3D));
+    out = out_at(p);
+    solid = solid_at(q);
+    ported_ways();
+    ported_obstacles();
+    ported_flocks();
+    ported_space();
+    nearness();
+    blanks();
+    refusals();
+    equality();
+    documents();
+    raasta_buf_drop(&text);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

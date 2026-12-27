@@ -98,8 +98,22 @@ def mean(vs, e):
 
 
 def separation(position, neighbours, radius, force, rules=PORT):
-    """The whole force along the mean of the pushes, each 1/distance; but a mean of no more than EPSILON, from neighbours that balance each
-    other, is returned as it is."""
+    """Every neighbour within the radius pushes straight away, with 1 − distance/radius of the force; together they push with the whole
+    force at most (E9)."""
+    if not rules.near_pushes:
+        return _evened_1_1_0(position, neighbours, radius, force, rules)
+    e, push = rules.e, STILL
+    for other in neighbours:
+        d = minus(position, other, e)
+        n = length(d, e)
+        if EPSILON < n < radius:
+            push = plus(push, times(d, e(e(1.0 - e(n / radius)) / n), e), e)
+    return times(held(push, 1.0, rules), force, e)
+
+
+def _evened_1_1_0(position, neighbours, radius, force, rules):
+    """1.1.0 weighs the pushes by 1/distance and then brings their mean to the whole force, however far the neighbours are; but one of no
+    more than EPSILON it leaves as it is."""
     e, pushes = rules.e, []
     for other in neighbours:
         d = minus(position, other, e)

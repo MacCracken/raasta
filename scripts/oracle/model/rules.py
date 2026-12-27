@@ -77,6 +77,7 @@ class Rules:
 
     # ── steering, ORCA and crowds ──
     from_agent: bool = True         # S20: what lies ahead, and the middle of a flock, are taken from the agent, not by way of the world
+    near_pushes: bool = True        # S7 (E9): a neighbour pushes the harder the nearer it is, and the pushes add up to the whole force at most
     ray_cast: bool = True           # S6: obstacles are met by the ray along the velocity, at the point where it enters them
     before_limit: bool = True       # S10: a group's blend is compared with the threshold before it is held to the speed
     wide_state: bool = True         # S5: a position that adds up from tick to tick is an f64

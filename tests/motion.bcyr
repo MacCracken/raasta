@@ -1,0 +1,253 @@
+# motion.bcyr — the twins of 1.1.0's benches of motion: steering, blending, an agent's tick, a formation's slots, and
+# steps of ORCA and of a crowd.
+#
+# A call does what Rust's does: a tick or a step is one of a fresh copy, which is freed again. The times in
+# docs/benchmarks-rust-v-cyrius.md hold the loop itself too, whose own time is printed last. Another answer fails the
+# harness.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/steer.cyr"
+include "src/blend.cyr"
+include "src/follow.cyr"
+include "src/agent.cyr"
+include "src/formation.cyr"
+include "src/rvo.cyr"
+include "src/crowd.cyr"
+
+enum What {
+    SEEK = 0;
+    ARRIVE = 1;
+    AVOID = 2;
+    BLEND = 3;
+    TICK = 4;
+    SLOTS = 5;
+    SWARM = 6;
+    CROWD = 7;
+    NOTHING = 8;
+}
+
+var bad = 0;
+var count = 0;                     # a digest of the answers
+var some: f32[64];                 # points, obstacles and weights
+var seek: *RaastaSteerBehavior = 0;
+var arrive: *RaastaSteerBehavior = 0;
+var who: *RaastaAgent = 0;
+var group: *RaastaFormation = 0;
+var swarm: *RaastaRvoSimulation = 0;
+var crowd: *RaastaCrowdSimulation = 0;
+
+# The address p as a behaviour.
+fn behavior_at(p): *RaastaSteerBehavior { return p; }
+# The address p as an agent.
+fn agent_at(p): *RaastaAgent { return p; }
+# The address p as a formation.
+fn formation_at(p): *RaastaFormation { return p; }
+# The address p as a group.
+fn swarm_at(p): *RaastaRvoSimulation { return p; }
+# The address p as a crowd.
+fn crowd_at(p): *RaastaCrowdSimulation { return p; }
+
+# Counts a velocity: its parts in thousandths.
+fn add(v: *HVec2f): i64 {
+    var x: f64 = v.x;
+    var y: f64 = v.y;
+    count = count + f64_to(x * 1000.0) + f64_to(y * 1000.0);
+    return 0;
+}
+
+# One call.
+fn call(what): i64 {
+    var out: RaastaSteerOutput;
+    var at: HVec2f;
+    var ahead: HVec2f;
+    var e = RAASTA_ERR_NONE;
+    at.x = 0.0;
+    at.y = 0.0;
+    match what {
+        SEEK => { e = raasta_compute_steer(seek, &at, 5.0, &out); }
+        ARRIVE => {
+            at.x = 7.0;
+            at.y = 7.0;
+            e = raasta_compute_steer(arrive, &at, 5.0, &out);
+        }
+        AVOID => {
+            ahead.x = 1.0;
+            ahead.y = 0.0;
+            e = raasta_avoid_obstacles(&at, &ahead, &some, 10, 30.0, 5.0, &out);
+        }
+        BLEND => { e = raasta_blend_weighted(&some, 8, 5.0, &out); }
+        TICK => {
+            var a: RaastaAgent;
+            e = raasta_agent_clone(&a, who) | raasta_agent_update(&a, 0.016, &some, 5, &out);
+            raasta_agent_drop(&a);
+        }
+        SLOTS => {
+            for (var i = 0; i < 20; i += 1) {
+                e = e | raasta_formation_slot_position(group, i, &at);
+                out.velocity = at;
+            }
+        }
+        SWARM => {
+            var s: RaastaRvoSimulation;
+            e = raasta_rvo_simulation_clone(&s, swarm) | raasta_rvo_simulation_step(&s, 0.016);
+            out.velocity = _raasta_rvo_agent_at(s.agents.ptr).velocity;
+            raasta_rvo_simulation_drop(&s);
+        }
+        CROWD => {
+            var c: RaastaCrowdSimulation;
+            e = raasta_crowd_simulation_clone(&c, crowd) | raasta_crowd_simulation_step(&c, 0.016);
+            out.velocity = _raasta_rvo_agent_at(c.rvo.agents.ptr).velocity;
+            raasta_crowd_simulation_drop(&c);
+        }
+        _ => { return 0; }
+    }
+    var v = &out;
+    add(v);
+    if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
+    return 0;
+}
+
+# Times calls that count `each`, in windows of `n`. The least window is the figure to take, for other work on the host
+# only ever adds to one.
+fn time_calls(name: cstring, what, windows, n, each): i64 {
+    count = 0;
+    var b = bench_new(name);
+    for (var w = 0; w < windows; w += 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n; i += 1) { call(what); }
+        bench_batch_stop(b, n);
+    }
+    if (count != windows * n * each) {
+        bad = bad + 1;
+        print_num(count / (windows * n));
+        println(" is what a call counts");
+    }
+    return bench_report(b);
+}
+
+# Puts the k-th triple of numbers into the list.
+fn put(k, x: f64, y: f64, z: f64): i64 {
+    var o: *RaastaObstacle = _raasta_obstacle_at(&some + k * sizeof(RaastaObstacle));
+    o.center.x = x;
+    o.center.y = y;
+    o.radius = z;
+    return 0;
+}
+
+# An agent of the benches at (x, y), that wants to go at (wx, wy).
+fn one(a: *RaastaRvoAgent, x: f64, y: f64, wx: f64, wy: f64): i64 {
+    var p: HVec2f;
+    p.x = x;
+    p.y = y;
+    raasta_rvo_agent_new(a, &p, 0.5, 2.0);
+    a.preferred_velocity.x = wx;
+    a.preferred_velocity.y = wy;
+    return 0;
+}
+
+# Twenty agents in a ring of radius 10 that all want to go to the other side, for both kinds of group.
+fn ring(): i64 {
+    var a: RaastaRvoAgent;
+    var e = raasta_rvo_simulation_new(swarm, 3.0) | raasta_crowd_simulation_new(crowd, 3.0, 2.0, 5.0);
+    for (var i = 0; i < 20; i += 1) {
+        var s, c = _raasta_sin_cos(_RAASTA_TAU * f64_from(i) / 20.0);
+        one(&a, 10.0 * c, 10.0 * s, -2.0 * c, -2.0 * s);
+        e = e | raasta_rvo_simulation_add_agent(swarm, &a, 0) | raasta_crowd_simulation_add_agent(crowd, &a, 0);
+    }
+    return e;
+}
+
+# A hundred agents in rows of ten, 3 apart, that all want to go along +x.
+fn block(): i64 {
+    var a: RaastaRvoAgent;
+    var e = raasta_rvo_simulation_new(swarm, 3.0);
+    for (var i = 0; i < 100; i += 1) {
+        one(&a, 3.0 * f64_from(i % 10), 3.0 * f64_from(i / 10), 1.0, 0.0);
+        e = e | raasta_rvo_simulation_add_agent(swarm, &a, 0);
+    }
+    return e;
+}
+
+# Makes what the calls work on, but for the hundred agents. Returns a code.
+fn begin(): i64 {
+    var p: HVec2f;
+    var ways: f32[4];
+    var f: RaastaPathFollower;
+    var s: RaastaFormationShape;
+    seek = behavior_at(alloc(sizeof(RaastaSteerBehavior)));
+    arrive = behavior_at(alloc(sizeof(RaastaSteerBehavior)));
+    who = agent_at(alloc(sizeof(RaastaAgent)));
+    group = formation_at(alloc(sizeof(RaastaFormation)));
+    swarm = swarm_at(alloc(sizeof(RaastaRvoSimulation)));
+    crowd = crowd_at(alloc(sizeof(RaastaCrowdSimulation)));
+    p.x = 100.0;
+    p.y = 100.0;
+    raasta_steer_behavior_seek(seek, &p);
+    p.x = 10.0;
+    p.y = 10.0;
+    raasta_steer_behavior_arrive(arrive, &p, 5.0);
+    raasta_agent_init(who, 0);
+    p.x = 0.0;
+    p.y = 0.0;
+    raasta_agent_new(who, &p, 10.0, 20.0);
+    ways[0] = 50.0;
+    ways[1] = 0.0;
+    ways[2] = 50.0;
+    ways[3] = 50.0;
+    raasta_path_follower_init(&f, 0);
+    var e = raasta_path_follower_new(&f, &ways, 2, 1.0, 5.0, 0) | raasta_agent_set_path(who, &f);
+    raasta_path_follower_drop(&f);
+    raasta_formation_shape_init(&s, 0);
+    raasta_formation_init(group, 0);
+    e = e | raasta_formation_shape_grid(&s, 2.0, 5) | raasta_formation_new(group, &s);
+    p.x = 50.0;
+    p.y = 50.0;
+    var ahead: HVec2f;
+    ahead.x = 1.0;
+    ahead.y = 0.0;
+    raasta_formation_update_leader(group, &p, &ahead);
+    raasta_rvo_simulation_init(swarm, 0);
+    raasta_crowd_simulation_init(crowd, 0);
+    return e | ring();
+}
+
+# Times the twins.
+fn main(): i64 {
+    alloc_init();
+    if (begin() != RAASTA_ERR_NONE) { return 1; }
+    # rust benches/benchmarks.rs: steer_seek, steer_arrive
+    time_calls("steer_seek", SEEK, 200, 5000, 7070);
+    time_calls("steer_arrive", ARRIVE, 200, 5000, 6000);
+    for (var i = 0; i < 10; i += 1) { put(i, 3.0 * f64_from(i) + 5.0, f64_from(i * 7 % 5) - 2.0, 1.0); }
+    # rust benches/benchmarks.rs: avoid_obstacles_10
+    time_calls("avoid_obstacles_10", AVOID, 200, 2000, -3833);
+    for (var i = 0; i < 8; i += 1) { put(i, f64_from(i), 8.0 - f64_from(i), 1.0); }
+    # rust benches/benchmarks.rs: blend_weighted_8
+    time_calls("blend_weighted_8", BLEND, 200, 5000, 7015);
+    for (var i = 0; i < 5; i += 1) { put(i, 10.0 + 8.0 * f64_from(i), 2.0, 1.5); }
+    # rust benches/benchmarks.rs: agent_tick, formation_slots_20
+    time_calls("agent_tick", TICK, 200, 1000, 10000);
+    time_calls("formation_slots_20", SLOTS, 200, 500, 90000);
+    # rust benches/benchmarks.rs: rvo_step_20_agents, crowd_step_20_agents
+    time_calls("rvo_step_20_agents", SWARM, 200, 20, -2000);
+    time_calls("crowd_step_20_agents", CROWD, 200, 20, -2000);
+    if (block() != RAASTA_ERR_NONE) { return 1; }
+    # rust benches/benchmarks.rs: rvo_step_100_agents
+    time_calls("rvo_step_100_agents", SWARM, 200, 2, 333);
+    time_calls("the loop", NOTHING, 200, 5000, 0);
+    if (bad > 0) {
+        println("a call gave another answer than it should");
+        return 1;
+    }
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

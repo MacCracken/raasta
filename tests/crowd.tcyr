@@ -1,0 +1,278 @@
+# crowd.tcyr — crowds: 1.1.0's tests of crowd.rs, and what the port adds, which is refusals, cells whose borders are
+# exact, agents that are nowhere, and memory that is owned, can run out, and is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/steer.cyr"
+include "src/blend.cyr"
+include "src/follow.cyr"
+include "src/agent.cyr"
+include "src/rvo.cyr"
+include "src/crowd.cyr"
+
+var crowd: *RaastaCrowdSimulation = 0;
+
+# The address p as a crowd.
+fn crowd_at(p): *RaastaCrowdSimulation { return p; }
+
+# Begins a crowd in cells of `size` with room for `most`.
+fn gather(tau: f64, size: f64, most: f64): i64 {
+    return assert_eq(raasta_crowd_simulation_new(crowd, tau, size, most), RAASTA_ERR_NONE, "a crowd");
+}
+
+# Adds an agent at (x, y) that stands and wants to go at (wx, wy), and returns its index.
+fn join(x: f64, y: f64, wx: f64, wy: f64, radius: f64, most: f64): i64 {
+    var idx = -1;
+    var one: RaastaRvoAgent;
+    var p: HVec2f;
+    p.x = x;
+    p.y = y;
+    raasta_rvo_agent_new(&one, &p, radius, most);
+    var e = raasta_crowd_simulation_add_agent(crowd, &one, &idx);
+    p.x = wx;
+    p.y = wy;
+    e = e | raasta_crowd_simulation_set_preferred_velocity(crowd, idx, &p);
+    assert_eq(e, RAASTA_ERR_NONE, "one more");
+    return idx;
+}
+
+# Agent k.
+fn one_of(k): *RaastaRvoAgent { return _raasta_rvo_agent_at(raasta_crowd_simulation_agent(crowd, k)); }
+
+# Steps the crowd n times.
+fn run(dt: f64, n): i64 {
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < n; k += 1) { e = e | raasta_crowd_simulation_step(crowd, dt); }
+    return assert_eq(e, RAASTA_ERR_NONE, "steps");
+}
+
+# How many were about (x, y).
+fn count(x: f64, y: f64): f64 {
+    var p: HVec2f;
+    p.x = x;
+    p.y = y;
+    var many: f64 = raasta_crowd_simulation_density_at(crowd, &p);
+    return many;
+}
+
+# crowd.rs's tests.
+fn ported() {
+    test_group("1.1.0's tests");
+    # rust src/crowd.rs: crowd_basic, density_damping, density_at_empty, crowd_empty_step, crowd_single_agent
+    gather(3.0, 2.0, 4.0);
+    join(0.0, 0.0, 1.0, 0.0, 0.5, 2.0);
+    join(10.0, 0.0, -1.0, 0.0, 0.5, 2.0);
+    assert_eq(raasta_crowd_simulation_agent_count(crowd), 2, "two agents");
+    run(0.1, 10);
+    assert(one_of(0).position.x > 0.0, "... move");
+    gather(3.0, 2.0, 2.0);
+    for (var k = 0; k < 5; k += 1) { join(0.1 * f64_from(k), 0.0, 5.0, 0.0, 0.1, 5.0); }
+    run(0.1, 1);
+    assert(count(0.0, 0.0) == 5.0, "five in a cell that has room for two");
+    gather(3.0, 100.0, 2.0);
+    for (var k = 0; k < 5; k += 1) { join(18.0 * f64_from(k), 0.0, 5.0, 0.0, 0.0, 5.0); }
+    run(0.1, 1);
+    assert(one_of(0).velocity.x == 2.0, "... want two fifths of their speed");
+    gather(3.0, 2.0, 4.0);
+    assert(count(0.0, 0.0) == 0.0, "nobody anywhere");
+    run(0.1, 1);
+    assert(count(0.0, 0.0) == 0.0, "a step of nobody");
+    join(0.0, 0.0, 3.0, 0.0, 0.5, 5.0);
+    run(1.0, 1);
+    assert(one_of(0).position.x == 3.0, "one alone goes where it wants");
+    # rust src/crowd.rs: crowd_crossing, crowd_zero_agents, crowd_extreme_density, crowd_zero_max_density
+    gather(3.0, 3.0, 5.0);
+    for (var k = 0; k < 5; k += 1) { join(-10.0, f64_from(k) - 2.0, 1.0, 0.0, 0.5, 2.0); }
+    for (var k = 0; k < 5; k += 1) { join(f64_from(k) - 2.0, -10.0, 0.0, 1.0, 0.5, 2.0); }
+    run(0.1, 50);
+    assert(one_of(0).position.x > -10.0 && one_of(5).position.y > -10.0, "two groups cross");
+    gather(2.0, 1.0, 5.0);
+    run(0.1, 1);
+    assert_eq(raasta_crowd_simulation_agent_count(crowd), 0, "nobody");
+    for (var k = 0; k < 50; k += 1) { join(0.1 * f64_from(k % 5), 0.1 * f64_from(k / 5), 1.0, 0.0, 0.1, 2.0); }
+    run(0.016, 1);
+    assert(raasta_crowd_simulation_agent_count(crowd) == 50 && count(0.5, 0.5) == 50.0, "fifty in one cell");
+    gather(2.0, 1.0, 0.0);
+    join(0.0, 0.0, 1.0, 0.0, 0.5, 2.0);
+    run(0.1, 1);
+    assert(one_of(0).velocity.x == 0.0 && one_of(0).preferred_velocity.x == 1.0, "room for nobody is a full stop");
+    # rust src/crowd.rs: crowd_cell_size_clamped, density_damping_does_not_compound
+    assert_eq(raasta_crowd_simulation_new(crowd, 2.0, 0.0, 5.0), RAASTA_ERR_INVALID_PARAMETER,
+        "cells of no size are refused");
+    gather(3.0, 2.0, 2.0);
+    for (var k = 0; k < 5; k += 1) { join(0.1 * f64_from(k), 0.0, 5.0, 0.0, 0.05, 10.0); }
+    run(0.01, 3);
+    for (var k = 0; k < 5; k += 1) {
+        assert(one_of(k).preferred_velocity.x == 5.0 && one_of(k).preferred_velocity.y == 0.0, "what they want stays");
+    }
+    return 0;
+}
+
+# What the port adds.
+fn port_only() {
+    test_group("cells, and who is in none");
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    gather(2.0, 1.0, 1.0);
+    join(0.5, 0.5, 1.0, 0.0, 0.0, 2.0);
+    for (var k = 0; k < 3; k += 1) {
+        var odd: f64 = 0.0 - f64_from(k);
+        if (k == 2) { odd = F64_NAN; }
+        var e = raasta_crowd_simulation_new(crowd, odd, 1.0, 1.0);
+        var s = raasta_crowd_simulation_new(crowd, 2.0, odd, 1.0);
+        assert(e == bad && s == bad && crowd.rvo.agents.len == 1, "no horizon, and cells of no size");
+        if (k == 0) { odd = -0.5; }
+        assert(raasta_crowd_simulation_new(crowd, 2.0, 1.0, odd) == bad && crowd.max_density == 1.0,
+            "room for less than none");
+    }
+    assert_eq(raasta_crowd_simulation_new(crowd, 2.0, F64_INFINITY, 1.0), bad, "cells without end");
+    join(1.0, 0.0, 1.0, 0.0, 0.0, 2.0);
+    join(-0.25, 0.5, 1.0, 0.0, 0.0, 2.0);
+    join(F64_NAN, 0.5, 1.0, 0.0, 0.0, 2.0);
+    join(0.75, F64_INFINITY, 1.0, 0.0, 0.0, 2.0);
+    run(0.0, 1);
+    assert(count(0.99, 0.0) == 1.0 && count(1.0, 0.99) == 1.0 && count(-0.01, 0.5) == 1.0,
+        "a cell has its lower sides");
+    assert(count(0.5, 1.0) == 0.0 && count(2.0, 0.5) == 0.0 && count(-1.01, 0.5) == 0.0, "... and not its upper ones");
+    assert(count(F64_NAN, 0.5) == 0.0 && count(0.5, F64_INFINITY) == 0.0, "nobody is nowhere");
+    assert(one_of(3).velocity.x == 1.0, "who is nowhere has all the room");
+    gather(2.0, 1.0, F64_INFINITY);
+    for (var k = 0; k < 4; k += 1) { join(0.5, 0.5, 0.0, 0.0, 0.0, 0.0); }
+    run(0.0, 1);
+    assert(count(0.5, 0.5) == 4.0, "room without end");
+    for (var k = -1; k < 5; k += 5) {
+        var at = raasta_crowd_simulation_agent(crowd, k) + raasta_crowd_simulation_agent_mut(crowd, k);
+        assert_eq(at, 0, "there is no such agent");
+    }
+    var who: *RaastaRvoAgent = _raasta_rvo_agent_at(raasta_crowd_simulation_agent_mut(crowd, 2));
+    who.position.x = 1.5;
+    run(0.0, 1);
+    assert(count(0.5, 0.5) == 3.0 && count(1.5, 0.5) == 1.0, "one is moved to the next cell");
+    var p: HVec2f;
+    p.x = 1.0;
+    p.y = 1.0;
+    assert_eq(raasta_crowd_simulation_set_preferred_velocity(crowd, 4, &p), bad, "nobody there to ask");
+    # (2²⁹ + 1)·0.1f32 has more digits than an f64; the f64 below it is in the cell before.
+    var tenth: f64 = crowd.density_cell_size;
+    var small: f32 = 0.1;
+    tenth = small;
+    var border: f64 = 536870913.0 * tenth;
+    var above = load64(&border) + 1;
+    var below = load64(&border) - 1;
+    var x: f64 = above;
+    x = load64(&above);
+    assert_eq(_raasta_crowd_key(x, tenth), 536870913, "just past a border far out");
+    x = load64(&below);
+    assert_eq(_raasta_crowd_key(x, tenth), 536870912, "just before it");
+    var least = -9223372036854775807;                      # the bits of the last f64 below 0
+    x = load64(&least);
+    assert_eq(_raasta_crowd_key(x, 3.3), -1, "a hair below 0 is below it");
+    x = 1000000000000000000000000000000.0;
+    assert(_raasta_crowd_key(x, tenth) > 0 && _raasta_crowd_key(-x, tenth) < 0, "past the last cell there is one more");
+    return 0;
+}
+
+# A crowd of six in a row, in memory from `owner`.
+fn meet(s: *RaastaCrowdSimulation, owner): i64 {
+    memset(s, 0x55, sizeof(RaastaCrowdSimulation));
+    raasta_crowd_simulation_init(s, owner);
+    var e = raasta_crowd_simulation_new(s, 2.0, 2.5, 1.0);
+    var a: RaastaRvoAgent;
+    var p: HVec2f;
+    for (var k = 0; k < 6; k += 1) {
+        p.x = 1.25 * f64_from(5 - k);
+        p.y = 0.0;
+        raasta_rvo_agent_new(&a, &p, 0.5, 2.0);
+        a.preferred_velocity.x = 1.0 - 2.0 * f64_from(k & 1);
+        e = e | raasta_crowd_simulation_add_agent(s, &a, 0);
+    }
+    return e;
+}
+
+# Copies, memory that runs out, and whose it is.
+fn memory() {
+    test_group("memory");
+    var s: RaastaCrowdSimulation;
+    var t: RaastaCrowdSimulation;
+    memset(&s, 0x55, sizeof(RaastaCrowdSimulation));
+    raasta_crowd_simulation_init(&s, 0);
+    assert(s.density_cell_size == 1.0 && s.max_density == 1.0 && s.density.len == 0 && s.wants.ptr == 0, "a new crowd");
+    assert_eq(meet(&s, 0), RAASTA_ERR_NONE, "six agents");
+    var room = 0;
+    var e = RAASTA_ERR_OUT_OF_MEMORY;
+    while (room < 9) {
+        fl_fail_after(room);
+        e = raasta_crowd_simulation_step(&s, 0.1);
+        fl_fail_after(-1);
+        if (e == RAASTA_ERR_NONE) { break; }
+        var first: *RaastaRvoAgent = _raasta_rvo_agent_at(s.rvo.agents.ptr);
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && first.position.x == 6.25 && s.density.len == 0, "nobody moves");
+        raasta_buf_drop(_raasta_crowd_density(&s));
+        raasta_buf_drop(_raasta_crowd_wants(&s));
+        raasta_buf_drop(_raasta_rvo_cells(_raasta_crowd_group(&s)));
+        raasta_buf_drop(_raasta_rvo_found(_raasta_crowd_group(&s)));
+        raasta_buf_drop(_raasta_rvo_lines(_raasta_crowd_group(&s)));
+        room = room + 1;
+    }
+    assert(room == 5 && s.density.len == 3, "a step asks five times for memory, and counts three cells");
+    fl_fail_after(0);
+    e = raasta_crowd_simulation_step(&s, 0.1);
+    fl_fail_after(-1);
+    assert_eq(e, RAASTA_ERR_NONE, "... and the next one never");
+    for (room = 0; room < 3; room += 1) {
+        memset(&t, 0x55, sizeof(RaastaCrowdSimulation));
+        var live = fl_live_count();
+        if (room < 2) { fl_fail_after(room); }
+        e = raasta_crowd_simulation_clone(&t, &s);
+        fl_fail_after(-1);
+        if (room == 2) { break; }
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && fl_live_count() == live, "no memory for a copy");
+        assert(t.density.len == 0 && t.rvo.agents.len == 0 && t.max_density == 1.0, "... which is empty then");
+        assert(t.density_cell_size == 1.0, "... in cells of 1");
+    }
+    assert(e == RAASTA_ERR_NONE && t.density_cell_size == 2.5 && t.max_density == 1.0, "a copy");
+    var p: HVec2f;
+    p.x = 1.0;
+    p.y = 0.0;
+    assert(raasta_crowd_simulation_density_at(&t, &p) == 2.0, "... that knows how many were where");
+    e = raasta_crowd_simulation_step(&s, 0.1) | raasta_crowd_simulation_step(&t, 0.1);
+    var same = memeq(s.rvo.agents.ptr, t.rvo.agents.ptr, 6 * sizeof(RaastaRvoAgent));
+    assert(e == RAASTA_ERR_NONE && same == 1, "... and goes the same way");
+    raasta_crowd_simulation_drop(&s);
+    raasta_crowd_simulation_drop(&t);
+    assert(s.density.ptr == 0 && s.wants.ptr == 0 && s.rvo.agents.ptr == 0, "what is dropped is empty");
+    var whose = bump_allocator();
+    var before = fl_live_count();
+    e = meet(&s, whose) | raasta_crowd_simulation_step(&s, 0.1) | raasta_crowd_simulation_clone(&t, &s);
+    e = e | raasta_crowd_simulation_step(&t, 0.1);
+    assert(e == RAASTA_ERR_NONE && fl_live_count() == before && t.wants.owner == whose,
+        "all from the one it was given");
+    raasta_crowd_simulation_drop(&s);
+    assert(s.density.owner == whose && s.rvo.agents.owner == whose && s.wants.owner == whose, "it stays so");
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    crowd = crowd_at(alloc(sizeof(RaastaCrowdSimulation)));
+    raasta_crowd_simulation_init(crowd, 0);
+    ported();
+    port_only();
+    memory();
+    raasta_crowd_simulation_drop(crowd);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

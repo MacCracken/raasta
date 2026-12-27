@@ -1,0 +1,826 @@
+# rvo.cyr — ORCA: velocities that keep the agents of a group from running into each other, each taking half the trouble.
+# spec: rvo.rs
+#
+# "Reciprocal n-body collision avoidance" (van den Berg, Guy, Lin, Manocha, 2011). Each neighbour rules out the
+# velocities on one side of a line, and an agent takes the one nearest to what it prefers that is left. The search is
+# the published library's, RVO2's: the lines in their order, each tried where it is just kept. But no two lines are
+# "almost parallel": where f64 cannot tell, either answer breaks them by no more than f64 is off (ADR 005 rows 75 and
+# 76).
+
+# A rule for a velocity: all v with (v − point)·normal ≥ 0. The normal may have any length but 0.
+struct RaastaHalfPlane { point: HVec2f; normal: HVec2f; }
+
+# The address p as a half-plane.
+#must_use
+#inline
+fn _raasta_half_plane_at(p): *RaastaHalfPlane { return p; }
+
+# Appends the half-plane as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_half_plane_to_json(h: *RaastaHalfPlane, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = h;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "point") | _raasta_json_put_f32s(out, p, 2);
+    e = e | _raasta_json_put_key(out, "normal");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaHalfPlane, normal), 2) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `HalfPlane`, into the record at `out`.
+#must_use
+fn raasta_half_plane_from_json(out: *RaastaHalfPlane, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaHalfPlane;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 0, "point"), &read, 2);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 1, "normal"), &read + offsetof(RaastaHalfPlane, normal), 2);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# An agent of a group: a disc of `radius` at `position`, an f64 for each coordinate, since small steps are lost in an
+# f32 (ADR 005 row 15). It moves at `velocity`, wants to move at `preferred_velocity`, and goes no faster than
+# `max_speed`, which may be infinite.
+struct RaastaRvoAgent {
+    position: HVec2d;
+    velocity: HVec2f;
+    preferred_velocity: HVec2f;
+    radius: f32;
+    max_speed: f32;
+}
+
+# The address p as an agent.
+#must_use
+#inline
+fn _raasta_rvo_agent_at(p): *RaastaRvoAgent { return p; }
+
+# Makes `a` an agent at `position` that stands still and wants to. Returns RAASTA_ERR_NONE.
+fn raasta_rvo_agent_new(a: *RaastaRvoAgent, position: *HVec2f, radius: f32, max_speed: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    a.position.x = position.x;
+    a.position.y = position.y;
+    a.velocity.x = 0.0;                        # lit: glam's Vec2::ZERO, as the next three
+    a.velocity.y = 0.0;                        # lit: as above
+    a.preferred_velocity.x = 0.0;              # lit: as above
+    a.preferred_velocity.y = 0.0;              # lit: as above
+    a.radius = radius;
+    a.max_speed = max_speed;
+    return RAASTA_ERR_NONE;
+}
+
+# Appends the agent as serde writes it, its position in the digits of an f64. A number that is not finite is `null`,
+# which does not read back.
+#must_use
+fn raasta_rvo_agent_to_json(a: *RaastaRvoAgent, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = a;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "position") | _raasta_json_put_place(out, p);
+    e = e | _raasta_json_put_key(out, "velocity");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaRvoAgent, velocity), 2);
+    e = e | _raasta_json_put_key(out, "preferred_velocity");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaRvoAgent, preferred_velocity), 2);
+    e = e | _raasta_json_put_key(out, "radius") | _raasta_json_put_f32(out, a.radius);
+    e = e | _raasta_json_put_key(out, "max_speed") | _raasta_json_put_f32(out, a.max_speed);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads an `RvoAgent`, into the record at `out`.
+#must_use
+fn raasta_rvo_agent_from_json(out: *RaastaRvoAgent, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaRvoAgent;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 5);
+    var at = &read;                            # its first field is the position
+    _raasta_json_place(&r, _raasta_json_field(&r, v, 0, "position"), at);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 1, "velocity"), &read + offsetof(RaastaRvoAgent, velocity), 2);
+    at = &read + offsetof(RaastaRvoAgent, preferred_velocity);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 2, "preferred_velocity"), at, 2);
+    read.radius = _raasta_json_f32(&r, _raasta_json_field(&r, v, 3, "radius"));
+    read.max_speed = _raasta_json_f32(&r, _raasta_json_field(&r, v, 4, "max_speed"));
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# ── the half-plane of a pair ────────────────────────────────────────────────────────────────────────────────────────
+
+# A half-plane as the search has it: the velocities v with n·v ≥ c, for a normal n of length 1.
+struct RaastaOrcaLine { x: f64; y: f64; c: f64; }
+
+# The address p as a line.
+#must_use
+#inline
+fn _raasta_orca_at(p): *RaastaOrcaLine { return p; }
+
+# Writes to `line` the half-plane that `a` keeps to for `b`, and a point of its border to `at`. Of the velocities
+# relative to `b` that bring the two into each other within a horizon, whose inverse is `inv_tau`, the present one is
+# taken out by the least change; `a` makes half of it, and trusts `b` with the other half. Two that overlap part within
+# a time whose inverse is `inv_dt`. Where every way out is as short they part straight away from each other, and along x
+# by the sign `order` when they are on one spot.
+fn _raasta_half_plane(a: *RaastaRvoAgent, b: *RaastaRvoAgent, inv_tau: f64, inv_dt: f64, order: f64,
+  line: *RaastaOrcaLine, at: *HVec2d): i64 {
+    var px: f64 = b.position.x - a.position.x;
+    var py: f64 = b.position.y - a.position.y;
+    var ax: f64 = a.velocity.x;
+    var ay: f64 = a.velocity.y;
+    var bx: f64 = b.velocity.x;
+    var by: f64 = b.velocity.y;
+    var vx: f64 = ax - bx;
+    var vy: f64 = ay - by;
+    var ra: f64 = a.radius;
+    var rb: f64 = b.radius;
+    var size: f64 = ra + rb;
+    var far2: f64 = px * px + py * py;
+    var size2: f64 = size * size;
+    var ux: f64 = 0.0;
+    var uy: f64 = 0.0;
+    var nx: f64 = order;
+    var ny: f64 = 0.0;
+    if (far2 > size2) {
+        var wx: f64 = vx - px * inv_tau;
+        var wy: f64 = vy - py * inv_tau;
+        var w2: f64 = wx * wx + wy * wy;
+        var back: f64 = wx * px + wy * py;
+        if (back < 0.0 && back * back > size2 * w2) {          # out by the round end
+            var n: f64 = f64_sqrt(w2);
+            nx = wx / n;
+            ny = wy / n;
+            ux = nx * (size * inv_tau - n);
+            uy = ny * (size * inv_tau - n);
+        } else {                               # out by a leg: the left one, or the right one when dead ahead
+            var leg: f64 = f64_sqrt(far2 - size2);
+            var dx: f64 = 0.0;
+            var dy: f64 = 0.0;
+            if (px * wy - py * wx > 0.0) {
+                dx = px * leg - py * size;
+                dy = px * size + py * leg;
+            } else {
+                dx = -(px * leg + py * size);
+                dy = -(-px * size + py * leg);
+            }
+            dx = dx / far2;
+            dy = dy / far2;
+            var along: f64 = vx * dx + vy * dy;
+            ux = dx * along - vx;
+            uy = dy * along - vy;
+            nx = -dy;
+            ny = dx;
+        }
+    } else {                                   # they overlap
+        var wx: f64 = vx - px * inv_dt;
+        var wy: f64 = vy - py * inv_dt;
+        var n: f64 = f64_sqrt(wx * wx + wy * wy);
+        if (n > 0.0) {                         # lit: any length will do
+            nx = wx / n;
+            ny = wy / n;
+        } else {                               # every way out is as short, or there is none for want of numbers
+            n = 0.0;                           # lit: so far
+            var away: f64 = f64_sqrt(far2);
+            if (away > 0.0) {                  # lit: any distance will do
+                nx = -px / away;
+                ny = -py / away;
+            }
+        }
+        ux = nx * (size * inv_dt - n);
+        uy = ny * (size * inv_dt - n);
+    }
+    ux = ax + ux * 0.5;
+    uy = ay + uy * 0.5;
+    line.x = nx;
+    line.y = ny;
+    line.c = nx * ux + ny * uy;
+    at.x = ux;
+    at.y = uy;
+    return 0;
+}
+
+# The inverse of the time in which an overlap is resolved when no time step says it: half the horizon, and a millisecond
+# at least.
+#must_use
+fn _raasta_overlap_rate(tau: f64): f64 { return 1.0 / _raasta_max(_RAASTA_LEAST_SPAN, tau * 0.5); }
+
+# Writes to `out` the half-plane that `a` keeps to so as not to run into `b` within `time_horizon` seconds, if `b` does
+# its half. Two that overlap part over half that time, as there is no time step to go by. When nothing tells the two
+# apart, on one spot and at one velocity, both get the same side of it: raasta_rvo_simulation_step goes by their order.
+# RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a horizon that is not above 0.
+#must_use
+fn raasta_compute_orca_half_plane(a: *RaastaRvoAgent, b: *RaastaRvoAgent, time_horizon: f32,
+  out: *RaastaHalfPlane): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_TRACE, "raasta::rvo::compute_orca_half_plane");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    var tau: f64 = time_horizon;
+    if ((tau > 0.0) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }                         # lit: a time
+    var line: RaastaOrcaLine;
+    var at: HVec2d;
+    var rate: f64 = _raasta_overlap_rate(tau);
+    _raasta_half_plane(a, b, 1.0 / tau, rate, 1.0, &line, &at);
+    out.point.x = at.x;
+    out.point.y = at.y;
+    out.normal.x = line.x;
+    out.normal.y = line.y;
+    return RAASTA_ERR_NONE;
+}
+
+# ── the best velocity ───────────────────────────────────────────────────────────────────────────────────────────────
+
+# Puts the best velocity on line k into `v`: within `limit` and the lines before k, the nearest to (wx, wy), or with
+# `along` 1 the farthest in that direction. Returns 0, with `v` as it was, when there is none.
+#must_use
+fn _raasta_orca_on_line(lines, k, limit: f64, wx: f64, wy: f64, along, v: *HVec2d): i64 {
+    var own: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
+    var c: f64 = own.c;
+    if ((f64_abs(c) <= limit) == 0) { return 0; }
+    var x: f64 = c * own.x;                    # its point nearest to 0, and the way along it
+    var y: f64 = c * own.y;
+    var dx: f64 = own.y;
+    var dy: f64 = -own.x;
+    var hi: f64 = f64_sqrt((limit - c) * (limit + c));
+    var lo: f64 = -hi;
+    var end = lines + k * sizeof(RaastaOrcaLine);
+    while (lines < end) {
+        var m: *RaastaOrcaLine = _raasta_orca_at(lines);
+        lines = lines + sizeof(RaastaOrcaLine);
+        var mx: f64 = m.x;
+        var my: f64 = m.y;
+        var slope: f64 = dx * mx + dy * my;
+        var short: f64 = m.c - (mx * x + my * y);
+        if (slope > 0.0) {
+            var t: f64 = short / slope;
+            if (t > lo) { lo = t; }
+        } elif (slope < 0.0) {
+            var t: f64 = short / slope;
+            if (t < hi) { hi = t; }
+        } elif (short > 0.0) {
+            return 0;
+        }
+        if (lo > hi) { return 0; }
+    }
+    var t: f64 = dx * wx + dy * wy;
+    if (along == 1) {                          # as far as it goes that way, and not at all when no way is
+        if (t > _RAASTA_SPEED_NOISE) {
+            t = hi;
+        } elif (t < -_RAASTA_SPEED_NOISE) {
+            t = lo;
+        } else {
+            t = 0.0;
+        }
+    }
+    if (t < lo) { t = lo; }
+    if (t > hi) { t = hi; }
+    v.x = x + dx * t;
+    v.y = y + dy * t;
+    return 1;
+}
+
+# Puts into `v` the velocity nearest to (wx, wy) that is within `limit` and keeps to the `n` lines at `lines`, or with
+# `along` 1 the farthest in that direction. Returns n; or the first line that leaves none, with `v` the best for those
+# before it.
+#must_use
+fn _raasta_orca_nearest(lines, n, limit: f64, wx: f64, wy: f64, along, v: *HVec2d): i64 {
+    var size: f64 = f64_sqrt(wx * wx + wy * wy);
+    v.x = wx;
+    v.y = wy;
+    if (along == 1 || size > limit) {
+        v.x = wx * (limit / size);
+        v.y = wy * (limit / size);
+    }
+    for (var k = 0; k < n; k += 1) {
+        var m: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
+        var c: f64 = m.c;
+        var broken: f64 = c - (m.x * v.x + m.y * v.y);
+        if (broken > 0.0) {
+            if (broken > _RAASTA_SPEED_NOISE * (f64_abs(c) + f64_abs(v.x) + f64_abs(v.y))) {
+                if (_raasta_orca_on_line(lines, k, limit, wx, wy, along, v) == 0) { return k; }
+            }
+        }
+    }
+    return n;
+}
+
+# Puts into `v`, the best velocity for the lines before `first`, the one whose greatest violation of the `n` lines at
+# `lines` is least. Where a line is broken by more than those before it, the best is where it is broken least while no
+# other is broken by more: a problem of the same kind, whose lines are the bisectors. There is room for n of them at
+# `between`.
+fn _raasta_orca_least_broken(lines, n, first, limit: f64, between, v: *HVec2d): i64 {
+    var worst: f64 = 0.0;
+    for (var i = first; i < n; i += 1) {
+        var own: *RaastaOrcaLine = _raasta_orca_at(lines + i * sizeof(RaastaOrcaLine));
+        var a: f64 = own.x;
+        var b: f64 = own.y;
+        var c: f64 = own.c;
+        var broken: f64 = c - (a * v.x + b * v.y);
+        if ((broken > worst) == 0) { continue; }
+        var many = 0;
+        for (var k = 0; k < i; k += 1) {
+            var m: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
+            var x: f64 = m.x - a;
+            var y: f64 = m.y - b;
+            var size: f64 = f64_sqrt(x * x + y * y);
+            if (size > 0.0) {
+                var half: *RaastaOrcaLine = _raasta_orca_at(between + many * sizeof(RaastaOrcaLine));
+                half.x = x / size;
+                half.y = y / size;
+                half.c = (m.c - c) / size;
+                many = many + 1;
+            }
+        }
+        var best: HVec2d;
+        if (_raasta_orca_nearest(between, many, limit, a, b, 1, &best) == many) { *v = best; }
+        worst = c - (a * v.x + b * v.y);
+    }
+    return 0;
+}
+
+# Puts into `v` the velocity nearest to (wx, wy), 0 where that is not finite, that is within `limit` and keeps to the
+# `n` lines at `lines`. When there is none it is the nearest of those that break the lines least, as if every line gave
+# way by as much. It changes the lines, and needs room for n more at `between`.
+fn _raasta_orca_best(lines, n, limit: f64, wx: f64, wy: f64, between, v: *HVec2d): i64 {
+    if ((limit > 0.0) == 0) { limit = 0.0; }
+    if (limit > _RAASTA_F32_MAX) { limit = _RAASTA_F32_MAX; }                  # no f32 is faster
+    if (f64_is_finite(wx) == 0 || f64_is_finite(wy) == 0) {
+        wx = 0.0;
+        wy = 0.0;
+    }
+    var first = _raasta_orca_nearest(lines, n, limit, wx, wy, 0, v);
+    if (first == n) { return 0; }
+    _raasta_orca_least_broken(lines, n, first, limit, between, v);
+    var most: f64 = 0.0;
+    var give: f64 = -F64_INFINITY;
+    for (var k = 0; k < n; k += 1) {
+        var m: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
+        var c: f64 = m.c;
+        give = _raasta_max(give, c - (m.x * v.x + m.y * v.y));
+        most = _raasta_max(most, f64_abs(c));
+    }
+    var size: f64 = f64_abs(v.x) + f64_abs(v.y) + most;
+    give = give + _RAASTA_SPEED_SLACK * _raasta_min(limit, size);
+    for (var k = 0; k < n; k += 1) {
+        var m: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
+        m.c = m.c - give;
+    }
+    var near: HVec2d;
+    if (_raasta_orca_nearest(lines, n, limit, wx, wy, 0, &near) == n) { *v = near; }
+    return 0;
+}
+
+# Writes to `out` the velocity nearest to `preferred` that is no faster than `max_speed` and keeps to the `n`
+# RaastaHalfPlane records at `constraints`. When there is none it is one that breaks them least: the greatest of the
+# distances by which it breaks them is as small as can be, and of those it is the nearest to `preferred`.
+#
+# The normals may have any length but 0. A half-plane without one, or that is not finite, says nothing; a `preferred`
+# that is not finite counts as (0, 0), and a `max_speed` that is a NaN or below 0 as 0. An infinite one is no limit.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a count below 0, and RAASTA_ERR_OUT_OF_MEMORY, leave `out` as it was.
+#must_use
+fn raasta_solve_velocity(constraints, n, preferred: *HVec2f, max_speed: f32, out: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_TRACE, "raasta::rvo::solve_velocity");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    var lines: RaastaBuf;
+    raasta_buf_init(&lines, 0);
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    if (n > _RAASTA_BUF_MAX) { return RAASTA_ERR_OUT_OF_MEMORY; }
+    var e = _raasta_buf_reserve(&lines, 2 * n, sizeof(RaastaOrcaLine));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var many = 0;
+    for (var k = 0; k < n; k += 1) {
+        var h: *RaastaHalfPlane = _raasta_half_plane_at(constraints + k * sizeof(RaastaHalfPlane));
+        var px: f64 = h.point.x;
+        var py: f64 = h.point.y;
+        var nx: f64 = h.normal.x;
+        var ny: f64 = h.normal.y;
+        var size: f64 = f64_sqrt(nx * nx + ny * ny);
+        var c: f64 = nx / size * px + ny / size * py;
+        if ((size > 0.0) == 0 || f64_is_finite(c) == 0) { continue; }  # lit: any length will do
+        var line: *RaastaOrcaLine = _raasta_orca_at(lines.ptr + many * sizeof(RaastaOrcaLine));
+        line.x = nx / size;
+        line.y = ny / size;
+        line.c = c;
+        many = many + 1;
+    }
+    var wx: f64 = preferred.x;
+    var wy: f64 = preferred.y;
+    var limit: f64 = max_speed;
+    var v: HVec2d;
+    _raasta_orca_best(lines.ptr, many, limit, wx, wy, lines.ptr + many * sizeof(RaastaOrcaLine), &v);
+    raasta_buf_drop(&lines);
+    out.x = v.x;
+    out.y = v.y;
+    return e;
+}
+
+# ── cells ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# An agent's place in a list that is in order of cells: the cell's row and column, and the agent's index; or a cell and
+# how many agents are in it.
+struct RaastaSwarmCell { y; x; of; }
+
+# The address p as such a place.
+#must_use
+#inline
+fn _raasta_swarm_at(p): *RaastaSwarmCell { return p; }
+
+# Whether a comes before b: by row, then by column, then by index.
+#must_use
+#inline
+fn _raasta_swarm_before(a: *RaastaSwarmCell, b: *RaastaSwarmCell): i64 {
+    if (a.y != b.y) { return a.y < b.y; }
+    if (a.x != b.x) { return a.x < b.x; }
+    return a.of < b.of;
+}
+
+# The place behind the run that begins at place i of the `n` at `cells` and is in order already.
+#must_use
+fn _raasta_swarm_run(cells, n, i): i64 {
+    i = i + 1;
+    while (i < n) {
+        var p = cells + i * sizeof(RaastaSwarmCell);
+        if (_raasta_swarm_before(_raasta_swarm_at(p), _raasta_swarm_at(p - sizeof(RaastaSwarmCell))) == 1) { return i; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# Puts the `n` places at `cells` in order. There is room for as many at `spare`. It merges what is in order already, two
+# runs at a time: from one tick to the next little changes. Returns which of the two blocks holds them then.
+#must_use
+fn _raasta_swarm_sort(cells, n, spare): i64 {
+    while (n > 0 && _raasta_swarm_run(cells, n, 0) < n) {
+        var out = spare;
+        var i = 0;
+        while (i < n) {
+            var i_end = _raasta_swarm_run(cells, n, i);
+            var j = i_end;
+            var j_end = j;
+            if (j < n) { j_end = _raasta_swarm_run(cells, n, j); }
+            while (i < i_end || j < j_end) {
+                var a: *RaastaSwarmCell = _raasta_swarm_at(cells + i * sizeof(RaastaSwarmCell));
+                var b: *RaastaSwarmCell = _raasta_swarm_at(cells + j * sizeof(RaastaSwarmCell));
+                if (i == i_end || (j < j_end && _raasta_swarm_before(b, a) == 1)) {
+                    *_raasta_swarm_at(out) = *b;
+                    j = j + 1;
+                } else {
+                    *_raasta_swarm_at(out) = *a;
+                    i = i + 1;
+                }
+                out = out + sizeof(RaastaSwarmCell);
+            }
+            i = j_end;
+        }
+        var held = cells;
+        cells = spare;
+        spare = held;
+    }
+    return cells;
+}
+
+# The first of the `n` places at `cells`, which are in order, that is in row y at column x or later, or in a later row.
+#must_use
+fn _raasta_swarm_find(cells, n, y, x): i64 {
+    var lo = 0;
+    var hi = n;
+    while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        var c: *RaastaSwarmCell = _raasta_swarm_at(cells + mid * sizeof(RaastaSwarmCell));
+        if (c.y < y || (c.y == y && c.x < x)) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+# ── the simulation ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A group of agents that keep clear of each other. Each looks `time_horizon` seconds ahead, at the others no farther
+# than `neighbor_dist`. `agents` holds a RaastaRvoAgent for each. The rest is what a step works in, kept from one to the
+# next: the agents by cell, their new velocities, and the lines of one of them.
+#
+# Call raasta_rvo_simulation_init on a new record before anything else, and raasta_rvo_simulation_drop when done with
+# it.
+struct RaastaRvoSimulation {
+    agents: RaastaBuf;
+    time_horizon: f64;
+    neighbor_dist: f64;
+    cells: RaastaBuf;
+    found: RaastaBuf;
+    lines: RaastaBuf;
+}
+
+# The agents' buffer inside `s`.
+#must_use
+#inline
+fn _raasta_rvo_agents(s: *RaastaRvoSimulation): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaRvoSimulation, agents);
+}
+
+# The cells' buffer inside `s`.
+#must_use
+#inline
+fn _raasta_rvo_cells(s: *RaastaRvoSimulation): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaRvoSimulation, cells);
+}
+
+# The new velocities' buffer inside `s`.
+#must_use
+#inline
+fn _raasta_rvo_found(s: *RaastaRvoSimulation): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaRvoSimulation, found);
+}
+
+# The lines' buffer inside `s`.
+#must_use
+#inline
+fn _raasta_rvo_lines(s: *RaastaRvoSimulation): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaRvoSimulation, lines);
+}
+
+# Makes `s` a group of nobody with a horizon of 1 second, as raasta_rvo_simulation_new does, its memory to come from the
+# Allocator `owner` (0: the freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_rvo_simulation_init(s: *RaastaRvoSimulation, owner): i64 {
+    s.time_horizon = 1.0;
+    s.neighbor_dist = 20.0;
+    raasta_buf_init(_raasta_rvo_agents(s), owner);
+    raasta_buf_init(_raasta_rvo_cells(s), owner);
+    raasta_buf_init(_raasta_rvo_found(s), owner);
+    return raasta_buf_init(_raasta_rvo_lines(s), owner);
+}
+
+# Frees what `s` holds and leaves it as raasta_rvo_simulation_init does, with the same owner.
+fn raasta_rvo_simulation_drop(s: *RaastaRvoSimulation): i64 {
+    raasta_buf_drop(_raasta_rvo_agents(s));
+    raasta_buf_drop(_raasta_rvo_cells(s));
+    raasta_buf_drop(_raasta_rvo_found(s));
+    raasta_buf_drop(_raasta_rvo_lines(s));
+    return raasta_rvo_simulation_init(s, s.agents.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_rvo_simulation_init does.
+#must_use
+fn raasta_rvo_simulation_clone(dst: *RaastaRvoSimulation, src: *RaastaRvoSimulation): i64 {
+    raasta_rvo_simulation_init(dst, src.agents.owner);
+    var e = _raasta_buf_clone(_raasta_rvo_agents(dst), _raasta_rvo_agents(src), sizeof(RaastaRvoAgent));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    dst.time_horizon = src.time_horizon;
+    dst.neighbor_dist = src.neighbor_dist;
+    return e;
+}
+
+# Makes `s` a group of nobody that looks `time_horizon` seconds ahead, in place of what it was. An agent sees the others
+# as far as 20 times the horizon, which is enough for most; raasta_rvo_simulation_with_neighbor_dist sets it.
+# RAASTA_ERR_INVALID_PARAMETER for a horizon that is not above 0 leaves `s` as it was.
+#must_use
+fn raasta_rvo_simulation_new(s: *RaastaRvoSimulation, time_horizon: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var tau: f64 = time_horizon;
+    return _raasta_rvo_begin(s, tau, tau * 20.0);
+}
+
+# Makes `s` a group of nobody that looks `time_horizon` seconds ahead, at the others no farther than `neighbor_dist`, in
+# place of what it was. Twice the greatest speed times the horizon, and two radii, is far enough: nobody from beyond
+# that can be met in that time. RAASTA_ERR_INVALID_PARAMETER for a horizon or a distance that is not above 0 leaves `s`
+# as it was.
+#must_use
+fn raasta_rvo_simulation_with_neighbor_dist(s: *RaastaRvoSimulation, time_horizon: f32, neighbor_dist: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::with_neighbor_dist");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var tau: f64 = time_horizon;
+    var far: f64 = neighbor_dist;
+    return _raasta_rvo_begin(s, tau, far);
+}
+
+# The two above.
+#must_use
+fn _raasta_rvo_begin(s: *RaastaRvoSimulation, tau: f64, far: f64): i64 {
+    if ((tau > 0.0 && far > 0.0) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }            # lit: a time and a distance
+    raasta_rvo_simulation_drop(s);
+    s.time_horizon = tau;
+    s.neighbor_dist = far;
+    return RAASTA_ERR_NONE;
+}
+
+# Adds a copy of `agent`, and writes its index to the word at `idx`, which may be 0. RAASTA_ERR_OUT_OF_MEMORY leaves
+# both as they were.
+#must_use
+fn raasta_rvo_simulation_add_agent(s: *RaastaRvoSimulation, agent: *RaastaRvoAgent, idx): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::add_agent");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var own: RaastaRvoAgent = *agent;          # it may be one of the group's own
+    var e = _raasta_buf_append(_raasta_rvo_agents(s), &own, 1, sizeof(RaastaRvoAgent));
+    if (e == RAASTA_ERR_NONE && idx != 0) { store64(idx, s.agents.len - 1); }
+    return e;
+}
+
+# How many agents there are.
+#must_use
+fn raasta_rvo_simulation_agent_count(s: *RaastaRvoSimulation): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::agent_count");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return s.agents.len;
+}
+
+# The address of agent `idx`, or 0 when there is none, where Rust panics. It is to be read, and holds until another is
+# added.
+#must_use
+fn raasta_rvo_simulation_agent(s: *RaastaRvoSimulation, idx): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::agent");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_rvo_agent(s, idx);
+}
+
+# raasta_rvo_simulation_agent for one that is to be changed: its position, its velocities, its radius and its limit.
+#must_use
+fn raasta_rvo_simulation_agent_mut(s: *RaastaRvoSimulation, idx): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::agent_mut");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_rvo_agent(s, idx);
+}
+
+# The two above, for the library itself.
+#must_use
+fn _raasta_rvo_agent(s: *RaastaRvoSimulation, idx): i64 {
+    if (idx < 0 || idx >= s.agents.len) { return 0; }
+    return s.agents.ptr + idx * sizeof(RaastaRvoAgent);
+}
+
+# Sets the velocity that agent `idx` wants. RAASTA_ERR_INVALID_PARAMETER, with nothing changed, when there is none,
+# where Rust panics.
+#must_use
+fn raasta_rvo_simulation_set_preferred_velocity(s: *RaastaRvoSimulation, idx, velocity: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::set_preferred_velocity");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_rvo_prefer(s, idx, velocity);
+}
+
+# raasta_rvo_simulation_set_preferred_velocity for the library itself.
+#must_use
+fn _raasta_rvo_prefer(s: *RaastaRvoSimulation, idx, velocity: *HVec2f): i64 {
+    if (idx < 0 || idx >= s.agents.len) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var a: *RaastaRvoAgent = _raasta_rvo_agent_at(s.agents.ptr + idx * sizeof(RaastaRvoAgent));
+    a.preferred_velocity = *velocity;
+    return RAASTA_ERR_NONE;
+}
+
+# Whether an agent is anywhere: its position is finite.
+#must_use
+fn _raasta_rvo_placed(a: *RaastaRvoAgent): i64 {
+    return f64_is_finite(a.position.x) == 1 && f64_is_finite(a.position.y) == 1;
+}
+
+# The row or column of a coordinate in cells whose inverse size is `per_cell`; at the ends of the i64s the cells hold
+# all that lies beyond.
+#must_use
+fn _raasta_rvo_key(x: f64, per_cell: f64): i64 { return f64_to(f64_floor(x * per_cell)); }
+
+# Makes room for a step of all agents. RAASTA_ERR_OUT_OF_MEMORY leaves the group as it was.
+#must_use
+fn _raasta_rvo_room(s: *RaastaRvoSimulation): i64 {
+    var n = s.agents.len;
+    var e = _raasta_buf_reserve(_raasta_rvo_cells(s), 2 * n, sizeof(RaastaSwarmCell));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_rvo_found(s), n, sizeof(HVec2f)); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_rvo_lines(s), 2 * n, sizeof(RaastaOrcaLine)); }
+    return e;
+}
+
+# Moves everybody on by `dt` seconds. Each agent takes the velocity nearest to the one it wants that keeps it clear of
+# its neighbours, if they do the same, by what all were before the step; then all move by it. Agents that overlap part
+# within the step. One squeezed so that no velocity keeps clear takes the one that comes closest to it.
+#
+# Two that come head on along an axis, each other's mirror image to the last bit, stop face to face: neither has a side
+# to choose. That lies in the method. A hundredth of a degree is enough for them to pass.
+#
+# Without a step, a `dt` of 2⁻²³ or less, an overlap is resolved over half the horizon. A `dt` that is not finite counts
+# as none: velocities are set, and nobody moves. An agent whose position is not finite is nobody's neighbour, and has
+# none. What an agent does depends on its place in the list only where two are as well off with either of two ways.
+#
+# RAASTA_ERR_OUT_OF_MEMORY leaves the group as it was.
+#must_use
+fn raasta_rvo_simulation_step(s: *RaastaRvoSimulation, dt: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::step");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var e = _raasta_rvo_room(s);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    return _raasta_rvo_step(s, dt, 0);
+}
+
+# raasta_rvo_simulation_step for the library itself, once there is room. At `wants` is an HVec2d for each agent, what it
+# wants in this step; 0 for what the agents hold. Returns RAASTA_ERR_NONE.
+fn _raasta_rvo_step(s: *RaastaRvoSimulation, dt: f32, wants): i64 {
+    var n = s.agents.len;
+    var agents = s.agents.ptr;
+    var span: f64 = _raasta_span_of(dt);
+    var per_cell: f64 = 1.0 / s.neighbor_dist;
+    var many = 0;                              # those who are anywhere
+    for (var i = 0; i < n; i += 1) {
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(agents + i * sizeof(RaastaRvoAgent));
+        if (_raasta_rvo_placed(a) == 0) { continue; }
+        var c: *RaastaSwarmCell = _raasta_swarm_at(s.cells.ptr + many * sizeof(RaastaSwarmCell));
+        c.y = _raasta_rvo_key(a.position.y, per_cell);
+        c.x = _raasta_rvo_key(a.position.x, per_cell);
+        c.of = i;
+        many = many + 1;
+    }
+    var cells = _raasta_swarm_sort(s.cells.ptr, many, s.cells.ptr + n * sizeof(RaastaSwarmCell));
+    var inv_tau: f64 = 1.0 / s.time_horizon;
+    var inv_dt: f64 = _raasta_overlap_rate(s.time_horizon);
+    if (span > _RAASTA_F32_EPSILON) { inv_dt = 1.0 / span; }
+    for (var i = 0; i < n; i += 1) {
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(agents + i * sizeof(RaastaRvoAgent));
+        var lines = 0;
+        if (_raasta_rvo_placed(a) == 1) {
+            lines = _raasta_rvo_lines_of(s, i, cells, many, per_cell, inv_tau, inv_dt);
+        }
+        var wx: f64 = a.preferred_velocity.x;
+        var wy: f64 = a.preferred_velocity.y;
+        if (wants != 0) {
+            wx = load64(wants + i * sizeof(HVec2d));
+            wy = load64(wants + i * sizeof(HVec2d) + 8);
+        }
+        var limit: f64 = a.max_speed;
+        var v: HVec2d;
+        _raasta_orca_best(s.lines.ptr, lines, limit, wx, wy, s.lines.ptr + n * sizeof(RaastaOrcaLine), &v);
+        var found: *HVec2f = _raasta_vec2_at(s.found.ptr + i * sizeof(HVec2f));
+        found.x = v.x;
+        found.y = v.y;
+    }
+    for (var i = 0; i < n; i += 1) {
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(agents + i * sizeof(RaastaRvoAgent));
+        a.velocity = *_raasta_vec2_at(s.found.ptr + i * sizeof(HVec2f));
+        var vx: f64 = a.velocity.x;
+        var vy: f64 = a.velocity.y;
+        a.position.x = a.position.x + vx * span;
+        a.position.y = a.position.y + vy * span;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Fills the group's lines with those that agent i keeps to, one for each neighbour no farther than the greatest
+# distance, and returns how many. The neighbours are taken by cell, row by row, and in a cell by their index: the `many`
+# at `cells` are in that order. A line that is not finite says nothing.
+fn _raasta_rvo_lines_of(s: *RaastaRvoSimulation, i, cells, many, per_cell: f64, inv_tau: f64, inv_dt: f64): i64 {
+    var agents = s.agents.ptr;
+    var a: *RaastaRvoAgent = _raasta_rvo_agent_at(agents + i * sizeof(RaastaRvoAgent));
+    var far: f64 = s.neighbor_dist;
+    var far2: f64 = far * far;
+    var px: f64 = a.position.x;
+    var py: f64 = a.position.y;
+    var x0 = _raasta_rvo_key(px - far, per_cell);
+    var x1 = _raasta_rvo_key(px + far, per_cell);
+    var y = _raasta_rvo_key(py - far, per_cell);
+    var y1 = _raasta_rvo_key(py + far, per_cell);
+    var lines = 0;
+    var line: *RaastaOrcaLine = _raasta_orca_at(s.lines.ptr);
+    var at: HVec2d;
+    while (y <= y1) {
+        var k = _raasta_swarm_find(cells, many, y, x0);
+        while (k < many) {
+            var c: *RaastaSwarmCell = _raasta_swarm_at(cells + k * sizeof(RaastaSwarmCell));
+            if (c.y != y || c.x > x1) { break; }
+            k = k + 1;
+            var j = c.of;
+            if (j == i) { continue; }
+            var b: *RaastaRvoAgent = _raasta_rvo_agent_at(agents + j * sizeof(RaastaRvoAgent));
+            var dx: f64 = b.position.x - px;
+            var dy: f64 = b.position.y - py;
+            if (dx * dx + dy * dy > far2) { continue; }
+            var order: f64 = 1.0;
+            if (j < i) { order = -1.0; }
+            _raasta_half_plane(a, b, inv_tau, inv_dt, order, line, &at);
+            if (f64_is_finite(line.c) == 0) { continue; }
+            lines = lines + 1;
+            line = _raasta_orca_at(s.lines.ptr + lines * sizeof(RaastaOrcaLine));
+        }
+        if (y == y1) { break; }                # the last row may be the last there is
+        y = y + 1;
+    }
+    return lines;
+}

@@ -1,0 +1,490 @@
+# agent.tcyr — agents and the paths that they follow: 1.1.0's tests of follow.rs and agent.rs, and what the port adds,
+# which is refusals, small steps far from the origin, and memory that is owned, can run out, and is given back. Values
+# are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/steer.cyr"
+include "src/blend.cyr"
+include "src/follow.cyr"
+include "src/agent.cyr"
+
+var line: *RaastaPathFollower = 0;                         # a path that is followed
+var who: *RaastaAgent = 0;
+var points: f32[32];
+var many = 0;                                              # how many points are in it
+var last: i64[2];                                          # the last answer
+var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The last answer.
+fn out(): *RaastaSteerOutput { return &last; }
+
+# The address p as a follower.
+fn line_at(p): *RaastaPathFollower { return p; }
+
+# The address p as an agent.
+fn agent_at(p): *RaastaAgent { return p; }
+
+# Appends the point (x, y).
+fn put(x: f64, y: f64): i64 {
+    var p: *HVec2f = _raasta_vec2_at(&points + 8 * many);
+    p.x = x;
+    p.y = y;
+    many = many + 1;
+    return 0;
+}
+
+# Follows the points, and empties the list.
+fn lay(near: f64, slow: f64): i64 {
+    var e = raasta_path_follower_new(line, &points, many, near, slow, 0);
+    many = 0;
+    return assert_eq(e, RAASTA_ERR_NONE, "a path");
+}
+
+# Steers from (x, y), and returns the speed.
+fn steer(x: f64, y: f64, most: f64): f64 {
+    var p: HVec2f;
+    p.x = x;
+    p.y = y;
+    raasta_path_follower_steer(line, &p, most, out());
+    var s: f64 = raasta_steer_output_speed(out());
+    return s;
+}
+
+# follow.rs's tests.
+fn ported_paths() {
+    test_group("1.1.0's tests of paths");
+    # rust src/follow.rs: empty_path, single_waypoint_arrive, advances_waypoints, finishes_at_end, reset_restarts
+    lay(0.5, 2.0);
+    assert(raasta_path_follower_is_finished(line) == 1 && steer(0.0, 0.0, 5.0) == 0.0, "an empty path is finished");
+    put(10.0, 0.0);
+    lay(0.5, 5.0);
+    var target: HVec2f;
+    assert_eq(raasta_path_follower_is_finished(line), 0, "one waypoint is a path");
+    assert(raasta_path_follower_current_target(line, &target) == 1 && target.x == 10.0 && target.y == 0.0,
+        "... to go to");
+    assert(steer(0.0, 0.0, 5.0) == 5.0 && out().velocity.x == 5.0, "... at full speed from afar");
+    put(1.0, 0.0);
+    put(2.0, 0.0);
+    put(3.0, 0.0);
+    lay(0.5, 1.0);
+    assert_eq(raasta_path_follower_current_index(line), 0, "it begins with the first");
+    steer(0.9, 0.0, 5.0);
+    assert_eq(raasta_path_follower_current_index(line), 1, "... and goes on when it is near");
+    put(1.0, 0.0);
+    lay(0.5, 1.0);
+    assert(steer(0.9, 0.0, 5.0) == 0.0 && raasta_path_follower_is_finished(line) == 1, "near the last it is finished");
+    target.x = 7.0;
+    assert(raasta_path_follower_current_target(line, &target) == 0 && target.x == 7.0, "... with nowhere to go");
+    raasta_path_follower_reset(line);
+    assert(raasta_path_follower_is_finished(line) == 0 && raasta_path_follower_current_index(line) == 0,
+        "and begins again");
+    # rust src/follow.rs: final_waypoint_uses_arrive, intermediate_uses_seek_full_speed, waypoint_count
+    put(3.0, 0.0);
+    lay(0.1, 5.0);
+    assert(f64_abs(steer(0.0, 0.0, 10.0) - 6.0) < 0.000001, "it slows down for the last");
+    put(5.0, 0.0);
+    put(10.0, 0.0);
+    lay(0.5, 30.0);
+    assert(steer(0.0, 0.0, 5.0) == 5.0, "... and not for one before");
+    put(0.0, 0.0);
+    put(1.0, 1.0);
+    put(2.0, 2.0);
+    lay(0.5, 1.0);
+    assert_eq(raasta_path_follower_waypoint_count(line), 3, "three waypoints");
+    return 0;
+}
+
+# Makes `who` an agent at (x, y).
+fn stand(x: f64, y: f64, speed: f64, force: f64): i64 {
+    var p: HVec2f;
+    p.x = x;
+    p.y = y;
+    return raasta_agent_new(who, &p, speed, force);
+}
+
+# Gives it the path that is followed.
+fn send(): i64 { return assert_eq(raasta_agent_set_path(who, line), RAASTA_ERR_NONE, "it has a path"); }
+
+# Ticks until the path is finished, `most` times at most, and returns how often.
+fn run(dt: f64, most, rocks, n): i64 {
+    for (var k = 0; k < most; k += 1) {
+        if (raasta_agent_update(who, dt, rocks, n, out()) != RAASTA_ERR_NONE) { return -1; }
+        if (raasta_agent_has_path(who) == 0) { return k + 1; }
+    }
+    return most;
+}
+
+# How far the agent is from (x, y).
+fn away(x: f64, y: f64): f64 {
+    var dx: f64 = who.position.x - x;
+    var dy: f64 = who.position.y - y;
+    return f64_sqrt(dx * dx + dy * dy);
+}
+
+# Leaves the stack full of what no answer may be made of.
+fn dirty(): i64 {
+    var room: i64[96];
+    for (var k = 0; k < 96; k += 1) { room[k] = 0x4055555555555555; }
+    return room[7];
+}
+
+# agent.rs's tests.
+fn ported_agents() {
+    test_group("1.1.0's tests of agents");
+    # rust src/agent.rs: agent_creation, agent_set_path, agent_clear_path, agent_moves_toward_target
+    stand(0.0, 0.0, 5.0, 10.0);
+    assert(who.position.x == 0.0 && who.velocity.x == 0.0 && raasta_agent_has_path(who) == 0, "a new one stands still");
+    put(10.0, 0.0);
+    lay(0.5, 2.0);
+    send();
+    assert_eq(raasta_agent_has_path(who), 1, "it is given a path");
+    raasta_agent_clear_path(who);
+    assert(raasta_agent_has_path(who) == 0 && raasta_agent_follower(who) == 0, "... which is taken away");
+    send();
+    run(0.1, 100, 0, 0);
+    assert(who.position.x > 9.0, "it goes along it");
+    # rust src/agent.rs: agent_reaches_target, agent_no_path_stays_still, agent_avoids_obstacle, agent_speed_clamped
+    stand(0.0, 0.0, 10.0, 20.0);
+    put(5.0, 0.0);
+    lay(0.5, 2.0);
+    send();
+    assert(run(0.05, 200, 0, 0) < 200 && away(5.0, 0.0) < 0.5, "to the end");
+    stand(3.0, 3.0, 5.0, 10.0);
+    run(0.1, 1, 0, 0);
+    assert(away(3.0, 3.0) == 0.0, "without a path it stays");
+    stand(0.0, 0.0, 5.0, 10.0);
+    put(20.0, 0.0);
+    lay(0.5, 2.0);
+    send();
+    var rock: RaastaObstacle;
+    rock.center.x = 5.0;
+    rock.center.y = 0.0;
+    rock.radius = 2.0;
+    var aside: f64 = 0.0;
+    for (var k = 0; k < 200; k += 1) {
+        run(0.05, 1, &rock, 1);
+        aside = _raasta_max(aside, f64_abs(who.position.y));
+    }
+    assert(who.position.x > 5.0 && aside > 1.0, "it goes round a rock");
+    stand(0.0, 0.0, 5.0, 100.0);
+    put(100.0, 0.0);
+    lay(0.5, 2.0);
+    send();
+    run(0.1, 10, 0, 0);
+    assert(who.velocity.x == 5.0, "no faster than it can");
+    # rust src/agent.rs: agent_multi_waypoint, agent_large_step_does_not_livelock_on_waypoint
+    stand(0.0, 0.0, 10.0, 20.0);
+    put(5.0, 0.0);
+    put(5.0, 5.0);
+    put(10.0, 5.0);
+    lay(1.0, 2.0);
+    send();
+    assert(run(0.02, 1000, 0, 0) < 1000 && away(10.0, 5.0) < 1.0, "past waypoints to the last");
+    stand(0.0, 0.0, 10.0, 20.0);
+    put(5.5, 0.0);
+    put(10.0, 0.0);
+    lay(0.3, 2.0);
+    send();
+    assert(run(0.1, 200, 0, 0) < 200 && away(10.0, 0.0) < 0.3, "a long step does not pass a waypoint");
+    return 0;
+}
+
+# What the port keeps and what it repairs.
+fn port_only() {
+    test_group("ticks");
+    stand(0.0, 0.0, 10.0, 10.0);
+    for (var k = 1; k < 9; k += 1) { put(f64_from(k) / 10.0, 0.0); }
+    lay(0.05, 0.0);
+    send();
+    assert_eq(run(0.1, 99, 0, 0), 9, "one waypoint a tick at most");
+    stand(100000.0, 0.0, 0.1, 1.0);
+    put(100001.0, 0.0);
+    lay(0.01, 0.0);
+    send();
+    assert(run(0.016, 700, 0, 0) < 700, "small steps count far from the origin too");
+    stand(0.0, 0.0, 5.0, 2.0);
+    put(9.0, 0.0);
+    lay(0.5, 0.0);
+    send();
+    run(0.1, 1, 0, 0);
+    assert(who.velocity.x == 2.0 && out().velocity.x == 2.0, "the greatest force is a limit of the speed");
+    var before: f64 = who.position.x;
+    for (var k = 0; k < 2; k += 1) {
+        var odd: f64 = F64_NAN;
+        if (k == 1) { odd = F64_INFINITY; }
+        run(odd, 1, 0, 0);
+        assert(who.position.x == before && who.velocity.x == 2.0, "a step that is no time moves nobody");
+    }
+    assert_eq(raasta_agent_update(who, 0.1, 0, 0, 0), RAASTA_ERR_NONE, "nobody has to ask for the force");
+    assert(who.position.x > before, "... and it moves");
+    stand(1.0, 2.0, 5.0, 5.0);
+    dirty();
+    assert_eq(raasta_agent_update(who, 0.1, 0, 0, out()), RAASTA_ERR_NONE, "without a path");
+    assert(out().velocity.x == 0.0 && out().velocity.y == 0.0 && who.position.y == 2.0, "... there is no force");
+    var rock: RaastaObstacle;
+    rock.center.x = 2.0;
+    rock.center.y = 3.0;
+    rock.radius = 1.0;
+    var slow: f64 = 0.000244140625;                        # 2⁻¹²
+    who.velocity.x = slow;
+    who.velocity.y = slow;
+    assert_eq(raasta_agent_update(who, 0.1, &rock, 1, out()), RAASTA_ERR_NONE, "one that all but stands");
+    assert(out().velocity.x == 0.0 && out().velocity.y == 0.0, "... avoids nothing");
+    who.velocity.x = 1.01 * slow;
+    who.velocity.y = slow;
+    assert_eq(raasta_agent_update(who, 0.1, &rock, 1, out()), RAASTA_ERR_NONE, "a little faster");
+    assert(out().velocity.x != 0.0, "... it does");
+    stand(who.position.x, 0.0, 5.0, 2.0);
+    before = who.position.x;
+    raasta_steer_output_new(out(), 7.0, 7.0);
+    assert_eq(raasta_agent_update(who, 0.1, 0, -1, out()), RAASTA_ERR_INVALID_PARAMETER, "fewer than no obstacles");
+    assert(who.position.x == before && out().velocity.x == 7.0, "... change nothing");
+    return 0;
+}
+
+# What is refused, and why.
+fn refused(err: *RaastaError, e, why: cstring): i64 {
+    var good = e == RAASTA_ERR_INVALID_PARAMETER && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    raasta_error_drop(err);
+    return good;
+}
+
+# Paths that nobody can follow.
+fn refusals() {
+    test_group("refusals");
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    put(1.0, 2.0);
+    put(3.0, 4.0);
+    lay(0.5, 2.0);
+    steer(1.0, 2.0, 1.0);
+    var e = raasta_path_follower_new(line, &points, -1, 0.5, 1.0, &err);
+    assert_eq(refused(&err, e, "a path of fewer than 0 waypoints"), 1, "fewer than none");
+    var nan: f64 = F64_NAN;
+    e = raasta_path_follower_new(line, &points, 1, nan, 1.0, &err);
+    assert_eq(refused(&err, e, "a threshold that is no number"), 1, "a threshold that is none");
+    for (var k = 0; k < 6; k += 1) {
+        var odd: f64 = nan;
+        if (k > 1) { odd = F64_INFINITY; }
+        if (k > 3) { odd = -F64_INFINITY; }
+        many = 0;
+        put(1.0, 2.0);
+        if ((k & 1) == 0) { put(odd, 0.0); } else { put(0.0, odd); }
+        e = raasta_path_follower_new(line, &points, 2, 0.5, 1.0, &err);
+        assert_eq(refused(&err, e, "a waypoint that is not finite"), 1, "a waypoint that is nowhere");
+    }
+    many = 0;
+    assert_eq(raasta_path_follower_new(line, 0, 0, F64_INFINITY, 1.0, 0), RAASTA_ERR_NONE,
+        "a threshold without end is one");
+    put(1.0, 2.0);
+    put(3.0, 4.0);
+    lay(0.5, 2.0);
+    steer(1.0, 2.0, 1.0);
+    fl_fail_after(0);
+    e = raasta_path_follower_new(line, &points, 1, 0.5, 1.0, 0);
+    fl_fail_after(-1);
+    assert_eq(e, RAASTA_ERR_OUT_OF_MEMORY, "no memory for a path");
+    var same = raasta_path_follower_current_index(line) == 1 && raasta_path_follower_waypoint_count(line) == 2;
+    assert_eq(same, 1, "... and the old one stays");
+    assert(steer(F64_NAN, 0.0, 5.0) == 0.0 && raasta_path_follower_current_index(line) == 1,
+        "from nowhere there is no way");
+    assert(steer(3.0, F64_INFINITY, 5.0) == 0.0 && raasta_path_follower_current_index(line) == 1, "... nor from there");
+    return 0;
+}
+
+# The documents of both types.
+fn document(k): cstring {
+    if (k == 0) {
+        return "{\"waypoints\":[[1.0,2.0],[3.0,4.0],[5.0,6.0]],\"current\":1,\"arrival_threshold\":0.5,"
+            + "\"slow_radius\":2.0}";
+    }
+    if (k == 1) {
+        return "{\"position\":[0.1,2.0],\"velocity\":[1.0,0.0],\"max_speed\":5.0,\"max_force\":10.0,"
+            + "\"follower\":{\"waypoints\":[[3.0,4.0]],\"current\":0,\"arrival_threshold\":0.5,\"slow_radius\":2.0}}";
+    }
+    return "{\"position\":[0.1,2.0],\"velocity\":[1.0,0.0],\"max_speed\":5.0,\"max_force\":10.0,\"follower\":null}";
+}
+
+# Reads document k into the follower or the agent.
+fn read(k, err: *RaastaError): i64 {
+    var doc = document(k);
+    if (k == 0) { return raasta_path_follower_from_json(line, doc, strlen(doc), err); }
+    return raasta_agent_from_json(who, doc, strlen(doc), err);
+}
+
+# Writes the one that document k is about.
+fn write(k): i64 {
+    if (k == 0) { return raasta_path_follower_to_json(line, &text); }
+    return raasta_agent_to_json(who, &text);
+}
+
+# Whether the text is document k.
+fn wrote(k): i64 {
+    var doc = document(k);
+    return text.len == strlen(doc) && memeq(text.ptr, doc, text.len) == 1;
+}
+
+# Both through documents and copies, with memory that runs out at every place.
+fn documents() {
+    test_group("documents and copies");
+    # rust src/follow.rs: follow_serde_roundtrip
+    # rust src/agent.rs: agent_serde_roundtrip
+    var err: RaastaError;
+    raasta_error_init(&err, bump_allocator());
+    for (var k = 0; k < 3; k += 1) {
+        put(9.0, 9.0);
+        lay(9.0, 9.0);
+        stand(9.0, 9.0, 9.0, 9.0);
+        send();
+        var live = fl_live_count();
+        var e = RAASTA_ERR_OUT_OF_MEMORY;
+        var room = 0;
+        while (e == RAASTA_ERR_OUT_OF_MEMORY && room < 99) {
+            fl_fail_after(room);
+            e = read(k, &err);
+            fl_fail_after(-1);
+            if (e != RAASTA_ERR_NONE) {
+                assert(line.waypoints.len == 1 && line.slow_radius == 9.0 && who.max_speed == 9.0,
+                    "it stays as it was");
+                assert(who.follower.slow_radius == 9.0 && who.follows == 1 && fl_live_count() == live, "... all of it");
+            }
+            room = room + 1;
+        }
+        assert(e == RAASTA_ERR_NONE && room > 1, "with memory enough it is read");
+        raasta_buf_drop(&text);
+        for (room = 0; room < 9; room += 1) {
+            fl_fail_after(room);
+            e = write(k);
+            fl_fail_after(-1);
+            if (e == RAASTA_ERR_NONE) { break; }
+            assert(e == RAASTA_ERR_OUT_OF_MEMORY && text.len == 0, "half of it is not left");
+            raasta_buf_drop(&text);
+        }
+        assert(room > 0 && wrote(k) == 1, "it is written, and the same");
+        assert_eq(raasta_agent_has_path(who), k < 2, "a path, or none");
+        var a: RaastaAgent;
+        var f: RaastaPathFollower;
+        memset(&a, 0x55, sizeof(RaastaAgent));
+        memset(&f, 0x55, sizeof(RaastaPathFollower));
+        fl_fail_after(0);
+        e = raasta_path_follower_clone(&f, line);
+        var second = raasta_agent_clone(&a, who);
+        fl_fail_after(-1);
+        if (k == 0) {
+            assert(e == RAASTA_ERR_OUT_OF_MEMORY && f.waypoints.len == 0 && f.current == 0, "no memory for a copy");
+            assert(f.arrival_threshold == 0.0 && f.slow_radius == 0.0, "... which is empty then");
+        }
+        if (k == 1) {
+            assert(second == RAASTA_ERR_OUT_OF_MEMORY && a.follows == 0 && a.max_speed == 0.0,
+                "no memory for an agent's");
+            assert(a.position.x == 0.0 && a.velocity.x == 0.0 && a.max_force == 0.0, "... which cannot move then");
+            assert(a.position.y == 0.0 && a.velocity.y == 0.0, "... and is at (0, 0)");
+        }
+        raasta_path_follower_drop(&f);
+        raasta_agent_drop(&a);
+        e = raasta_path_follower_clone(&f, line) | raasta_agent_clone(&a, who);
+        raasta_path_follower_drop(line);
+        raasta_agent_drop(who);
+        assert(line.waypoints.ptr == 0 && who.follows == 0 && raasta_agent_follower(who) == 0,
+            "what is dropped is empty");
+        *line = f;
+        *who = a;
+        text.len = 0;
+        assert(e == RAASTA_ERR_NONE && write(k) == RAASTA_ERR_NONE && wrote(k) == 1, "a copy stands by itself");
+    }
+    var bad = "{\"waypoints\":[[1.0,1e39]],\"current\":0,\"arrival_threshold\":0.5,\"slow_radius\":2.0}";
+    var held = fl_live_count();
+    assert_eq(raasta_path_follower_from_json(line, bad, strlen(bad), 0), RAASTA_ERR_DESERIALIZE,
+        "a waypoint past the f32s");
+    assert(line.waypoints.len == 1 && fl_live_count() == held, "... is refused, and what was read of it given back");
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# Whose memory it is, and what a path that is given is a copy of.
+fn owned() {
+    test_group("whose memory it is");
+    var whose = bump_allocator();
+    var f: RaastaPathFollower;
+    var g: RaastaPathFollower;
+    var a: RaastaAgent;
+    var b: RaastaAgent;
+    raasta_path_follower_init(&f, whose);
+    raasta_agent_init(&a, whose);
+    var live = fl_live_count();
+    put(1.0, 0.0);
+    put(2.0, 0.0);
+    var e = raasta_path_follower_new(&f, &points, 2, 0.5, 1.0, 0) | raasta_path_follower_clone(&g, &f);
+    many = 0;
+    var doc = document(1);
+    e = e | raasta_agent_set_path(&a, &f) | raasta_agent_clone(&b, &a);
+    assert(e == RAASTA_ERR_NONE && fl_live_count() == live, "all from the one they were given");
+    assert(g.waypoints.owner == whose && b.follower.waypoints.owner == whose, "... copies too");
+    e = raasta_agent_from_json(&b, doc, strlen(doc), 0);
+    doc = document(0);
+    e = e | raasta_path_follower_from_json(&g, doc, strlen(doc), 0);
+    assert(e == RAASTA_ERR_NONE && fl_live_count() == live, "... and what is read");
+    raasta_path_follower_drop(&g);
+    raasta_agent_drop(&b);
+    assert(g.waypoints.owner == whose && b.follower.waypoints.owner == whose, "it stays so");
+
+    raasta_path_follower_drop(line);
+    put(1.0, 0.0);
+    put(2.0, 0.0);
+    lay(0.5, 1.0);
+    steer(1.0, 0.0, 1.0);
+    stand(0.0, 0.0, 1.0, 1.0);
+    send();
+    assert_eq(who.follower.current, 1, "an agent takes a path up where it is");
+    raasta_path_follower_reset(line);
+    assert_eq(who.follower.current, 1, "... and its own is a copy");
+    assert_eq(raasta_agent_set_path(who, line_at(raasta_agent_follower(who))), RAASTA_ERR_NONE,
+        "it may be given its own");
+    assert(who.follower.current == 1 && who.follower.waypoints.len == 2, "... and has it still");
+    fl_fail_after(0);
+    e = raasta_agent_set_path(who, line);
+    fl_fail_after(-1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && who.follower.current == 1 && who.follows == 1, "no memory for another");
+    var ours: HVec2f;
+    ours.x = 4.0;
+    ours.y = 5.0;
+    raasta_agent_new(who, &ours, 1.0, 1.0);
+    assert(who.follows == 0 && who.follower.waypoints.ptr == 0 && who.position.y == 5.0, "a new agent has no path");
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&text, 0);
+    line = line_at(alloc(sizeof(RaastaPathFollower)));
+    who = agent_at(alloc(sizeof(RaastaAgent)));
+    raasta_path_follower_init(line, 0);
+    raasta_agent_init(who, 0);
+    ported_paths();
+    ported_agents();
+    port_only();
+    refusals();
+    documents();
+    owned();
+    raasta_path_follower_drop(line);
+    raasta_agent_drop(who);
+    raasta_buf_drop(&text);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

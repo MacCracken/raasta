@@ -34,6 +34,22 @@ fn _par_const(p, n): (i64, i64) {
         x = _RAASTA_SNAP;
         return (1, load64(&x));
     }
+    if (_par_eq(p, n, "std::f32::MAX") == 1) {
+        x = _RAASTA_F32_MAX;
+        return (1, load64(&x));
+    }
+    if (_par_eq(p, n, "raasta::rvo::NOISE") == 1) {
+        x = _RAASTA_SPEED_NOISE;
+        return (1, load64(&x));
+    }
+    if (_par_eq(p, n, "raasta::rvo::SLACK") == 1) {
+        x = _RAASTA_SPEED_SLACK;
+        return (1, load64(&x));
+    }
+    if (_par_eq(p, n, "raasta::rvo::LEAST_SPAN") == 1) {
+        x = _RAASTA_LEAST_SPAN;
+        return (1, load64(&x));
+    }
     if (_par_eq(p, n, "raasta::mesh::COS_STEP") == 1) {
         x = _RAASTA_COS_STEP;
         return (1, load64(&x));

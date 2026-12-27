@@ -73,6 +73,14 @@ modules = [
     "src/collider_nav.cyr",
     "src/heightfield.cyr",
     "src/voxel.cyr",
+    "src/steer.cyr",
+    "src/steer3d.cyr",
+    "src/blend.cyr",
+    "src/follow.cyr",
+    "src/agent.cyr",
+    "src/formation.cyr",
+    "src/rvo.cyr",
+    "src/crowd.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

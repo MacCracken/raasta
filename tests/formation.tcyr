@@ -1,0 +1,398 @@
+# formation.tcyr — places round a leader: 1.1.0's tests of formation.rs, and what the port adds, which is refusals, a
+# leader without a direction, and memory that is owned, can run out, and is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/steer.cyr"
+include "src/formation.cyr"
+
+const HUGE = 9223372036854775807;                          # the most an i64 counts
+
+var shape: *RaastaFormationShape = 0;
+var group: *RaastaFormation = 0;
+var spot: *HVec2f = 0;                                     # the last slot that was asked for
+var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The address p as a shape.
+fn shape_at(p): *RaastaFormationShape { return p; }
+
+# The address p as a formation.
+fn group_at(p): *RaastaFormation { return p; }
+
+# Puts (x, y) at p.
+fn put(p: *HVec2f, x: f64, y: f64): *HVec2f {
+    p.x = x;
+    p.y = y;
+    return p;
+}
+
+# Makes the group one of the shape, about a leader at (x, y) who faces (fx, fy).
+fn form(x: f64, y: f64, fx: f64, fy: f64): i64 {
+    var at: HVec2f;
+    var ahead: HVec2f;
+    assert_eq(raasta_formation_new(group, shape), RAASTA_ERR_NONE, "a formation");
+    return raasta_formation_update_leader(group, put(&at, x, y), put(&ahead, fx, fy));
+}
+
+# Asks for slot k.
+fn ask(k): i64 { return assert_eq(raasta_formation_slot_position(group, k, spot), RAASTA_ERR_NONE, "a slot"); }
+
+# Whether slot k is at (x, y), but for a hair.
+fn at(k, x: f64, y: f64): i64 {
+    ask(k);
+    var gx: f64 = spot.x;
+    var gy: f64 = spot.y;
+    return f64_abs(gx - x) < 0.000002 && f64_abs(gy - y) < 0.000002;
+}
+
+# Leaves the stack full of what no answer may be made of.
+fn dirty(): i64 {
+    var room: i64[96];
+    for (var k = 0; k < 96; k += 1) { room[k] = 0x4055555555555555; }
+    return room[7];
+}
+
+# formation.rs's tests.
+fn ported() {
+    test_group("1.1.0's tests");
+    # rust src/formation.rs: leader_slot_is_leader_position, line_formation_slot_positions, wedge_formation
+    raasta_formation_shape_line(shape, 2.0);
+    form(5.0, 3.0, 1.0, 0.0);
+    assert_eq(at(0, 5.0, 3.0), 1, "slot 0 is the leader");
+    form(0.0, 0.0, 1.0, 0.0);
+    assert(at(1, 0.0, -2.0) == 1 && at(2, 0.0, 2.0) == 1 && at(3, 0.0, -4.0) == 1, "a line, to the right and the left");
+    raasta_formation_shape_wedge(shape, 2.0, 0.0);
+    form(0.0, 0.0, 1.0, 0.0);
+    assert(at(1, -2.0, -2.0) == 1 && at(2, -2.0, 2.0) == 1 && at(4, -4.0, 4.0) == 1, "a wedge, behind the leader");
+    # rust src/formation.rs: circle_formation, grid_formation, custom_offsets
+    raasta_formation_shape_circle(shape, 5.0);
+    form(0.0, 0.0, 1.0, 0.0);
+    assert(at(1, 0.0, -5.0) == 1 && at(2, 0.0, 5.0) == 1 && at(3, 5.0, 0.0) == 1, "a circle, at its radius");
+    assert_eq(raasta_formation_shape_grid(shape, 2.0, 3), RAASTA_ERR_NONE, "a grid");
+    form(0.0, 0.0, 1.0, 0.0);
+    assert(at(1, -2.0, 2.0) == 1 && at(3, -2.0, -2.0) == 1 && at(5, -4.0, 0.0) == 1, "... in rows behind the leader");
+    var places: f32[4];
+    var one = &places;
+    put(_raasta_vec2_at(one), 1.0, 2.0);
+    put(_raasta_vec2_at(one + 8), -3.0, 4.0);
+    assert_eq(raasta_formation_shape_custom(shape, &places, 2), RAASTA_ERR_NONE, "places of its own");
+    form(0.0, 0.0, 1.0, 0.0);
+    assert(at(1, 2.0, -1.0) == 1 && at(2, 4.0, 3.0) == 1, "... ahead by y, to the right by x");
+    assert(at(3, 0.0, 0.0) == 1 && at(HUGE, 0.0, 0.0) == 1, "... and past the last one the leader's");
+    # rust src/formation.rs: steer_to_slot_produces_movement, update_leader_changes_positions
+    raasta_formation_shape_line(shape, 2.0);
+    form(10.0, 0.0, 1.0, 0.0);
+    var from: HVec2f;
+    var out: RaastaSteerOutput;
+    var e = raasta_formation_steer_to_slot(group, put(&from, 0.0, 0.0), 0, 5.0, &out);
+    assert(e == RAASTA_ERR_NONE && out.velocity.x == 5.0 && out.velocity.y == 0.0, "to the leader, at full speed");
+    e = raasta_formation_steer_to_slot(group, put(&from, 9.0, 0.0), 0, 5.0, &out);
+    assert(e == RAASTA_ERR_NONE && out.velocity.x == 2.0, "slower where half a second would do");
+    form(10.0, 10.0, 0.0, 1.0);
+    assert_eq(at(1, 12.0, 10.0), 1, "the slots go with the leader");
+    # rust src/formation.rs: circle_slots_stay_spread_out, circle_first_slots_unchanged
+    raasta_formation_shape_circle(shape, 5.0);
+    form(0.0, 0.0, 1.0, 0.0);
+    var least: f64 = 99.0;
+    for (var i = 1; i < 9; i += 1) {
+        ask(i);
+        var ix: f64 = spot.x;
+        var iy: f64 = spot.y;
+        assert(f64_abs(f64_sqrt(ix * ix + iy * iy) - 5.0) < 0.0001, "at the radius");
+        for (var j = 1; j < i; j += 1) {
+            ask(j);
+            var jx: f64 = spot.x;
+            var jy: f64 = spot.y;
+            least = _raasta_min(least, f64_sqrt((ix - jx) * (ix - jx) + (iy - jy) * (iy - jy)));
+        }
+    }
+    assert(least > 3.8, "eight of them stay spread out");
+    var local: HVec2d;
+    raasta_formation_shape_circle(shape, 2.0);
+    e = _raasta_shape_offset(shape, 1, &local);
+    assert(e == RAASTA_ERR_NONE && local.x == 2.0 && local.y == 0.0, "the first to the right");
+    e = _raasta_shape_offset(shape, 2, &local);
+    assert(e == RAASTA_ERR_NONE && local.x == -2.0 && f64_abs(local.y) < 0.000001, "the second to the left");
+    e = _raasta_shape_offset(shape, 4, &local);
+    assert(e == RAASTA_ERR_NONE && f64_abs(local.x) < 0.000001 && local.y == -2.0, "the fourth behind");
+    return 0;
+}
+
+# The leader, slot counts, and shapes at their edges.
+fn edges() {
+    test_group("the leader, and the edges of shapes");
+    raasta_formation_shape_line(shape, 2.0);
+    assert_eq(raasta_formation_new(group, shape), RAASTA_ERR_NONE, "a new one");
+    var p: HVec2f;
+    raasta_formation_leader_position(group, &p);
+    assert(p.x == 0.0 && p.y == 0.0, "its leader is at 0");
+    raasta_formation_leader_forward(group, &p);
+    assert(p.x == 1.0 && p.y == 0.0, "... and faces +x");
+    form(1.0, 2.0, -3.0, -4.0);
+    raasta_formation_leader_position(group, &p);
+    assert(p.x == 1.0 && p.y == 2.0, "it is put elsewhere");
+    raasta_formation_leader_forward(group, &p);
+    var fx: f64 = p.x;
+    var fy: f64 = p.y;
+    assert(f64_abs(fx + 0.6) < 0.0000001 && f64_abs(fy + 0.8) < 0.0000001,
+        "... and turned, by a direction of length 1");
+    form(1.0, 2.0, 0.0, 0.00000001);
+    assert_eq(at(1, 3.0, 2.0), 1, "a short direction is one");
+    dirty();
+    form(1.0, 2.0, 0.0, 0.0);
+    raasta_formation_leader_forward(group, &p);
+    assert(p.x == 1.0 && p.y == 0.0 && at(1, 1.0, 0.0) == 1, "without a direction it faces +x");
+    form(1.0, 2.0, 0.0, 1.0);
+    put(&p, 0.0, 0.0);
+    group.leader_forward = p;
+    assert_eq(at(1, 1.0, 0.0), 1, "... also when a file says so");
+    put(&p, 0.0, 40.0);
+    group.leader_forward = p;
+    assert_eq(at(1, 3.0, 2.0), 1, "a direction from a file may have any length");
+    var c = raasta_formation_slot_count(group, 7);
+    assert(c == 7 && raasta_formation_slot_count(group, 0) == 0 && raasta_formation_slot_count(group, -7) == 0,
+        "a slot for each");
+    assert_eq(raasta_formation_shape_grid(shape, 2.0, 0), RAASTA_ERR_NONE, "a grid without columns");
+    form(0.0, 0.0, 1.0, 0.0);
+    assert(at(1, -2.0, 0.0) == 1 && at(2, -4.0, 0.0) == 1, "... has one");
+    return 0;
+}
+
+# What is refused, with everything left as it was.
+fn refusals() {
+    test_group("refusals");
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    var out: RaastaSteerOutput;
+    raasta_steer_output_new(&out, 7.0, 8.0);
+    raasta_formation_shape_line(shape, 2.0);
+    form(1.0, 2.0, 0.0, 1.0);
+    put(spot, 7.0, 8.0);
+    assert(raasta_formation_slot_position(group, -1, spot) == bad && spot.x == 7.0 && spot.y == 8.0, "a slot below 0");
+    var e = raasta_formation_steer_to_slot(group, spot, -1, 5.0, &out);
+    assert(e == bad && out.velocity.x == 7.0, "... to go to");
+    assert(raasta_formation_shape_grid(shape, 9.0, -1) == bad && shape.spacing == 2.0, "fewer than no columns");
+    assert(raasta_formation_shape_custom(shape, spot, -1) == bad && shape.spacing == 2.0, "fewer than no places");
+    for (var kind = -1; kind < 6; kind += 6) {
+        shape.kind = kind;
+        text.len = 0;
+        assert(raasta_formation_new(group, shape) == bad && at(1, 3.0, 2.0) == 1, "a kind that is none");
+        assert(raasta_formation_shape_to_json(shape, &text) == bad && text.len == 0, "... has no document");
+        group.shape.kind = kind;
+        put(spot, 7.0, 8.0);
+        assert(raasta_formation_slot_position(group, 1, spot) == bad && spot.x == 7.0, "... nor slots");
+        assert(raasta_formation_steer_to_slot(group, spot, 1, 5.0, &out) == bad && out.velocity.y == 8.0,
+            "... to go to");
+        assert(raasta_formation_to_json(group, &text) == bad && text.len == 0, "... nor a document of all");
+        group.shape.kind = 0;
+        assert_streq(raasta_formation_shape_name(kind), "Unknown", "... and no name");
+    }
+    shape.kind = RAASTA_FORMATION_SHAPE_GRID;
+    shape.columns = -1;
+    assert(raasta_formation_shape_to_json(shape, &text) == bad && text.len == 0, "columns below 0 have no document");
+    raasta_formation_shape_drop(shape);
+    return 0;
+}
+
+# The document of the k-th formation.
+fn document(k): cstring {
+    if (k == 0) {
+        return "{\"shape\":{\"Line\":{\"spacing\":3.0}},\"leader_position\":[1.0,2.0],\"leader_forward\":[0.0,1.0]}";
+    }
+    if (k == 1) {
+        return "{\"shape\":{\"Wedge\":{\"spacing\":3.0,\"angle\":0.5}},"
+            + "\"leader_position\":[1.0,2.0],\"leader_forward\":[0.0,1.0]}";
+    }
+    if (k == 2) {
+        return "{\"shape\":{\"Circle\":{\"radius\":3.0}},\"leader_position\":[1.0,2.0],\"leader_forward\":[0.0,1.0]}";
+    }
+    if (k == 3) {
+        return "{\"shape\":{\"Grid\":{\"spacing\":3.0,\"columns\":4}},"
+            + "\"leader_position\":[1.0,2.0],\"leader_forward\":[0.0,1.0]}";
+    }
+    return "{\"shape\":{\"Custom\":{\"offsets\":[[1.0,2.0],[3.0,4.0]]}},"
+        + "\"leader_position\":[1.0,2.0],\"leader_forward\":[0.0,1.0]}";
+}
+
+# Whether the text is the document `doc`.
+fn wrote(doc: cstring): i64 { return text.len == strlen(doc) && memeq(text.ptr, doc, text.len) == 1; }
+
+# Every kind through its document and through copies, with memory that runs out at every place.
+fn documents() {
+    test_group("documents and copies");
+    # rust src/formation.rs: serde_roundtrip
+    var copy: RaastaFormation;
+    var alone: RaastaFormationShape;
+    var err: RaastaError;
+    raasta_error_init(&err, bump_allocator());
+    for (var k = 0; k < 5; k += 1) {
+        var doc = document(k);
+        raasta_formation_shape_line(shape, 9.0);
+        form(9.0, 9.0, 1.0, 0.0);
+        var live = fl_live_count();
+        var e = RAASTA_ERR_OUT_OF_MEMORY;
+        var room = 0;
+        while (e == RAASTA_ERR_OUT_OF_MEMORY && room < 99) {
+            fl_fail_after(room);
+            e = raasta_formation_from_json(group, doc, strlen(doc), &err);
+            fl_fail_after(-1);
+            if (e != RAASTA_ERR_NONE) {
+                assert(group.shape.spacing == 9.0 && group.leader_position.x == 9.0 && fl_live_count() == live,
+                    "it stays");
+            }
+            room = room + 1;
+        }
+        assert(e == RAASTA_ERR_NONE && room > 1, "with memory enough it is read");
+        assert(group.leader_position.y == 2.0 && group.leader_forward.y == 1.0 && group.shape.kind == k,
+            "... all of it");
+        raasta_buf_drop(&text);
+        for (room = 0; room < 9; room += 1) {
+            fl_fail_after(room);
+            e = raasta_formation_to_json(group, &text);
+            fl_fail_after(-1);
+            if (e == RAASTA_ERR_NONE) { break; }
+            assert(e == RAASTA_ERR_OUT_OF_MEMORY && text.len == 0, "half of it is not left");
+            raasta_buf_drop(&text);
+        }
+        assert(room > 0 && wrote(doc) == 1, "it is written, and the same");
+        memset(&copy, 0x55, sizeof(RaastaFormation));
+        live = fl_live_count();
+        fl_fail_after(0);
+        e = raasta_formation_clone(&copy, group);
+        fl_fail_after(-1);
+        if (k == 4) {
+            assert(e == RAASTA_ERR_OUT_OF_MEMORY && copy.shape.kind == 0 && copy.shape.offsets.len == 0,
+                "no memory for a copy");
+            assert(copy.leader_forward.x == 1.0 && copy.leader_position.x == 0.0, "... which is empty then");
+            assert(copy.leader_forward.y == 0.0 && copy.leader_position.y == 0.0, "... at (0, 0), facing +x");
+            e = raasta_formation_clone(&copy, group);
+        }
+        assert_eq(e, RAASTA_ERR_NONE, "a copy");
+        raasta_formation_shape_line(shape, 1.0);
+        form(0.0, 0.0, 1.0, 0.0);
+        text.len = 0;
+        assert(raasta_formation_to_json(&copy, &text) == RAASTA_ERR_NONE && wrote(doc) == 1, "... stands by itself");
+        raasta_formation_drop(&copy);
+        assert(copy.shape.kind == 0 && copy.shape.offsets.ptr == 0, "... and is dropped");
+    }
+    var places: f32[4];
+    for (var k = 0; k < 4; k += 1) { places[k] = 1.0; }
+    raasta_formation_shape_line(shape, 9.0);
+    fl_fail_after(0);
+    var e = raasta_formation_shape_custom(shape, &places, 2);
+    fl_fail_after(-1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && shape.kind == 0 && shape.spacing == 9.0, "no memory for places");
+    assert_eq(raasta_formation_shape_custom(shape, &places, 2), RAASTA_ERR_NONE, "and with it");
+    var held = fl_live_count();
+    assert_eq(raasta_formation_shape_custom(shape, &places, 1), RAASTA_ERR_NONE, "others in their place");
+    assert(shape.offsets.len == 1 && fl_live_count() == held, "... give the first ones back");
+    raasta_formation_shape_wedge(shape, 2.0, 0.5);
+    assert(shape.offsets.ptr == 0 && shape.kind == RAASTA_FORMATION_SHAPE_WEDGE, "and so does a wedge");
+    e = raasta_formation_shape_custom(shape, &places, 2);
+    raasta_formation_shape_circle(shape, 3.0);
+    assert(e == RAASTA_ERR_NONE && shape.offsets.ptr == 0 && shape.angle == 0.0, "... a circle");
+    e = raasta_formation_shape_custom(shape, &places, 2) | raasta_formation_shape_grid(shape, 4.0, 3);
+    assert(e == RAASTA_ERR_NONE && shape.offsets.ptr == 0 && shape.radius == 0.0, "... a grid");
+    e = raasta_formation_shape_custom(shape, &places, 2);
+    raasta_formation_shape_line(shape, 5.0);
+    assert(e == RAASTA_ERR_NONE && shape.offsets.ptr == 0 && shape.columns == 0, "... and a line");
+    e = raasta_formation_new(group, shape) | raasta_formation_shape_custom(shape, &places, 2);
+    assert_eq(e, RAASTA_ERR_NONE, "a line, and places");
+    memset(&alone, 0x55, sizeof(RaastaFormationShape));
+    fl_fail_after(0);
+    e = raasta_formation_shape_clone(&alone, shape);
+    var second = raasta_formation_new(group, shape);
+    fl_fail_after(-1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && alone.kind == 0 && alone.columns == 0 && alone.offsets.ptr == 0,
+        "nor for a copy");
+    assert(alone.spacing == 0.0 && alone.angle == 0.0 && alone.radius == 0.0, "... of any part");
+    assert(second == RAASTA_ERR_OUT_OF_MEMORY && group.shape.spacing == 5.0, "nor for a formation of them");
+    e = raasta_formation_shape_clone(&alone, shape);
+    raasta_formation_shape_drop(shape);
+    text.len = 0;
+    e = e | raasta_formation_shape_to_json(&alone, &text);
+    assert(e == RAASTA_ERR_NONE && wrote("{\"Custom\":{\"offsets\":[[1.0,1.0],[1.0,1.0]]}}") == 1, "a copy of a shape");
+    raasta_buf_drop(&text);
+    e = _raasta_buf_cstr(&text, "0123456789012345");
+    fl_fail_after(0);
+    e = raasta_formation_shape_to_json(&alone, &text);
+    fl_fail_after(-1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && text.len == 16, "half a document is not left");
+    var other = "{\"Custom\":{\"offsets\":[[1.0,2.0],[3.0]]}}";
+    held = fl_live_count();
+    e = raasta_formation_shape_from_json(&alone, other, strlen(other), 0);
+    assert(e == RAASTA_ERR_DESERIALIZE && fl_live_count() == held, "what was read of a bad one is given back");
+    other = "{\"Unknown\":{\"spacing\":3.0}}";
+    e = raasta_formation_shape_from_json(&alone, other, strlen(other), &err);
+    assert(e == RAASTA_ERR_DESERIALIZE && alone.offsets.len == 2, "a kind that is none is not read");
+    other = "{\"Grid\":{\"spacing\":3.0,\"columns\":-4}}";
+    e = raasta_formation_shape_from_json(&alone, other, strlen(other), &err);
+    assert(e == RAASTA_ERR_DESERIALIZE && alone.offsets.len == 2, "a document that is refused changes nothing");
+    other = "{\"Grid\":{\"spacing\":3.0,\"columns\":4}}";
+    e = raasta_formation_shape_from_json(&alone, other, strlen(other), 0);
+    assert(e == RAASTA_ERR_NONE && alone.offsets.len == 0 && alone.columns == 4, "and one that is read replaces all");
+    raasta_formation_shape_drop(&alone);
+    raasta_error_drop(&err);
+    return 0;
+}
+
+# Every block comes from the owner that a record names.
+fn owned() {
+    test_group("whose memory it is");
+    var whose = bump_allocator();
+    var places: f32[4];
+    for (var k = 0; k < 4; k += 1) { places[k] = 1.0; }
+    var s: RaastaFormationShape;
+    var t: RaastaFormationShape;
+    var f: RaastaFormation;
+    var g: RaastaFormation;
+    var doc = document(4);
+    raasta_formation_shape_init(&s, whose);
+    raasta_formation_init(&f, whose);
+    var live = fl_live_count();
+    var e = raasta_formation_shape_custom(&s, &places, 2) | raasta_formation_shape_clone(&t, &s);
+    e = e | raasta_formation_new(&f, &s) | raasta_formation_clone(&g, &f);
+    assert(e == RAASTA_ERR_NONE && fl_live_count() == live, "all from the one they were given");
+    assert(t.offsets.owner == whose && g.shape.offsets.owner == whose, "... copies too");
+    e = raasta_formation_from_json(&f, doc, strlen(doc), 0);
+    assert(e == RAASTA_ERR_NONE && f.shape.offsets.owner == whose && fl_live_count() == live, "... and what is read");
+    raasta_formation_drop(&f);
+    raasta_formation_shape_drop(&s);
+    assert(f.shape.offsets.owner == whose && s.offsets.owner == whose, "it stays so");
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&text, 0);
+    var p = alloc(sizeof(RaastaFormationShape));
+    var q = alloc(sizeof(RaastaFormation));
+    shape = shape_at(p);
+    group = group_at(q);
+    spot = _raasta_vec2_at(alloc(sizeof(HVec2f)));
+    raasta_formation_shape_init(shape, 0);
+    raasta_formation_init(group, 0);
+    ported();
+    edges();
+    refusals();
+    documents();
+    owned();
+    raasta_formation_shape_drop(shape);
+    raasta_formation_drop(group);
+    raasta_buf_drop(&text);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

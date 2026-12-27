@@ -55,7 +55,7 @@ class Agent:
             aside = avoid_obstacles(self.position, self.velocity, obstacles, e(self.max_speed * 2.0), self.max_force, rules)
         force = plus(path, aside, e)
         n = length(force, e)
-        if n > self.max_force:
+        if n > self.max_force and n > 0.0:                      # below 0 it turns a force round, as in 1.1.0, but no force stays none
             force = times(force, e(self.max_force / n), e)
         velocity = held(force, self.max_speed, rules) if length(force, e) > EPSILON else STILL
         target = self.follower.current_target() if self.follower else None
@@ -92,19 +92,20 @@ class Formation:
         self.shape, self.rules, self.position, self.forward = shape, rules, STILL, (1.0, 0.0)
 
     def update_leader(self, position, forward):
+        self.position, self.forward = position, stored(self._ahead(forward))
+
+    def _ahead(self, forward):
         """A direction of any length will do, as long as it has one; without one the leader faces +x."""
         rules, n = self.rules, length(forward, self.rules.e)
         faces = n > (0.0 if rules.zero_tests else EPSILON) and not (rules.finite_only and n == inf)
-        self.position, self.forward = position, stored(tuple(rules.e(c / n) for c in forward)) if faces else (1.0, 0.0)
+        return tuple(rules.e(c / n) for c in forward) if faces else (1.0, 0.0)
 
     def slot(self, index):
         """The place of a slot, not yet rounded."""
         if index == 0:
             return self.position
-        e, (x, y), n = self.rules.e, self._offset(index), 1.0
-        if self.rules.forward_unit:                             # as it is stored, or was read, its length is not quite 1
-            n = length(self.forward, e) or 1.0
-        fx, fy = (e(c / n) for c in self.forward)
+        e, (x, y) = self.rules.e, self._offset(index)           # as it is stored, or was read, its length is not quite 1
+        fx, fy = self._ahead(self.forward) if self.rules.forward_unit else self.forward
         return tuple(e(e(p + e(f * y)) + e(r * x)) for p, f, r in zip(self.position, (fx, fy), (fy, -fx)))
 
     def slot_position(self, index):

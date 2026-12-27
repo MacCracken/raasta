@@ -55,7 +55,7 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 
 | Module | Rows | Class | What it is |
 |---|---:|---|---|
-| `constants` | 8 | B | `src/constants.cyr`, read back |
+| `constants` | 12 | B | `src/constants.cyr`, read back |
 | `math` | 3,294 | B, C | `sin`, `cos` and `hypot` on their specials, the ends of their kernels' branches and raasta's ranges; `max`, `min` and `clamp`, with NaNs, zeros of both signs and ties; 393 roundings of an f64 to an f32; and Rust's `as i32` of an f64 |
 | `text` | 2,278 | A | an f32's `{}` and serde_json text, and an f64's serde_json text |
 | `heap` | 144 | S | the order in which entries leave a search's heap, many of them tied, with pushes and pops mixed |
@@ -86,6 +86,14 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 | `collider_nav` | 765 | A, S | meshes round colliders: boundaries of every kind, torn, crossing themselves or without a width; discs, boxes, polygons, walls and posts, each for some radii, those below 0 and without end among them, and what is no number; cells of no size and of every other; random boundaries with up to four colliders, near and far; and the shapes and settings as documents, whole and damaged |
 | `heightfield` | 1,700 | A, B, S | heightfields through scripts: triangles of every slope, on edges, off by a hair, needles, torn and far beyond, rasterized one by one, in lists or by indices, with every span and its exact top after them; where one can stand for slopes and climbs of all kinds; clearance, erosion and meshes over ground of any height; whole bakes of scenes with boxes, walls, slabs, stairs and ramps, and with settings that are none; and the three types' documents, with tops and without, in no order, whole and damaged |
 | `voxel` | 1,749 | A, B, S | distances of voxels to the ends of the i32s; volumes through scripts: voxels that open, close and change their cost, with paths between pairs, the least cost, and the document at the end; each of the 26 steps, past solid voxels and over dear ones; sides that are none or too long; the voxel of a position and the middle of one; and the two types' documents, whole and damaged |
+| `steer` | 2,124 | A, B | steering to a point, from it and arriving at it, at every odd speed, place and slow radius; pursuit, evasion and wandering; flocks that push, align and join, in balance, all but in balance, on one side and at the radius; rocks beside, behind, about and at the end of a ray, two as near, and what is no number; and the three types' documents, whole and damaged |
+| `steer3d` | 532 | A, B | the same three ways in space, and the two types' documents |
+| `blend` | 830 | A, B | blends by weight: weights of 0, below 0 and very small, and speeds that hold them; by priority: thresholds at the limit, groups in any order, priorities up to the last `u32`; and the two types' documents |
+| `follow` | 433 | A, S | paths followed from place to place, begun again, with waypoints that are the same, all near, or refused; every threshold; and the type's documents |
+| `agent` | 541 | A, S | agents tick by tick: with a path or without, past rocks, with steps longer than a threshold, far from the origin, and with every odd limit, step, place and velocity; and the type's documents, its position in the digits of an f64 |
+| `formation` | 878 | A, B | slots of the five shapes, to the last index that there is, about leaders who face any way, whose direction has any length or none; the way to them; and the two types' documents |
+| `rvo` | 2,183 | A, B, S | half-planes of pairs that meet, part, touch, overlap or share a spot; the best velocity for sets of half-planes, parallel, contradictory, out of reach and none, with limits from 0 to infinity; groups through ticks: rings, crossings, squeezes, piles, many small cells, and agents that are nowhere; and the two types' documents |
+| `crowd` | 1,062 | A, S | the same groups with cells that hold too many, at every density; and how many share a cell, on borders that a quotient cannot tell |
 
 `tests/parity.tcyr` replays every module that `modules.txt` lists but `logging`, which is `tests/logging.tcyr`'s, and fails on a row it does not know. `gen.py` also writes two files that are
 committed: `src/constants.cyr` and `tests/parity_const.cyr`.

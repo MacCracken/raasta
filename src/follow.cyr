@@ -1,0 +1,199 @@
+# follow.cyr — following a path: from waypoint to waypoint, each until the agent is near enough, and slowing down for
+# the last. spec: follow.rs
+
+# A path that is being followed: its HVec2f points in `waypoints`, and the index `current` of the one that the agent
+# goes to. One that it comes nearer to than `arrival_threshold` is passed, and nearer than `slow_radius` to the last one
+# it slows down.
+#
+# Call raasta_path_follower_init on a new record before anything else, and raasta_path_follower_drop when done with it.
+struct RaastaPathFollower { waypoints: RaastaBuf; current; arrival_threshold: f32; slow_radius: f32; }
+
+# The buffer of the waypoints inside `f`.
+#must_use
+#inline
+fn _raasta_follower_points(f: *RaastaPathFollower): *RaastaBuf {
+    var p = f;
+    return p + offsetof(RaastaPathFollower, waypoints);
+}
+
+# Makes `f` a follower without a path, its memory to come from the Allocator `owner` (0: the freelist). It frees
+# nothing. Returns RAASTA_ERR_NONE.
+fn raasta_path_follower_init(f: *RaastaPathFollower, owner): i64 {
+    f.current = 0;
+    f.arrival_threshold = 0.0;                 # lit: there is nothing to arrive at
+    f.slow_radius = 0.0;                       # lit: as above
+    return raasta_buf_init(_raasta_follower_points(f), owner);
+}
+
+# Frees what `f` holds and leaves it as raasta_path_follower_init does, with the same owner.
+fn raasta_path_follower_drop(f: *RaastaPathFollower): i64 {
+    raasta_buf_drop(_raasta_follower_points(f));
+    return raasta_path_follower_init(f, f.waypoints.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_path_follower_init does.
+#must_use
+fn raasta_path_follower_clone(dst: *RaastaPathFollower, src: *RaastaPathFollower): i64 {
+    return _raasta_follower_clone_to(dst, src, src.waypoints.owner);
+}
+
+# raasta_path_follower_clone with memory from the Allocator `owner`.
+#must_use
+fn _raasta_follower_clone_to(dst: *RaastaPathFollower, src: *RaastaPathFollower, owner): i64 {
+    raasta_path_follower_init(dst, owner);
+    var points: RaastaBuf;
+    var e = _raasta_buf_clone_to(&points, _raasta_follower_points(src), sizeof(HVec2f), owner);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    *dst = *src;
+    dst.waypoints = points;
+    return e;
+}
+
+# Whether the `n` HVec2f records at `points` are all finite.
+#must_use
+fn _raasta_points_finite(points, n): i64 {
+    for (var k = 0; k < n; k += 1) {
+        var p: *HVec2f = _raasta_vec2_at(points + k * sizeof(HVec2f));
+        var x: f64 = p.x;
+        var y: f64 = p.y;
+        if (f64_is_finite(x) == 0 || f64_is_finite(y) == 0) { return 0; }
+    }
+    return 1;
+}
+
+# Makes `f` follow the `n` HVec2f records at `waypoints`, in order, from the first on, in place of what it did. A
+# waypoint is passed when the agent is nearer to it than `arrival_threshold`; from `slow_radius` on it slows down for
+# the last one.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a count below 0, a waypoint that is not finite, at which nobody can arrive, and a
+# threshold that is a NaN, and RAASTA_ERR_OUT_OF_MEMORY, leave `f` as it was.
+#must_use
+fn raasta_path_follower_new(f: *RaastaPathFollower, waypoints, n, arrival_threshold: f32, slow_radius: f32,
+  err: *RaastaError): i64 {
+    if (n < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a path of fewer than 0 waypoints"); }
+    if (arrival_threshold != arrival_threshold) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a threshold that is no number");
+    }
+    if (_raasta_points_finite(waypoints, n) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a waypoint that is not finite");
+    }
+    var points: RaastaBuf;
+    raasta_buf_init(&points, f.waypoints.owner);
+    var e = _raasta_buf_append(&points, waypoints, n, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the waypoints of a path"); }
+    raasta_buf_drop(_raasta_follower_points(f));
+    f.waypoints = points;
+    f.current = 0;
+    f.arrival_threshold = arrival_threshold;
+    f.slow_radius = slow_radius;
+    return e;
+}
+
+# Whether the last waypoint is passed. A path without waypoints is finished from the start.
+#must_use
+fn raasta_path_follower_is_finished(f: *RaastaPathFollower): i64 { return f.current >= f.waypoints.len; }
+
+# Writes the waypoint that the agent goes to at `out` and returns 1; or returns 0, with `out` as it was, when the path
+# is finished.
+#must_use
+fn raasta_path_follower_current_target(f: *RaastaPathFollower, out: *HVec2f): i64 {
+    if (f.current >= f.waypoints.len) { return 0; }
+    *out = *_raasta_vec2_at(f.waypoints.ptr + f.current * sizeof(HVec2f));
+    return 1;
+}
+
+# The index of that waypoint, from 0; the number of waypoints when the path is finished.
+#must_use
+fn raasta_path_follower_current_index(f: *RaastaPathFollower): i64 { return f.current; }
+
+# How many waypoints the path has.
+#must_use
+fn raasta_path_follower_waypoint_count(f: *RaastaPathFollower): i64 { return f.waypoints.len; }
+
+# Goes back to the first waypoint. Returns RAASTA_ERR_NONE.
+fn raasta_path_follower_reset(f: *RaastaPathFollower): i64 {
+    f.current = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# Passes every waypoint that `position` is nearer to than the threshold, and writes to `out` the velocity towards the
+# next: at `max_speed`, but slowing down for the last. It is none when the path is finished, and for a position that is
+# not finite, which passes nothing. Returns RAASTA_ERR_NONE.
+fn raasta_path_follower_steer(f: *RaastaPathFollower, position: *HVec2f, max_speed: f32,
+  out: *RaastaSteerOutput): i64 {
+    var px: f64 = position.x;
+    var py: f64 = position.y;
+    var speed: f64 = max_speed;
+    var v: HVec2d;
+    _raasta_follow(f, px, py, speed, &v);
+    return _raasta_steer_to(out, &v);
+}
+
+# raasta_path_follower_steer from (px, py), for the library itself.
+fn _raasta_follow(f: *RaastaPathFollower, px: f64, py: f64, speed: f64, out: *HVec2d): i64 {
+    out.x = 0.0;                               # lit: glam's Vec2::ZERO, as the next
+    out.y = 0.0;                               # lit: as above
+    if (f64_is_finite(px) == 0 || f64_is_finite(py) == 0) { return 0; }
+    var near: f64 = f.arrival_threshold;
+    var last = f.waypoints.len - 1;
+    while (f.current <= last) {
+        var target: *HVec2f = _raasta_vec2_at(f.waypoints.ptr + f.current * sizeof(HVec2f));
+        var tx: f64 = target.x;
+        var ty: f64 = target.y;
+        var dx: f64 = tx - px;
+        var dy: f64 = ty - py;
+        if (f64_sqrt(dx * dx + dy * dy) >= near) {
+            var slow: f64 = f.slow_radius;
+            if (f.current == last) { return _raasta_arrive(dx, dy, speed, slow, out); }
+            return _raasta_steer_along(dx, dy, speed, out);
+        }
+        f.current = f.current + 1;
+    }
+    return 0;
+}
+
+# Appends the follower as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_path_follower_to_json(f: *RaastaPathFollower, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "waypoints");
+    e = e | _raasta_json_put_vectors(out, f.waypoints.ptr, f.waypoints.len, 2);
+    e = e | _raasta_json_put_key(out, "current") | _raasta_buf_int(out, f.current);
+    e = e | _raasta_json_put_key(out, "arrival_threshold") | _raasta_json_put_f32(out, f.arrival_threshold);
+    e = e | _raasta_json_put_key(out, "slow_radius") | _raasta_json_put_f32(out, f.slow_radius);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the node `v` as a follower into `f`, which holds nothing.
+fn _raasta_json_follower(r: *RaastaJson, v, f: *RaastaPathFollower): i64 {
+    v = _raasta_json_struct(r, v, 4);
+    _raasta_json_vectors(r, _raasta_json_field(r, v, 0, "waypoints"), 2, _raasta_follower_points(f));
+    if (r.code == RAASTA_ERR_NONE && _raasta_points_finite(f.waypoints.ptr, f.waypoints.len) == 0) {
+        _raasta_json_refuse(r, "a waypoint is not finite");
+    }
+    f.current = _raasta_json_count(r, _raasta_json_field(r, v, 1, "current"));
+    f.arrival_threshold = _raasta_json_f32(r, _raasta_json_field(r, v, 2, "arrival_threshold"));
+    f.slow_radius = _raasta_json_f32(r, _raasta_json_field(r, v, 3, "slow_radius"));
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `PathFollower`, into the follower at `out`, in place of what it was. A
+# waypoint that is not finite, which only a number past the f32s gives, is refused, as raasta_path_follower_new does.
+#must_use
+fn raasta_path_follower_from_json(out: *RaastaPathFollower, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaPathFollower;
+    raasta_path_follower_init(&read, out.waypoints.owner);
+    _raasta_json_follower(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_path_follower_drop(&read);
+        return e;
+    }
+    raasta_path_follower_drop(out);
+    *out = read;
+    return e;
+}

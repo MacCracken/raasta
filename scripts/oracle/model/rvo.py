@@ -2,20 +2,21 @@
 
 A half-plane is (nx, ny, c): the velocities v with n·v ≥ c, for a unit normal n. A velocity breaks it by c − n·v. No two planes are ever
 "almost parallel": where the numbers cannot tell, either answer breaks the planes by no more than those numbers are off, which is what
-SLACK allows. The steps are RVO2's: the planes in their order, each tried on the line where it is just kept."""
+SLACK allows. What they are off by goes by the velocities at hand, and not by the speed limit, which may be infinite. The steps are RVO2's:
+the planes in their order, each tried on the line where it is just kept."""
 from dataclasses import dataclass
 from math import floor, fma, inf, isnan, sqrt
 
 from .agent import moved, span
 from .grid import to_i32
 from .plane import finite
-from .rules import EPSILON, M, PORT
+from .rules import EPSILON, F32_MAX, M, PORT
 from .steer import STILL, dot, length, minus, plus, stored, times
 
 LEAST_SPAN = M.from_decimal32("0.001")                          # seconds: an overlap is never resolved in less without a time step
 PARALLEL = M.from_decimal32("0.00001")                          # RVO2's RVO_EPSILON, which only 1.1.0's form uses
-NOISE = 2.0 ** -48                                              # of the speed limit: what a plane may seem to be broken by
-SLACK = 2.0 ** -30                                              # of the speed limit: a least violation is not told from one this near
+NOISE = 2.0 ** -48                                              # of a velocity: what a plane may seem to be broken by
+SLACK = 2.0 ** -30                                              # of a velocity: a least violation is not told from one this near
 
 
 @dataclass
@@ -112,8 +113,8 @@ def _on_line(lines, k, limit, want, along):
         if lo > hi:
             return None
     t = dx * want[0] + dy * want[1]
-    if along:                                                   # as far that way as it goes
-        t = hi if t > 0.0 else lo
+    if along:                                                   # as far that way as it goes; not at all when no way is
+        t = hi if t > NOISE else lo if t < -NOISE else 0.0
     t = min(max(t, lo), hi)
     return x + dx * t, y + dy * t
 
@@ -123,7 +124,7 @@ def _nearest(lines, limit, want, along=False):
     size = length(want, float)
     v = times(want, limit / size, float) if along or size > limit else want
     for k, line in enumerate(lines):
-        if broken(line, v) > NOISE * limit:
+        if broken(line, v) > NOISE * (abs(line[2]) + abs(v[0]) + abs(v[1])):
             on = _on_line(lines, k, limit, want, along)
             if on is None:
                 return v, k
@@ -156,7 +157,7 @@ def _least_broken(lines, first, limit, v):
 def best_velocity(lines, want, limit, rules=PORT):
     """The velocity nearest `want` that is within the limit and keeps to all planes. When there is none, the nearest of those that break
     the planes least."""
-    limit = limit if limit > 0.0 else 0.0
+    limit = min(limit, F32_MAX) if limit > 0.0 else 0.0         # no f32 is faster
     if not finite(want):
         want = STILL
     v, k = _nearest(lines, limit, want)
@@ -165,7 +166,8 @@ def best_velocity(lines, want, limit, rules=PORT):
     v = _least_broken(lines, k, limit, v)
     if not rules.nearest_least:
         return v
-    give = max(broken(line, v) for line in lines) + SLACK * limit
+    size = abs(v[0]) + abs(v[1]) + max(abs(c) for _, _, c in lines)
+    give = max(broken(line, v) for line in lines) + SLACK * min(limit, size)
     near, k = _nearest([(a, b, c - give) for a, b, c in lines], limit, want)
     return near if k == len(lines) else v
 

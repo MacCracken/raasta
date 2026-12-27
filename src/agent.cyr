@@ -1,0 +1,242 @@
+# agent.cyr — an agent: where it is, how it moves, and the path that it follows past obstacles.
+# spec: agent.rs
+
+# An agent at `position`, an f64 for each coordinate, since small steps are lost in an f32 (ADR 005 row 15). It moves at
+# `velocity`, no faster than `max_speed`; and `max_force` is the most that following its path and passing obstacles may
+# ask for, which makes it a second limit of the speed (E7). With `follows` 1 it goes along the path of `follower`.
+#
+# A limit that is not finite is none that an agent can go at: with an infinite `max_speed` it stands still.
+#
+# Call raasta_agent_init on a new record before anything else, and raasta_agent_drop when done with it.
+struct RaastaAgent {
+    position: HVec2d;
+    velocity: HVec2f;
+    max_speed: f32;
+    max_force: f32;
+    follows;
+    follower: RaastaPathFollower;
+}
+
+# The follower inside `a`.
+#must_use
+#inline
+fn _raasta_agent_follower(a: *RaastaAgent): *RaastaPathFollower {
+    var p = a;
+    return p + offsetof(RaastaAgent, follower);
+}
+
+# Makes `a` an agent at (0, 0) that cannot move and has no path, its memory to come from the Allocator `owner` (0: the
+# freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_agent_init(a: *RaastaAgent, owner): i64 {
+    a.position.x = 0.0;                        # lit: glam's Vec2::ZERO, as the next three
+    a.position.y = 0.0;                        # lit: as above
+    a.velocity.x = 0.0;                        # lit: as above
+    a.velocity.y = 0.0;                        # lit: as above
+    a.max_speed = 0.0;                         # lit: it cannot move
+    a.max_force = 0.0;                         # lit: as above
+    a.follows = 0;
+    return raasta_path_follower_init(_raasta_agent_follower(a), owner);
+}
+
+# Frees what `a` holds and leaves it as raasta_agent_init does, with the same owner.
+fn raasta_agent_drop(a: *RaastaAgent): i64 {
+    raasta_path_follower_drop(_raasta_agent_follower(a));
+    return raasta_agent_init(a, a.follower.waypoints.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_agent_init does.
+#must_use
+fn raasta_agent_clone(dst: *RaastaAgent, src: *RaastaAgent): i64 {
+    raasta_agent_init(dst, src.follower.waypoints.owner);
+    var path: RaastaPathFollower;
+    var e = raasta_path_follower_clone(&path, _raasta_agent_follower(src));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    *dst = *src;
+    dst.follower = path;
+    return e;
+}
+
+# Makes `a` an agent at `position` that stands still and has no path, in place of what it was. Returns RAASTA_ERR_NONE.
+fn raasta_agent_new(a: *RaastaAgent, position: *HVec2f, max_speed: f32, max_force: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::agent::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    raasta_agent_drop(a);
+    a.position.x = position.x;
+    a.position.y = position.y;
+    a.max_speed = max_speed;
+    a.max_force = max_force;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `a` follow a copy of `follower`, from where that is on its path, in place of the path it had; the original stays
+# the caller's. RAASTA_ERR_OUT_OF_MEMORY leaves `a` as it was.
+#must_use
+fn raasta_agent_set_path(a: *RaastaAgent, follower: *RaastaPathFollower): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::agent::set_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var path: RaastaPathFollower;
+    var e = _raasta_follower_clone_to(&path, follower, a.follower.waypoints.owner);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    raasta_path_follower_drop(_raasta_agent_follower(a));
+    a.follower = path;
+    a.follows = 1;
+    return e;
+}
+
+# Takes the path away. Returns RAASTA_ERR_NONE.
+fn raasta_agent_clear_path(a: *RaastaAgent): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::agent::clear_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    a.follows = 0;
+    return raasta_path_follower_drop(_raasta_agent_follower(a));
+}
+
+# Whether the agent has a path that is not finished.
+#must_use
+fn raasta_agent_has_path(a: *RaastaAgent): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::agent::has_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return a.follows == 1 && raasta_path_follower_is_finished(_raasta_agent_follower(a)) == 0;
+}
+
+# The address of the agent's follower, or 0 when it has none, never had one, or has lost it. It is the agent's own.
+#must_use
+fn raasta_agent_follower(a: *RaastaAgent): i64 {
+    if (a.follows == 0) { return 0; }
+    return _raasta_agent_follower(a);
+}
+
+# A time step as it counts: one that is not finite is none, for it would leave everybody nowhere for good.
+#must_use
+fn _raasta_span_of(dt: f32): f64 {
+    var span: f64 = dt;
+    if (f64_is_finite(span) == 0) { return 0.0; }
+    return span;
+}
+
+# One tick of `dt` seconds. The agent goes along its path, as raasta_path_follower_steer has it, and is pushed aside by
+# what among the `n` RaastaObstacle records at `obstacles` its velocity would take it into within two seconds at
+# `max_speed`, as raasta_avoid_obstacles has it. The two together are held to `max_force`: this force is written to
+# `out`, which may be 0. It becomes the velocity, held to `max_speed`, and to what takes the agent to its waypoint and
+# not past it. So it reaches one waypoint a tick at most (E7).
+#
+# The agent is a point: who needs room adds it to the obstacles' radii. Of 900 walks of 20 m past one to three rocks,
+# with a `max_speed` of 3 and a `max_force` of 10, 58 went into a rock, by 0.53 m at most, and 21 had not arrived after
+# 30 s.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a count below 0 changes nothing.
+#must_use
+fn raasta_agent_update(a: *RaastaAgent, dt: f32, obstacles, n, out: *RaastaSteerOutput): i64 {
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var span: f64 = _raasta_span_of(dt);
+    var most: f64 = a.max_speed;
+    var strongest: f64 = a.max_force;
+    var f: *RaastaPathFollower = _raasta_agent_follower(a);
+    var force: HVec2d;
+    force.x = 0.0;                             # lit: glam's Vec2::ZERO, as the next
+    force.y = 0.0;                             # lit: as above
+    var aside: HVec2d = force;
+    if (a.follows == 1) { _raasta_follow(f, a.position.x, a.position.y, most, &force); }
+    var vx: f64 = a.velocity.x;
+    var vy: f64 = a.velocity.y;
+    if (n > 0 && vx * vx + vy * vy > _RAASTA_F32_EPSILON) {
+        var p = a;
+        var way: *HVec2f = _raasta_vec2_at(p + offsetof(RaastaAgent, velocity));
+        _raasta_avoid(a.position.x, a.position.y, way, obstacles, n, most * 2.0, strongest, &aside);
+    }
+    force.x = force.x + aside.x;
+    force.y = force.y + aside.y;
+    var size: f64 = f64_sqrt(force.x * force.x + force.y * force.y);
+    if (size > strongest && size > 0.0) {      # lit: no force stays none
+        force.x = force.x * (strongest / size);
+        force.y = force.y * (strongest / size);
+        size = f64_sqrt(force.x * force.x + force.y * force.y);
+    }
+    if (out != 0) { _raasta_steer_to(out, &force); }
+    if (size > _RAASTA_F32_EPSILON) {
+        _raasta_hold(&force, size, most);
+    } else {
+        force.x = 0.0;                         # lit: glam's Vec2::ZERO, as the next
+        force.y = 0.0;                         # lit: as above
+    }
+    if (span > 0.0 && a.follows == 1 && f.current < f.waypoints.len) {
+        var target: *HVec2f = _raasta_vec2_at(f.waypoints.ptr + f.current * sizeof(HVec2f));
+        var tx: f64 = target.x;
+        var ty: f64 = target.y;
+        var dx: f64 = a.position.x - tx;
+        var dy: f64 = a.position.y - ty;
+        var step: f64 = f64_sqrt(force.x * force.x + force.y * force.y) * span;
+        var left: f64 = f64_sqrt(dx * dx + dy * dy);
+        if (step > left) {
+            force.x = force.x * (left / step);
+            force.y = force.y * (left / step);
+        }
+    }
+    a.velocity.x = force.x;
+    a.velocity.y = force.y;
+    vx = a.velocity.x;                         # the velocity that a caller can read
+    vy = a.velocity.y;
+    a.position.x = a.position.x + vx * span;
+    a.position.y = a.position.y + vy * span;
+    return RAASTA_ERR_NONE;
+}
+
+# Appends the agent as serde writes it, its position in the digits of an f64. A number that is not finite is `null`,
+# which does not read back.
+#must_use
+fn raasta_agent_to_json(a: *RaastaAgent, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = a;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "position") | _raasta_json_put_place(out, p);
+    e = e | _raasta_json_put_key(out, "velocity");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaAgent, velocity), 2);
+    e = e | _raasta_json_put_key(out, "max_speed") | _raasta_json_put_f32(out, a.max_speed);
+    e = e | _raasta_json_put_key(out, "max_force") | _raasta_json_put_f32(out, a.max_force);
+    e = e | _raasta_json_put_key(out, "follower");
+    if (a.follows == 1) {
+        e = e | raasta_path_follower_to_json(_raasta_agent_follower(a), out);
+    } else {
+        e = e | _raasta_buf_cstr(out, "null");
+    }
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads an `Agent`, into the agent at `out`, in place of what it was. A path is
+# refused as raasta_path_follower_from_json does.
+#must_use
+fn raasta_agent_from_json(out: *RaastaAgent, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaAgent;
+    raasta_agent_init(&read, out.follower.waypoints.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 5);
+    var at = &read;                            # its first field is the position
+    _raasta_json_place(&r, _raasta_json_field(&r, v, 0, "position"), at);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 1, "velocity"), &read + offsetof(RaastaAgent, velocity), 2);
+    read.max_speed = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "max_speed"));
+    read.max_force = _raasta_json_f32(&r, _raasta_json_field(&r, v, 3, "max_force"));
+    var path = _raasta_json_field(&r, v, 4, "follower");
+    if (path == 0 && bayan_json_v_is_arr(v)) { _raasta_json_not(&r, 0, ""); }              # an object may leave it out
+    if (path != 0 && bayan_json_v_is_null(path) == 0) {
+        _raasta_json_follower(&r, path, _raasta_agent_follower(&read));
+        read.follows = 1;
+    }
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_agent_drop(&read);
+        return e;
+    }
+    raasta_agent_drop(out);
+    *out = read;
+    return e;
+}

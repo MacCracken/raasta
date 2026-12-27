@@ -1,0 +1,168 @@
+# blend.cyr — several steering outputs made one: by weight, or by priority.
+# spec: blend.rs
+
+# A steering output and how much it counts: of two, the one with twice the weight has twice the say.
+struct RaastaWeightedSteer { output: RaastaSteerOutput; weight: f32; }
+
+# A steering output with its priority, a u32 of which the lowest goes first, and its weight among those that share it.
+struct RaastaPrioritizedSteer { output: RaastaSteerOutput; priority; weight: f32; }
+
+# The address p as a weighted output.
+#must_use
+#inline
+fn _raasta_weighted_at(p): *RaastaWeightedSteer { return p; }
+
+# The address p as a prioritized output.
+#must_use
+#inline
+fn _raasta_prioritized_at(p): *RaastaPrioritizedSteer { return p; }
+
+# Appends the entry as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_weighted_steer_to_json(w: *RaastaWeightedSteer, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = w;                                 # its first field is the output
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "output") | raasta_steer_output_to_json(p, out);
+    e = e | _raasta_json_put_key(out, "weight") | _raasta_json_put_f32(out, w.weight) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `WeightedSteer`, into the record at `out`.
+#must_use
+fn raasta_weighted_steer_from_json(out: *RaastaWeightedSteer, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaWeightedSteer;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    var at = &read;                            # its first field is the output
+    _raasta_json_steer_output(&r, _raasta_json_field(&r, v, 0, "output"), at);
+    read.weight = _raasta_json_f32(&r, _raasta_json_field(&r, v, 1, "weight"));
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Appends the entry as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a priority that is no
+# u32. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_prioritized_steer_to_json(w: *RaastaPrioritizedSteer, out: *RaastaBuf): i64 {
+    if (_raasta_is_u32(w.priority) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var p = w;                                 # its first field is the output
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "output") | raasta_steer_output_to_json(p, out);
+    e = e | _raasta_json_put_key(out, "priority") | _raasta_buf_int(out, w.priority);
+    e = e | _raasta_json_put_key(out, "weight") | _raasta_json_put_f32(out, w.weight) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `PrioritizedSteer`, into the record at `out`.
+#must_use
+fn raasta_prioritized_steer_from_json(out: *RaastaPrioritizedSteer, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaPrioritizedSteer;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    var at = &read;                            # its first field is the output
+    _raasta_json_steer_output(&r, _raasta_json_field(&r, v, 0, "output"), at);
+    read.priority = _raasta_json_u32(&r, _raasta_json_field(&r, v, 1, "priority"));
+    read.weight = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "weight"));
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Brings `v`, whose length is `n`, down to `most` when it is longer.
+fn _raasta_hold(v: *HVec2d, n: f64, most: f64): i64 {
+    if (n > most && n > 0.0) {                 # lit: any length but none
+        v.x = v.x / n * most;
+        v.y = v.y / n * most;
+    }
+    return 0;
+}
+
+# Writes to `out` the weighted mean of the `n` RaastaWeightedSteer records at `inputs`, held to `max_speed`. The weights
+# need not add up to 1. When they add up to 0, or there is none, the answer is no velocity. Weights below 0 are numbers
+# like any other. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a count below 0.
+#must_use
+fn raasta_blend_weighted(inputs, n, max_speed: f32, out: *RaastaSteerOutput): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::blend::blend_weighted");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var x: f64 = 0.0;
+    var y: f64 = 0.0;
+    var weights: f64 = 0.0;
+    var end = inputs + n * sizeof(RaastaWeightedSteer);
+    while (inputs < end) {
+        var w: *RaastaWeightedSteer = _raasta_weighted_at(inputs);
+        inputs = inputs + sizeof(RaastaWeightedSteer);
+        var vx: f64 = w.output.velocity.x;
+        var vy: f64 = w.output.velocity.y;
+        var weight: f64 = w.weight;
+        x = x + vx * weight;
+        y = y + vy * weight;
+        weights = weights + weight;
+    }
+    if (weights == 0.0) { return raasta_steer_output_default(out); }
+    var v: HVec2d;
+    v.x = x / weights;
+    v.y = y / weights;
+    var most: f64 = max_speed;
+    _raasta_hold(&v, f64_sqrt(v.x * v.x + v.y * v.y), most);
+    return _raasta_steer_to(out, &v);
+}
+
+# Writes to `out` the blend of one priority among the `n` RaastaPrioritizedSteer records at `inputs`: of the first,
+# lowest number first, whose weighted mean is faster than `threshold`, and else of the last. It is held to `max_speed`
+# only after that, so a threshold at the limit can be passed (ADR 005 row 81). Those of one priority are added up in the
+# order given.
+#
+# RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a count below 0 and for a priority that is no u32.
+#must_use
+fn raasta_blend_priority(inputs, n, max_speed: f32, threshold: f32, out: *RaastaSteerOutput): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::blend::blend_priority");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var next = _RAASTA_U32_MAX + 1;            # the lowest priority that is left
+    for (var k = 0; k < n; k += 1) {
+        var priority = _raasta_prioritized_at(inputs + k * sizeof(RaastaPrioritizedSteer)).priority;
+        if (_raasta_is_u32(priority) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+        if (priority < next) { next = priority; }
+    }
+    var v: HVec2d;
+    v.x = 0.0;                                 # lit: glam's Vec2::ZERO, as the next
+    v.y = 0.0;                                 # lit: as above
+    var most: f64 = max_speed;
+    var least: f64 = threshold;
+    while (next <= _RAASTA_U32_MAX) {
+        var level = next;
+        next = _RAASTA_U32_MAX + 1;
+        var x: f64 = 0.0;                      # lit: glam's Vec2::ZERO, as the next
+        var y: f64 = 0.0;                      # lit: as above
+        var weights: f64 = 0.0;                # lit: blend_weighted's
+        for (var k = 0; k < n; k += 1) {
+            var w: *RaastaPrioritizedSteer = _raasta_prioritized_at(inputs + k * sizeof(RaastaPrioritizedSteer));
+            if (w.priority > level && w.priority < next) { next = w.priority; }
+            if (w.priority != level) { continue; }
+            var vx: f64 = w.output.velocity.x;
+            var vy: f64 = w.output.velocity.y;
+            var weight: f64 = w.weight;
+            x = x + vx * weight;
+            y = y + vy * weight;
+            weights = weights + weight;
+        }
+        v.x = 0.0;                             # lit: glam's Vec2::ZERO, as the next
+        v.y = 0.0;                             # lit: as above
+        if (weights != 0.0) {                  # lit: blend_weighted's
+            v.x = x / weights;
+            v.y = y / weights;
+        }
+        var size: f64 = f64_sqrt(v.x * v.x + v.y * v.y);
+        _raasta_hold(&v, size, most);
+        if (size > least) { break; }
+    }
+    return _raasta_steer_to(out, &v);
+}

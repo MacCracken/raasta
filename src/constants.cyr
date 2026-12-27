@@ -24,5 +24,17 @@ const _RAASTA_BORDER_NEAR = 0.0001;
 # 10⁻⁴ of a cell or a voxel: what is nearer than this to a side of one is on it.
 const _RAASTA_SNAP = 0.0001;
 
+# The greatest f32.
+const _RAASTA_F32_MAX = 340282346638528860000000000000000000000.0;
+
+# 2⁻⁴⁸ of a velocity: what a half-plane may seem to be broken by.
+const _RAASTA_SPEED_NOISE = 0.000000000000003552713678800501;
+
+# 2⁻³⁰ of a velocity: a least violation is not told from one this near.
+const _RAASTA_SPEED_SLACK = 0.0000000009313225746154785;
+
+# The f32 nearest a millisecond: the least time in which an overlap is resolved without a time step.
+const _RAASTA_LEAST_SPAN = 0.0010000000474974513;
+
 # The cosine of 22.5° less 2⁻⁴⁰: the most of an arc that one segment stands for.
 const _RAASTA_COS_STEP = 0.9238795325103772;

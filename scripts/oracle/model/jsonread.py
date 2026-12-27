@@ -96,7 +96,8 @@ class Reader:
         return n
 
     def f64(self):
-        """A span's `top`, which the port alone reads: 1.1.0 passes over it, and so takes any value there."""
+        """A span's `top`, which the port alone reads: 1.1.0 passes over it, and so takes any value there. And a position that adds up,
+        which 1.1.0 reads as an f32 (ADR 005 row 15)."""
         if self.blank() not in DIGITS:
             raise Refused("not a number")
         x = M.from_decimal(self.number()[2])
@@ -344,7 +345,7 @@ class Reader:
         if ty == "HeightSpan":
             return self.span()
         if ty in J.STRUCTS:
-            value = self.struct([(n, J.COSTS.get((ty, n), t)) for n, t in J.STRUCTS[ty]])
+            value = self.struct([(n, "[f64;2]" if (ty, n) in J.WIDE else J.COSTS.get((ty, n), t)) for n, t in J.STRUCTS[ty]])
             return CHECKS[ty](self, value) if ty in CHECKS else value
         if ty in J.ENUMS:
             return self.enum(ty)
@@ -394,6 +395,13 @@ def path_corridor(_, value):
     return [polys, position, goal, min(current, max(len(polys) - 1, 0))]
 
 
+def path_follower(r, value):
+    """1.1.0 takes any waypoint. Nobody arrives at one that is not finite, and the port refuses it (row 83)."""
+    if not all(math.isfinite(c) for p in value[0] for c in p):
+        r.mapped.add("a waypoint that is not finite")
+    return value
+
+
 def tiled_nav_mesh(r, value):
     """1.1.0 takes any size. With one that is not above 0 no position is in a tile, and the port refuses it."""
     if not (math.isfinite(value[0]) and value[0] > 0.0):
@@ -426,7 +434,7 @@ def heightfield(_, value):
     return [width, depth, origin, size, height, [sorted(column, key=lambda s: s[0]) for column in spans]]
 
 
-CHECKS = {"NavVolume": nav_volume, "Heightfield": heightfield, "TiledNavMesh": tiled_nav_mesh, "NavGrid": nav_grid, "InfluenceMap": influence_map, "PathCorridor": path_corridor}
+CHECKS = {"PathFollower": path_follower, "NavVolume": nav_volume, "Heightfield": heightfield, "TiledNavMesh": tiled_nav_mesh, "NavGrid": nav_grid, "InfluenceMap": influence_map, "PathCorridor": path_corridor}
 
 
 def read(ty, doc):
@@ -465,9 +473,11 @@ def self_checks():
                           ("Heightfield", b'[1,1,[0,0,0],1,1,[[[7,8,true],{"min_y":0,"max_y":70000,"walkable":false}]]]',
                            '{"width":1,"depth":1,"origin":[0.0,0.0,0.0],"cell_size":1.0,"cell_height":1.0,"spans":[[{"min_y":0,"max_y":70000,"walkable":false},{"min_y":7,"max_y":8,"walkable":true}]]}'),
                           ("ColliderShape", b'{"ConvexPoly":[[[1,2],[3,4]]]}', '{"ConvexPoly":{"vertices":[[1.0,2.0],[3.0,4.0]]}}'),
+                          ("Agent", b"[[0.1,1e39],[0.1,-0],1,2,null]", '{"position":[0.1,1e+39],"velocity":[0.1,-0.0],"max_speed":1.0,"max_force":2.0,"follower":null}'),
+                          ("FormationShape", b'{"Grid":{"columns":3,"spacing":2}}', '{"Grid":{"spacing":2.0,"columns":3}}'),
                           ("InfluenceMap", b"[1,2,1e39,[1,-2]]", '{"width":1,"height":2,"cell_size":3.4028235e+38,"values":[1.0,-2.0]}')):
         v, *_ = read(ty, doc)
-        assert J.text(ty, v)[0] == want, (ty, doc, v)
+        assert J.text(ty, v, wide=True)[0] == want, (ty, doc, v)
     for ty, doc in (("f32", b"01"), ("f32", b"1."), ("f32", b"1e400"), ("f32", b"null"), ("u32", b"-0"), ("u32", b"1.0"), ("u32", b"4294967296"),
                     ("usize", b"18446744073709551616"), ("bool", b"1"), ("PathStatus", b'"found"'), ("PathStatus", b'{"Found":1}'),
                     ("NavError", b'"GridOverflow"'), ("NavError", b'{"GridOverflow":null}'), ("NavError", b'{"GridOverflow":[5]}'),

@@ -582,6 +582,46 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Motion, M7
+
+**E9 was decided first.** 1.1.0's documentation says that closer neighbours push harder, and its code pushes with all of `max_force` at any distance. The maintainer chose the documentation, and of three formulas the linear one: each neighbour pushes with `max_force·(1 − distance/radius)`, and the pushes add up, to `max_force` at most. It is steady where a
+neighbour crosses the radius and where neighbours balance each other, needs no new argument, and passes 1.1.0's four tests. The truth has it with square roots at 256 bits, and its check in decimals. With 1.1.0's formula 2,402 of 4,160 pushes are wrong.
+
+**The model was corrected in three answers**, all of which P4 had let pass because no sweep asked:
+
+- **A speed limit that is no limit.** What rounding may do to a velocity was reckoned as a part of the speed limit. With 10⁶ m/s an agent squeezed from two sides drifted, and from 10¹⁸ on, or with an infinite limit, it went through walls and through other agents. 1.1.0 keeps to a wall there, and gives a NaN when it is squeezed. Now it goes by the velocities
+  at hand. And where no way along a line is better than another the search takes the nearest place, not the farthest. The sweep `without_limit` asks for limits from 10³ to infinity: the old form has 201 of 360 wrong, the new one none, nor at three other seeds.
+- **A leader without a direction**, which only a file or a caller's own hand can give: all slots lay on the leader. The truth had +x, as `update_leader` does, and so has the model now (row 86).
+- **A NaN force**, for an agent that nothing pushes and whose `max_force` is below 0 (row 159).
+
+**The first replay agreed on every row** of the eight modules, 8,042 of them; 8,583 are there now, with the cells of a crowd far from the origin. What has a state goes through its copy or its document between two ticks of a row, so both have to hold all that counts.
+
+**How `rvo` finds neighbours.** 1.1.0 has a hash map of cells, whose order is no order. The port sorts the agents by row, column and index in one list, and looks each row up by halving. Little changes from tick to tick, so the sort merges the runs that are there. The order is the model's (ADR 008), and nothing is allocated after the first step.
+
+**Other seeds found a fault of the port** that the corpus and the planted faults had not. P4 had noted that the cell of a position needs the exact sign only from 2²⁹ cells on. But a coordinate of −5·10⁻³²⁴ divided by 3.3 is 0, and so it was in cell 0 and not in −1. The port asks for the sign everywhere now, as the model does, and three rows ask beside 0. Then 24
+other seeds of the eight generators, 206,109 rows, are all alike.
+
+**Exactly head on.** Two agents that come along an axis, each the other's mirror image to the last bit, stop face to face, and four at a crossing do too. 1.1.0 does the same: neither has a side to choose. Turned by 0.01° they pass. The documentation of the step says so.
+
+**The fuzzers.** `motion.fcyr` judges by whole numbers: distances come from right triangles with whole sides, so pushes, blends, slots and the place where a ray enters a rock are exact. `crowd.fcyr` finds each agent's neighbours again and holds its velocity against rivals: points round it, the foot on each line, each corner of two. None may keep to the
+lines better, or as well and be nearer to what is wanted. With their own seeds and 24 others they find nothing.
+
+**Speed.** On the busy host, by the fastest runs: a step of ORCA for 20 agents in 25 µs, where 1.1.0 took 8.7, and for 100 agents in 635 µs, against 126; a crowd's step in 27 µs, against 9.6; `avoid_obstacles_10` in 202 ns, against 23; an agent's tick in 198 ns, against 33, with the copy that it is one of; `blend_weighted_8` in 63 ns, against 8.2; twenty slots in 703 ns, against 143. P6's bare loops, on the same core in the same minutes, took 20 µs, 534 µs, 152 ns and 60 ns for the four that it has. The figures for the record wait for a quiet host.
+
+**Planted faults: 1,434 of 1,509 are caught** in the eight modules and in what `json` gained: every simple change of every line. Three do not compile. The 72 that are left change no answer that any row shows:
+
+- 25 take away a trace span, which `surface_parity.py` asks for;
+- five move an address by nothing, as the field that they reach is the first;
+- two leave out a 0 where the stack happens to hold one;
+- the rest move a tie, or take away a quick look before an exact one.
+
+The first round left 109 of 1,513. **About thirty were gaps**, and are closed: what is written where there is nothing to say; a point for an obstacle, and an agent that does not look ahead; a speed of just 2⁻¹² along both axes; places that give their memory back when a shape becomes another; half a document behind another text; a radius without end at a slant; and the column of a crowd's cell far out,
+which the golden rows show by itself now. One line did nothing, and is gone. Thirty-eight faults make a loop endless or a run too long, and were read one by one.
+
+**Do the sweeps see a fault?** Of 398 in the model 332 are found by a share of each sweep, and golden rows see 29 more. Three do not compile, and 34 change nothing: ties, and switches between the port's rules and 1.1.0's.
+
+**The gate** passed at the first run, on x86_64, PE (wine) and aarch64 (qemu): 603,317 sweep cases with 0 wrong, each of the 78 repairs needed, 120 of 120 faults in the solvers caught, and 46 of 46 in the gate itself. The cell of a crowd beside 0 was corrected while it ran, so the groups that look at code and tests were run again on the final code, and passed.
+
 ## The bakers and voxel volumes, M6
 
 **The model was corrected first**, in two answers that were wrong and two that were not asked about:

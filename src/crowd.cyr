@@ -1,0 +1,222 @@
+# crowd.cyr — crowds: agents that keep clear of each other, and slow down where they stand too close together.
+# spec: crowd.rs
+
+# A group of agents, `rvo`, over ground that is counted in square cells of `density_cell_size`: where a cell holds more
+# than `max_density` of them, they want to go slower, in proportion. `density` holds the cells that had anybody in them
+# before the last step, in order, with how many; `wants` is what a step works in.
+#
+# Call raasta_crowd_simulation_init on a new record before anything else, and raasta_crowd_simulation_drop when done
+# with it.
+struct RaastaCrowdSimulation {
+    rvo: RaastaRvoSimulation;
+    density_cell_size: f32;
+    max_density: f32;
+    density: RaastaBuf;
+    wants: RaastaBuf;
+}
+
+# The group inside `s`.
+#must_use
+#inline
+fn _raasta_crowd_group(s: *RaastaCrowdSimulation): *RaastaRvoSimulation {
+    var p = s;
+    return p + offsetof(RaastaCrowdSimulation, rvo);
+}
+
+# The counted cells inside `s`.
+#must_use
+#inline
+fn _raasta_crowd_density(s: *RaastaCrowdSimulation): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaCrowdSimulation, density);
+}
+
+# The wanted velocities inside `s`.
+#must_use
+#inline
+fn _raasta_crowd_wants(s: *RaastaCrowdSimulation): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaCrowdSimulation, wants);
+}
+
+# Makes `s` a crowd of nobody with a horizon of 1 second, in cells of 1 with room for one agent each, its memory to come
+# from the Allocator `owner` (0: the freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_crowd_simulation_init(s: *RaastaCrowdSimulation, owner): i64 {
+    raasta_rvo_simulation_init(_raasta_crowd_group(s), owner);
+    s.density_cell_size = 1.0;
+    s.max_density = 1.0;
+    raasta_buf_init(_raasta_crowd_density(s), owner);
+    return raasta_buf_init(_raasta_crowd_wants(s), owner);
+}
+
+# Frees what `s` holds and leaves it as raasta_crowd_simulation_init does, with the same owner.
+fn raasta_crowd_simulation_drop(s: *RaastaCrowdSimulation): i64 {
+    raasta_rvo_simulation_drop(_raasta_crowd_group(s));
+    raasta_buf_drop(_raasta_crowd_density(s));
+    raasta_buf_drop(_raasta_crowd_wants(s));
+    return raasta_crowd_simulation_init(s, s.density.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_crowd_simulation_init does.
+#must_use
+fn raasta_crowd_simulation_clone(dst: *RaastaCrowdSimulation, src: *RaastaCrowdSimulation): i64 {
+    raasta_crowd_simulation_init(dst, src.density.owner);
+    var e = _raasta_buf_clone(_raasta_crowd_density(dst), _raasta_crowd_density(src), sizeof(RaastaSwarmCell));
+    if (e == RAASTA_ERR_NONE) { e = raasta_rvo_simulation_clone(_raasta_crowd_group(dst), _raasta_crowd_group(src)); }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_crowd_simulation_drop(dst);
+        return e;
+    }
+    dst.density_cell_size = src.density_cell_size;
+    dst.max_density = src.max_density;
+    return e;
+}
+
+# Makes `s` a crowd of nobody that looks `time_horizon` seconds ahead, counted in cells of `density_cell_size`, in place
+# of what it was. With more than `max_density` agents in a cell those in it want to go slower; with 0 they want to stand
+# still. RAASTA_ERR_INVALID_PARAMETER for a horizon that is not above 0, a cell size that is not finite and above 0, and
+# a density that is a NaN or below 0, leaves `s` as it was.
+#must_use
+fn raasta_crowd_simulation_new(s: *RaastaCrowdSimulation, time_horizon: f32, density_cell_size: f32,
+  max_density: f32): i64 {
+    var tau: f64 = time_horizon;
+    var size: f64 = density_cell_size;
+    var most: f64 = max_density;
+    if ((tau > 0.0 && size > 0.0 && size < F64_INFINITY && most >= 0.0) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    raasta_crowd_simulation_drop(s);
+    s.density_cell_size = density_cell_size;
+    s.max_density = max_density;
+    return _raasta_rvo_begin(_raasta_crowd_group(s), tau, tau * 20.0);         # lit: RvoSimulation::new's
+}
+
+# Adds a copy of `agent`, and writes its index to the word at `idx`, which may be 0. RAASTA_ERR_OUT_OF_MEMORY leaves
+# both as they were.
+#must_use
+fn raasta_crowd_simulation_add_agent(s: *RaastaCrowdSimulation, agent: *RaastaRvoAgent, idx): i64 {
+    return raasta_rvo_simulation_add_agent(_raasta_crowd_group(s), agent, idx);
+}
+
+# How many agents there are.
+#must_use
+fn raasta_crowd_simulation_agent_count(s: *RaastaCrowdSimulation): i64 { return s.rvo.agents.len; }
+
+# The address of agent `idx`, or 0 when there is none, where Rust panics. It is to be read, and holds until another is
+# added.
+#must_use
+fn raasta_crowd_simulation_agent(s: *RaastaCrowdSimulation, idx): i64 {
+    return _raasta_rvo_agent(_raasta_crowd_group(s), idx);
+}
+
+# raasta_crowd_simulation_agent for one that is to be changed.
+#must_use
+fn raasta_crowd_simulation_agent_mut(s: *RaastaCrowdSimulation, idx): i64 {
+    return _raasta_rvo_agent(_raasta_crowd_group(s), idx);
+}
+
+# Sets the velocity that agent `idx` wants. RAASTA_ERR_INVALID_PARAMETER, with nothing changed, when there is none,
+# where Rust panics.
+#must_use
+fn raasta_crowd_simulation_set_preferred_velocity(s: *RaastaCrowdSimulation, idx, velocity: *HVec2f): i64 {
+    return _raasta_rvo_prefer(_raasta_crowd_group(s), idx, velocity);
+}
+
+# The row or column of the finite coordinate x in cells of `size`: the k with k·size ≤ x < (k + 1)·size. At the ends of
+# the i64s the cells hold all that lies beyond.
+#must_use
+fn _raasta_crowd_key(x: f64, size: f64): i64 {
+    var k: f64 = f64_floor(x / size);
+    # The quotient is rounded: up to a border now and then, and to 0 from just below it.
+    if (f64_abs(k) < 9007199254740992.0) {     # lit: 2⁵³
+        var past: f64 = f64_fma(-k, size, x);
+        if (past < 0.0) { k = k - 1.0; }       # lit: the sign, and the cell before
+    }
+    return f64_to(k);
+}
+
+# How many agents were in the cell of (x, y).
+#must_use
+fn _raasta_crowd_count(s: *RaastaCrowdSimulation, x: f64, y: f64): i64 {
+    if (f64_is_finite(x) == 0 || f64_is_finite(y) == 0) { return 0; }
+    var size: f64 = s.density_cell_size;
+    var row = _raasta_crowd_key(y, size);
+    var column = _raasta_crowd_key(x, size);
+    var k = _raasta_swarm_find(s.density.ptr, s.density.len, row, column);
+    if (k == s.density.len) { return 0; }
+    var c: *RaastaSwarmCell = _raasta_swarm_at(s.density.ptr + k * sizeof(RaastaSwarmCell));
+    if (c.y != row || c.x != column) { return 0; }
+    return c.of;
+}
+
+# How many agents were in the cell of `position` before the last step; 0 before the first, and for a position that is
+# not finite.
+#must_use
+fn raasta_crowd_simulation_density_at(s: *RaastaCrowdSimulation, position: *HVec2f): f32 {
+    var x: f64 = position.x;
+    var y: f64 = position.y;
+    var many: f32 = f64_from(_raasta_crowd_count(s, x, y));
+    return many;
+}
+
+# Counts the agents of each cell anew: those that are anywhere.
+fn _raasta_crowd_recount(s: *RaastaCrowdSimulation): i64 {
+    var n = s.rvo.agents.len;
+    var size: f64 = s.density_cell_size;
+    var cells = s.density.ptr;
+    var many = 0;
+    for (var i = 0; i < n; i += 1) {
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(s.rvo.agents.ptr + i * sizeof(RaastaRvoAgent));
+        if (_raasta_rvo_placed(a) == 0) { continue; }
+        var c: *RaastaSwarmCell = _raasta_swarm_at(cells + many * sizeof(RaastaSwarmCell));
+        c.y = _raasta_crowd_key(a.position.y, size);
+        c.x = _raasta_crowd_key(a.position.x, size);
+        c.of = 1;
+        many = many + 1;
+    }
+    var from = _raasta_swarm_sort(cells, many, cells + n * sizeof(RaastaSwarmCell));
+    s.density.len = 0;
+    for (var i = 0; i < many; i += 1) {
+        var c: RaastaSwarmCell = *_raasta_swarm_at(from + i * sizeof(RaastaSwarmCell));
+        if (s.density.len > 0) {
+            var last: *RaastaSwarmCell = _raasta_swarm_at(cells + (s.density.len - 1) * sizeof(RaastaSwarmCell));
+            if (last.y == c.y && last.x == c.x) {
+                last.of = last.of + 1;
+                continue;
+            }
+        }
+        *_raasta_swarm_at(cells + s.density.len * sizeof(RaastaSwarmCell)) = c;
+        s.density.len = s.density.len + 1;
+    }
+    return 0;
+}
+
+# Moves everybody on by `dt` seconds, as raasta_rvo_simulation_step does. First the agents of each cell are counted, and
+# those in one with more than the greatest density want, for this step, `max_density / density` of what they prefer.
+# RAASTA_ERR_OUT_OF_MEMORY leaves the crowd as it was.
+#must_use
+fn raasta_crowd_simulation_step(s: *RaastaCrowdSimulation, dt: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::crowd::step");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var n = s.rvo.agents.len;
+    var e = _raasta_buf_reserve(_raasta_crowd_density(s), 2 * n, sizeof(RaastaSwarmCell));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_crowd_wants(s), n, sizeof(HVec2d)); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_rvo_room(_raasta_crowd_group(s)); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    _raasta_crowd_recount(s);
+    var most: f64 = s.max_density;
+    for (var i = 0; i < n; i += 1) {
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(s.rvo.agents.ptr + i * sizeof(RaastaRvoAgent));
+        var here: f64 = f64_from(_raasta_crowd_count(s, a.position.x, a.position.y));
+        var share: f64 = 1.0;
+        if (here > most) { share = most / here; }
+        var wx: f64 = a.preferred_velocity.x;
+        var wy: f64 = a.preferred_velocity.y;
+        wx = wx * share;
+        wy = wy * share;
+        store64(s.wants.ptr + i * sizeof(HVec2d), load64(&wx));
+        store64(s.wants.ptr + i * sizeof(HVec2d) + 8, load64(&wy));
+    }
+    return _raasta_rvo_step(_raasta_crowd_group(s), dt, s.wants.ptr);
+}

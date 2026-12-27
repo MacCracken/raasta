@@ -1,0 +1,173 @@
+# steer3d.cyr — steering in space: to reach a point, get away from one, or arrive at it.
+# spec: steer3d.rs
+#
+# As in the plane (steer.cyr): all from the agent, in f64, and rounded once.
+
+# A steering behaviour in space. `kind` is a RAASTA_STEER_BEHAVIOR_3D_*, `target` a point in the world, and
+# `slow_radius`, which only one that arrives has, the distance from it at which the agent begins to slow down.
+# raasta_steer_behavior_3d_seek, raasta_steer_behavior_3d_flee and raasta_steer_behavior_3d_arrive make one.
+struct RaastaSteerBehavior3D { kind; target: HVec3f; slow_radius: f32; }
+
+# What an agent in space does about its target: the numbers are those of the plane's kinds. Append-only, never
+# renumbered.
+enum RaastaSteerBehavior3DKind {
+    # Go there.
+    RAASTA_STEER_BEHAVIOR_3D_SEEK = 0;
+    # Go away from there.
+    RAASTA_STEER_BEHAVIOR_3D_FLEE = 1;
+    # Go there, and slow down on the last stretch.
+    RAASTA_STEER_BEHAVIOR_3D_ARRIVE = 2;
+}
+
+# Makes `b` seek `target`. Returns RAASTA_ERR_NONE.
+fn raasta_steer_behavior_3d_seek(b: *RaastaSteerBehavior3D, target: *HVec3f): i64 {
+    b.target = *target;
+    b.kind = RAASTA_STEER_BEHAVIOR_3D_SEEK;
+    b.slow_radius = 0.0;                       # lit: it has none
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `b` flee from `target`. Returns RAASTA_ERR_NONE.
+fn raasta_steer_behavior_3d_flee(b: *RaastaSteerBehavior3D, target: *HVec3f): i64 {
+    raasta_steer_behavior_3d_seek(b, target);
+    b.kind = RAASTA_STEER_BEHAVIOR_3D_FLEE;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `b` arrive at `target`, slowing down from `slow_radius` on. Returns RAASTA_ERR_NONE.
+fn raasta_steer_behavior_3d_arrive(b: *RaastaSteerBehavior3D, target: *HVec3f, slow_radius: f32): i64 {
+    raasta_steer_behavior_3d_seek(b, target);
+    b.kind = RAASTA_STEER_BEHAVIOR_3D_ARRIVE;
+    b.slow_radius = slow_radius;
+    return RAASTA_ERR_NONE;
+}
+
+# 1 when the two are of one kind and equal, number by number: Rust's `==`. Only what arrives has a slow radius.
+#must_use
+fn raasta_steer_behavior_3d_eq(a: *RaastaSteerBehavior3D, b: *RaastaSteerBehavior3D): i64 {
+    if (a.kind != b.kind || a.target.x != b.target.x || a.target.y != b.target.y) { return 0; }
+    if (a.target.z != b.target.z) { return 0; }
+    return a.kind != RAASTA_STEER_BEHAVIOR_3D_ARRIVE || a.slow_radius == b.slow_radius;
+}
+
+# Appends the behaviour as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a kind that is none.
+# A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_steer_behavior_3d_to_json(b: *RaastaSteerBehavior3D, out: *RaastaBuf): i64 {
+    if (b.kind < 0 || b.kind >= _RAASTA_STEER_BEHAVIOR_COUNT) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var p = b;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, raasta_steer_behavior_name(b.kind));
+    e = e | _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "target");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaSteerBehavior3D, target), 3);
+    if (b.kind == RAASTA_STEER_BEHAVIOR_3D_ARRIVE) {
+        e = e | _raasta_json_put_key(out, "slow_radius") | _raasta_json_put_f32(out, b.slow_radius);
+    }
+    e = e | _raasta_buf_cstr(out, "}}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `SteerBehavior3D`, into the record at `out`.
+#must_use
+fn raasta_steer_behavior_3d_from_json(out: *RaastaSteerBehavior3D, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var target: HVec3f;
+    var slow: f32 = 0.0;                       # lit: read below
+    var kind = _raasta_json_behavior(&r, _raasta_json_open(&r, p, n, err), &target, 3, &slow);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    out.kind = kind;
+    out.target = target;
+    out.slow_radius = slow;
+    return e;
+}
+
+# What steering in space asks for: a velocity, its direction and its size.
+struct RaastaSteerOutput3D { velocity: HVec3f; }
+
+# Makes `o` 1.1.0's `Default`: no velocity. Returns RAASTA_ERR_NONE.
+fn raasta_steer_output_3d_default(o: *RaastaSteerOutput3D): i64 {
+    o.velocity.x = 0.0;                        # lit: glam's Vec3::ZERO, as the next two
+    o.velocity.y = 0.0;                        # lit: as above
+    o.velocity.z = 0.0;                        # lit: as above
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `o` the velocity (vx, vy, vz). Returns RAASTA_ERR_NONE.
+fn raasta_steer_output_3d_new(o: *RaastaSteerOutput3D, vx: f32, vy: f32, vz: f32): i64 {
+    o.velocity.x = vx;
+    o.velocity.y = vy;
+    o.velocity.z = vz;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `o` the velocity `velocity`. Returns RAASTA_ERR_NONE.
+fn raasta_steer_output_3d_from_vec3(o: *RaastaSteerOutput3D, velocity: *HVec3f): i64 {
+    o.velocity = *velocity;
+    return RAASTA_ERR_NONE;
+}
+
+# How fast it is.
+#must_use
+fn raasta_steer_output_3d_speed(o: *RaastaSteerOutput3D): f32 {
+    var x: f64 = o.velocity.x;
+    var y: f64 = o.velocity.y;
+    var z: f64 = o.velocity.z;
+    var once: f32 = f64_sqrt(x * x + y * y + z * z);
+    return once;
+}
+
+# Appends the output as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_steer_output_3d_to_json(o: *RaastaSteerOutput3D, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "velocity");
+    e = e | _raasta_json_put_f32s(out, o, 3) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `SteerOutput3D`, into the record at `out`.
+#must_use
+fn raasta_steer_output_3d_from_json(out: *RaastaSteerOutput3D, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaSteerOutput3D;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 1);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 0, "velocity"), &read, 3);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Writes to `out` the velocity that `b` asks of an agent at `position` whose greatest speed is `max_speed`. It is none
+# where the target is nearer than 2⁻²³: there it is reached. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a
+# kind that is none.
+#must_use
+fn raasta_compute_steer_3d(b: *RaastaSteerBehavior3D, position: *HVec3f, max_speed: f32,
+  out: *RaastaSteerOutput3D): i64 {
+    if (b.kind < 0 || b.kind >= _RAASTA_STEER_BEHAVIOR_COUNT) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var tx: f64 = b.target.x;
+    var ty: f64 = b.target.y;
+    var tz: f64 = b.target.z;
+    var px: f64 = position.x;
+    var py: f64 = position.y;
+    var pz: f64 = position.z;
+    var dx: f64 = tx - px;
+    var dy: f64 = ty - py;
+    var dz: f64 = tz - pz;
+    if (b.kind == RAASTA_STEER_BEHAVIOR_3D_FLEE) {
+        dx = px - tx;
+        dy = py - ty;
+        dz = pz - tz;
+    }
+    var speed: f64 = max_speed;
+    var slow: f64 = b.slow_radius;
+    var n: f64 = f64_sqrt(dx * dx + dy * dy + dz * dz);
+    if (b.kind == RAASTA_STEER_BEHAVIOR_3D_ARRIVE && n < slow) { speed = speed * (n / slow); }
+    if ((n >= _RAASTA_F32_EPSILON && n < F64_INFINITY) == 0) { return raasta_steer_output_3d_default(out); }
+    out.velocity.x = dx / n * speed;
+    out.velocity.y = dy / n * speed;
+    out.velocity.z = dz / n * speed;
+    return RAASTA_ERR_NONE;
+}

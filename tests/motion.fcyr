@@ -1,0 +1,613 @@
+# motion.fcyr — random steering, blends, walks and formations, under `cyrius fuzz --poison=ab --bounds`.
+#
+# The numbers are whole, and distances come from right triangles with whole sides, so that whole numbers say what a
+# push, a blend or a place has to be. A walk has to keep to its limits and to arrive in time. Documents that were
+# damaged are refused, or read and written the same again; and memory that runs out changes nothing. Values are
+# parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/steer.cyr"
+include "src/steer3d.cyr"
+include "src/blend.cyr"
+include "src/follow.cyr"
+include "src/agent.cyr"
+include "src/formation.cyr"
+
+const ROUNDS = 3000;
+const MOST = 12;                   # neighbours, obstacles, entries or waypoints
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var kinds: i64[10];                # how often each kind of answer came up
+var some: f32[64];
+var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var spare: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var got: i64[2];                   # the last output
+
+# The last output.
+fn out(): *RaastaSteerOutput { return &got; }
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# One in -n to n.
+fn about(n): i64 { return below(2 * n + 1) - n; }
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Whether x is y but for a few roundings to an f32.
+fn near(x: f64, y: f64): i64 { return f64_abs(x - y) <= 0.0000003 * (f64_abs(y) + 1.0); }
+
+# Puts (x, y) at p.
+fn put(p: *HVec2f, x, y): i64 {
+    p.x = f64_from(x);
+    p.y = f64_from(y);
+    return 0;
+}
+
+# The k-th point of the list.
+fn point(k): *HVec2f { return _raasta_vec2_at(&some + 8 * k); }
+
+# The last output's x, and its y.
+fn gx(): f64 {
+    var x: f64 = out().velocity.x;
+    return x;
+}
+
+# See gx.
+fn gy(): f64 {
+    var y: f64 = out().velocity.y;
+    return y;
+}
+
+# (x, y) turned by `quarter` right angles: its x, and with `up` 1 its y.
+fn turned(x, y, quarter, up): i64 {
+    for (var k = 0; k < quarter; k += 1) {
+        var held = x;
+        x = -y;
+        y = held;
+    }
+    if (up == 1) { return y; }
+    return x;
+}
+
+# Neighbours on the axes through the agent, at whole distances: how hard they push is a whole number of parts.
+fn flock(): i64 {
+    var radius = 4 << below(4);
+    var force = about(9);
+    var px = about(50);
+    var py = about(50);
+    var n = below(MOST);
+    var sx = 0;                    # the push in parts of the radius
+    var sy = 0;
+    for (var k = 0; k < n; k += 1) {
+        var far = below(radius + 3);
+        var quarter = below(4);
+        var dx = turned(far, 0, quarter, 0);
+        var dy = turned(far, 0, quarter, 1);
+        put(point(k), px + dx, py + dy);
+        if (far == 0 || far >= radius) { continue; }
+        sx = sx - turned(radius - far, 0, quarter, 0);
+        sy = sy - turned(radius - far, 0, quarter, 1);
+    }
+    var at: HVec2f;
+    put(&at, px, py);
+    var e = raasta_separation(&at, &some, n, f64_from(radius), f64_from(force), out());
+    expect(e == RAASTA_ERR_NONE, "a push");
+    var all = sx * sx + sy * sy;
+    var size: f64 = f64_from(force);
+    var part: f64 = f64_from(radius);
+    if (all > radius * radius) {
+        part = f64_sqrt(f64_from(all));
+        kinds[0] = kinds[0] + 1;
+        expect(near(gx(), f64_from(sx) / part * size), "a push that is held, along x");
+        expect(near(gy(), f64_from(sy) / part * size), "... and along y");
+        return 0;
+    }
+    expect(gx() * part == f64_from(sx * force) && gy() * part == f64_from(sy * force), "a push in whole parts");
+    return 0;
+}
+
+# The radius, the distance aside and half the chord of the k-th kind of rock: a right triangle with whole sides.
+fn triangle(k): (i64, i64, i64) {
+    match k {
+        0 => { return (5, 3, 4); }
+        1 => { return (5, 4, 3); }
+        2 => { return (13, 5, 12); }
+        3 => { return (13, 12, 5); }
+        4 => { return (6, 0, 6); }
+        5 => { return (6, 6, 0); }
+        6 => { return (17, 15, 8); }
+        _ => { return (4, 7, -1); }
+    }
+    return (4, 7, -1);
+}
+
+# Rocks beside a ray along an axis: where it enters each is a whole number.
+fn rocks(): i64 {
+    var quarter = below(4);
+    var px = about(50);
+    var py = about(50);
+    var look = 16 << below(3);
+    var force = 1 + below(9);
+    var n = below(MOST);
+    var nearest = look + 1;
+    var side = 0;
+    for (var k = 0; k < n; k += 1) {
+        var radius, aside, half = triangle(below(8));
+        if (below(2) == 0) { aside = -aside; }
+        var ahead = below(90) - 25;
+        var o: *RaastaObstacle = _raasta_obstacle_at(&some + k * sizeof(RaastaObstacle));
+        o.center.x = f64_from(px + turned(ahead, aside, quarter, 0));
+        o.center.y = f64_from(py + turned(ahead, aside, quarter, 1));
+        o.radius = f64_from(radius);
+        if (half < 0 || ahead + half < 0) { continue; }
+        var enter = ahead - half;
+        if (enter < 0) { enter = 0; }
+        if (enter > look || enter >= nearest) { continue; }
+        nearest = enter;
+        side = 1;
+        if (aside >= 0) { side = -1; }
+    }
+    var at: HVec2f;
+    var way: HVec2f;
+    var speed = 1 + below(9);
+    put(&at, px, py);
+    put(&way, turned(speed, 0, quarter, 0), turned(speed, 0, quarter, 1));
+    var e = raasta_avoid_obstacles(&at, &way, &some, n, f64_from(look), f64_from(force), out());
+    var push = 0;                  # in parts of the look-ahead
+    if (side != 0) {
+        push = side * force * (look - nearest);
+        kinds[1] = kinds[1] + 1;
+    } else {
+        kinds[2] = kinds[2] + 1;
+    }
+    var part: f64 = f64_from(look);
+    expect(e == RAASTA_ERR_NONE && gx() * part == f64_from(turned(0, push, quarter, 0)), "a push aside, along x");
+    expect(gy() * part == f64_from(turned(0, push, quarter, 1)), "... and along y");
+    return 0;
+}
+
+# To and from a point at a whole distance, in the plane and in space.
+fn to_point(): i64 {
+    var kind = below(3);
+    var speed = 1 + below(9);
+    var slow = below(20);
+    var px = about(50);
+    var py = about(50);
+    var pz = about(50);
+    var dx = 3;
+    var dy = 4;
+    var dz = 0;
+    var far = 5;
+    if (below(2) == 0) {
+        dx = 2;
+        dy = -3;
+        dz = 6;
+        far = 7;
+    }
+    if (below(9) == 0) {
+        dx = 0;
+        dy = 0;
+        dz = 0;
+        far = 1;
+    }
+    var flat: RaastaSteerBehavior;
+    var deep: RaastaSteerBehavior3D;
+    var target: HVec2f;
+    var place: HVec3f;
+    var from: HVec2f;
+    var spot: HVec3f;
+    var solid: RaastaSteerOutput3D;
+    put(&target, px + dx, py + dy);
+    put(&from, px, py);
+    place.x = f64_from(px + dx);
+    place.y = f64_from(py + dy);
+    place.z = f64_from(pz + dz);
+    spot.x = f64_from(px);
+    spot.y = f64_from(py);
+    spot.z = f64_from(pz);
+    raasta_steer_behavior_arrive(&flat, &target, f64_from(slow));
+    raasta_steer_behavior_3d_arrive(&deep, &place, f64_from(slow));
+    flat.kind = kind;
+    deep.kind = kind;
+    var e = raasta_compute_steer(&flat, &from, f64_from(speed), out());
+    e = e | raasta_compute_steer_3d(&deep, &spot, f64_from(speed), &solid);
+    expect(e == RAASTA_ERR_NONE, "it steers");
+    var size: f64 = f64_from(speed) / f64_from(far);
+    if (kind == RAASTA_STEER_BEHAVIOR_ARRIVE && far < slow) { size = f64_from(speed) / f64_from(slow); }
+    if (kind == RAASTA_STEER_BEHAVIOR_FLEE) { size = -size; }
+    var x: f64 = solid.velocity.x;
+    var y: f64 = solid.velocity.y;
+    var z: f64 = solid.velocity.z;
+    var right = near(x, size * f64_from(dx)) + near(y, size * f64_from(dy)) + near(z, size * f64_from(dz));
+    expect(right == 3, "in space");
+    if (dz != 0) { return 0; }
+    expect(near(gx(), size * f64_from(dx)) == 1 && near(gy(), size * f64_from(dy)) == 1, "in the plane");
+    return 0;
+}
+
+# Outputs with whole weights.
+fn blends(): i64 {
+    var plain: i64[24];
+    var ranked: i64[48];
+    var n = below(MOST);
+    var levels = 1 + below(4);
+    var xs: i64[5];
+    var ys: i64[5];
+    var ws: i64[5];
+    var there: i64[5];
+    for (var k = 0; k < 5; k += 1) {
+        xs[k] = 0;
+        ys[k] = 0;
+        ws[k] = 0;
+        there[k] = 0;
+    }
+    for (var k = 0; k < n; k += 1) {
+        var a: *RaastaWeightedSteer = _raasta_weighted_at(&plain + k * sizeof(RaastaWeightedSteer));
+        var b: *RaastaPrioritizedSteer = _raasta_prioritized_at(&ranked + k * sizeof(RaastaPrioritizedSteer));
+        var x = about(9);
+        var y = about(9);
+        var weight = below(6) - 1;
+        var level = below(levels);
+        a.output.velocity.x = f64_from(x);
+        a.output.velocity.y = f64_from(y);
+        a.weight = f64_from(weight);
+        b.output = a.output;
+        b.weight = a.weight;
+        b.priority = level * 1000000000;
+        for (var j = level; j < 5; j += 4 - level) {       # its own sum, and that of all
+            xs[j] = xs[j] + x * weight;
+            ys[j] = ys[j] + y * weight;
+            ws[j] = ws[j] + weight;
+            there[j] = 1;
+            if (j == 4) { break; }
+        }
+    }
+    var most = below(12);
+    var least = below(8);
+    expect(raasta_blend_weighted(&plain, n, f64_from(most), out()) == RAASTA_ERR_NONE, "a blend by weight");
+    judge(xs[4], ys[4], ws[4], most);
+    var pick = 0;
+    for (var k = 0; k < 4; k += 1) {
+        if (there[k] == 0) { continue; }
+        pick = k;
+        var long = xs[k] * xs[k] + ys[k] * ys[k];
+        var limit = least * least * ws[k] * ws[k];
+        if (ws[k] == 0) { continue; }
+        if (long == limit && ws[k] != 1) { return 0; }     # f64 cannot tell
+        if (long > limit) { break; }
+        kinds[3] = kinds[3] + 1;
+    }
+    var e = raasta_blend_priority(&ranked, n, f64_from(most), f64_from(least), out());
+    expect(e == RAASTA_ERR_NONE, "a blend by priority");
+    return judge(xs[pick], ys[pick], ws[pick], most);
+}
+
+# Holds the last output to (x, y) / w, no longer than `most`.
+fn judge(x, y, w, most): i64 {
+    if (w == 0) { return expect(gx() == 0.0 && gy() == 0.0, "nothing, without weight"); }
+    var size: f64 = 1.0 / f64_from(w);
+    if (x * x + y * y > most * most * w * w) {
+        size = f64_from(most) / f64_sqrt(f64_from(x * x + y * y));
+        if (w < 0) { size = -size; }
+        kinds[4] = kinds[4] + 1;
+    }
+    return expect(near(gx(), f64_from(x) * size) == 1 && near(gy(), f64_from(y) * size) == 1,
+      "a blend of whole numbers");
+}
+
+# How far (x, y) is from the k-th point.
+fn away(x: f64, y: f64, k): f64 {
+    var px: f64 = point(k).x;
+    var py: f64 = point(k).y;
+    return f64_sqrt((px - x) * (px - x) + (py - y) * (py - y));
+}
+
+# An agent along whole waypoints, with rocks or without: it keeps to its limits, and without rocks it is there in time.
+fn walk(): i64 {
+    var a: RaastaAgent;
+    var b: RaastaAgent;
+    var f: RaastaPathFollower;
+    var hard: i64[8];
+    raasta_agent_init(&a, 0);
+    raasta_path_follower_init(&f, 0);
+    var n = 1 + below(5);
+    var ground: f64 = 0.0;
+    var x = about(20);
+    var y = about(20);
+    var at: HVec2f;
+    put(&at, x, y);
+    for (var k = 0; k < n; k += 1) {
+        var dx = about(6);
+        var dy = about(6);
+        x = x + dx;
+        y = y + dy;
+        ground = ground + f64_sqrt(f64_from(dx * dx + dy * dy)) + 1.0;
+        put(point(k), x, y);
+    }
+    var m = 0;
+    if (below(3) == 0) { m = 2; }
+    for (var k = 0; k < m; k += 1) {
+        var o: *RaastaObstacle = _raasta_obstacle_at(&hard + k * sizeof(RaastaObstacle));
+        put(_raasta_vec2_at(o), x + about(6), y + about(6));
+        o.radius = 1.0;
+    }
+    var speed: f64 = f64_from(1 + below(8));
+    var force: f64 = f64_from(1 + below(12));
+    var dt: f32 = f64_from(1 + below(8)) / 32.0;
+    raasta_agent_new(&a, &at, speed, force);
+    var room = below(3);
+    fl_fail_after(room);
+    var e = raasta_path_follower_new(&f, &some, n, 0.25, 0.0, 0);
+    if (e == RAASTA_ERR_NONE) { e = raasta_agent_set_path(&a, &f); }
+    fl_fail_after(-1);
+    if (e != RAASTA_ERR_NONE) {
+        expect(e == RAASTA_ERR_OUT_OF_MEMORY && raasta_agent_has_path(&a) == 0, "no memory for a path");
+        kinds[5] = kinds[5] + 1;
+        e = raasta_path_follower_new(&f, &some, n, 0.25, 0.0, 0) | raasta_agent_set_path(&a, &f);
+    }
+    raasta_path_follower_drop(&f);
+    e = e | raasta_agent_clone(&b, &a);
+    expect(e == RAASTA_ERR_NONE, "a path");
+    var span: f64 = dt;
+    var enough = f64_to(ground / (_raasta_min(speed, force) * span)) + 2 * n + 2;
+    var ticks = 0;
+    while (raasta_agent_has_path(&a) == 1 && ticks < enough) {
+        ticks = ticks + 1;
+        var k = a.follower.current;
+        var px: f64 = a.position.x;
+        var py: f64 = a.position.y;
+        e = raasta_agent_update(&a, dt, &hard, m, out());
+        var vx: f64 = a.velocity.x;
+        var vy: f64 = a.velocity.y;
+        var fast: f64 = f64_sqrt(vx * vx + vy * vy);
+        var pushed: f64 = f64_sqrt(gx() * gx() + gy() * gy());
+        expect(e == RAASTA_ERR_NONE && fast <= speed * 1.0000002 && pushed <= force * 1.0000002, "within its limits");
+        expect(a.position.x == px + vx * span && a.position.y == py + vy * span, "it moves by its velocity");
+        expect(a.follower.current >= k && a.follower.current <= n, "it does not go back");
+        if (m == 0 && a.follower.current < n) {
+            var i = a.follower.current;
+            var left: f64 = away(px, py, i) - away(a.position.x, a.position.y, i);
+            expect(near(left, fast * span) == 1, "it goes straight there, and not past it");
+        }
+    }
+    if (m == 0) { expect(raasta_agent_has_path(&a) == 0, "it is there in time"); }
+    if (raasta_agent_has_path(&a) == 0) { kinds[6] = kinds[6] + 1; }
+    for (var k = 0; k < ticks; k += 1) { e = e | raasta_agent_update(&b, dt, &hard, m, 0); }
+    expect(b.position.x == a.position.x && b.position.y == a.position.y, "a copy goes the same way");
+    raasta_agent_drop(&a);
+    return raasta_agent_drop(&b);
+}
+
+# Slots at whole places about a leader who faces along an axis.
+fn places(): i64 {
+    var s: RaastaFormationShape;
+    var f: RaastaFormation;
+    var g: RaastaFormation;
+    raasta_formation_shape_init(&s, 0);
+    raasta_formation_init(&f, 0);
+    var kind = below(5);
+    var spacing = 1 + below(9);
+    var wide = below(6);
+    var n = below(MOST);
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < n; k += 1) { put(point(k), about(30), about(30)); }
+    if (kind == 0) { raasta_formation_shape_line(&s, f64_from(spacing)); }
+    if (kind == 1) { raasta_formation_shape_wedge(&s, f64_from(spacing), 0.0); }
+    if (kind == 2) { raasta_formation_shape_circle(&s, f64_from(spacing)); }
+    if (kind == 3) { e = raasta_formation_shape_grid(&s, f64_from(2 * spacing), wide); }
+    if (kind == 4) { e = raasta_formation_shape_custom(&s, &some, n); }
+    expect(e == RAASTA_ERR_NONE, "a shape");
+    fl_fail_after(below(2));
+    e = raasta_formation_new(&f, &s);
+    fl_fail_after(-1);
+    if (e != RAASTA_ERR_NONE) {
+        expect(f.shape.kind == 0 && f.shape.spacing == 0.0, "no memory for a formation");
+        kinds[5] = kinds[5] + 1;
+        e = raasta_formation_new(&f, &s);
+    }
+    var px = about(50);
+    var py = about(50);
+    var quarter = below(4);
+    var at: HVec2f;
+    var ahead: HVec2f;
+    var size = 1 + below(9);
+    put(&at, px, py);
+    put(&ahead, turned(size, 0, quarter, 0), turned(size, 0, quarter, 1));
+    raasta_formation_update_leader(&f, &at, &ahead);
+    e = e | raasta_formation_clone(&g, &f);
+    raasta_formation_drop(&f);
+    raasta_formation_shape_drop(&s);
+    if (wide == 0) { wide = 1; }
+    for (var index = 0; index < 20; index += 1) {
+        e = e | raasta_formation_slot_position(&g, index, &at);
+        var x: f64 = at.x;
+        var y: f64 = at.y;
+        var right = 0;
+        var front = 0;
+        var rank = (index + 1) / 2;
+        if ((index & 1) == 0) { rank = -rank; }
+        if (kind < 2) { right = rank * spacing; }
+        if (kind == 1) { front = -(index + 1) / 2 * spacing; }
+        if (kind == 2 && index > 0) {
+            var dx: f64 = x - f64_from(px);
+            var dy: f64 = y - f64_from(py);
+            expect(f64_abs(f64_sqrt(dx * dx + dy * dy) - f64_from(spacing)) < 0.00001, "on the circle");
+            continue;
+        }
+        if (kind == 3 && index > 0) {
+            right = (2 * ((index - 1) % wide) - (wide - 1)) * spacing;
+            front = -((index - 1) / wide + 1) * 2 * spacing;
+        }
+        if (kind == 4 && index > 0 && index <= n) {
+            right = f64_to(point(index - 1).x);
+            front = f64_to(point(index - 1).y);
+        }
+        var sx = px + turned(front, -right, quarter, 0);
+        var sy = py + turned(front, -right, quarter, 1);
+        expect(x == f64_from(sx) && y == f64_from(sy), "a slot in its place");
+        kinds[7] = kinds[7] + 1;
+    }
+    expect(e == RAASTA_ERR_NONE, "slots");
+    return raasta_formation_drop(&g);
+}
+
+# Writes the record that is about kind `what` to `b`.
+fn write(what, p, b: *RaastaBuf): i64 {
+    match what {
+        0 => { return raasta_steer_behavior_to_json(p, b); }
+        1 => { return raasta_steer_behavior_3d_to_json(p, b); }
+        2 => { return raasta_obstacle_to_json(p, b); }
+        3 => { return raasta_weighted_steer_to_json(p, b); }
+        4 => { return raasta_prioritized_steer_to_json(p, b); }
+        5 => { return raasta_path_follower_to_json(p, b); }
+        6 => { return raasta_agent_to_json(p, b); }
+        _ => { return raasta_formation_to_json(p, b); }
+    }
+    return -1;
+}
+
+# Reads the `n` bytes at `at` as the record that is about kind `what`.
+fn read(what, p, at, n): i64 {
+    match what {
+        0 => { return raasta_steer_behavior_from_json(p, at, n, 0); }
+        1 => { return raasta_steer_behavior_3d_from_json(p, at, n, 0); }
+        2 => { return raasta_obstacle_from_json(p, at, n, 0); }
+        3 => { return raasta_weighted_steer_from_json(p, at, n, 0); }
+        4 => { return raasta_prioritized_steer_from_json(p, at, n, 0); }
+        5 => { return raasta_path_follower_from_json(p, at, n, 0); }
+        6 => { return raasta_agent_from_json(p, at, n, 0); }
+        _ => { return raasta_formation_from_json(p, at, n, 0); }
+    }
+    return -1;
+}
+
+# The document that kind `what` begins with.
+fn document(what): cstring {
+    match what {
+        0 => { return "{\"Arrive\":{\"target\":[1.5,2.0],\"slow_radius\":5.0}}"; }
+        1 => { return "{\"Arrive\":{\"target\":[1.5,2.0,3.0],\"slow_radius\":5.0}}"; }
+        2 => { return "{\"center\":[1.5,2.0],\"radius\":3.0}"; }
+        3 => { return "{\"output\":{\"velocity\":[1.5,2.0]},\"weight\":0.5}"; }
+        4 => { return "{\"output\":{\"velocity\":[1.5,2.0]},\"priority\":3,\"weight\":0.5}"; }
+        5 => { return "{\"waypoints\":[[1.5,2.0],[3.0,4.0]],\"current\":1,\"arrival_threshold\":0.5,"
+                + "\"slow_radius\":2.0}"; }
+        6 => {
+            return "{\"position\":[0.1,2.0],\"velocity\":[1.0,0.0],\"max_speed\":5.0,\"max_force\":10.0,"
+                + "\"follower\":{\"waypoints\":[[3.0,4.0]],\"current\":0,\"arrival_threshold\":0.5,"
+                + "\"slow_radius\":2.0}}";
+        }
+        _ => {
+            return "{\"shape\":{\"Custom\":{\"offsets\":[[1.0,2.0],[3.0,4.0]]}},"
+                + "\"leader_position\":[1.0,2.0],\"leader_forward\":[0.0,1.0]}";
+        }
+    }
+    return "";
+}
+
+# A document that is damaged in up to three places.
+fn spoil(): i64 {
+    var what = below(8);
+    var record: i64[24];
+    var f: RaastaPathFollower;
+    var p = &record;
+    raasta_path_follower_init(&f, 0);
+    if (what == 5) { raasta_path_follower_init(p, 0); }
+    if (what == 6) { raasta_agent_init(p, 0); }
+    if (what == 7) { raasta_formation_init(p, 0); }
+    var doc = document(what);
+    var n = strlen(doc);
+    var hurt: i64[64];
+    memcpy(&hurt, doc, n);
+    for (var k = below(4); k > 0; k -= 1) {
+        var at = below(n);
+        if (below(3) == 0) {
+            memcpy(&hurt + at, doc + at + 1, n - at - 1);
+            n = n - 1;
+        } else {
+            store8(&hurt + at, load8("0123456789.-e,[]{}:\"n" + below(21)));
+        }
+    }
+    fl_fail_after(below(40));
+    var e = read(what, p, &hurt, n);
+    fl_fail_after(-1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        kinds[5] = kinds[5] + 1;
+        e = read(what, p, &hurt, n);
+    }
+    if (e == RAASTA_ERR_NONE) {
+        kinds[8] = kinds[8] + 1;
+        text.len = 0;
+        spare.len = 0;
+        e = write(what, p, &text);
+        if (e == RAASTA_ERR_NONE && read(what, p, text.ptr, text.len) == RAASTA_ERR_NONE) {
+            e = write(what, p, &spare);
+            var same = spare.len == text.len;
+            if (same == 1) { same = memeq(spare.ptr, text.ptr, text.len); }
+            expect(e == RAASTA_ERR_NONE && same == 1, "what was read is written the same twice");
+        }
+    } else {
+        kinds[9] = kinds[9] + 1;
+        expect(e == RAASTA_ERR_DESERIALIZE, "or it is refused");
+    }
+    if (what == 5) { raasta_path_follower_drop(p); }
+    if (what == 6) { raasta_agent_drop(p); }
+    if (what == 7) { raasta_formation_drop(p); }
+    return 0;
+}
+
+# Runs the rounds.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_buf_init(&text, 0);
+    raasta_buf_init(&spare, 0);
+    for (var k = 0; k < 10; k += 1) { kinds[k] = 0; }
+    expect(sizeof(RaastaAgent) <= 192 && sizeof(RaastaFormation) <= 192, "there is room for every record");
+    for (var round = 0; round < ROUNDS; round += 1) {
+        flock();
+        rocks();
+        to_point();
+        blends();
+        if (round % 3 == 0) { walk(); }
+        places();
+        for (var k = 0; k < 4; k += 1) { spoil(); }
+    }
+    raasta_buf_drop(&text);
+    raasta_buf_drop(&spare);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    for (var k = 0; k < 10; k += 1) {
+        expect(kinds[k] > ROUNDS / 8, "every kind of answer comes up");
+        if (bad > 0) {
+            print_num(kinds[k]);
+            println(" of a kind");
+        }
+    }
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

@@ -85,15 +85,16 @@ def wander(velocity, speed, circle_distance, circle_radius, angle):
 
 @R.wide
 def separation(position, neighbours, radius, force):
-    """Away from the neighbours within the radius, each weighed by 1/distance. Its size is the whole force (choice E9, open), but for
-    neighbours that balance each other: 1.1.0 returns a mean push of no more than NEAR as it is."""
-    push, near = [Fraction(0), Fraction(0)], 0
+    """Away from every neighbour within the radius, with a share of the force that falls evenly from all of it at the neighbour to nothing
+    at the radius. The shares add up as arrows, to the whole force at most (choice E9)."""
+    push, reach = [R.Real(0), R.Real(0)], q(radius)
     for n in neighbours:
         d = _sub(_vec(position), _vec(n))
-        if NEAR ** 2 < _len2(d) < q(radius) ** 2 and q(radius) > 0:
-            push, near = [p + c / _len2(d) for p, c in zip(push, d)], near + 1
-    push = [p / max(near, 1) for p in push]
-    return _towards(push, q(force)) if _len2(push) > NEAR ** 2 else tuple(map(R.Real, push))
+        if reach > 0 and NEAR ** 2 < _len2(d) < reach ** 2:
+            share = 1 / R.sqrt(R.Real(_len2(d))) - R.Real(1 / reach)
+            push = [p + R.Real(c) * share for p, c in zip(push, d)]
+    whole = R.sqrt(push[0] * push[0] + push[1] * push[1])
+    return tuple(p * q(force) / whole if whole > 1 else p * q(force) for p in push)
 
 
 @R.wide

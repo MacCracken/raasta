@@ -36,6 +36,18 @@ const _RAASTA_BORDER_NEAR = 0.0001;
 # 10⁻⁴ of a cell or a voxel: what is nearer than this to a side of one is on it.
 const _RAASTA_SNAP = 0.0001;
 
+# The greatest f32.
+const _RAASTA_F32_MAX = 340282346638528860000000000000000000000.0;
+
+# 2⁻⁴⁸ of a velocity: what a half-plane may seem to be broken by.
+const _RAASTA_SPEED_NOISE = 0.000000000000003552713678800501;
+
+# 2⁻³⁰ of a velocity: a least violation is not told from one this near.
+const _RAASTA_SPEED_SLACK = 0.0000000009313225746154785;
+
+# The f32 nearest a millisecond: the least time in which an overlap is resolved without a time step.
+const _RAASTA_LEAST_SPAN = 0.0010000000474974513;
+
 # The cosine of 22.5° less 2⁻⁴⁰: the most of an arc that one segment stands for.
 const _RAASTA_COS_STEP = 0.9238795325103772;
 
@@ -645,6 +657,13 @@ fn _raasta_json_put_f32s(out: *RaastaBuf, p, n): i64 {
     return e | _raasta_buf_cstr(out, "]");
 }
 
+# Appends the pair of f64s at `p` as an array: a position that adds up from tick to tick.
+#must_use
+fn _raasta_json_put_place(out: *RaastaBuf, p: *HVec2d): i64 {
+    var e = _raasta_buf_cstr(out, "[") | _raasta_json_put_f64(out, p.x) | _raasta_buf_cstr(out, ",");
+    return e | _raasta_json_put_f64(out, p.y) | _raasta_buf_cstr(out, "]");
+}
+
 # Appends the 64 bits of n as an unsigned number: Rust's u64.
 #must_use
 fn _raasta_json_put_u64(out: *RaastaBuf, n): i64 {
@@ -825,6 +844,17 @@ fn _raasta_json_f32s(r: *RaastaJson, v, out, n): i64 {
         var x: f32 = _raasta_json_f32(r, bayan_json_v_arr_get(v, k));
         store32(out + 4 * k, load32(&x));
     }
+    return 0;
+}
+
+# Puts the pair of f64s that the node `v` is at `out`: an array of exactly two. 1.x's f32s are read as what their text
+# says.
+fn _raasta_json_place(r: *RaastaJson, v, out: *HVec2d): i64 {
+    if (bayan_json_v_is_arr(v) == 0 || bayan_json_v_arr_len(v) != 2) {
+        return _raasta_json_not(r, v, "expected an array of its length");
+    }
+    out.x = _raasta_json_f64(r, bayan_json_v_arr_get(v, 0));
+    out.y = _raasta_json_f64(r, bayan_json_v_arr_get(v, 1));
     return 0;
 }
 
@@ -20543,4 +20573,2830 @@ fn raasta_nav_volume_from_json(out: *RaastaNavVolume, p, n, err: *RaastaError): 
     }
     _raasta_nav_volume_weigh(out);
     return e;
+}
+
+# --- steer.cyr ---
+
+# steer.cyr — steering: which way, and how fast, an agent should go to reach a point or get away from it, to meet or
+# avoid one that moves, to wander, to keep with a flock, and to pass obstacles.
+# spec: steer.rs
+#
+# Everything is reckoned from the agent, never by way of the world: a target is where it is from the agent. So an answer
+# does not depend on where the map lies (ADR 005 row 84). Formulas run in f64, and each answer is rounded once.
+#
+# A speed or a force that is a NaN gives a NaN. What is not finite otherwise has no direction, and gives no velocity.
+
+# ── records ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A round obstacle. One of a radius below 0 is in nobody's way.
+struct RaastaObstacle { center: HVec2f; radius: f32; }
+
+# The address p as an obstacle.
+#must_use
+#inline
+fn _raasta_obstacle_at(p): *RaastaObstacle { return p; }
+
+# 1 when the two are equal, number by number: Rust's `==`.
+#must_use
+fn raasta_obstacle_eq(a: *RaastaObstacle, b: *RaastaObstacle): i64 {
+    return a.center.x == b.center.x && a.center.y == b.center.y && a.radius == b.radius;
+}
+
+# Appends the obstacle as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_obstacle_to_json(o: *RaastaObstacle, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = o;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "center");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaObstacle, center), 2);
+    e = e | _raasta_json_put_key(out, "radius") | _raasta_json_put_f32(out, o.radius) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads an `Obstacle`, into the record at `out`.
+#must_use
+fn raasta_obstacle_from_json(out: *RaastaObstacle, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaObstacle;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 0, "center"), &read + offsetof(RaastaObstacle, center), 2);
+    read.radius = _raasta_json_f32(&r, _raasta_json_field(&r, v, 1, "radius"));
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# What an agent does about its target. Append-only, never renumbered.
+enum RaastaSteerBehaviorKind {
+    # Go there.
+    RAASTA_STEER_BEHAVIOR_SEEK = 0;
+    # Go away from there.
+    RAASTA_STEER_BEHAVIOR_FLEE = 1;
+    # Go there, and slow down on the last stretch.
+    RAASTA_STEER_BEHAVIOR_ARRIVE = 2;
+}
+
+const _RAASTA_STEER_BEHAVIOR_COUNT = 3;
+
+# A steering behaviour. `kind` is a RAASTA_STEER_BEHAVIOR_*, `target` a point in the world, and `slow_radius`, which
+# only one that arrives has, the distance from it at which the agent begins to slow down.
+# raasta_steer_behavior_seek, raasta_steer_behavior_flee and raasta_steer_behavior_arrive make one.
+struct RaastaSteerBehavior { kind; target: HVec2f; slow_radius: f32; }
+
+# The name of a behaviour's kind: Rust's variant name.
+#must_use
+#pure
+fn raasta_steer_behavior_name(kind): cstring {
+    match kind {
+        RAASTA_STEER_BEHAVIOR_SEEK => { return "Seek"; }
+        RAASTA_STEER_BEHAVIOR_FLEE => { return "Flee"; }
+        RAASTA_STEER_BEHAVIOR_ARRIVE => { return "Arrive"; }
+        _ => { return "Unknown"; }
+    }
+    return "Unknown";
+}
+
+# Makes `b` seek `target`. Returns RAASTA_ERR_NONE.
+fn raasta_steer_behavior_seek(b: *RaastaSteerBehavior, target: *HVec2f): i64 {
+    b.target = *target;
+    b.kind = RAASTA_STEER_BEHAVIOR_SEEK;
+    b.slow_radius = 0.0;                       # lit: it has none
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `b` flee from `target`. Returns RAASTA_ERR_NONE.
+fn raasta_steer_behavior_flee(b: *RaastaSteerBehavior, target: *HVec2f): i64 {
+    raasta_steer_behavior_seek(b, target);
+    b.kind = RAASTA_STEER_BEHAVIOR_FLEE;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `b` arrive at `target`, slowing down from `slow_radius` on. Returns RAASTA_ERR_NONE.
+fn raasta_steer_behavior_arrive(b: *RaastaSteerBehavior, target: *HVec2f, slow_radius: f32): i64 {
+    raasta_steer_behavior_seek(b, target);
+    b.kind = RAASTA_STEER_BEHAVIOR_ARRIVE;
+    b.slow_radius = slow_radius;
+    return RAASTA_ERR_NONE;
+}
+
+# 1 when the two are of one kind and equal, number by number: Rust's `==`. Only what arrives has a slow radius.
+#must_use
+fn raasta_steer_behavior_eq(a: *RaastaSteerBehavior, b: *RaastaSteerBehavior): i64 {
+    if (a.kind != b.kind || a.target.x != b.target.x || a.target.y != b.target.y) { return 0; }
+    return a.kind != RAASTA_STEER_BEHAVIOR_ARRIVE || a.slow_radius == b.slow_radius;
+}
+
+# Appends the behaviour as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a kind that is none.
+# A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_steer_behavior_to_json(b: *RaastaSteerBehavior, out: *RaastaBuf): i64 {
+    if (b.kind < 0 || b.kind >= _RAASTA_STEER_BEHAVIOR_COUNT) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var p = b;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, raasta_steer_behavior_name(b.kind));
+    e = e | _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "target");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaSteerBehavior, target), 2);
+    if (b.kind == RAASTA_STEER_BEHAVIOR_ARRIVE) {
+        e = e | _raasta_json_put_key(out, "slow_radius") | _raasta_json_put_f32(out, b.slow_radius);
+    }
+    e = e | _raasta_buf_cstr(out, "}}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the node `v` as one of the behaviours, which are the same in the plane and in space: the kind, with the target's
+# `width` f32s at `target` and the slow radius at `slow`, 0 where it has none.
+fn _raasta_json_behavior(r: *RaastaJson, v, target, width, slow): i64 {
+    var last = _RAASTA_STEER_BEHAVIOR_COUNT - 1;
+    var kind, payload = _raasta_json_variant(r, v, &raasta_steer_behavior_name, 0, last);
+    var x: f32 = 0.0;                          # lit: it has none
+    var fields = 1 + (kind == RAASTA_STEER_BEHAVIOR_ARRIVE);
+    payload = _raasta_json_struct(r, payload, fields);
+    _raasta_json_f32s(r, _raasta_json_field(r, payload, 0, "target"), target, width);
+    if (fields == 2) { x = _raasta_json_f32(r, _raasta_json_field(r, payload, 1, "slow_radius")); }
+    store32(slow, load32(&x));
+    return kind;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `SteerBehavior`, into the record at `out`.
+#must_use
+fn raasta_steer_behavior_from_json(out: *RaastaSteerBehavior, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var target: HVec2f;
+    var slow: f32 = 0.0;                       # lit: read below
+    var kind = _raasta_json_behavior(&r, _raasta_json_open(&r, p, n, err), &target, 2, &slow);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    out.kind = kind;
+    out.target = target;
+    out.slow_radius = slow;
+    return e;
+}
+
+# What steering asks for: a velocity, its direction and its size.
+struct RaastaSteerOutput { velocity: HVec2f; }
+
+# Makes `o` 1.1.0's `Default`: no velocity. Returns RAASTA_ERR_NONE.
+fn raasta_steer_output_default(o: *RaastaSteerOutput): i64 {
+    o.velocity.x = 0.0;                        # lit: glam's Vec2::ZERO, as the next
+    o.velocity.y = 0.0;                        # lit: as above
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `o` the velocity (vx, vy). Returns RAASTA_ERR_NONE.
+fn raasta_steer_output_new(o: *RaastaSteerOutput, vx: f32, vy: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::steer::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    o.velocity.x = vx;
+    o.velocity.y = vy;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `o` the velocity `velocity`. Returns RAASTA_ERR_NONE.
+fn raasta_steer_output_from_vec2(o: *RaastaSteerOutput, velocity: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::steer::from_vec2");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    o.velocity = *velocity;
+    return RAASTA_ERR_NONE;
+}
+
+# How fast it is.
+#must_use
+fn raasta_steer_output_speed(o: *RaastaSteerOutput): f32 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::steer::speed");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var x: f64 = o.velocity.x;
+    var y: f64 = o.velocity.y;
+    var once: f32 = f64_sqrt(x * x + y * y);
+    return once;
+}
+
+# Appends the output as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_steer_output_to_json(o: *RaastaSteerOutput, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "velocity");
+    e = e | _raasta_json_put_f32s(out, o, 2) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the node `v` as an output into `o`.
+fn _raasta_json_steer_output(r: *RaastaJson, v, o: *RaastaSteerOutput): i64 {
+    v = _raasta_json_struct(r, v, 1);
+    return _raasta_json_f32s(r, _raasta_json_field(r, v, 0, "velocity"), o, 2);
+}
+
+# Reads the `n` bytes at `p` as serde reads a `SteerOutput`, into the record at `out`.
+#must_use
+fn raasta_steer_output_from_json(out: *RaastaSteerOutput, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaSteerOutput;
+    _raasta_json_steer_output(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# ── to a point and from it ──────────────────────────────────────────────────────────────────────────────────────────
+
+# Writes `size` along (dx, dy) to `out`; nothing where that is shorter than 2⁻²³, for then the target is reached, or
+# where it has no finite length.
+fn _raasta_steer_along(dx: f64, dy: f64, size: f64, out: *HVec2d): i64 {
+    var n: f64 = f64_sqrt(dx * dx + dy * dy);
+    if (n >= _RAASTA_F32_EPSILON && n < F64_INFINITY) {
+        out.x = dx / n * size;
+        out.y = dy / n * size;
+        return 0;
+    }
+    out.x = 0.0;                               # lit: glam's Vec2::ZERO, as the next
+    out.y = 0.0;                               # lit: as above
+    return 0;
+}
+
+# _raasta_steer_along at `speed`, but slower where the target at (dx, dy) is nearer than `slow`: in proportion to how
+# near it is.
+fn _raasta_arrive(dx: f64, dy: f64, speed: f64, slow: f64, out: *HVec2d): i64 {
+    var n: f64 = f64_sqrt(dx * dx + dy * dy);
+    if (n < slow) { speed = speed * (n / slow); }
+    return _raasta_steer_along(dx, dy, speed, out);
+}
+
+# Rounds the velocity `v` into `out`. Returns RAASTA_ERR_NONE.
+fn _raasta_steer_to(out: *RaastaSteerOutput, v: *HVec2d): i64 {
+    out.velocity.x = v.x;
+    out.velocity.y = v.y;
+    return RAASTA_ERR_NONE;
+}
+
+# Writes to `out` the velocity that `b` asks of an agent at `position` whose greatest speed is `max_speed`. It is none
+# where the target is nearer than 2⁻²³: there it is reached. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a
+# kind that is none.
+#must_use
+fn raasta_compute_steer(b: *RaastaSteerBehavior, position: *HVec2f, max_speed: f32, out: *RaastaSteerOutput): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::steer::compute_steer");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var tx: f64 = b.target.x;
+    var ty: f64 = b.target.y;
+    var px: f64 = position.x;
+    var py: f64 = position.y;
+    var speed: f64 = max_speed;
+    var slow: f64 = b.slow_radius;
+    var v: HVec2d;
+    match b.kind {
+        RAASTA_STEER_BEHAVIOR_SEEK => { _raasta_steer_along(tx - px, ty - py, speed, &v); }
+        RAASTA_STEER_BEHAVIOR_FLEE => { _raasta_steer_along(px - tx, py - ty, speed, &v); }
+        RAASTA_STEER_BEHAVIOR_ARRIVE => { _raasta_arrive(tx - px, ty - py, speed, slow, &v); }
+        _ => { return RAASTA_ERR_INVALID_PARAMETER; }
+    }
+    return _raasta_steer_to(out, &v);
+}
+
+# Writes to `out` the velocity towards where a target at `target_pos`, which moves at `target_vel`, will be after the
+# time that the agent at `position` needs for the present distance at `max_speed`; none when it is there already, or for
+# a speed that is not above 2⁻²³. Returns RAASTA_ERR_NONE.
+fn raasta_pursuit(position: *HVec2f, target_pos: *HVec2f, target_vel: *HVec2f, max_speed: f32,
+  out: *RaastaSteerOutput): i64 {
+    return _raasta_pursue(position, target_pos, target_vel, max_speed, 1.0, out);          # lit: towards it
+}
+
+# raasta_pursuit's velocity turned round: away from where the target will be. One that heads for the agent as fast as
+# the agent goes will be just where the agent is, and then there is no way that is away: the velocity is none. Returns
+# RAASTA_ERR_NONE.
+fn raasta_evade(position: *HVec2f, target_pos: *HVec2f, target_vel: *HVec2f, max_speed: f32,
+  out: *RaastaSteerOutput): i64 {
+    return _raasta_pursue(position, target_pos, target_vel, max_speed, -1.0, out);         # lit: away from it
+}
+
+# The two above: `way` is 1 for towards, and -1 for away.
+fn _raasta_pursue(position: *HVec2f, target: *HVec2f, velocity: *HVec2f, max_speed: f32, way: f64,
+  out: *RaastaSteerOutput): i64 {
+    var tx: f64 = target.x;
+    var ty: f64 = target.y;
+    var px: f64 = position.x;
+    var py: f64 = position.y;
+    var dx: f64 = tx - px;
+    var dy: f64 = ty - py;
+    var speed: f64 = max_speed;
+    var n: f64 = f64_sqrt(dx * dx + dy * dy);
+    if (n < _RAASTA_F32_EPSILON || (speed > _RAASTA_F32_EPSILON) == 0) { return raasta_steer_output_default(out); }
+    var vx: f64 = velocity.x;
+    var vy: f64 = velocity.y;
+    var ahead: f64 = n / speed;                # seconds
+    var v: HVec2d;
+    _raasta_steer_along((dx + vx * ahead) * way, (dy + vy * ahead) * way, speed, &v);
+    return _raasta_steer_to(out, &v);
+}
+
+# Writes to `out` the velocity of an agent that wanders: towards a point on a circle of `wander_radius` whose middle is
+# `wander_distance` ahead of it, at `wander_angle` radians from +x. One that stands still looks along +x. An angle that
+# changes a little from tick to tick gives a smooth way. Where the agent is does not matter. Returns RAASTA_ERR_NONE.
+fn raasta_wander(position: *HVec2f, velocity: *HVec2f, max_speed: f32, wander_distance: f32, wander_radius: f32,
+  wander_angle: f32, out: *RaastaSteerOutput): i64 {
+    var vx: f64 = velocity.x;
+    var vy: f64 = velocity.y;
+    var speed: f64 = max_speed;
+    var far: f64 = wander_distance;
+    var radius: f64 = wander_radius;
+    var angle: f64 = wander_angle;
+    var n: f64 = f64_sqrt(vx * vx + vy * vy);
+    if (n > _RAASTA_F32_EPSILON) {
+        vx = vx / n;
+        vy = vy / n;
+    } else {
+        vx = 1.0;
+        vy = 0.0;
+    }
+    var up, over = _raasta_sin_cos(angle);
+    var v: HVec2d;
+    _raasta_steer_along(vx * far + over * radius, vy * far + up * radius, speed, &v);
+    return _raasta_steer_to(out, &v);
+}
+
+# ── among neighbours ────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Writes to `out` a push away from the `n` HVec2f records at `neighbors`. Each that is nearer than `radius` pushes
+# straight away from itself, the harder the nearer it is: with `max_force·(1 − distance/radius)`, which is all of
+# `max_force` beside it and nothing at the radius. The pushes add up, to `max_force` at most; so neighbours on opposite
+# sides hold each other in balance. One within 2⁻²³ of the agent has no direction, and does not count.
+#
+# 1.1.0 pushed with `max_force` however far the neighbours were (E9, ADR 005 row 153).
+#
+# RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a count below 0.
+#must_use
+fn raasta_separation(position: *HVec2f, neighbors, n, radius: f32, max_force: f32, out: *RaastaSteerOutput): i64 {
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var px: f64 = position.x;
+    var py: f64 = position.y;
+    var reach: f64 = radius;
+    var force: f64 = max_force;
+    var x: f64 = 0.0;
+    var y: f64 = 0.0;
+    var end = neighbors + n * sizeof(HVec2f);
+    while (neighbors < end) {
+        var other: *HVec2f = _raasta_vec2_at(neighbors);
+        neighbors = neighbors + sizeof(HVec2f);
+        var ox: f64 = other.x;
+        var oy: f64 = other.y;
+        var dx: f64 = px - ox;
+        var dy: f64 = py - oy;
+        var far: f64 = f64_sqrt(dx * dx + dy * dy);
+        if (far > _RAASTA_F32_EPSILON && far < reach) {
+            var share: f64 = (1.0 - far / reach) / far;    # lit: all of it, less
+            x = x + dx * share;
+            y = y + dy * share;
+        }
+    }
+    var size: f64 = f64_sqrt(x * x + y * y);
+    if (size > 1.0) {                          # lit: more than all of it
+        x = x / size;
+        y = y / size;
+    }
+    out.velocity.x = x * force;
+    out.velocity.y = y * force;
+    return RAASTA_ERR_NONE;
+}
+
+# Writes to `out` `max_force` towards the mean of the `n` HVec2f velocities at `neighbor_velocities`, from `velocity`;
+# nothing without neighbours, or when it is that mean already. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a
+# count below 0.
+#must_use
+fn raasta_alignment(velocity: *HVec2f, neighbor_velocities, n, max_force: f32, out: *RaastaSteerOutput): i64 {
+    return _raasta_to_mean(velocity, neighbor_velocities, n, max_force, out);
+}
+
+# Writes to `out` `max_speed` towards the middle of the `n` HVec2f positions at `neighbors`, from `position`; nothing
+# without neighbours, or when it is there already. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a count below
+# 0.
+#must_use
+fn raasta_cohesion(position: *HVec2f, neighbors, n, max_speed: f32, out: *RaastaSteerOutput): i64 {
+    return _raasta_to_mean(position, neighbors, n, max_speed, out);
+}
+
+# The two above: `force` along the mean of the differences.
+#must_use
+fn _raasta_to_mean(own: *HVec2f, others, n, force: f32, out: *RaastaSteerOutput): i64 {
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    if (n == 0) { return raasta_steer_output_default(out); }
+    var px: f64 = own.x;
+    var py: f64 = own.y;
+    var x: f64 = 0.0;                          # lit: glam's Vec2::ZERO, as the next
+    var y: f64 = 0.0;                          # lit: as above
+    var end = others + n * sizeof(HVec2f);
+    while (others < end) {
+        var other: *HVec2f = _raasta_vec2_at(others);
+        others = others + sizeof(HVec2f);
+        var ox: f64 = other.x;
+        var oy: f64 = other.y;
+        x = x + (ox - px);
+        y = y + (oy - py);
+    }
+    var many: f64 = f64_from(n);
+    var size: f64 = force;
+    var v: HVec2d;
+    _raasta_steer_along(x / many, y / many, size, &v);
+    return _raasta_steer_to(out, &v);
+}
+
+# ── obstacles ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Writes to `out` a push to the side, away from the `n` RaastaObstacle records at `obstacles`. A ray runs from
+# `position` along `velocity`, `look_ahead` far. The obstacle that it enters first pushes the agent away from the side
+# that its middle is on, to the right when that lies dead ahead: with `max_force·(1 − t/look_ahead)`, where the ray
+# enters it after t. That is all of `max_force` when the agent is inside, and nothing at the end of the ray. Of two that
+# it enters at the same t the first in the list counts. There is no push when it meets none, for an agent slower than
+# 2⁻²³, and for a `look_ahead` that is not above 0.
+#
+# The agent is a point: who needs room adds it to the radii.
+#
+# RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a count below 0.
+#must_use
+fn raasta_avoid_obstacles(position: *HVec2f, velocity: *HVec2f, obstacles, n, look_ahead: f32, max_force: f32,
+  out: *RaastaSteerOutput): i64 {
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var px: f64 = position.x;
+    var py: f64 = position.y;
+    var look: f64 = look_ahead;
+    var force: f64 = max_force;
+    var v: HVec2d;
+    _raasta_avoid(px, py, velocity, obstacles, n, look, force, &v);
+    return _raasta_steer_to(out, &v);
+}
+
+# raasta_avoid_obstacles from (px, py), for the library itself.
+fn _raasta_avoid(px: f64, py: f64, velocity: *HVec2f, obstacles, n, look: f64, force: f64, out: *HVec2d): i64 {
+    out.x = 0.0;
+    out.y = 0.0;
+    var vx: f64 = velocity.x;
+    var vy: f64 = velocity.y;
+    var speed: f64 = f64_sqrt(vx * vx + vy * vy);
+    if ((speed >= _RAASTA_F32_EPSILON && look > 0.0) == 0) { return 0; }
+    var nearest: f64 = F64_INFINITY;
+    var way: f64 = 0.0;
+    var end = obstacles + n * sizeof(RaastaObstacle);
+    while (obstacles < end) {
+        var o: *RaastaObstacle = _raasta_obstacle_at(obstacles);
+        obstacles = obstacles + sizeof(RaastaObstacle);
+        var ox: f64 = o.center.x;
+        var oy: f64 = o.center.y;
+        var radius: f64 = o.radius;
+        var dx: f64 = ox - px;
+        var dy: f64 = oy - py;
+        var across: f64 = (vx * dy - vy * dx) / speed;
+        var off: f64 = f64_abs(across);
+        var chord: f64 = (radius - off) * (radius + off);
+        if ((radius >= 0.0 && chord >= 0.0) == 0) { continue; }            # the ray's line passes it by
+        var ahead: f64 = (vx * dx + vy * dy) / speed;
+        var half: f64 = f64_sqrt(chord);
+        if ((ahead + half >= 0.0) == 0) { continue; }                      # it lies behind
+        var enter: f64 = ahead - half;
+        if (enter < 0.0) { enter = 0.0; }      # the agent is inside
+        if (enter <= look && enter < nearest) {
+            nearest = enter;
+            way = 1.0;
+            if (across >= 0.0) { way = -1.0; }
+        }
+    }
+    if (nearest == F64_INFINITY) { return 0; }
+    var size: f64 = way * force * (1.0 - nearest / look);
+    out.x = -vy / speed * size;
+    out.y = vx / speed * size;
+    return 0;
+}
+
+# --- steer3d.cyr ---
+
+# steer3d.cyr — steering in space: to reach a point, get away from one, or arrive at it.
+# spec: steer3d.rs
+#
+# As in the plane (steer.cyr): all from the agent, in f64, and rounded once.
+
+# A steering behaviour in space. `kind` is a RAASTA_STEER_BEHAVIOR_3D_*, `target` a point in the world, and
+# `slow_radius`, which only one that arrives has, the distance from it at which the agent begins to slow down.
+# raasta_steer_behavior_3d_seek, raasta_steer_behavior_3d_flee and raasta_steer_behavior_3d_arrive make one.
+struct RaastaSteerBehavior3D { kind; target: HVec3f; slow_radius: f32; }
+
+# What an agent in space does about its target: the numbers are those of the plane's kinds. Append-only, never
+# renumbered.
+enum RaastaSteerBehavior3DKind {
+    # Go there.
+    RAASTA_STEER_BEHAVIOR_3D_SEEK = 0;
+    # Go away from there.
+    RAASTA_STEER_BEHAVIOR_3D_FLEE = 1;
+    # Go there, and slow down on the last stretch.
+    RAASTA_STEER_BEHAVIOR_3D_ARRIVE = 2;
+}
+
+# Makes `b` seek `target`. Returns RAASTA_ERR_NONE.
+fn raasta_steer_behavior_3d_seek(b: *RaastaSteerBehavior3D, target: *HVec3f): i64 {
+    b.target = *target;
+    b.kind = RAASTA_STEER_BEHAVIOR_3D_SEEK;
+    b.slow_radius = 0.0;                       # lit: it has none
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `b` flee from `target`. Returns RAASTA_ERR_NONE.
+fn raasta_steer_behavior_3d_flee(b: *RaastaSteerBehavior3D, target: *HVec3f): i64 {
+    raasta_steer_behavior_3d_seek(b, target);
+    b.kind = RAASTA_STEER_BEHAVIOR_3D_FLEE;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `b` arrive at `target`, slowing down from `slow_radius` on. Returns RAASTA_ERR_NONE.
+fn raasta_steer_behavior_3d_arrive(b: *RaastaSteerBehavior3D, target: *HVec3f, slow_radius: f32): i64 {
+    raasta_steer_behavior_3d_seek(b, target);
+    b.kind = RAASTA_STEER_BEHAVIOR_3D_ARRIVE;
+    b.slow_radius = slow_radius;
+    return RAASTA_ERR_NONE;
+}
+
+# 1 when the two are of one kind and equal, number by number: Rust's `==`. Only what arrives has a slow radius.
+#must_use
+fn raasta_steer_behavior_3d_eq(a: *RaastaSteerBehavior3D, b: *RaastaSteerBehavior3D): i64 {
+    if (a.kind != b.kind || a.target.x != b.target.x || a.target.y != b.target.y) { return 0; }
+    if (a.target.z != b.target.z) { return 0; }
+    return a.kind != RAASTA_STEER_BEHAVIOR_3D_ARRIVE || a.slow_radius == b.slow_radius;
+}
+
+# Appends the behaviour as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a kind that is none.
+# A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_steer_behavior_3d_to_json(b: *RaastaSteerBehavior3D, out: *RaastaBuf): i64 {
+    if (b.kind < 0 || b.kind >= _RAASTA_STEER_BEHAVIOR_COUNT) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var p = b;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, raasta_steer_behavior_name(b.kind));
+    e = e | _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "target");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaSteerBehavior3D, target), 3);
+    if (b.kind == RAASTA_STEER_BEHAVIOR_3D_ARRIVE) {
+        e = e | _raasta_json_put_key(out, "slow_radius") | _raasta_json_put_f32(out, b.slow_radius);
+    }
+    e = e | _raasta_buf_cstr(out, "}}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `SteerBehavior3D`, into the record at `out`.
+#must_use
+fn raasta_steer_behavior_3d_from_json(out: *RaastaSteerBehavior3D, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var target: HVec3f;
+    var slow: f32 = 0.0;                       # lit: read below
+    var kind = _raasta_json_behavior(&r, _raasta_json_open(&r, p, n, err), &target, 3, &slow);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    out.kind = kind;
+    out.target = target;
+    out.slow_radius = slow;
+    return e;
+}
+
+# What steering in space asks for: a velocity, its direction and its size.
+struct RaastaSteerOutput3D { velocity: HVec3f; }
+
+# Makes `o` 1.1.0's `Default`: no velocity. Returns RAASTA_ERR_NONE.
+fn raasta_steer_output_3d_default(o: *RaastaSteerOutput3D): i64 {
+    o.velocity.x = 0.0;                        # lit: glam's Vec3::ZERO, as the next two
+    o.velocity.y = 0.0;                        # lit: as above
+    o.velocity.z = 0.0;                        # lit: as above
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `o` the velocity (vx, vy, vz). Returns RAASTA_ERR_NONE.
+fn raasta_steer_output_3d_new(o: *RaastaSteerOutput3D, vx: f32, vy: f32, vz: f32): i64 {
+    o.velocity.x = vx;
+    o.velocity.y = vy;
+    o.velocity.z = vz;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `o` the velocity `velocity`. Returns RAASTA_ERR_NONE.
+fn raasta_steer_output_3d_from_vec3(o: *RaastaSteerOutput3D, velocity: *HVec3f): i64 {
+    o.velocity = *velocity;
+    return RAASTA_ERR_NONE;
+}
+
+# How fast it is.
+#must_use
+fn raasta_steer_output_3d_speed(o: *RaastaSteerOutput3D): f32 {
+    var x: f64 = o.velocity.x;
+    var y: f64 = o.velocity.y;
+    var z: f64 = o.velocity.z;
+    var once: f32 = f64_sqrt(x * x + y * y + z * z);
+    return once;
+}
+
+# Appends the output as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_steer_output_3d_to_json(o: *RaastaSteerOutput3D, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "velocity");
+    e = e | _raasta_json_put_f32s(out, o, 3) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `SteerOutput3D`, into the record at `out`.
+#must_use
+fn raasta_steer_output_3d_from_json(out: *RaastaSteerOutput3D, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaSteerOutput3D;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 1);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 0, "velocity"), &read, 3);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Writes to `out` the velocity that `b` asks of an agent at `position` whose greatest speed is `max_speed`. It is none
+# where the target is nearer than 2⁻²³: there it is reached. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a
+# kind that is none.
+#must_use
+fn raasta_compute_steer_3d(b: *RaastaSteerBehavior3D, position: *HVec3f, max_speed: f32,
+  out: *RaastaSteerOutput3D): i64 {
+    if (b.kind < 0 || b.kind >= _RAASTA_STEER_BEHAVIOR_COUNT) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var tx: f64 = b.target.x;
+    var ty: f64 = b.target.y;
+    var tz: f64 = b.target.z;
+    var px: f64 = position.x;
+    var py: f64 = position.y;
+    var pz: f64 = position.z;
+    var dx: f64 = tx - px;
+    var dy: f64 = ty - py;
+    var dz: f64 = tz - pz;
+    if (b.kind == RAASTA_STEER_BEHAVIOR_3D_FLEE) {
+        dx = px - tx;
+        dy = py - ty;
+        dz = pz - tz;
+    }
+    var speed: f64 = max_speed;
+    var slow: f64 = b.slow_radius;
+    var n: f64 = f64_sqrt(dx * dx + dy * dy + dz * dz);
+    if (b.kind == RAASTA_STEER_BEHAVIOR_3D_ARRIVE && n < slow) { speed = speed * (n / slow); }
+    if ((n >= _RAASTA_F32_EPSILON && n < F64_INFINITY) == 0) { return raasta_steer_output_3d_default(out); }
+    out.velocity.x = dx / n * speed;
+    out.velocity.y = dy / n * speed;
+    out.velocity.z = dz / n * speed;
+    return RAASTA_ERR_NONE;
+}
+
+# --- blend.cyr ---
+
+# blend.cyr — several steering outputs made one: by weight, or by priority.
+# spec: blend.rs
+
+# A steering output and how much it counts: of two, the one with twice the weight has twice the say.
+struct RaastaWeightedSteer { output: RaastaSteerOutput; weight: f32; }
+
+# A steering output with its priority, a u32 of which the lowest goes first, and its weight among those that share it.
+struct RaastaPrioritizedSteer { output: RaastaSteerOutput; priority; weight: f32; }
+
+# The address p as a weighted output.
+#must_use
+#inline
+fn _raasta_weighted_at(p): *RaastaWeightedSteer { return p; }
+
+# The address p as a prioritized output.
+#must_use
+#inline
+fn _raasta_prioritized_at(p): *RaastaPrioritizedSteer { return p; }
+
+# Appends the entry as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_weighted_steer_to_json(w: *RaastaWeightedSteer, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = w;                                 # its first field is the output
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "output") | raasta_steer_output_to_json(p, out);
+    e = e | _raasta_json_put_key(out, "weight") | _raasta_json_put_f32(out, w.weight) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `WeightedSteer`, into the record at `out`.
+#must_use
+fn raasta_weighted_steer_from_json(out: *RaastaWeightedSteer, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaWeightedSteer;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    var at = &read;                            # its first field is the output
+    _raasta_json_steer_output(&r, _raasta_json_field(&r, v, 0, "output"), at);
+    read.weight = _raasta_json_f32(&r, _raasta_json_field(&r, v, 1, "weight"));
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Appends the entry as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a priority that is no
+# u32. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_prioritized_steer_to_json(w: *RaastaPrioritizedSteer, out: *RaastaBuf): i64 {
+    if (_raasta_is_u32(w.priority) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var p = w;                                 # its first field is the output
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "output") | raasta_steer_output_to_json(p, out);
+    e = e | _raasta_json_put_key(out, "priority") | _raasta_buf_int(out, w.priority);
+    e = e | _raasta_json_put_key(out, "weight") | _raasta_json_put_f32(out, w.weight) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `PrioritizedSteer`, into the record at `out`.
+#must_use
+fn raasta_prioritized_steer_from_json(out: *RaastaPrioritizedSteer, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaPrioritizedSteer;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    var at = &read;                            # its first field is the output
+    _raasta_json_steer_output(&r, _raasta_json_field(&r, v, 0, "output"), at);
+    read.priority = _raasta_json_u32(&r, _raasta_json_field(&r, v, 1, "priority"));
+    read.weight = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "weight"));
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Brings `v`, whose length is `n`, down to `most` when it is longer.
+fn _raasta_hold(v: *HVec2d, n: f64, most: f64): i64 {
+    if (n > most && n > 0.0) {                 # lit: any length but none
+        v.x = v.x / n * most;
+        v.y = v.y / n * most;
+    }
+    return 0;
+}
+
+# Writes to `out` the weighted mean of the `n` RaastaWeightedSteer records at `inputs`, held to `max_speed`. The weights
+# need not add up to 1. When they add up to 0, or there is none, the answer is no velocity. Weights below 0 are numbers
+# like any other. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a count below 0.
+#must_use
+fn raasta_blend_weighted(inputs, n, max_speed: f32, out: *RaastaSteerOutput): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::blend::blend_weighted");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var x: f64 = 0.0;
+    var y: f64 = 0.0;
+    var weights: f64 = 0.0;
+    var end = inputs + n * sizeof(RaastaWeightedSteer);
+    while (inputs < end) {
+        var w: *RaastaWeightedSteer = _raasta_weighted_at(inputs);
+        inputs = inputs + sizeof(RaastaWeightedSteer);
+        var vx: f64 = w.output.velocity.x;
+        var vy: f64 = w.output.velocity.y;
+        var weight: f64 = w.weight;
+        x = x + vx * weight;
+        y = y + vy * weight;
+        weights = weights + weight;
+    }
+    if (weights == 0.0) { return raasta_steer_output_default(out); }
+    var v: HVec2d;
+    v.x = x / weights;
+    v.y = y / weights;
+    var most: f64 = max_speed;
+    _raasta_hold(&v, f64_sqrt(v.x * v.x + v.y * v.y), most);
+    return _raasta_steer_to(out, &v);
+}
+
+# Writes to `out` the blend of one priority among the `n` RaastaPrioritizedSteer records at `inputs`: of the first,
+# lowest number first, whose weighted mean is faster than `threshold`, and else of the last. It is held to `max_speed`
+# only after that, so a threshold at the limit can be passed (ADR 005 row 81). Those of one priority are added up in the
+# order given.
+#
+# RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a count below 0 and for a priority that is no u32.
+#must_use
+fn raasta_blend_priority(inputs, n, max_speed: f32, threshold: f32, out: *RaastaSteerOutput): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::blend::blend_priority");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var next = _RAASTA_U32_MAX + 1;            # the lowest priority that is left
+    for (var k = 0; k < n; k += 1) {
+        var priority = _raasta_prioritized_at(inputs + k * sizeof(RaastaPrioritizedSteer)).priority;
+        if (_raasta_is_u32(priority) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+        if (priority < next) { next = priority; }
+    }
+    var v: HVec2d;
+    v.x = 0.0;                                 # lit: glam's Vec2::ZERO, as the next
+    v.y = 0.0;                                 # lit: as above
+    var most: f64 = max_speed;
+    var least: f64 = threshold;
+    while (next <= _RAASTA_U32_MAX) {
+        var level = next;
+        next = _RAASTA_U32_MAX + 1;
+        var x: f64 = 0.0;                      # lit: glam's Vec2::ZERO, as the next
+        var y: f64 = 0.0;                      # lit: as above
+        var weights: f64 = 0.0;                # lit: blend_weighted's
+        for (var k = 0; k < n; k += 1) {
+            var w: *RaastaPrioritizedSteer = _raasta_prioritized_at(inputs + k * sizeof(RaastaPrioritizedSteer));
+            if (w.priority > level && w.priority < next) { next = w.priority; }
+            if (w.priority != level) { continue; }
+            var vx: f64 = w.output.velocity.x;
+            var vy: f64 = w.output.velocity.y;
+            var weight: f64 = w.weight;
+            x = x + vx * weight;
+            y = y + vy * weight;
+            weights = weights + weight;
+        }
+        v.x = 0.0;                             # lit: glam's Vec2::ZERO, as the next
+        v.y = 0.0;                             # lit: as above
+        if (weights != 0.0) {                  # lit: blend_weighted's
+            v.x = x / weights;
+            v.y = y / weights;
+        }
+        var size: f64 = f64_sqrt(v.x * v.x + v.y * v.y);
+        _raasta_hold(&v, size, most);
+        if (size > least) { break; }
+    }
+    return _raasta_steer_to(out, &v);
+}
+
+# --- follow.cyr ---
+
+# follow.cyr — following a path: from waypoint to waypoint, each until the agent is near enough, and slowing down for
+# the last. spec: follow.rs
+
+# A path that is being followed: its HVec2f points in `waypoints`, and the index `current` of the one that the agent
+# goes to. One that it comes nearer to than `arrival_threshold` is passed, and nearer than `slow_radius` to the last one
+# it slows down.
+#
+# Call raasta_path_follower_init on a new record before anything else, and raasta_path_follower_drop when done with it.
+struct RaastaPathFollower { waypoints: RaastaBuf; current; arrival_threshold: f32; slow_radius: f32; }
+
+# The buffer of the waypoints inside `f`.
+#must_use
+#inline
+fn _raasta_follower_points(f: *RaastaPathFollower): *RaastaBuf {
+    var p = f;
+    return p + offsetof(RaastaPathFollower, waypoints);
+}
+
+# Makes `f` a follower without a path, its memory to come from the Allocator `owner` (0: the freelist). It frees
+# nothing. Returns RAASTA_ERR_NONE.
+fn raasta_path_follower_init(f: *RaastaPathFollower, owner): i64 {
+    f.current = 0;
+    f.arrival_threshold = 0.0;                 # lit: there is nothing to arrive at
+    f.slow_radius = 0.0;                       # lit: as above
+    return raasta_buf_init(_raasta_follower_points(f), owner);
+}
+
+# Frees what `f` holds and leaves it as raasta_path_follower_init does, with the same owner.
+fn raasta_path_follower_drop(f: *RaastaPathFollower): i64 {
+    raasta_buf_drop(_raasta_follower_points(f));
+    return raasta_path_follower_init(f, f.waypoints.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_path_follower_init does.
+#must_use
+fn raasta_path_follower_clone(dst: *RaastaPathFollower, src: *RaastaPathFollower): i64 {
+    return _raasta_follower_clone_to(dst, src, src.waypoints.owner);
+}
+
+# raasta_path_follower_clone with memory from the Allocator `owner`.
+#must_use
+fn _raasta_follower_clone_to(dst: *RaastaPathFollower, src: *RaastaPathFollower, owner): i64 {
+    raasta_path_follower_init(dst, owner);
+    var points: RaastaBuf;
+    var e = _raasta_buf_clone_to(&points, _raasta_follower_points(src), sizeof(HVec2f), owner);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    *dst = *src;
+    dst.waypoints = points;
+    return e;
+}
+
+# Whether the `n` HVec2f records at `points` are all finite.
+#must_use
+fn _raasta_points_finite(points, n): i64 {
+    for (var k = 0; k < n; k += 1) {
+        var p: *HVec2f = _raasta_vec2_at(points + k * sizeof(HVec2f));
+        var x: f64 = p.x;
+        var y: f64 = p.y;
+        if (f64_is_finite(x) == 0 || f64_is_finite(y) == 0) { return 0; }
+    }
+    return 1;
+}
+
+# Makes `f` follow the `n` HVec2f records at `waypoints`, in order, from the first on, in place of what it did. A
+# waypoint is passed when the agent is nearer to it than `arrival_threshold`; from `slow_radius` on it slows down for
+# the last one.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a count below 0, a waypoint that is not finite, at which nobody can arrive, and a
+# threshold that is a NaN, and RAASTA_ERR_OUT_OF_MEMORY, leave `f` as it was.
+#must_use
+fn raasta_path_follower_new(f: *RaastaPathFollower, waypoints, n, arrival_threshold: f32, slow_radius: f32,
+  err: *RaastaError): i64 {
+    if (n < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a path of fewer than 0 waypoints"); }
+    if (arrival_threshold != arrival_threshold) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a threshold that is no number");
+    }
+    if (_raasta_points_finite(waypoints, n) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a waypoint that is not finite");
+    }
+    var points: RaastaBuf;
+    raasta_buf_init(&points, f.waypoints.owner);
+    var e = _raasta_buf_append(&points, waypoints, n, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the waypoints of a path"); }
+    raasta_buf_drop(_raasta_follower_points(f));
+    f.waypoints = points;
+    f.current = 0;
+    f.arrival_threshold = arrival_threshold;
+    f.slow_radius = slow_radius;
+    return e;
+}
+
+# Whether the last waypoint is passed. A path without waypoints is finished from the start.
+#must_use
+fn raasta_path_follower_is_finished(f: *RaastaPathFollower): i64 { return f.current >= f.waypoints.len; }
+
+# Writes the waypoint that the agent goes to at `out` and returns 1; or returns 0, with `out` as it was, when the path
+# is finished.
+#must_use
+fn raasta_path_follower_current_target(f: *RaastaPathFollower, out: *HVec2f): i64 {
+    if (f.current >= f.waypoints.len) { return 0; }
+    *out = *_raasta_vec2_at(f.waypoints.ptr + f.current * sizeof(HVec2f));
+    return 1;
+}
+
+# The index of that waypoint, from 0; the number of waypoints when the path is finished.
+#must_use
+fn raasta_path_follower_current_index(f: *RaastaPathFollower): i64 { return f.current; }
+
+# How many waypoints the path has.
+#must_use
+fn raasta_path_follower_waypoint_count(f: *RaastaPathFollower): i64 { return f.waypoints.len; }
+
+# Goes back to the first waypoint. Returns RAASTA_ERR_NONE.
+fn raasta_path_follower_reset(f: *RaastaPathFollower): i64 {
+    f.current = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# Passes every waypoint that `position` is nearer to than the threshold, and writes to `out` the velocity towards the
+# next: at `max_speed`, but slowing down for the last. It is none when the path is finished, and for a position that is
+# not finite, which passes nothing. Returns RAASTA_ERR_NONE.
+fn raasta_path_follower_steer(f: *RaastaPathFollower, position: *HVec2f, max_speed: f32,
+  out: *RaastaSteerOutput): i64 {
+    var px: f64 = position.x;
+    var py: f64 = position.y;
+    var speed: f64 = max_speed;
+    var v: HVec2d;
+    _raasta_follow(f, px, py, speed, &v);
+    return _raasta_steer_to(out, &v);
+}
+
+# raasta_path_follower_steer from (px, py), for the library itself.
+fn _raasta_follow(f: *RaastaPathFollower, px: f64, py: f64, speed: f64, out: *HVec2d): i64 {
+    out.x = 0.0;                               # lit: glam's Vec2::ZERO, as the next
+    out.y = 0.0;                               # lit: as above
+    if (f64_is_finite(px) == 0 || f64_is_finite(py) == 0) { return 0; }
+    var near: f64 = f.arrival_threshold;
+    var last = f.waypoints.len - 1;
+    while (f.current <= last) {
+        var target: *HVec2f = _raasta_vec2_at(f.waypoints.ptr + f.current * sizeof(HVec2f));
+        var tx: f64 = target.x;
+        var ty: f64 = target.y;
+        var dx: f64 = tx - px;
+        var dy: f64 = ty - py;
+        if (f64_sqrt(dx * dx + dy * dy) >= near) {
+            var slow: f64 = f.slow_radius;
+            if (f.current == last) { return _raasta_arrive(dx, dy, speed, slow, out); }
+            return _raasta_steer_along(dx, dy, speed, out);
+        }
+        f.current = f.current + 1;
+    }
+    return 0;
+}
+
+# Appends the follower as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_path_follower_to_json(f: *RaastaPathFollower, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "waypoints");
+    e = e | _raasta_json_put_vectors(out, f.waypoints.ptr, f.waypoints.len, 2);
+    e = e | _raasta_json_put_key(out, "current") | _raasta_buf_int(out, f.current);
+    e = e | _raasta_json_put_key(out, "arrival_threshold") | _raasta_json_put_f32(out, f.arrival_threshold);
+    e = e | _raasta_json_put_key(out, "slow_radius") | _raasta_json_put_f32(out, f.slow_radius);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the node `v` as a follower into `f`, which holds nothing.
+fn _raasta_json_follower(r: *RaastaJson, v, f: *RaastaPathFollower): i64 {
+    v = _raasta_json_struct(r, v, 4);
+    _raasta_json_vectors(r, _raasta_json_field(r, v, 0, "waypoints"), 2, _raasta_follower_points(f));
+    if (r.code == RAASTA_ERR_NONE && _raasta_points_finite(f.waypoints.ptr, f.waypoints.len) == 0) {
+        _raasta_json_refuse(r, "a waypoint is not finite");
+    }
+    f.current = _raasta_json_count(r, _raasta_json_field(r, v, 1, "current"));
+    f.arrival_threshold = _raasta_json_f32(r, _raasta_json_field(r, v, 2, "arrival_threshold"));
+    f.slow_radius = _raasta_json_f32(r, _raasta_json_field(r, v, 3, "slow_radius"));
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `PathFollower`, into the follower at `out`, in place of what it was. A
+# waypoint that is not finite, which only a number past the f32s gives, is refused, as raasta_path_follower_new does.
+#must_use
+fn raasta_path_follower_from_json(out: *RaastaPathFollower, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaPathFollower;
+    raasta_path_follower_init(&read, out.waypoints.owner);
+    _raasta_json_follower(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_path_follower_drop(&read);
+        return e;
+    }
+    raasta_path_follower_drop(out);
+    *out = read;
+    return e;
+}
+
+# --- agent.cyr ---
+
+# agent.cyr — an agent: where it is, how it moves, and the path that it follows past obstacles.
+# spec: agent.rs
+
+# An agent at `position`, an f64 for each coordinate, since small steps are lost in an f32 (ADR 005 row 15). It moves at
+# `velocity`, no faster than `max_speed`; and `max_force` is the most that following its path and passing obstacles may
+# ask for, which makes it a second limit of the speed (E7). With `follows` 1 it goes along the path of `follower`.
+#
+# A limit that is not finite is none that an agent can go at: with an infinite `max_speed` it stands still.
+#
+# Call raasta_agent_init on a new record before anything else, and raasta_agent_drop when done with it.
+struct RaastaAgent {
+    position: HVec2d;
+    velocity: HVec2f;
+    max_speed: f32;
+    max_force: f32;
+    follows;
+    follower: RaastaPathFollower;
+}
+
+# The follower inside `a`.
+#must_use
+#inline
+fn _raasta_agent_follower(a: *RaastaAgent): *RaastaPathFollower {
+    var p = a;
+    return p + offsetof(RaastaAgent, follower);
+}
+
+# Makes `a` an agent at (0, 0) that cannot move and has no path, its memory to come from the Allocator `owner` (0: the
+# freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_agent_init(a: *RaastaAgent, owner): i64 {
+    a.position.x = 0.0;                        # lit: glam's Vec2::ZERO, as the next three
+    a.position.y = 0.0;                        # lit: as above
+    a.velocity.x = 0.0;                        # lit: as above
+    a.velocity.y = 0.0;                        # lit: as above
+    a.max_speed = 0.0;                         # lit: it cannot move
+    a.max_force = 0.0;                         # lit: as above
+    a.follows = 0;
+    return raasta_path_follower_init(_raasta_agent_follower(a), owner);
+}
+
+# Frees what `a` holds and leaves it as raasta_agent_init does, with the same owner.
+fn raasta_agent_drop(a: *RaastaAgent): i64 {
+    raasta_path_follower_drop(_raasta_agent_follower(a));
+    return raasta_agent_init(a, a.follower.waypoints.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_agent_init does.
+#must_use
+fn raasta_agent_clone(dst: *RaastaAgent, src: *RaastaAgent): i64 {
+    raasta_agent_init(dst, src.follower.waypoints.owner);
+    var path: RaastaPathFollower;
+    var e = raasta_path_follower_clone(&path, _raasta_agent_follower(src));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    *dst = *src;
+    dst.follower = path;
+    return e;
+}
+
+# Makes `a` an agent at `position` that stands still and has no path, in place of what it was. Returns RAASTA_ERR_NONE.
+fn raasta_agent_new(a: *RaastaAgent, position: *HVec2f, max_speed: f32, max_force: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::agent::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    raasta_agent_drop(a);
+    a.position.x = position.x;
+    a.position.y = position.y;
+    a.max_speed = max_speed;
+    a.max_force = max_force;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `a` follow a copy of `follower`, from where that is on its path, in place of the path it had; the original stays
+# the caller's. RAASTA_ERR_OUT_OF_MEMORY leaves `a` as it was.
+#must_use
+fn raasta_agent_set_path(a: *RaastaAgent, follower: *RaastaPathFollower): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::agent::set_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var path: RaastaPathFollower;
+    var e = _raasta_follower_clone_to(&path, follower, a.follower.waypoints.owner);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    raasta_path_follower_drop(_raasta_agent_follower(a));
+    a.follower = path;
+    a.follows = 1;
+    return e;
+}
+
+# Takes the path away. Returns RAASTA_ERR_NONE.
+fn raasta_agent_clear_path(a: *RaastaAgent): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::agent::clear_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    a.follows = 0;
+    return raasta_path_follower_drop(_raasta_agent_follower(a));
+}
+
+# Whether the agent has a path that is not finished.
+#must_use
+fn raasta_agent_has_path(a: *RaastaAgent): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::agent::has_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return a.follows == 1 && raasta_path_follower_is_finished(_raasta_agent_follower(a)) == 0;
+}
+
+# The address of the agent's follower, or 0 when it has none, never had one, or has lost it. It is the agent's own.
+#must_use
+fn raasta_agent_follower(a: *RaastaAgent): i64 {
+    if (a.follows == 0) { return 0; }
+    return _raasta_agent_follower(a);
+}
+
+# A time step as it counts: one that is not finite is none, for it would leave everybody nowhere for good.
+#must_use
+fn _raasta_span_of(dt: f32): f64 {
+    var span: f64 = dt;
+    if (f64_is_finite(span) == 0) { return 0.0; }
+    return span;
+}
+
+# One tick of `dt` seconds. The agent goes along its path, as raasta_path_follower_steer has it, and is pushed aside by
+# what among the `n` RaastaObstacle records at `obstacles` its velocity would take it into within two seconds at
+# `max_speed`, as raasta_avoid_obstacles has it. The two together are held to `max_force`: this force is written to
+# `out`, which may be 0. It becomes the velocity, held to `max_speed`, and to what takes the agent to its waypoint and
+# not past it. So it reaches one waypoint a tick at most (E7).
+#
+# The agent is a point: who needs room adds it to the obstacles' radii. Of 900 walks of 20 m past one to three rocks,
+# with a `max_speed` of 3 and a `max_force` of 10, 58 went into a rock, by 0.53 m at most, and 21 had not arrived after
+# 30 s.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a count below 0 changes nothing.
+#must_use
+fn raasta_agent_update(a: *RaastaAgent, dt: f32, obstacles, n, out: *RaastaSteerOutput): i64 {
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var span: f64 = _raasta_span_of(dt);
+    var most: f64 = a.max_speed;
+    var strongest: f64 = a.max_force;
+    var f: *RaastaPathFollower = _raasta_agent_follower(a);
+    var force: HVec2d;
+    force.x = 0.0;                             # lit: glam's Vec2::ZERO, as the next
+    force.y = 0.0;                             # lit: as above
+    var aside: HVec2d = force;
+    if (a.follows == 1) { _raasta_follow(f, a.position.x, a.position.y, most, &force); }
+    var vx: f64 = a.velocity.x;
+    var vy: f64 = a.velocity.y;
+    if (n > 0 && vx * vx + vy * vy > _RAASTA_F32_EPSILON) {
+        var p = a;
+        var way: *HVec2f = _raasta_vec2_at(p + offsetof(RaastaAgent, velocity));
+        _raasta_avoid(a.position.x, a.position.y, way, obstacles, n, most * 2.0, strongest, &aside);
+    }
+    force.x = force.x + aside.x;
+    force.y = force.y + aside.y;
+    var size: f64 = f64_sqrt(force.x * force.x + force.y * force.y);
+    if (size > strongest && size > 0.0) {      # lit: no force stays none
+        force.x = force.x * (strongest / size);
+        force.y = force.y * (strongest / size);
+        size = f64_sqrt(force.x * force.x + force.y * force.y);
+    }
+    if (out != 0) { _raasta_steer_to(out, &force); }
+    if (size > _RAASTA_F32_EPSILON) {
+        _raasta_hold(&force, size, most);
+    } else {
+        force.x = 0.0;                         # lit: glam's Vec2::ZERO, as the next
+        force.y = 0.0;                         # lit: as above
+    }
+    if (span > 0.0 && a.follows == 1 && f.current < f.waypoints.len) {
+        var target: *HVec2f = _raasta_vec2_at(f.waypoints.ptr + f.current * sizeof(HVec2f));
+        var tx: f64 = target.x;
+        var ty: f64 = target.y;
+        var dx: f64 = a.position.x - tx;
+        var dy: f64 = a.position.y - ty;
+        var step: f64 = f64_sqrt(force.x * force.x + force.y * force.y) * span;
+        var left: f64 = f64_sqrt(dx * dx + dy * dy);
+        if (step > left) {
+            force.x = force.x * (left / step);
+            force.y = force.y * (left / step);
+        }
+    }
+    a.velocity.x = force.x;
+    a.velocity.y = force.y;
+    vx = a.velocity.x;                         # the velocity that a caller can read
+    vy = a.velocity.y;
+    a.position.x = a.position.x + vx * span;
+    a.position.y = a.position.y + vy * span;
+    return RAASTA_ERR_NONE;
+}
+
+# Appends the agent as serde writes it, its position in the digits of an f64. A number that is not finite is `null`,
+# which does not read back.
+#must_use
+fn raasta_agent_to_json(a: *RaastaAgent, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = a;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "position") | _raasta_json_put_place(out, p);
+    e = e | _raasta_json_put_key(out, "velocity");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaAgent, velocity), 2);
+    e = e | _raasta_json_put_key(out, "max_speed") | _raasta_json_put_f32(out, a.max_speed);
+    e = e | _raasta_json_put_key(out, "max_force") | _raasta_json_put_f32(out, a.max_force);
+    e = e | _raasta_json_put_key(out, "follower");
+    if (a.follows == 1) {
+        e = e | raasta_path_follower_to_json(_raasta_agent_follower(a), out);
+    } else {
+        e = e | _raasta_buf_cstr(out, "null");
+    }
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads an `Agent`, into the agent at `out`, in place of what it was. A path is
+# refused as raasta_path_follower_from_json does.
+#must_use
+fn raasta_agent_from_json(out: *RaastaAgent, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaAgent;
+    raasta_agent_init(&read, out.follower.waypoints.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 5);
+    var at = &read;                            # its first field is the position
+    _raasta_json_place(&r, _raasta_json_field(&r, v, 0, "position"), at);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 1, "velocity"), &read + offsetof(RaastaAgent, velocity), 2);
+    read.max_speed = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "max_speed"));
+    read.max_force = _raasta_json_f32(&r, _raasta_json_field(&r, v, 3, "max_force"));
+    var path = _raasta_json_field(&r, v, 4, "follower");
+    if (path == 0 && bayan_json_v_is_arr(v)) { _raasta_json_not(&r, 0, ""); }              # an object may leave it out
+    if (path != 0 && bayan_json_v_is_null(path) == 0) {
+        _raasta_json_follower(&r, path, _raasta_agent_follower(&read));
+        read.follows = 1;
+    }
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_agent_drop(&read);
+        return e;
+    }
+    raasta_agent_drop(out);
+    *out = read;
+    return e;
+}
+
+# --- formation.cyr ---
+
+# formation.cyr — formations: places round a leader that a group's agents go to.
+# spec: formation.rs
+
+# The shape of a formation. Append-only, never renumbered.
+enum RaastaFormationShapeKind {
+    # A line abreast of the leader.
+    RAASTA_FORMATION_SHAPE_LINE = 0;
+    # A V whose point is the leader.
+    RAASTA_FORMATION_SHAPE_WEDGE = 1;
+    # A circle round the leader.
+    RAASTA_FORMATION_SHAPE_CIRCLE = 2;
+    # Rows behind the leader.
+    RAASTA_FORMATION_SHAPE_GRID = 3;
+    # Places that the caller gives.
+    RAASTA_FORMATION_SHAPE_CUSTOM = 4;
+}
+
+const _RAASTA_FORMATION_SHAPE_COUNT = 5;
+
+# Where the slots of a formation are about its leader, who is slot 0. `kind` is a RAASTA_FORMATION_SHAPE_*. The slots of
+# a line and of a wedge are to the right and to the left in turn, `spacing` farther out for each pair; those of a wedge
+# also lie behind by `spacing·cos(angle)` for each pair, so an `angle` of 0 gives arms at 45° and one of π/2 a line. The
+# slots of a circle of `radius` stay spread out however many there are: to the right, to the left, ahead, behind, and
+# then half way between those that are there. A grid has rows of `columns` slots, `spacing` apart, behind the leader.
+# `offsets` holds an HVec2f for each slot from 1 on: how far to the right of the leader, and how far ahead.
+#
+# Call raasta_formation_shape_init on a new record before anything else, and raasta_formation_shape_drop when done with
+# it. raasta_formation_shape_line and its like make it a shape.
+struct RaastaFormationShape { kind; spacing: f32; angle: f32; radius: f32; columns; offsets: RaastaBuf; }
+
+# The name of a shape's kind: Rust's variant name.
+#must_use
+#pure
+fn raasta_formation_shape_name(kind): cstring {
+    match kind {
+        RAASTA_FORMATION_SHAPE_LINE => { return "Line"; }
+        RAASTA_FORMATION_SHAPE_WEDGE => { return "Wedge"; }
+        RAASTA_FORMATION_SHAPE_CIRCLE => { return "Circle"; }
+        RAASTA_FORMATION_SHAPE_GRID => { return "Grid"; }
+        RAASTA_FORMATION_SHAPE_CUSTOM => { return "Custom"; }
+        _ => { return "Unknown"; }
+    }
+    return "Unknown";
+}
+
+# The offsets inside `s`.
+#must_use
+#inline
+fn _raasta_shape_offsets(s: *RaastaFormationShape): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaFormationShape, offsets);
+}
+
+# Makes `s` a line without spacing, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_formation_shape_init(s: *RaastaFormationShape, owner): i64 {
+    s.kind = RAASTA_FORMATION_SHAPE_LINE;
+    s.spacing = 0.0;                           # lit: there is none
+    s.angle = 0.0;                             # lit: as above
+    s.radius = 0.0;                            # lit: as above
+    s.columns = 0;
+    return raasta_buf_init(_raasta_shape_offsets(s), owner);
+}
+
+# Frees what `s` holds and leaves it as raasta_formation_shape_init does, with the same owner.
+fn raasta_formation_shape_drop(s: *RaastaFormationShape): i64 {
+    raasta_buf_drop(_raasta_shape_offsets(s));
+    return raasta_formation_shape_init(s, s.offsets.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_formation_shape_init does.
+#must_use
+fn raasta_formation_shape_clone(dst: *RaastaFormationShape, src: *RaastaFormationShape): i64 {
+    return _raasta_shape_clone_to(dst, src, src.offsets.owner);
+}
+
+# raasta_formation_shape_clone with memory from the Allocator `owner`.
+#must_use
+fn _raasta_shape_clone_to(dst: *RaastaFormationShape, src: *RaastaFormationShape, owner): i64 {
+    raasta_formation_shape_init(dst, owner);
+    var offsets: RaastaBuf;
+    var e = _raasta_buf_clone_to(&offsets, _raasta_shape_offsets(src), sizeof(HVec2f), owner);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    *dst = *src;
+    dst.offsets = offsets;
+    return e;
+}
+
+# Makes `s` a line, in place of what it was. Returns RAASTA_ERR_NONE.
+fn raasta_formation_shape_line(s: *RaastaFormationShape, spacing: f32): i64 {
+    raasta_formation_shape_drop(s);
+    s.spacing = spacing;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `s` a wedge, in place of what it was; `angle` is in radians. Returns RAASTA_ERR_NONE.
+fn raasta_formation_shape_wedge(s: *RaastaFormationShape, spacing: f32, angle: f32): i64 {
+    raasta_formation_shape_drop(s);
+    s.kind = RAASTA_FORMATION_SHAPE_WEDGE;
+    s.spacing = spacing;
+    s.angle = angle;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `s` a circle, in place of what it was. Returns RAASTA_ERR_NONE.
+fn raasta_formation_shape_circle(s: *RaastaFormationShape, radius: f32): i64 {
+    raasta_formation_shape_drop(s);
+    s.kind = RAASTA_FORMATION_SHAPE_CIRCLE;
+    s.radius = radius;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `s` a grid, in place of what it was; 0 `columns` count as 1. RAASTA_ERR_INVALID_PARAMETER for fewer leaves `s`
+# as it was.
+#must_use
+fn raasta_formation_shape_grid(s: *RaastaFormationShape, spacing: f32, columns): i64 {
+    if (columns < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    raasta_formation_shape_drop(s);
+    s.kind = RAASTA_FORMATION_SHAPE_GRID;
+    s.spacing = spacing;
+    s.columns = columns;
+    return RAASTA_ERR_NONE;
+}
+
+# Makes `s` the places of the `n` HVec2f records at `offsets`, in place of what it was. RAASTA_ERR_INVALID_PARAMETER for
+# a count below 0, and RAASTA_ERR_OUT_OF_MEMORY, leave `s` as it was.
+#must_use
+fn raasta_formation_shape_custom(s: *RaastaFormationShape, offsets, n): i64 {
+    var places: RaastaBuf;
+    raasta_buf_init(&places, s.offsets.owner);
+    var e = _raasta_buf_append(&places, offsets, n, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    raasta_formation_shape_drop(s);
+    s.kind = RAASTA_FORMATION_SHAPE_CUSTOM;
+    s.offsets = places;
+    return e;
+}
+
+# A shape about a leader at `leader_position` who faces along `leader_forward`. That is kept as a direction of length 1,
+# but one of any other length, as a file may have, is taken for a direction too, and one without a length for +x (ADR
+# 005 row 86).
+#
+# Call raasta_formation_init on a new record before anything else, and raasta_formation_drop when done with it.
+struct RaastaFormation { shape: RaastaFormationShape; leader_position: HVec2f; leader_forward: HVec2f; }
+
+# The shape inside `f`.
+#must_use
+#inline
+fn _raasta_formation_shape(f: *RaastaFormation): *RaastaFormationShape {
+    var p = f;
+    return p + offsetof(RaastaFormation, shape);
+}
+
+# Makes `f` a line without spacing about a leader at (0, 0) who faces +x, its memory to come from the Allocator `owner`
+# (0: the freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_formation_init(f: *RaastaFormation, owner): i64 {
+    f.leader_position.x = 0.0;                 # lit: glam's Vec2::ZERO, as the next
+    f.leader_position.y = 0.0;                 # lit: as above
+    f.leader_forward.x = 1.0;                  # lit: Formation::new's +x, as the next
+    f.leader_forward.y = 0.0;                  # lit: as above
+    return raasta_formation_shape_init(_raasta_formation_shape(f), owner);
+}
+
+# Frees what `f` holds and leaves it as raasta_formation_init does, with the same owner.
+fn raasta_formation_drop(f: *RaastaFormation): i64 {
+    raasta_formation_shape_drop(_raasta_formation_shape(f));
+    return raasta_formation_init(f, f.shape.offsets.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_formation_init does.
+#must_use
+fn raasta_formation_clone(dst: *RaastaFormation, src: *RaastaFormation): i64 {
+    raasta_formation_init(dst, src.shape.offsets.owner);
+    var shape: RaastaFormationShape;
+    var e = raasta_formation_shape_clone(&shape, _raasta_formation_shape(src));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    *dst = *src;
+    dst.shape = shape;
+    return e;
+}
+
+# Makes `f` a formation of a copy of `shape` about a leader at (0, 0) who faces +x, in place of what it was.
+# RAASTA_ERR_INVALID_PARAMETER for a kind that is none, and RAASTA_ERR_OUT_OF_MEMORY, leave `f` as it was.
+#must_use
+fn raasta_formation_new(f: *RaastaFormation, shape: *RaastaFormationShape): i64 {
+    if (shape.kind < 0 || shape.kind >= _RAASTA_FORMATION_SHAPE_COUNT) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var own: RaastaFormationShape;
+    var e = _raasta_shape_clone_to(&own, shape, f.shape.offsets.owner);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    raasta_formation_drop(f);
+    f.shape = own;
+    return e;
+}
+
+# Writes the direction of `v` to `out`, at length 1: that of +x when `v` has no length, or none that is finite.
+fn _raasta_leader_ahead(v: *HVec2f, out: *HVec2d): i64 {
+    var x: f64 = v.x;
+    var y: f64 = v.y;
+    var n: f64 = f64_sqrt(x * x + y * y);
+    if (n > 0.0 && n < F64_INFINITY) {         # lit: any length will do
+        out.x = x / n;
+        out.y = y / n;
+        return 0;
+    }
+    out.x = 1.0;
+    out.y = 0.0;
+    return 0;
+}
+
+# Puts the leader at `position`, facing along `forward`, whose length does not matter; without one the leader faces +x.
+# Returns RAASTA_ERR_NONE.
+fn raasta_formation_update_leader(f: *RaastaFormation, position: *HVec2f, forward: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::formation::update_leader");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var ahead: HVec2d;
+    _raasta_leader_ahead(forward, &ahead);
+    f.leader_position = *position;
+    f.leader_forward.x = ahead.x;
+    f.leader_forward.y = ahead.y;
+    return RAASTA_ERR_NONE;
+}
+
+# How many slots a group of `agent_count` has: one for each, and none for fewer than none.
+#must_use
+fn raasta_formation_slot_count(f: *RaastaFormation, agent_count): i64 {
+    if (agent_count < 0) { return 0; }
+    return agent_count;
+}
+
+# Writes where the leader is to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_formation_leader_position(f: *RaastaFormation, out: *HVec2f): i64 {
+    *out = f.leader_position;
+    return RAASTA_ERR_NONE;
+}
+
+# Writes which way the leader faces to `out`. Returns RAASTA_ERR_NONE.
+fn raasta_formation_leader_forward(f: *RaastaFormation, out: *HVec2f): i64 {
+    *out = f.leader_forward;
+    return RAASTA_ERR_NONE;
+}
+
+# How many places slot `index` of a line or a wedge is to the right of the leader; below 0, to the left.
+#must_use
+fn _raasta_shape_side(index): f64 {
+    var rank: f64 = f64_from((index >> 1) + (index & 1));
+    if ((index & 1) == 0) { return -rank; }
+    return rank;
+}
+
+# Writes to `out` how far slot `index`, 1 or more, is to the right of the leader, as its x, and ahead, as its y.
+# RAASTA_ERR_INVALID_PARAMETER for a kind that is none.
+#must_use
+fn _raasta_shape_offset(s: *RaastaFormationShape, index, out: *HVec2d): i64 {
+    var spacing: f64 = s.spacing;
+    out.x = 0.0;
+    out.y = 0.0;
+    match s.kind {
+        RAASTA_FORMATION_SHAPE_LINE => {
+            out.x = _raasta_shape_side(index) * spacing;
+            return RAASTA_ERR_NONE;
+        }
+        RAASTA_FORMATION_SHAPE_WEDGE => {
+            var place: f64 = _raasta_shape_side(index);
+            var angle: f64 = s.angle;
+            var lean: f64 = _raasta_cos(angle);
+            out.x = place * spacing;
+            out.y = -f64_abs(place) * spacing * lean;
+            return RAASTA_ERR_NONE;
+        }
+        RAASTA_FORMATION_SHAPE_CIRCLE => {
+            var radius: f64 = s.radius;
+            var turn: f64 = _raasta_van_der_corput(index - 1);
+            var up, over = _raasta_sin_cos(turn * _RAASTA_TAU);
+            out.x = over * radius;
+            out.y = up * radius;
+            return RAASTA_ERR_NONE;
+        }
+        RAASTA_FORMATION_SHAPE_GRID => {
+            var wide = s.columns;
+            if (wide < 1) { wide = 1; }
+            var column: f64 = f64_from((index - 1) % wide);
+            var row: f64 = f64_from((index - 1) / wide);
+            var most: f64 = f64_from(wide);
+            out.x = (column - (most - 1.0) * 0.5) * spacing;
+            out.y = -(row + 1.0) * spacing;
+            return RAASTA_ERR_NONE;
+        }
+        RAASTA_FORMATION_SHAPE_CUSTOM => {
+            if (index > s.offsets.len) { return RAASTA_ERR_NONE; }
+            var at: *HVec2f = _raasta_vec2_at(s.offsets.ptr + (index - 1) * sizeof(HVec2f));
+            out.x = at.x;
+            out.y = at.y;
+            return RAASTA_ERR_NONE;
+        }
+        _ => { return RAASTA_ERR_INVALID_PARAMETER; }
+    }
+    return RAASTA_ERR_INVALID_PARAMETER;
+}
+
+# The binary digits of n behind the point, the last one first: a number from 0 to 1, and as n counts up a sequence that
+# leaves no part of that span out for long. Rust's `van_der_corput`.
+#must_use
+fn _raasta_van_der_corput(n): f64 {
+    var turned = 0;
+    for (var bit = 1 << 63; n != 0; bit = bit >> 1) {
+        if ((n & 1) == 1) { turned = turned | bit; }
+        n = n >> 1;
+    }
+    var wide: f64 = f64_from_u64(turned);
+    return wide / 18446744073709551616.0;
+}
+
+# Writes the place of slot `index` to `out`, before it is rounded.
+#must_use
+fn _raasta_formation_slot(f: *RaastaFormation, index, out: *HVec2d): i64 {
+    if (index < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    out.x = f.leader_position.x;
+    out.y = f.leader_position.y;
+    if (index == 0) { return RAASTA_ERR_NONE; }
+    var place: HVec2d;                         # to the right, and ahead
+    var e = _raasta_shape_offset(_raasta_formation_shape(f), index, &place);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var p = f;
+    var ahead: HVec2d;
+    _raasta_leader_ahead(_raasta_vec2_at(p + offsetof(RaastaFormation, leader_forward)), &ahead);
+    out.x = out.x + ahead.x * place.y + ahead.y * place.x;
+    out.y = out.y + ahead.y * place.y + -ahead.x * place.x;
+    return e;
+}
+
+# Writes the place of slot `index` in the world to `out`: 0 is the leader's own. A custom shape has the leader's place
+# for a slot past its last. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for an index below 0.
+#must_use
+fn raasta_formation_slot_position(f: *RaastaFormation, index, out: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::formation::slot_position");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var at: HVec2d;
+    var e = _raasta_formation_slot(f, index, &at);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    out.x = at.x;
+    out.y = at.y;
+    return e;
+}
+
+# Writes to `out` the velocity that takes an agent at `agent_position` to slot `slot_index`: `max_speed`, but slower
+# from where half a second at that speed would do. RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for an index
+# below 0.
+#must_use
+fn raasta_formation_steer_to_slot(f: *RaastaFormation, agent_position: *HVec2f, slot_index, max_speed: f32,
+  out: *RaastaSteerOutput): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::formation::steer_to_slot");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var at: HVec2d;
+    var e = _raasta_formation_slot(f, slot_index, &at);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var px: f64 = agent_position.x;
+    var py: f64 = agent_position.y;
+    var speed: f64 = max_speed;
+    var v: HVec2d;
+    _raasta_arrive(at.x - px, at.y - py, speed, speed * 0.5, &v);
+    return _raasta_steer_to(out, &v);
+}
+
+# Appends the shape as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a kind that is none or
+# fewer than 0 columns. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_formation_shape_to_json(s: *RaastaFormationShape, out: *RaastaBuf): i64 {
+    if (s.kind < 0 || s.kind >= _RAASTA_FORMATION_SHAPE_COUNT || s.columns < 0) {
+        return RAASTA_ERR_INVALID_PARAMETER;
+    }
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, raasta_formation_shape_name(s.kind));
+    e = e | _raasta_buf_cstr(out, "{");
+    if (s.kind == RAASTA_FORMATION_SHAPE_CUSTOM) {
+        e = e | _raasta_json_put_key(out, "offsets");
+        e = e | _raasta_json_put_vectors(out, s.offsets.ptr, s.offsets.len, 2);
+    } elif (s.kind == RAASTA_FORMATION_SHAPE_CIRCLE) {
+        e = e | _raasta_json_put_key(out, "radius") | _raasta_json_put_f32(out, s.radius);
+    } else {
+        e = e | _raasta_json_put_key(out, "spacing") | _raasta_json_put_f32(out, s.spacing);
+    }
+    if (s.kind == RAASTA_FORMATION_SHAPE_WEDGE) {
+        e = e | _raasta_json_put_key(out, "angle") | _raasta_json_put_f32(out, s.angle);
+    } elif (s.kind == RAASTA_FORMATION_SHAPE_GRID) {
+        e = e | _raasta_json_put_key(out, "columns") | _raasta_buf_int(out, s.columns);
+    }
+    e = e | _raasta_buf_cstr(out, "}}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the node `v` as a shape into `s`, which holds nothing.
+fn _raasta_json_shape(r: *RaastaJson, v, s: *RaastaFormationShape): i64 {
+    var last = _RAASTA_FORMATION_SHAPE_COUNT - 1;
+    var kind, payload = _raasta_json_variant(r, v, &raasta_formation_shape_name, 0, last);
+    s.kind = kind;
+    var two = kind == RAASTA_FORMATION_SHAPE_WEDGE || kind == RAASTA_FORMATION_SHAPE_GRID;
+    payload = _raasta_json_struct(r, payload, 1 + two);
+    if (kind == RAASTA_FORMATION_SHAPE_CUSTOM) {
+        return _raasta_json_vectors(r, _raasta_json_field(r, payload, 0, "offsets"), 2, _raasta_shape_offsets(s));
+    }
+    if (kind == RAASTA_FORMATION_SHAPE_CIRCLE) {
+        s.radius = _raasta_json_f32(r, _raasta_json_field(r, payload, 0, "radius"));
+        return 0;
+    }
+    s.spacing = _raasta_json_f32(r, _raasta_json_field(r, payload, 0, "spacing"));
+    if (kind == RAASTA_FORMATION_SHAPE_WEDGE) {
+        s.angle = _raasta_json_f32(r, _raasta_json_field(r, payload, 1, "angle"));
+    } elif (kind == RAASTA_FORMATION_SHAPE_GRID) {
+        s.columns = _raasta_json_count(r, _raasta_json_field(r, payload, 1, "columns"));
+    }
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `FormationShape`, into the shape at `out`, in place of what it was.
+#must_use
+fn raasta_formation_shape_from_json(out: *RaastaFormationShape, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaFormationShape;
+    raasta_formation_shape_init(&read, out.offsets.owner);
+    _raasta_json_shape(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_formation_shape_drop(&read);
+        return e;
+    }
+    raasta_formation_shape_drop(out);
+    *out = read;
+    return e;
+}
+
+# Appends the formation as serde writes it, with raasta_formation_shape_to_json's rules.
+#must_use
+fn raasta_formation_to_json(f: *RaastaFormation, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = f;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "shape");
+    e = e | raasta_formation_shape_to_json(_raasta_formation_shape(f), out);
+    e = e | _raasta_json_put_key(out, "leader_position");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaFormation, leader_position), 2);
+    e = e | _raasta_json_put_key(out, "leader_forward");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaFormation, leader_forward), 2);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `Formation`, into the formation at `out`, in place of what it was.
+#must_use
+fn raasta_formation_from_json(out: *RaastaFormation, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaFormation;
+    raasta_formation_init(&read, out.shape.offsets.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    var at = _raasta_json_field(&r, v, 0, "shape");
+    _raasta_json_shape(&r, at, _raasta_formation_shape(&read));
+    at = &read + offsetof(RaastaFormation, leader_position);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 1, "leader_position"), at, 2);
+    at = &read + offsetof(RaastaFormation, leader_forward);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 2, "leader_forward"), at, 2);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_formation_drop(&read);
+        return e;
+    }
+    raasta_formation_drop(out);
+    *out = read;
+    return e;
+}
+
+# --- rvo.cyr ---
+
+# rvo.cyr — ORCA: velocities that keep the agents of a group from running into each other, each taking half the trouble.
+# spec: rvo.rs
+#
+# "Reciprocal n-body collision avoidance" (van den Berg, Guy, Lin, Manocha, 2011). Each neighbour rules out the
+# velocities on one side of a line, and an agent takes the one nearest to what it prefers that is left. The search is
+# the published library's, RVO2's: the lines in their order, each tried where it is just kept. But no two lines are
+# "almost parallel": where f64 cannot tell, either answer breaks them by no more than f64 is off (ADR 005 rows 75 and
+# 76).
+
+# A rule for a velocity: all v with (v − point)·normal ≥ 0. The normal may have any length but 0.
+struct RaastaHalfPlane { point: HVec2f; normal: HVec2f; }
+
+# The address p as a half-plane.
+#must_use
+#inline
+fn _raasta_half_plane_at(p): *RaastaHalfPlane { return p; }
+
+# Appends the half-plane as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_half_plane_to_json(h: *RaastaHalfPlane, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = h;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "point") | _raasta_json_put_f32s(out, p, 2);
+    e = e | _raasta_json_put_key(out, "normal");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaHalfPlane, normal), 2) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `HalfPlane`, into the record at `out`.
+#must_use
+fn raasta_half_plane_from_json(out: *RaastaHalfPlane, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaHalfPlane;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 0, "point"), &read, 2);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 1, "normal"), &read + offsetof(RaastaHalfPlane, normal), 2);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# An agent of a group: a disc of `radius` at `position`, an f64 for each coordinate, since small steps are lost in an
+# f32 (ADR 005 row 15). It moves at `velocity`, wants to move at `preferred_velocity`, and goes no faster than
+# `max_speed`, which may be infinite.
+struct RaastaRvoAgent {
+    position: HVec2d;
+    velocity: HVec2f;
+    preferred_velocity: HVec2f;
+    radius: f32;
+    max_speed: f32;
+}
+
+# The address p as an agent.
+#must_use
+#inline
+fn _raasta_rvo_agent_at(p): *RaastaRvoAgent { return p; }
+
+# Makes `a` an agent at `position` that stands still and wants to. Returns RAASTA_ERR_NONE.
+fn raasta_rvo_agent_new(a: *RaastaRvoAgent, position: *HVec2f, radius: f32, max_speed: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    a.position.x = position.x;
+    a.position.y = position.y;
+    a.velocity.x = 0.0;                        # lit: glam's Vec2::ZERO, as the next three
+    a.velocity.y = 0.0;                        # lit: as above
+    a.preferred_velocity.x = 0.0;              # lit: as above
+    a.preferred_velocity.y = 0.0;              # lit: as above
+    a.radius = radius;
+    a.max_speed = max_speed;
+    return RAASTA_ERR_NONE;
+}
+
+# Appends the agent as serde writes it, its position in the digits of an f64. A number that is not finite is `null`,
+# which does not read back.
+#must_use
+fn raasta_rvo_agent_to_json(a: *RaastaRvoAgent, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = a;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "position") | _raasta_json_put_place(out, p);
+    e = e | _raasta_json_put_key(out, "velocity");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaRvoAgent, velocity), 2);
+    e = e | _raasta_json_put_key(out, "preferred_velocity");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaRvoAgent, preferred_velocity), 2);
+    e = e | _raasta_json_put_key(out, "radius") | _raasta_json_put_f32(out, a.radius);
+    e = e | _raasta_json_put_key(out, "max_speed") | _raasta_json_put_f32(out, a.max_speed);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads an `RvoAgent`, into the record at `out`.
+#must_use
+fn raasta_rvo_agent_from_json(out: *RaastaRvoAgent, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaRvoAgent;
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 5);
+    var at = &read;                            # its first field is the position
+    _raasta_json_place(&r, _raasta_json_field(&r, v, 0, "position"), at);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 1, "velocity"), &read + offsetof(RaastaRvoAgent, velocity), 2);
+    at = &read + offsetof(RaastaRvoAgent, preferred_velocity);
+    _raasta_json_f32s(&r, _raasta_json_field(&r, v, 2, "preferred_velocity"), at, 2);
+    read.radius = _raasta_json_f32(&r, _raasta_json_field(&r, v, 3, "radius"));
+    read.max_speed = _raasta_json_f32(&r, _raasta_json_field(&r, v, 4, "max_speed"));
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# ── the half-plane of a pair ────────────────────────────────────────────────────────────────────────────────────────
+
+# A half-plane as the search has it: the velocities v with n·v ≥ c, for a normal n of length 1.
+struct RaastaOrcaLine { x: f64; y: f64; c: f64; }
+
+# The address p as a line.
+#must_use
+#inline
+fn _raasta_orca_at(p): *RaastaOrcaLine { return p; }
+
+# Writes to `line` the half-plane that `a` keeps to for `b`, and a point of its border to `at`. Of the velocities
+# relative to `b` that bring the two into each other within a horizon, whose inverse is `inv_tau`, the present one is
+# taken out by the least change; `a` makes half of it, and trusts `b` with the other half. Two that overlap part within
+# a time whose inverse is `inv_dt`. Where every way out is as short they part straight away from each other, and along x
+# by the sign `order` when they are on one spot.
+fn _raasta_half_plane(a: *RaastaRvoAgent, b: *RaastaRvoAgent, inv_tau: f64, inv_dt: f64, order: f64,
+  line: *RaastaOrcaLine, at: *HVec2d): i64 {
+    var px: f64 = b.position.x - a.position.x;
+    var py: f64 = b.position.y - a.position.y;
+    var ax: f64 = a.velocity.x;
+    var ay: f64 = a.velocity.y;
+    var bx: f64 = b.velocity.x;
+    var by: f64 = b.velocity.y;
+    var vx: f64 = ax - bx;
+    var vy: f64 = ay - by;
+    var ra: f64 = a.radius;
+    var rb: f64 = b.radius;
+    var size: f64 = ra + rb;
+    var far2: f64 = px * px + py * py;
+    var size2: f64 = size * size;
+    var ux: f64 = 0.0;
+    var uy: f64 = 0.0;
+    var nx: f64 = order;
+    var ny: f64 = 0.0;
+    if (far2 > size2) {
+        var wx: f64 = vx - px * inv_tau;
+        var wy: f64 = vy - py * inv_tau;
+        var w2: f64 = wx * wx + wy * wy;
+        var back: f64 = wx * px + wy * py;
+        if (back < 0.0 && back * back > size2 * w2) {          # out by the round end
+            var n: f64 = f64_sqrt(w2);
+            nx = wx / n;
+            ny = wy / n;
+            ux = nx * (size * inv_tau - n);
+            uy = ny * (size * inv_tau - n);
+        } else {                               # out by a leg: the left one, or the right one when dead ahead
+            var leg: f64 = f64_sqrt(far2 - size2);
+            var dx: f64 = 0.0;
+            var dy: f64 = 0.0;
+            if (px * wy - py * wx > 0.0) {
+                dx = px * leg - py * size;
+                dy = px * size + py * leg;
+            } else {
+                dx = -(px * leg + py * size);
+                dy = -(-px * size + py * leg);
+            }
+            dx = dx / far2;
+            dy = dy / far2;
+            var along: f64 = vx * dx + vy * dy;
+            ux = dx * along - vx;
+            uy = dy * along - vy;
+            nx = -dy;
+            ny = dx;
+        }
+    } else {                                   # they overlap
+        var wx: f64 = vx - px * inv_dt;
+        var wy: f64 = vy - py * inv_dt;
+        var n: f64 = f64_sqrt(wx * wx + wy * wy);
+        if (n > 0.0) {                         # lit: any length will do
+            nx = wx / n;
+            ny = wy / n;
+        } else {                               # every way out is as short, or there is none for want of numbers
+            n = 0.0;                           # lit: so far
+            var away: f64 = f64_sqrt(far2);
+            if (away > 0.0) {                  # lit: any distance will do
+                nx = -px / away;
+                ny = -py / away;
+            }
+        }
+        ux = nx * (size * inv_dt - n);
+        uy = ny * (size * inv_dt - n);
+    }
+    ux = ax + ux * 0.5;
+    uy = ay + uy * 0.5;
+    line.x = nx;
+    line.y = ny;
+    line.c = nx * ux + ny * uy;
+    at.x = ux;
+    at.y = uy;
+    return 0;
+}
+
+# The inverse of the time in which an overlap is resolved when no time step says it: half the horizon, and a millisecond
+# at least.
+#must_use
+fn _raasta_overlap_rate(tau: f64): f64 { return 1.0 / _raasta_max(_RAASTA_LEAST_SPAN, tau * 0.5); }
+
+# Writes to `out` the half-plane that `a` keeps to so as not to run into `b` within `time_horizon` seconds, if `b` does
+# its half. Two that overlap part over half that time, as there is no time step to go by. When nothing tells the two
+# apart, on one spot and at one velocity, both get the same side of it: raasta_rvo_simulation_step goes by their order.
+# RAASTA_ERR_INVALID_PARAMETER, with `out` as it was, for a horizon that is not above 0.
+#must_use
+fn raasta_compute_orca_half_plane(a: *RaastaRvoAgent, b: *RaastaRvoAgent, time_horizon: f32,
+  out: *RaastaHalfPlane): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_TRACE, "raasta::rvo::compute_orca_half_plane");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    var tau: f64 = time_horizon;
+    if ((tau > 0.0) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }                         # lit: a time
+    var line: RaastaOrcaLine;
+    var at: HVec2d;
+    var rate: f64 = _raasta_overlap_rate(tau);
+    _raasta_half_plane(a, b, 1.0 / tau, rate, 1.0, &line, &at);
+    out.point.x = at.x;
+    out.point.y = at.y;
+    out.normal.x = line.x;
+    out.normal.y = line.y;
+    return RAASTA_ERR_NONE;
+}
+
+# ── the best velocity ───────────────────────────────────────────────────────────────────────────────────────────────
+
+# Puts the best velocity on line k into `v`: within `limit` and the lines before k, the nearest to (wx, wy), or with
+# `along` 1 the farthest in that direction. Returns 0, with `v` as it was, when there is none.
+#must_use
+fn _raasta_orca_on_line(lines, k, limit: f64, wx: f64, wy: f64, along, v: *HVec2d): i64 {
+    var own: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
+    var c: f64 = own.c;
+    if ((f64_abs(c) <= limit) == 0) { return 0; }
+    var x: f64 = c * own.x;                    # its point nearest to 0, and the way along it
+    var y: f64 = c * own.y;
+    var dx: f64 = own.y;
+    var dy: f64 = -own.x;
+    var hi: f64 = f64_sqrt((limit - c) * (limit + c));
+    var lo: f64 = -hi;
+    var end = lines + k * sizeof(RaastaOrcaLine);
+    while (lines < end) {
+        var m: *RaastaOrcaLine = _raasta_orca_at(lines);
+        lines = lines + sizeof(RaastaOrcaLine);
+        var mx: f64 = m.x;
+        var my: f64 = m.y;
+        var slope: f64 = dx * mx + dy * my;
+        var short: f64 = m.c - (mx * x + my * y);
+        if (slope > 0.0) {
+            var t: f64 = short / slope;
+            if (t > lo) { lo = t; }
+        } elif (slope < 0.0) {
+            var t: f64 = short / slope;
+            if (t < hi) { hi = t; }
+        } elif (short > 0.0) {
+            return 0;
+        }
+        if (lo > hi) { return 0; }
+    }
+    var t: f64 = dx * wx + dy * wy;
+    if (along == 1) {                          # as far as it goes that way, and not at all when no way is
+        if (t > _RAASTA_SPEED_NOISE) {
+            t = hi;
+        } elif (t < -_RAASTA_SPEED_NOISE) {
+            t = lo;
+        } else {
+            t = 0.0;
+        }
+    }
+    if (t < lo) { t = lo; }
+    if (t > hi) { t = hi; }
+    v.x = x + dx * t;
+    v.y = y + dy * t;
+    return 1;
+}
+
+# Puts into `v` the velocity nearest to (wx, wy) that is within `limit` and keeps to the `n` lines at `lines`, or with
+# `along` 1 the farthest in that direction. Returns n; or the first line that leaves none, with `v` the best for those
+# before it.
+#must_use
+fn _raasta_orca_nearest(lines, n, limit: f64, wx: f64, wy: f64, along, v: *HVec2d): i64 {
+    var size: f64 = f64_sqrt(wx * wx + wy * wy);
+    v.x = wx;
+    v.y = wy;
+    if (along == 1 || size > limit) {
+        v.x = wx * (limit / size);
+        v.y = wy * (limit / size);
+    }
+    for (var k = 0; k < n; k += 1) {
+        var m: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
+        var c: f64 = m.c;
+        var broken: f64 = c - (m.x * v.x + m.y * v.y);
+        if (broken > 0.0) {
+            if (broken > _RAASTA_SPEED_NOISE * (f64_abs(c) + f64_abs(v.x) + f64_abs(v.y))) {
+                if (_raasta_orca_on_line(lines, k, limit, wx, wy, along, v) == 0) { return k; }
+            }
+        }
+    }
+    return n;
+}
+
+# Puts into `v`, the best velocity for the lines before `first`, the one whose greatest violation of the `n` lines at
+# `lines` is least. Where a line is broken by more than those before it, the best is where it is broken least while no
+# other is broken by more: a problem of the same kind, whose lines are the bisectors. There is room for n of them at
+# `between`.
+fn _raasta_orca_least_broken(lines, n, first, limit: f64, between, v: *HVec2d): i64 {
+    var worst: f64 = 0.0;
+    for (var i = first; i < n; i += 1) {
+        var own: *RaastaOrcaLine = _raasta_orca_at(lines + i * sizeof(RaastaOrcaLine));
+        var a: f64 = own.x;
+        var b: f64 = own.y;
+        var c: f64 = own.c;
+        var broken: f64 = c - (a * v.x + b * v.y);
+        if ((broken > worst) == 0) { continue; }
+        var many = 0;
+        for (var k = 0; k < i; k += 1) {
+            var m: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
+            var x: f64 = m.x - a;
+            var y: f64 = m.y - b;
+            var size: f64 = f64_sqrt(x * x + y * y);
+            if (size > 0.0) {
+                var half: *RaastaOrcaLine = _raasta_orca_at(between + many * sizeof(RaastaOrcaLine));
+                half.x = x / size;
+                half.y = y / size;
+                half.c = (m.c - c) / size;
+                many = many + 1;
+            }
+        }
+        var best: HVec2d;
+        if (_raasta_orca_nearest(between, many, limit, a, b, 1, &best) == many) { *v = best; }
+        worst = c - (a * v.x + b * v.y);
+    }
+    return 0;
+}
+
+# Puts into `v` the velocity nearest to (wx, wy), 0 where that is not finite, that is within `limit` and keeps to the
+# `n` lines at `lines`. When there is none it is the nearest of those that break the lines least, as if every line gave
+# way by as much. It changes the lines, and needs room for n more at `between`.
+fn _raasta_orca_best(lines, n, limit: f64, wx: f64, wy: f64, between, v: *HVec2d): i64 {
+    if ((limit > 0.0) == 0) { limit = 0.0; }
+    if (limit > _RAASTA_F32_MAX) { limit = _RAASTA_F32_MAX; }                  # no f32 is faster
+    if (f64_is_finite(wx) == 0 || f64_is_finite(wy) == 0) {
+        wx = 0.0;
+        wy = 0.0;
+    }
+    var first = _raasta_orca_nearest(lines, n, limit, wx, wy, 0, v);
+    if (first == n) { return 0; }
+    _raasta_orca_least_broken(lines, n, first, limit, between, v);
+    var most: f64 = 0.0;
+    var give: f64 = -F64_INFINITY;
+    for (var k = 0; k < n; k += 1) {
+        var m: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
+        var c: f64 = m.c;
+        give = _raasta_max(give, c - (m.x * v.x + m.y * v.y));
+        most = _raasta_max(most, f64_abs(c));
+    }
+    var size: f64 = f64_abs(v.x) + f64_abs(v.y) + most;
+    give = give + _RAASTA_SPEED_SLACK * _raasta_min(limit, size);
+    for (var k = 0; k < n; k += 1) {
+        var m: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
+        m.c = m.c - give;
+    }
+    var near: HVec2d;
+    if (_raasta_orca_nearest(lines, n, limit, wx, wy, 0, &near) == n) { *v = near; }
+    return 0;
+}
+
+# Writes to `out` the velocity nearest to `preferred` that is no faster than `max_speed` and keeps to the `n`
+# RaastaHalfPlane records at `constraints`. When there is none it is one that breaks them least: the greatest of the
+# distances by which it breaks them is as small as can be, and of those it is the nearest to `preferred`.
+#
+# The normals may have any length but 0. A half-plane without one, or that is not finite, says nothing; a `preferred`
+# that is not finite counts as (0, 0), and a `max_speed` that is a NaN or below 0 as 0. An infinite one is no limit.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a count below 0, and RAASTA_ERR_OUT_OF_MEMORY, leave `out` as it was.
+#must_use
+fn raasta_solve_velocity(constraints, n, preferred: *HVec2f, max_speed: f32, out: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_TRACE, "raasta::rvo::solve_velocity");
+    defer { sakshi_span_exit_at(SK_TRACE); }
+    #endif
+    var lines: RaastaBuf;
+    raasta_buf_init(&lines, 0);
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    if (n > _RAASTA_BUF_MAX) { return RAASTA_ERR_OUT_OF_MEMORY; }
+    var e = _raasta_buf_reserve(&lines, 2 * n, sizeof(RaastaOrcaLine));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var many = 0;
+    for (var k = 0; k < n; k += 1) {
+        var h: *RaastaHalfPlane = _raasta_half_plane_at(constraints + k * sizeof(RaastaHalfPlane));
+        var px: f64 = h.point.x;
+        var py: f64 = h.point.y;
+        var nx: f64 = h.normal.x;
+        var ny: f64 = h.normal.y;
+        var size: f64 = f64_sqrt(nx * nx + ny * ny);
+        var c: f64 = nx / size * px + ny / size * py;
+        if ((size > 0.0) == 0 || f64_is_finite(c) == 0) { continue; }  # lit: any length will do
+        var line: *RaastaOrcaLine = _raasta_orca_at(lines.ptr + many * sizeof(RaastaOrcaLine));
+        line.x = nx / size;
+        line.y = ny / size;
+        line.c = c;
+        many = many + 1;
+    }
+    var wx: f64 = preferred.x;
+    var wy: f64 = preferred.y;
+    var limit: f64 = max_speed;
+    var v: HVec2d;
+    _raasta_orca_best(lines.ptr, many, limit, wx, wy, lines.ptr + many * sizeof(RaastaOrcaLine), &v);
+    raasta_buf_drop(&lines);
+    out.x = v.x;
+    out.y = v.y;
+    return e;
+}
+
+# ── cells ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# An agent's place in a list that is in order of cells: the cell's row and column, and the agent's index; or a cell and
+# how many agents are in it.
+struct RaastaSwarmCell { y; x; of; }
+
+# The address p as such a place.
+#must_use
+#inline
+fn _raasta_swarm_at(p): *RaastaSwarmCell { return p; }
+
+# Whether a comes before b: by row, then by column, then by index.
+#must_use
+#inline
+fn _raasta_swarm_before(a: *RaastaSwarmCell, b: *RaastaSwarmCell): i64 {
+    if (a.y != b.y) { return a.y < b.y; }
+    if (a.x != b.x) { return a.x < b.x; }
+    return a.of < b.of;
+}
+
+# The place behind the run that begins at place i of the `n` at `cells` and is in order already.
+#must_use
+fn _raasta_swarm_run(cells, n, i): i64 {
+    i = i + 1;
+    while (i < n) {
+        var p = cells + i * sizeof(RaastaSwarmCell);
+        if (_raasta_swarm_before(_raasta_swarm_at(p), _raasta_swarm_at(p - sizeof(RaastaSwarmCell))) == 1) { return i; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# Puts the `n` places at `cells` in order. There is room for as many at `spare`. It merges what is in order already, two
+# runs at a time: from one tick to the next little changes. Returns which of the two blocks holds them then.
+#must_use
+fn _raasta_swarm_sort(cells, n, spare): i64 {
+    while (n > 0 && _raasta_swarm_run(cells, n, 0) < n) {
+        var out = spare;
+        var i = 0;
+        while (i < n) {
+            var i_end = _raasta_swarm_run(cells, n, i);
+            var j = i_end;
+            var j_end = j;
+            if (j < n) { j_end = _raasta_swarm_run(cells, n, j); }
+            while (i < i_end || j < j_end) {
+                var a: *RaastaSwarmCell = _raasta_swarm_at(cells + i * sizeof(RaastaSwarmCell));
+                var b: *RaastaSwarmCell = _raasta_swarm_at(cells + j * sizeof(RaastaSwarmCell));
+                if (i == i_end || (j < j_end && _raasta_swarm_before(b, a) == 1)) {
+                    *_raasta_swarm_at(out) = *b;
+                    j = j + 1;
+                } else {
+                    *_raasta_swarm_at(out) = *a;
+                    i = i + 1;
+                }
+                out = out + sizeof(RaastaSwarmCell);
+            }
+            i = j_end;
+        }
+        var held = cells;
+        cells = spare;
+        spare = held;
+    }
+    return cells;
+}
+
+# The first of the `n` places at `cells`, which are in order, that is in row y at column x or later, or in a later row.
+#must_use
+fn _raasta_swarm_find(cells, n, y, x): i64 {
+    var lo = 0;
+    var hi = n;
+    while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        var c: *RaastaSwarmCell = _raasta_swarm_at(cells + mid * sizeof(RaastaSwarmCell));
+        if (c.y < y || (c.y == y && c.x < x)) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+# ── the simulation ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A group of agents that keep clear of each other. Each looks `time_horizon` seconds ahead, at the others no farther
+# than `neighbor_dist`. `agents` holds a RaastaRvoAgent for each. The rest is what a step works in, kept from one to the
+# next: the agents by cell, their new velocities, and the lines of one of them.
+#
+# Call raasta_rvo_simulation_init on a new record before anything else, and raasta_rvo_simulation_drop when done with
+# it.
+struct RaastaRvoSimulation {
+    agents: RaastaBuf;
+    time_horizon: f64;
+    neighbor_dist: f64;
+    cells: RaastaBuf;
+    found: RaastaBuf;
+    lines: RaastaBuf;
+}
+
+# The agents' buffer inside `s`.
+#must_use
+#inline
+fn _raasta_rvo_agents(s: *RaastaRvoSimulation): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaRvoSimulation, agents);
+}
+
+# The cells' buffer inside `s`.
+#must_use
+#inline
+fn _raasta_rvo_cells(s: *RaastaRvoSimulation): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaRvoSimulation, cells);
+}
+
+# The new velocities' buffer inside `s`.
+#must_use
+#inline
+fn _raasta_rvo_found(s: *RaastaRvoSimulation): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaRvoSimulation, found);
+}
+
+# The lines' buffer inside `s`.
+#must_use
+#inline
+fn _raasta_rvo_lines(s: *RaastaRvoSimulation): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaRvoSimulation, lines);
+}
+
+# Makes `s` a group of nobody with a horizon of 1 second, as raasta_rvo_simulation_new does, its memory to come from the
+# Allocator `owner` (0: the freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_rvo_simulation_init(s: *RaastaRvoSimulation, owner): i64 {
+    s.time_horizon = 1.0;
+    s.neighbor_dist = 20.0;
+    raasta_buf_init(_raasta_rvo_agents(s), owner);
+    raasta_buf_init(_raasta_rvo_cells(s), owner);
+    raasta_buf_init(_raasta_rvo_found(s), owner);
+    return raasta_buf_init(_raasta_rvo_lines(s), owner);
+}
+
+# Frees what `s` holds and leaves it as raasta_rvo_simulation_init does, with the same owner.
+fn raasta_rvo_simulation_drop(s: *RaastaRvoSimulation): i64 {
+    raasta_buf_drop(_raasta_rvo_agents(s));
+    raasta_buf_drop(_raasta_rvo_cells(s));
+    raasta_buf_drop(_raasta_rvo_found(s));
+    raasta_buf_drop(_raasta_rvo_lines(s));
+    return raasta_rvo_simulation_init(s, s.agents.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_rvo_simulation_init does.
+#must_use
+fn raasta_rvo_simulation_clone(dst: *RaastaRvoSimulation, src: *RaastaRvoSimulation): i64 {
+    raasta_rvo_simulation_init(dst, src.agents.owner);
+    var e = _raasta_buf_clone(_raasta_rvo_agents(dst), _raasta_rvo_agents(src), sizeof(RaastaRvoAgent));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    dst.time_horizon = src.time_horizon;
+    dst.neighbor_dist = src.neighbor_dist;
+    return e;
+}
+
+# Makes `s` a group of nobody that looks `time_horizon` seconds ahead, in place of what it was. An agent sees the others
+# as far as 20 times the horizon, which is enough for most; raasta_rvo_simulation_with_neighbor_dist sets it.
+# RAASTA_ERR_INVALID_PARAMETER for a horizon that is not above 0 leaves `s` as it was.
+#must_use
+fn raasta_rvo_simulation_new(s: *RaastaRvoSimulation, time_horizon: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var tau: f64 = time_horizon;
+    return _raasta_rvo_begin(s, tau, tau * 20.0);
+}
+
+# Makes `s` a group of nobody that looks `time_horizon` seconds ahead, at the others no farther than `neighbor_dist`, in
+# place of what it was. Twice the greatest speed times the horizon, and two radii, is far enough: nobody from beyond
+# that can be met in that time. RAASTA_ERR_INVALID_PARAMETER for a horizon or a distance that is not above 0 leaves `s`
+# as it was.
+#must_use
+fn raasta_rvo_simulation_with_neighbor_dist(s: *RaastaRvoSimulation, time_horizon: f32, neighbor_dist: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::with_neighbor_dist");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var tau: f64 = time_horizon;
+    var far: f64 = neighbor_dist;
+    return _raasta_rvo_begin(s, tau, far);
+}
+
+# The two above.
+#must_use
+fn _raasta_rvo_begin(s: *RaastaRvoSimulation, tau: f64, far: f64): i64 {
+    if ((tau > 0.0 && far > 0.0) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }            # lit: a time and a distance
+    raasta_rvo_simulation_drop(s);
+    s.time_horizon = tau;
+    s.neighbor_dist = far;
+    return RAASTA_ERR_NONE;
+}
+
+# Adds a copy of `agent`, and writes its index to the word at `idx`, which may be 0. RAASTA_ERR_OUT_OF_MEMORY leaves
+# both as they were.
+#must_use
+fn raasta_rvo_simulation_add_agent(s: *RaastaRvoSimulation, agent: *RaastaRvoAgent, idx): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::add_agent");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var own: RaastaRvoAgent = *agent;          # it may be one of the group's own
+    var e = _raasta_buf_append(_raasta_rvo_agents(s), &own, 1, sizeof(RaastaRvoAgent));
+    if (e == RAASTA_ERR_NONE && idx != 0) { store64(idx, s.agents.len - 1); }
+    return e;
+}
+
+# How many agents there are.
+#must_use
+fn raasta_rvo_simulation_agent_count(s: *RaastaRvoSimulation): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::agent_count");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return s.agents.len;
+}
+
+# The address of agent `idx`, or 0 when there is none, where Rust panics. It is to be read, and holds until another is
+# added.
+#must_use
+fn raasta_rvo_simulation_agent(s: *RaastaRvoSimulation, idx): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::agent");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_rvo_agent(s, idx);
+}
+
+# raasta_rvo_simulation_agent for one that is to be changed: its position, its velocities, its radius and its limit.
+#must_use
+fn raasta_rvo_simulation_agent_mut(s: *RaastaRvoSimulation, idx): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::agent_mut");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_rvo_agent(s, idx);
+}
+
+# The two above, for the library itself.
+#must_use
+fn _raasta_rvo_agent(s: *RaastaRvoSimulation, idx): i64 {
+    if (idx < 0 || idx >= s.agents.len) { return 0; }
+    return s.agents.ptr + idx * sizeof(RaastaRvoAgent);
+}
+
+# Sets the velocity that agent `idx` wants. RAASTA_ERR_INVALID_PARAMETER, with nothing changed, when there is none,
+# where Rust panics.
+#must_use
+fn raasta_rvo_simulation_set_preferred_velocity(s: *RaastaRvoSimulation, idx, velocity: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::set_preferred_velocity");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_rvo_prefer(s, idx, velocity);
+}
+
+# raasta_rvo_simulation_set_preferred_velocity for the library itself.
+#must_use
+fn _raasta_rvo_prefer(s: *RaastaRvoSimulation, idx, velocity: *HVec2f): i64 {
+    if (idx < 0 || idx >= s.agents.len) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var a: *RaastaRvoAgent = _raasta_rvo_agent_at(s.agents.ptr + idx * sizeof(RaastaRvoAgent));
+    a.preferred_velocity = *velocity;
+    return RAASTA_ERR_NONE;
+}
+
+# Whether an agent is anywhere: its position is finite.
+#must_use
+fn _raasta_rvo_placed(a: *RaastaRvoAgent): i64 {
+    return f64_is_finite(a.position.x) == 1 && f64_is_finite(a.position.y) == 1;
+}
+
+# The row or column of a coordinate in cells whose inverse size is `per_cell`; at the ends of the i64s the cells hold
+# all that lies beyond.
+#must_use
+fn _raasta_rvo_key(x: f64, per_cell: f64): i64 { return f64_to(f64_floor(x * per_cell)); }
+
+# Makes room for a step of all agents. RAASTA_ERR_OUT_OF_MEMORY leaves the group as it was.
+#must_use
+fn _raasta_rvo_room(s: *RaastaRvoSimulation): i64 {
+    var n = s.agents.len;
+    var e = _raasta_buf_reserve(_raasta_rvo_cells(s), 2 * n, sizeof(RaastaSwarmCell));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_rvo_found(s), n, sizeof(HVec2f)); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_rvo_lines(s), 2 * n, sizeof(RaastaOrcaLine)); }
+    return e;
+}
+
+# Moves everybody on by `dt` seconds. Each agent takes the velocity nearest to the one it wants that keeps it clear of
+# its neighbours, if they do the same, by what all were before the step; then all move by it. Agents that overlap part
+# within the step. One squeezed so that no velocity keeps clear takes the one that comes closest to it.
+#
+# Two that come head on along an axis, each other's mirror image to the last bit, stop face to face: neither has a side
+# to choose. That lies in the method. A hundredth of a degree is enough for them to pass.
+#
+# Without a step, a `dt` of 2⁻²³ or less, an overlap is resolved over half the horizon. A `dt` that is not finite counts
+# as none: velocities are set, and nobody moves. An agent whose position is not finite is nobody's neighbour, and has
+# none. What an agent does depends on its place in the list only where two are as well off with either of two ways.
+#
+# RAASTA_ERR_OUT_OF_MEMORY leaves the group as it was.
+#must_use
+fn raasta_rvo_simulation_step(s: *RaastaRvoSimulation, dt: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::rvo::step");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var e = _raasta_rvo_room(s);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    return _raasta_rvo_step(s, dt, 0);
+}
+
+# raasta_rvo_simulation_step for the library itself, once there is room. At `wants` is an HVec2d for each agent, what it
+# wants in this step; 0 for what the agents hold. Returns RAASTA_ERR_NONE.
+fn _raasta_rvo_step(s: *RaastaRvoSimulation, dt: f32, wants): i64 {
+    var n = s.agents.len;
+    var agents = s.agents.ptr;
+    var span: f64 = _raasta_span_of(dt);
+    var per_cell: f64 = 1.0 / s.neighbor_dist;
+    var many = 0;                              # those who are anywhere
+    for (var i = 0; i < n; i += 1) {
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(agents + i * sizeof(RaastaRvoAgent));
+        if (_raasta_rvo_placed(a) == 0) { continue; }
+        var c: *RaastaSwarmCell = _raasta_swarm_at(s.cells.ptr + many * sizeof(RaastaSwarmCell));
+        c.y = _raasta_rvo_key(a.position.y, per_cell);
+        c.x = _raasta_rvo_key(a.position.x, per_cell);
+        c.of = i;
+        many = many + 1;
+    }
+    var cells = _raasta_swarm_sort(s.cells.ptr, many, s.cells.ptr + n * sizeof(RaastaSwarmCell));
+    var inv_tau: f64 = 1.0 / s.time_horizon;
+    var inv_dt: f64 = _raasta_overlap_rate(s.time_horizon);
+    if (span > _RAASTA_F32_EPSILON) { inv_dt = 1.0 / span; }
+    for (var i = 0; i < n; i += 1) {
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(agents + i * sizeof(RaastaRvoAgent));
+        var lines = 0;
+        if (_raasta_rvo_placed(a) == 1) {
+            lines = _raasta_rvo_lines_of(s, i, cells, many, per_cell, inv_tau, inv_dt);
+        }
+        var wx: f64 = a.preferred_velocity.x;
+        var wy: f64 = a.preferred_velocity.y;
+        if (wants != 0) {
+            wx = load64(wants + i * sizeof(HVec2d));
+            wy = load64(wants + i * sizeof(HVec2d) + 8);
+        }
+        var limit: f64 = a.max_speed;
+        var v: HVec2d;
+        _raasta_orca_best(s.lines.ptr, lines, limit, wx, wy, s.lines.ptr + n * sizeof(RaastaOrcaLine), &v);
+        var found: *HVec2f = _raasta_vec2_at(s.found.ptr + i * sizeof(HVec2f));
+        found.x = v.x;
+        found.y = v.y;
+    }
+    for (var i = 0; i < n; i += 1) {
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(agents + i * sizeof(RaastaRvoAgent));
+        a.velocity = *_raasta_vec2_at(s.found.ptr + i * sizeof(HVec2f));
+        var vx: f64 = a.velocity.x;
+        var vy: f64 = a.velocity.y;
+        a.position.x = a.position.x + vx * span;
+        a.position.y = a.position.y + vy * span;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Fills the group's lines with those that agent i keeps to, one for each neighbour no farther than the greatest
+# distance, and returns how many. The neighbours are taken by cell, row by row, and in a cell by their index: the `many`
+# at `cells` are in that order. A line that is not finite says nothing.
+fn _raasta_rvo_lines_of(s: *RaastaRvoSimulation, i, cells, many, per_cell: f64, inv_tau: f64, inv_dt: f64): i64 {
+    var agents = s.agents.ptr;
+    var a: *RaastaRvoAgent = _raasta_rvo_agent_at(agents + i * sizeof(RaastaRvoAgent));
+    var far: f64 = s.neighbor_dist;
+    var far2: f64 = far * far;
+    var px: f64 = a.position.x;
+    var py: f64 = a.position.y;
+    var x0 = _raasta_rvo_key(px - far, per_cell);
+    var x1 = _raasta_rvo_key(px + far, per_cell);
+    var y = _raasta_rvo_key(py - far, per_cell);
+    var y1 = _raasta_rvo_key(py + far, per_cell);
+    var lines = 0;
+    var line: *RaastaOrcaLine = _raasta_orca_at(s.lines.ptr);
+    var at: HVec2d;
+    while (y <= y1) {
+        var k = _raasta_swarm_find(cells, many, y, x0);
+        while (k < many) {
+            var c: *RaastaSwarmCell = _raasta_swarm_at(cells + k * sizeof(RaastaSwarmCell));
+            if (c.y != y || c.x > x1) { break; }
+            k = k + 1;
+            var j = c.of;
+            if (j == i) { continue; }
+            var b: *RaastaRvoAgent = _raasta_rvo_agent_at(agents + j * sizeof(RaastaRvoAgent));
+            var dx: f64 = b.position.x - px;
+            var dy: f64 = b.position.y - py;
+            if (dx * dx + dy * dy > far2) { continue; }
+            var order: f64 = 1.0;
+            if (j < i) { order = -1.0; }
+            _raasta_half_plane(a, b, inv_tau, inv_dt, order, line, &at);
+            if (f64_is_finite(line.c) == 0) { continue; }
+            lines = lines + 1;
+            line = _raasta_orca_at(s.lines.ptr + lines * sizeof(RaastaOrcaLine));
+        }
+        if (y == y1) { break; }                # the last row may be the last there is
+        y = y + 1;
+    }
+    return lines;
+}
+
+# --- crowd.cyr ---
+
+# crowd.cyr — crowds: agents that keep clear of each other, and slow down where they stand too close together.
+# spec: crowd.rs
+
+# A group of agents, `rvo`, over ground that is counted in square cells of `density_cell_size`: where a cell holds more
+# than `max_density` of them, they want to go slower, in proportion. `density` holds the cells that had anybody in them
+# before the last step, in order, with how many; `wants` is what a step works in.
+#
+# Call raasta_crowd_simulation_init on a new record before anything else, and raasta_crowd_simulation_drop when done
+# with it.
+struct RaastaCrowdSimulation {
+    rvo: RaastaRvoSimulation;
+    density_cell_size: f32;
+    max_density: f32;
+    density: RaastaBuf;
+    wants: RaastaBuf;
+}
+
+# The group inside `s`.
+#must_use
+#inline
+fn _raasta_crowd_group(s: *RaastaCrowdSimulation): *RaastaRvoSimulation {
+    var p = s;
+    return p + offsetof(RaastaCrowdSimulation, rvo);
+}
+
+# The counted cells inside `s`.
+#must_use
+#inline
+fn _raasta_crowd_density(s: *RaastaCrowdSimulation): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaCrowdSimulation, density);
+}
+
+# The wanted velocities inside `s`.
+#must_use
+#inline
+fn _raasta_crowd_wants(s: *RaastaCrowdSimulation): *RaastaBuf {
+    var p = s;
+    return p + offsetof(RaastaCrowdSimulation, wants);
+}
+
+# Makes `s` a crowd of nobody with a horizon of 1 second, in cells of 1 with room for one agent each, its memory to come
+# from the Allocator `owner` (0: the freelist). It frees nothing. Returns RAASTA_ERR_NONE.
+fn raasta_crowd_simulation_init(s: *RaastaCrowdSimulation, owner): i64 {
+    raasta_rvo_simulation_init(_raasta_crowd_group(s), owner);
+    s.density_cell_size = 1.0;
+    s.max_density = 1.0;
+    raasta_buf_init(_raasta_crowd_density(s), owner);
+    return raasta_buf_init(_raasta_crowd_wants(s), owner);
+}
+
+# Frees what `s` holds and leaves it as raasta_crowd_simulation_init does, with the same owner.
+fn raasta_crowd_simulation_drop(s: *RaastaCrowdSimulation): i64 {
+    raasta_rvo_simulation_drop(_raasta_crowd_group(s));
+    raasta_buf_drop(_raasta_crowd_density(s));
+    raasta_buf_drop(_raasta_crowd_wants(s));
+    return raasta_crowd_simulation_init(s, s.density.owner);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_crowd_simulation_init does.
+#must_use
+fn raasta_crowd_simulation_clone(dst: *RaastaCrowdSimulation, src: *RaastaCrowdSimulation): i64 {
+    raasta_crowd_simulation_init(dst, src.density.owner);
+    var e = _raasta_buf_clone(_raasta_crowd_density(dst), _raasta_crowd_density(src), sizeof(RaastaSwarmCell));
+    if (e == RAASTA_ERR_NONE) { e = raasta_rvo_simulation_clone(_raasta_crowd_group(dst), _raasta_crowd_group(src)); }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_crowd_simulation_drop(dst);
+        return e;
+    }
+    dst.density_cell_size = src.density_cell_size;
+    dst.max_density = src.max_density;
+    return e;
+}
+
+# Makes `s` a crowd of nobody that looks `time_horizon` seconds ahead, counted in cells of `density_cell_size`, in place
+# of what it was. With more than `max_density` agents in a cell those in it want to go slower; with 0 they want to stand
+# still. RAASTA_ERR_INVALID_PARAMETER for a horizon that is not above 0, a cell size that is not finite and above 0, and
+# a density that is a NaN or below 0, leaves `s` as it was.
+#must_use
+fn raasta_crowd_simulation_new(s: *RaastaCrowdSimulation, time_horizon: f32, density_cell_size: f32,
+  max_density: f32): i64 {
+    var tau: f64 = time_horizon;
+    var size: f64 = density_cell_size;
+    var most: f64 = max_density;
+    if ((tau > 0.0 && size > 0.0 && size < F64_INFINITY && most >= 0.0) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    raasta_crowd_simulation_drop(s);
+    s.density_cell_size = density_cell_size;
+    s.max_density = max_density;
+    return _raasta_rvo_begin(_raasta_crowd_group(s), tau, tau * 20.0);         # lit: RvoSimulation::new's
+}
+
+# Adds a copy of `agent`, and writes its index to the word at `idx`, which may be 0. RAASTA_ERR_OUT_OF_MEMORY leaves
+# both as they were.
+#must_use
+fn raasta_crowd_simulation_add_agent(s: *RaastaCrowdSimulation, agent: *RaastaRvoAgent, idx): i64 {
+    return raasta_rvo_simulation_add_agent(_raasta_crowd_group(s), agent, idx);
+}
+
+# How many agents there are.
+#must_use
+fn raasta_crowd_simulation_agent_count(s: *RaastaCrowdSimulation): i64 { return s.rvo.agents.len; }
+
+# The address of agent `idx`, or 0 when there is none, where Rust panics. It is to be read, and holds until another is
+# added.
+#must_use
+fn raasta_crowd_simulation_agent(s: *RaastaCrowdSimulation, idx): i64 {
+    return _raasta_rvo_agent(_raasta_crowd_group(s), idx);
+}
+
+# raasta_crowd_simulation_agent for one that is to be changed.
+#must_use
+fn raasta_crowd_simulation_agent_mut(s: *RaastaCrowdSimulation, idx): i64 {
+    return _raasta_rvo_agent(_raasta_crowd_group(s), idx);
+}
+
+# Sets the velocity that agent `idx` wants. RAASTA_ERR_INVALID_PARAMETER, with nothing changed, when there is none,
+# where Rust panics.
+#must_use
+fn raasta_crowd_simulation_set_preferred_velocity(s: *RaastaCrowdSimulation, idx, velocity: *HVec2f): i64 {
+    return _raasta_rvo_prefer(_raasta_crowd_group(s), idx, velocity);
+}
+
+# The row or column of the finite coordinate x in cells of `size`: the k with k·size ≤ x < (k + 1)·size. At the ends of
+# the i64s the cells hold all that lies beyond.
+#must_use
+fn _raasta_crowd_key(x: f64, size: f64): i64 {
+    var k: f64 = f64_floor(x / size);
+    # The quotient is rounded: up to a border now and then, and to 0 from just below it.
+    if (f64_abs(k) < 9007199254740992.0) {     # lit: 2⁵³
+        var past: f64 = f64_fma(-k, size, x);
+        if (past < 0.0) { k = k - 1.0; }       # lit: the sign, and the cell before
+    }
+    return f64_to(k);
+}
+
+# How many agents were in the cell of (x, y).
+#must_use
+fn _raasta_crowd_count(s: *RaastaCrowdSimulation, x: f64, y: f64): i64 {
+    if (f64_is_finite(x) == 0 || f64_is_finite(y) == 0) { return 0; }
+    var size: f64 = s.density_cell_size;
+    var row = _raasta_crowd_key(y, size);
+    var column = _raasta_crowd_key(x, size);
+    var k = _raasta_swarm_find(s.density.ptr, s.density.len, row, column);
+    if (k == s.density.len) { return 0; }
+    var c: *RaastaSwarmCell = _raasta_swarm_at(s.density.ptr + k * sizeof(RaastaSwarmCell));
+    if (c.y != row || c.x != column) { return 0; }
+    return c.of;
+}
+
+# How many agents were in the cell of `position` before the last step; 0 before the first, and for a position that is
+# not finite.
+#must_use
+fn raasta_crowd_simulation_density_at(s: *RaastaCrowdSimulation, position: *HVec2f): f32 {
+    var x: f64 = position.x;
+    var y: f64 = position.y;
+    var many: f32 = f64_from(_raasta_crowd_count(s, x, y));
+    return many;
+}
+
+# Counts the agents of each cell anew: those that are anywhere.
+fn _raasta_crowd_recount(s: *RaastaCrowdSimulation): i64 {
+    var n = s.rvo.agents.len;
+    var size: f64 = s.density_cell_size;
+    var cells = s.density.ptr;
+    var many = 0;
+    for (var i = 0; i < n; i += 1) {
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(s.rvo.agents.ptr + i * sizeof(RaastaRvoAgent));
+        if (_raasta_rvo_placed(a) == 0) { continue; }
+        var c: *RaastaSwarmCell = _raasta_swarm_at(cells + many * sizeof(RaastaSwarmCell));
+        c.y = _raasta_crowd_key(a.position.y, size);
+        c.x = _raasta_crowd_key(a.position.x, size);
+        c.of = 1;
+        many = many + 1;
+    }
+    var from = _raasta_swarm_sort(cells, many, cells + n * sizeof(RaastaSwarmCell));
+    s.density.len = 0;
+    for (var i = 0; i < many; i += 1) {
+        var c: RaastaSwarmCell = *_raasta_swarm_at(from + i * sizeof(RaastaSwarmCell));
+        if (s.density.len > 0) {
+            var last: *RaastaSwarmCell = _raasta_swarm_at(cells + (s.density.len - 1) * sizeof(RaastaSwarmCell));
+            if (last.y == c.y && last.x == c.x) {
+                last.of = last.of + 1;
+                continue;
+            }
+        }
+        *_raasta_swarm_at(cells + s.density.len * sizeof(RaastaSwarmCell)) = c;
+        s.density.len = s.density.len + 1;
+    }
+    return 0;
+}
+
+# Moves everybody on by `dt` seconds, as raasta_rvo_simulation_step does. First the agents of each cell are counted, and
+# those in one with more than the greatest density want, for this step, `max_density / density` of what they prefer.
+# RAASTA_ERR_OUT_OF_MEMORY leaves the crowd as it was.
+#must_use
+fn raasta_crowd_simulation_step(s: *RaastaCrowdSimulation, dt: f32): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::crowd::step");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var n = s.rvo.agents.len;
+    var e = _raasta_buf_reserve(_raasta_crowd_density(s), 2 * n, sizeof(RaastaSwarmCell));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(_raasta_crowd_wants(s), n, sizeof(HVec2d)); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_rvo_room(_raasta_crowd_group(s)); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    _raasta_crowd_recount(s);
+    var most: f64 = s.max_density;
+    for (var i = 0; i < n; i += 1) {
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(s.rvo.agents.ptr + i * sizeof(RaastaRvoAgent));
+        var here: f64 = f64_from(_raasta_crowd_count(s, a.position.x, a.position.y));
+        var share: f64 = 1.0;
+        if (here > most) { share = most / here; }
+        var wx: f64 = a.preferred_velocity.x;
+        var wy: f64 = a.preferred_velocity.y;
+        wx = wx * share;
+        wy = wy * share;
+        store64(s.wants.ptr + i * sizeof(HVec2d), load64(&wx));
+        store64(s.wants.ptr + i * sizeof(HVec2d) + 8, load64(&wy));
+    }
+    return _raasta_rvo_step(_raasta_crowd_group(s), dt, s.wants.ptr);
 }

@@ -1,0 +1,498 @@
+# parity_motion.cyr — the replay of the golden modules `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`,
+# `rvo` and `crowd`, for tests/parity.tcyr. scripts/oracle/emit/steer.py, agent.py and rvo.py say how a row is written.
+#
+# What has a state goes through its copy or its document between two ticks, so both have to hold all that counts.
+
+# The inputs k to k + n - 1, f32s, in a row in memory that stays.
+#must_use
+fn _par_run(k, n): i64 {
+    var out = alloc(4 * n + 8);
+    for (var i = 0; i < n; i += 1) { store32(out + 4 * i, load32(&_par_in_val + 8 * (k + i))); }
+    return out;
+}
+
+# Records the two or three f32s at p.
+fn _par_got_v(p, n): i64 {
+    for (var i = 0; i < n; i += 1) { _par_got(104, load32(p + 4 * i)); }
+    return 0;
+}
+
+# compute_steer and compute_steer_3d, and the speed of the answer.
+fn _par_to_point(size): i64 {
+    var kind = _par_i(0);
+    var target = _par_run(1, size);
+    var slow: f32 = _par_h(1 + size);
+    var at = _par_run(2 + size, size);
+    var speed: f32 = _par_h(2 + 2 * size);
+    if (size == 2) {
+        var b: RaastaSteerBehavior;
+        var out: RaastaSteerOutput;
+        if (kind == 0) { raasta_steer_behavior_seek(&b, target); }
+        if (kind == 1) { raasta_steer_behavior_flee(&b, target); }
+        if (kind == 2) { raasta_steer_behavior_arrive(&b, target, slow); }
+        if (raasta_compute_steer(&b, at, speed, &out) != RAASTA_ERR_NONE) { return 1; }
+        _par_got_v(&out, 2);
+        _par_got_h(raasta_steer_output_speed(&out));
+        return 1;
+    }
+    var c: RaastaSteerBehavior3D;
+    var out3: RaastaSteerOutput3D;
+    if (kind == 0) { raasta_steer_behavior_3d_seek(&c, target); }
+    if (kind == 1) { raasta_steer_behavior_3d_flee(&c, target); }
+    if (kind == 2) { raasta_steer_behavior_3d_arrive(&c, target, slow); }
+    if (raasta_compute_steer_3d(&c, at, speed, &out3) != RAASTA_ERR_NONE) { return 1; }
+    _par_got_v(&out3, 3);
+    _par_got_h(raasta_steer_output_3d_speed(&out3));
+    return 1;
+}
+
+# The steering that takes neighbours, obstacles or a moving target.
+fn _par_steer(fp, n): i64 {
+    if (_par_eq(fp, n, "compute_steer") == 1) { return _par_to_point(2); }
+    if (_par_eq(fp, n, "compute_steer_3d") == 1) { return _par_to_point(3); }
+    var out: RaastaSteerOutput;
+    var one = _par_run(0, 2);
+    var two = _par_run(2, 2);
+    var e = -1;
+    if (_par_eq(fp, n, "pursuit") == 1) { e = raasta_pursuit(one, two, _par_run(4, 2), _par_h(6), &out); }
+    if (_par_eq(fp, n, "evade") == 1) { e = raasta_evade(one, two, _par_run(4, 2), _par_h(6), &out); }
+    if (_par_eq(fp, n, "wander") == 1) {
+        e = raasta_wander(one, two, _par_h(4), _par_h(5), _par_h(6), _par_h(7), &out);
+    }
+    if (_par_eq(fp, n, "separation") == 1) {
+        var many = (_par_in_n - 4) / 2;
+        e = raasta_separation(one, _par_run(4, 2 * many), many, _par_h(2), _par_h(3), &out);
+    }
+    if (_par_eq(fp, n, "alignment") == 1 || _par_eq(fp, n, "cohesion") == 1) {
+        var all = (_par_in_n - 3) / 2;
+        var others = _par_run(3, 2 * all);
+        if (n == 9) { e = raasta_alignment(one, others, all, _par_h(2), &out); }
+        if (n == 8) { e = raasta_cohesion(one, others, all, _par_h(2), &out); }
+    }
+    if (_par_eq(fp, n, "avoid_obstacles") == 1) {
+        var rocks = (_par_in_n - 6) / 3;
+        e = raasta_avoid_obstacles(one, two, _par_run(6, 3 * rocks), rocks, _par_h(4), _par_h(5), &out);
+    }
+    if (_par_eq(fp, n, "blend_weighted") == 1) {
+        var few = (_par_in_n - 1) / 3;
+        e = raasta_blend_weighted(_par_run(1, 3 * few), few, _par_h(0), &out);
+    }
+    if (_par_eq(fp, n, "blend_priority") == 1) {
+        var ranked = (_par_in_n - 2) / 4;
+        var inputs = alloc(ranked * sizeof(RaastaPrioritizedSteer) + 8);
+        for (var i = 0; i < ranked; i += 1) {
+            var w: *RaastaPrioritizedSteer = _raasta_prioritized_at(inputs + i * sizeof(RaastaPrioritizedSteer));
+            w.output.velocity.x = _par_h(2 + 4 * i);
+            w.output.velocity.y = _par_h(3 + 4 * i);
+            w.priority = _par_i(4 + 4 * i);
+            w.weight = _par_h(5 + 4 * i);
+        }
+        e = raasta_blend_priority(inputs, ranked, _par_h(0), _par_h(1), &out);
+    }
+    if (e != RAASTA_ERR_NONE) { return 0; }
+    _par_got_v(&out, 2);
+    return 1;
+}
+
+# Puts a copy of `f` in its place: its clone when `way` is 0, and else what its document gives.
+fn _par_follower_again(f: *RaastaPathFollower, way): i64 {
+    var other: RaastaPathFollower;
+    raasta_path_follower_init(&other, 0);
+    var e = RAASTA_ERR_NONE;
+    if (way == 0) {
+        e = raasta_path_follower_clone(&other, f);
+    } else {
+        var text: RaastaBuf;
+        raasta_buf_init(&text, 0);
+        e = raasta_path_follower_to_json(f, &text);
+        var read = raasta_path_follower_from_json(&other, text.ptr, text.len, 0);
+        raasta_buf_drop(&text);
+        if (read != RAASTA_ERR_NONE) { return e; }             # a threshold without end has no document
+    }
+    raasta_path_follower_drop(f);
+    *f = other;
+    return e;
+}
+
+# PathFollower: where it goes, from one place after another.
+fn _par_follow(): i64 {
+    var many = _par_i(0);
+    var f: RaastaPathFollower;
+    raasta_path_follower_init(&f, 0);
+    var e = raasta_path_follower_new(&f, _par_run(4, 2 * many), many, _par_h(1), _par_h(2), 0);
+    if (_par_got_refusal(e) == 1) { return 1; }
+    var places = (_par_in_n - 4) / 2 - many;
+    for (var k = 0; k <= places; k += 1) {
+        var i = k;
+        if (k == places) {
+            raasta_path_follower_reset(&f);
+            i = k - 1;
+        }
+        var out: RaastaSteerOutput;
+        raasta_path_follower_steer(&f, _par_run(4 + 2 * many + 2 * i, 2), _par_h(3), &out);
+        _par_got(105, raasta_path_follower_current_index(&f));
+        _par_got_v(&out, 2);
+        var target: HVec2f;
+        var more = raasta_path_follower_current_target(&f, &target);
+        if (more == 1) { _par_got_v(&target, 2); } else { _par_got(110, 0); }
+        if (more == raasta_path_follower_is_finished(&f)) { _par_got(110, 0); }
+        if (_par_follower_again(&f, k & 1) != RAASTA_ERR_NONE) { _par_got(110, 0); }
+    }
+    raasta_path_follower_drop(&f);
+    return 1;
+}
+
+# Puts a copy of `a` in its place, as _par_follower_again does.
+fn _par_agent_again(a: *RaastaAgent, way): i64 {
+    var other: RaastaAgent;
+    raasta_agent_init(&other, 0);
+    var e = RAASTA_ERR_NONE;
+    if (way == 0) {
+        e = raasta_agent_clone(&other, a);
+    } else {
+        var text: RaastaBuf;
+        raasta_buf_init(&text, 0);
+        e = raasta_agent_to_json(a, &text);
+        var read = raasta_agent_from_json(&other, text.ptr, text.len, 0);
+        raasta_buf_drop(&text);
+        if (read != RAASTA_ERR_NONE) { return e; }             # what is not finite has no document
+    }
+    raasta_agent_drop(a);
+    *a = other;
+    return e;
+}
+
+# Agent: its ticks.
+fn _par_agent(): i64 {
+    var ticks = _par_i(0);
+    var rocks = _par_i(1);
+    var many = _par_i(2);
+    var a: RaastaAgent;
+    raasta_agent_init(&a, 0);
+    var at: HVec2f;
+    at.x = 0.0;
+    at.y = 0.0;
+    raasta_agent_new(&a, &at, _par_h(7), _par_h(8));
+    var wide: HVec2d = *_par_wide(3);
+    a.position = wide;
+    a.velocity.x = _par_h(5);
+    a.velocity.y = _par_h(6);
+    var obstacles = _par_run(12, 3 * rocks);
+    var e = RAASTA_ERR_NONE;
+    if (many >= 0) {
+        var f: RaastaPathFollower;
+        raasta_path_follower_init(&f, 0);
+        e = raasta_path_follower_new(&f, _par_run(12 + 3 * rocks, 2 * many), many, _par_h(9), _par_h(10), 0);
+        e = e | raasta_agent_set_path(&a, &f);
+        raasta_path_follower_drop(&f);
+    }
+    for (var k = 0; k < ticks; k += 1) {
+        var out: RaastaSteerOutput;
+        e = e | raasta_agent_update(&a, _par_h(11), obstacles, rocks, &out) | _par_agent_again(&a, k & 1);
+        if (ticks > 12 && k < ticks - 1) { continue; }
+        _par_got_v(&out, 2);
+        _par_got_h(a.velocity.x);
+        _par_got_h(a.velocity.y);
+        _par_got_f(a.position.x);
+        _par_got_f(a.position.y);
+        var index = -1;
+        if (raasta_agent_follower(&a) != 0) { index = raasta_path_follower_current_index(raasta_agent_follower(&a)); }
+        _par_got(105, index);
+    }
+    raasta_agent_drop(&a);
+    if (e != RAASTA_ERR_NONE) { _par_got_refusal(e); }
+    return 1;
+}
+
+# The address of the inputs k and k + 1, two f64s.
+#must_use
+fn _par_wide(k): *HVec2d { return &_par_in_val + 8 * k; }
+
+# Formation: which way the leader faces, and each slot with the way there.
+fn _par_formation(): i64 {
+    var kind = _par_i(0);
+    var many = _par_i(2);
+    var s: RaastaFormationShape;
+    var f: RaastaFormation;
+    raasta_formation_shape_init(&s, 0);
+    raasta_formation_init(&f, 0);
+    var e = RAASTA_ERR_NONE;
+    if (kind == 0) { raasta_formation_shape_line(&s, _par_h(4)); }
+    if (kind == 1) { raasta_formation_shape_wedge(&s, _par_h(4), _par_h(5)); }
+    if (kind == 2) { raasta_formation_shape_circle(&s, _par_h(6)); }
+    if (kind == 3) { e = raasta_formation_shape_grid(&s, _par_h(4), _par_i(1)); }
+    if (kind == 4) { e = raasta_formation_shape_custom(&s, _par_run(11, 2 * many), many); }
+    e = e | raasta_formation_new(&f, &s);
+    raasta_formation_shape_drop(&s);
+    raasta_formation_update_leader(&f, _par_run(7, 2), _par_run(9, 2));
+    if (_par_i(3) == 1) {
+        f.leader_forward.x = _par_h(9);
+        f.leader_forward.y = _par_h(10);
+    }
+    var g: RaastaFormation;
+    e = e | raasta_formation_clone(&g, &f);
+    raasta_formation_drop(&f);
+    var faces: HVec2f;
+    raasta_formation_leader_forward(&g, &faces);
+    _par_got_v(&faces, 2);
+    var from: HVec2f;
+    from.x = 1.0;
+    from.y = 2.0;
+    for (var k = 11 + 2 * many; k < _par_in_n; k += 1) {
+        var at: HVec2f;
+        var out: RaastaSteerOutput;
+        e = e | raasta_formation_slot_position(&g, _par_i(k), &at);
+        e = e | raasta_formation_steer_to_slot(&g, &from, _par_i(k), 3.0, &out);
+        _par_got_v(&at, 2);
+        _par_got_v(&out, 2);
+    }
+    raasta_formation_drop(&g);
+    if (e != RAASTA_ERR_NONE) { _par_got_refusal(e); }
+    return 1;
+}
+
+# Makes `a` the agent of the eight inputs from k on.
+fn _par_rvo_agent(k, a: *RaastaRvoAgent): i64 {
+    var at: HVec2f;
+    at.x = 0.0;
+    at.y = 0.0;
+    raasta_rvo_agent_new(a, &at, _par_h(k + 6), _par_h(k + 7));
+    a.position = *_par_wide(k);
+    a.velocity.x = _par_h(k + 2);
+    a.velocity.y = _par_h(k + 3);
+    a.preferred_velocity.x = _par_h(k + 4);
+    a.preferred_velocity.y = _par_h(k + 5);
+    return 0;
+}
+
+# RvoSimulation: where all are after some ticks, and how fast. Between two ticks it is a copy that goes on.
+fn _par_rvo_ticks(): i64 {
+    var s: RaastaRvoSimulation;
+    raasta_rvo_simulation_init(&s, 0);
+    var e = RAASTA_ERR_NONE;
+    if (load64(&_par_in_kind + 16) == 110) {
+        e = raasta_rvo_simulation_new(&s, _par_h(1));
+    } else {
+        e = raasta_rvo_simulation_with_neighbor_dist(&s, _par_h(1), _par_h(2));
+    }
+    if (_par_got_refusal(e) == 1) { return 1; }
+    var a: RaastaRvoAgent;
+    for (var k = 4; k < _par_in_n; k += 8) {
+        var idx = -1;
+        _par_rvo_agent(k, &a);
+        e = e | raasta_rvo_simulation_add_agent(&s, &a, &idx);
+        if (idx != (k - 4) / 8) { e = -1; }
+    }
+    for (var k = 0; k < _par_i(0); k += 1) {
+        e = e | raasta_rvo_simulation_step(&s, _par_h(3));
+        if ((k & 1) == 1) { continue; }
+        var other: RaastaRvoSimulation;
+        e = e | raasta_rvo_simulation_clone(&other, &s);
+        raasta_rvo_simulation_drop(&s);
+        s = other;
+    }
+    var n = raasta_rvo_simulation_agent_count(&s);
+    if (n == 0) { _par_got(105, 0); }
+    for (var i = 0; i < n; i += 1) {
+        var b: *RaastaRvoAgent = _raasta_rvo_agent_at(raasta_rvo_simulation_agent(&s, i));
+        _par_got_f(b.position.x);
+        _par_got_f(b.position.y);
+        _par_got_h(b.velocity.x);
+        _par_got_h(b.velocity.y);
+    }
+    raasta_rvo_simulation_drop(&s);
+    if (e != RAASTA_ERR_NONE) { _par_got_refusal(e); }
+    return 1;
+}
+
+# CrowdSimulation: the same, with how many were in the cell where each stands now.
+fn _par_crowd_ticks(): i64 {
+    var s: RaastaCrowdSimulation;
+    raasta_crowd_simulation_init(&s, 0);
+    var e = raasta_crowd_simulation_new(&s, _par_h(1), _par_h(2), _par_h(3));
+    if (_par_got_refusal(e) == 1) { return 1; }
+    var a: RaastaRvoAgent;
+    for (var k = 5; k < _par_in_n; k += 8) {
+        _par_rvo_agent(k, &a);
+        e = e | raasta_crowd_simulation_add_agent(&s, &a, 0);
+    }
+    for (var k = 0; k < _par_i(0); k += 1) {
+        e = e | raasta_crowd_simulation_step(&s, _par_h(4));
+        if ((k & 1) == 1) { continue; }
+        var other: RaastaCrowdSimulation;
+        e = e | raasta_crowd_simulation_clone(&other, &s);
+        raasta_crowd_simulation_drop(&s);
+        s = other;
+    }
+    var n = raasta_crowd_simulation_agent_count(&s);
+    if (n == 0) { _par_got(105, 0); }
+    for (var i = 0; i < n; i += 1) {
+        var b: *RaastaRvoAgent = _raasta_rvo_agent_at(raasta_crowd_simulation_agent(&s, i));
+        _par_got_f(b.position.x);
+        _par_got_f(b.position.y);
+        _par_got_h(b.velocity.x);
+        _par_got_h(b.velocity.y);
+        var at: HVec2f;
+        at.x = b.position.x;
+        at.y = b.position.y;
+        _par_got_h(raasta_crowd_simulation_density_at(&s, &at));
+    }
+    raasta_crowd_simulation_drop(&s);
+    if (e != RAASTA_ERR_NONE) { _par_got_refusal(e); }
+    return 1;
+}
+
+# The cell of a position: its column, and its row.
+fn _par_crowd_cell(): i64 {
+    var size: f64 = _par_h(0);
+    var p: *HVec2d = _par_wide(1);
+    _par_got(105, _raasta_crowd_key(p.x, size));
+    _par_got(105, _raasta_crowd_key(p.y, size));
+    return 1;
+}
+
+# How many agents share a cell with each of those at the places given, which are f64s.
+fn _par_crowd_count(): i64 {
+    var s: RaastaCrowdSimulation;
+    raasta_crowd_simulation_init(&s, 0);
+    var e = raasta_crowd_simulation_new(&s, 2.0, _par_h(0), 1.0);
+    var at: HVec2f;
+    at.x = 0.0;
+    at.y = 0.0;
+    var a: RaastaRvoAgent;
+    raasta_rvo_agent_new(&a, &at, 0.0, 0.0);
+    for (var k = 1; k < _par_in_n; k += 2) {
+        a.position = *_par_wide(k);
+        e = e | raasta_crowd_simulation_add_agent(&s, &a, 0);
+    }
+    e = e | raasta_crowd_simulation_step(&s, 0.0);
+    for (var k = 1; k < _par_in_n; k += 2) {
+        var p: *HVec2d = _par_wide(k);
+        _par_got(105, _raasta_crowd_count(&s, p.x, p.y));
+    }
+    raasta_crowd_simulation_drop(&s);
+    if (e != RAASTA_ERR_NONE) { _par_got_refusal(e); }
+    return 1;
+}
+
+# rvo and crowd.
+fn _par_swarm(fp, n): i64 {
+    if (_par_eq(fp, n, "RvoSimulation::step") == 1) { return _par_rvo_ticks(); }
+    if (_par_eq(fp, n, "CrowdSimulation::step") == 1) { return _par_crowd_ticks(); }
+    if (_par_eq(fp, n, "CrowdSimulation::count") == 1) { return _par_crowd_count(); }
+    if (_par_eq(fp, n, "CrowdSimulation::cell") == 1) { return _par_crowd_cell(); }
+    if (_par_eq(fp, n, "compute_orca_half_plane") == 1) {
+        var a: RaastaRvoAgent;
+        var b: RaastaRvoAgent;
+        var h: RaastaHalfPlane;
+        _par_rvo_agent(1, &a);
+        _par_rvo_agent(9, &b);
+        if (_par_got_refusal(raasta_compute_orca_half_plane(&a, &b, _par_h(0), &h)) == 0) { _par_got_v(&h, 4); }
+        return 1;
+    }
+    if (_par_eq(fp, n, "solve_velocity") == 1) {
+        var many = (_par_in_n - 3) / 4;
+        var v: HVec2f;
+        var e = raasta_solve_velocity(_par_run(3, 4 * many), many, _par_run(0, 2), _par_h(2), &v);
+        if (_par_got_refusal(e) == 0) { _par_got_v(&v, 2); }
+        return 1;
+    }
+    return 0;
+}
+
+# Every row of the eight modules but the documents.
+fn _par_motion(fp, n): i64 {
+    if (_par_eq(fp, n, "PathFollower::steer") == 1) { return _par_follow(); }
+    if (_par_eq(fp, n, "Agent::update") == 1) { return _par_agent(); }
+    if (_par_eq(fp, n, "Formation::slot_position") == 1) { return _par_formation(); }
+    if (_par_swarm(fp, n) == 1) { return 1; }
+    return _par_steer(fp, n);
+}
+
+# A document of one of the types without memory, for _par_motion_through; -1 for another.
+fn _par_steer_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
+    if (_par_eq(fp, fn_len, "serde_json::from_str<Obstacle>") == 1) {
+        var rock: RaastaObstacle;
+        if (raasta_obstacle_from_json(&rock, p, n, 0) != RAASTA_ERR_NONE) { return RAASTA_ERR_DESERIALIZE; }
+        return raasta_obstacle_to_json(&rock, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<SteerBehavior>") == 1) {
+        var b: RaastaSteerBehavior;
+        if (raasta_steer_behavior_from_json(&b, p, n, 0) != RAASTA_ERR_NONE) { return RAASTA_ERR_DESERIALIZE; }
+        return raasta_steer_behavior_to_json(&b, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<SteerBehavior3D>") == 1) {
+        var c: RaastaSteerBehavior3D;
+        if (raasta_steer_behavior_3d_from_json(&c, p, n, 0) != RAASTA_ERR_NONE) { return RAASTA_ERR_DESERIALIZE; }
+        return raasta_steer_behavior_3d_to_json(&c, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<SteerOutput>") == 1) {
+        var o: RaastaSteerOutput;
+        if (raasta_steer_output_from_json(&o, p, n, 0) != RAASTA_ERR_NONE) { return RAASTA_ERR_DESERIALIZE; }
+        return raasta_steer_output_to_json(&o, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<SteerOutput3D>") == 1) {
+        var q: RaastaSteerOutput3D;
+        if (raasta_steer_output_3d_from_json(&q, p, n, 0) != RAASTA_ERR_NONE) { return RAASTA_ERR_DESERIALIZE; }
+        return raasta_steer_output_3d_to_json(&q, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<WeightedSteer>") == 1) {
+        var w: RaastaWeightedSteer;
+        if (raasta_weighted_steer_from_json(&w, p, n, 0) != RAASTA_ERR_NONE) { return RAASTA_ERR_DESERIALIZE; }
+        return raasta_weighted_steer_to_json(&w, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<PrioritizedSteer>") == 1) {
+        var r: RaastaPrioritizedSteer;
+        if (raasta_prioritized_steer_from_json(&r, p, n, 0) != RAASTA_ERR_NONE) { return RAASTA_ERR_DESERIALIZE; }
+        return raasta_prioritized_steer_to_json(&r, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<HalfPlane>") == 1) {
+        var h: RaastaHalfPlane;
+        if (raasta_half_plane_from_json(&h, p, n, 0) != RAASTA_ERR_NONE) { return RAASTA_ERR_DESERIALIZE; }
+        return raasta_half_plane_to_json(&h, out);
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<RvoAgent>") == 1) {
+        var a: RaastaRvoAgent;
+        if (raasta_rvo_agent_from_json(&a, p, n, 0) != RAASTA_ERR_NONE) { return RAASTA_ERR_DESERIALIZE; }
+        return raasta_rvo_agent_to_json(&a, out);
+    }
+    return -1;
+}
+
+# A document of one of the types of the eight modules, for _par_through; -1 for another.
+fn _par_motion_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
+    var e = RAASTA_ERR_NONE;
+    if (_par_eq(fp, fn_len, "serde_json::from_str<PathFollower>") == 1) {
+        var f: RaastaPathFollower;
+        raasta_path_follower_init(&f, 0);
+        e = raasta_path_follower_from_json(&f, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_path_follower_to_json(&f, out); }
+        raasta_path_follower_drop(&f);
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<Agent>") == 1) {
+        var a: RaastaAgent;
+        raasta_agent_init(&a, 0);
+        e = raasta_agent_from_json(&a, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_agent_to_json(&a, out); }
+        raasta_agent_drop(&a);
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<FormationShape>") == 1) {
+        var s: RaastaFormationShape;
+        raasta_formation_shape_init(&s, 0);
+        e = raasta_formation_shape_from_json(&s, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_formation_shape_to_json(&s, out); }
+        raasta_formation_shape_drop(&s);
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<Formation>") == 1) {
+        var g: RaastaFormation;
+        raasta_formation_init(&g, 0);
+        e = raasta_formation_from_json(&g, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_formation_to_json(&g, out); }
+        raasta_formation_drop(&g);
+        return e;
+    }
+    return _par_steer_through(fp, fn_len, p, n, out);
+}

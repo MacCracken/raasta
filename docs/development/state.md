@@ -46,7 +46,8 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M5 part 2: `tiled`: the mesh in tiles, what is joined, its paths and documents | done 2026-12-26 |
 | M5 part 3: `multilayer`: the mesh in layers, its connections, paths and documents; and the close of M5 | done 2026-12-26 |
 | M6: `region_mesh`, `collider_nav`, `heightfield` and `voxel`: meshes from colliders and from triangles, and volumes | done 2026-12-26 |
-| M7–M9 | — |
+| M7: `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo` and `crowd`: all that moves | done 2026-12-26 |
+| M8–M9 | — |
 
 The split of M0 to M4 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
 written** (plan §5).
@@ -516,12 +517,23 @@ written** (plan §5).
 - **Planted faults**: 1,889 of 2,023; one does not compile, and the other 133 change no answer. In the model the sweeps find 509 of 648, golden rows 63 more, and 76 change nothing. In the gate 46 of 46. See [`port-parity.md`](port-parity.md).
 - **M6 is complete**: all 98 items of its surface, all 72 of its tests and its three bench twins.
 
+### M7, 2026-12-26
+
+- **`steer`** and **`steer3d`**: to a point, away from it and arriving at it; in the plane also pursuit, evasion, wandering, flocks and obstacles. **`blend`**: several outputs made one. **`follow`** and **`agent`**: along a path, past obstacles. **`formation`**: places round a leader. **`rvo`**: ORCA for a group. **`crowd`**: the same, slower where many
+  stand close together. All with 1.1.0's JSON; a position that adds up is an f64 there too.
+- **E9 is decided**: a neighbour pushes the harder the nearer it is, with `max_force·(1 − distance/radius)`, and all together with `max_force` at most. The maintainer chose it, and the formula among three, before the port began. Truth, model and sweeps had it first (ADR 005 row 153).
+- **Seven differences** are new (rows 153 to 159): E9, how answers and refusals come out, spans, and a force that is no number.
+- **The model was corrected first**, in three answers that were wrong: an agent whose speed limit is very high or infinite went through walls and other agents; the slots of a leader whose direction in a file is (0, 0) all lay on the leader; and an agent that nothing pushes, with a `max_force` below 0, got a NaN force. The sweep `without_limit` is new.
+- **P4's limits** are in the comments of the functions that they concern, and one more: two agents that come exactly head on along an axis stop face to face. So they do in 1.1.0; it lies in the method, and a hundredth of a degree is enough for them to pass.
+- **Golden rows**: `steer` with 2,124, `steer3d` with 532, `blend` with 830, `follow` with 433, `agent` with 541, `formation` with 878, `rvo` with 2,183 and `crowd` with 1,062; 64,744 in 39 modules. The first replay agreed on every one. All sweeps: 603,317 cases, 0 wrong; without any one of the 78 repairs the truth objects.
+- **All 145 tests** of the eight files are ported, and the nine bench twins, the last of the 55. Six suites, and two more fuzzers.
+- **Speed**: not in the record yet, as the host is busy (load 8 to 20). There ORCA for 20 agents took 2.9 times 1.1.0's time, for 100 agents 5 times, and the small calls 5 to 9 times.
+- **Planted faults**: 1,434 of 1,509; three do not compile, and the other 72 change no answer. In the model the sweeps find 332 of 398, golden rows 29 more, 34 change nothing and three do not compile. In the gate 46 of 46. See [`port-parity.md`](port-parity.md).
+- **M7 is complete**: all 176 items of its surface, all 145 of its tests and its nine bench twins.
+
 ## Open questions
 
 - **For M8**: sakshi keeps one stack of spans for the whole process, so `parallel`'s workers must open none.
-
-- **E9**, needed by M7: does `separation` push harder when a neighbour is closer? Proposed: as it is, with the sentence
-  corrected (plan §3.4).
 
 ## Filed upstream
 
@@ -536,12 +548,12 @@ written** (plan §5).
 ## Source
 
 - **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch`, `hpa`, `plane`, `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `mesh_erode`, `smooth`, `smooth_round`, `corridor`, `mesh3d`, `tiled`, `multilayer`, `region_mesh`, `collider_nav`, `heightfield`, `voxel` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch`, `hpa`, `plane`, `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `mesh_erode`, `smooth`, `smooth_round`, `corridor`, `mesh3d`, `tiled`, `multilayer`, `region_mesh`, `collider_nav`, `heightfield`, `voxel`, `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo`, `crowd` and `logging`, in `dist/raasta.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Thirty-one suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (55,607 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523), `hpa.tcyr` (211), `triangulate.tcyr` (104), `mesh.tcyr` (479), `offmesh.tcyr` (207), `mesh_search.tcyr` (361), `mesh_carve.tcyr` (281), `mesh_erode.tcyr` (165), `smooth.tcyr` (192), `corridor.tcyr` (214), `mesh3d.tcyr` (516), `tiled.tcyr` (3,312), `multilayer.tcyr` (451), `region_mesh.tcyr` (104), `collider_nav.tcyr` (147), `heightfield.tcyr` (897), `voxel.tcyr` (181) and `logging.tcyr` (550 golden rows and 56 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+Thirty-seven suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (64,194 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `path.tcyr` (65), `grid.tcyr` (186), `grid_search.tcyr` (10,655, jump points among them), `grid_theta.tcyr` (1,863), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (3,029), `incremental.tcyr` (4,328), `batch.tcyr` (523), `hpa.tcyr` (211), `triangulate.tcyr` (104), `mesh.tcyr` (479), `offmesh.tcyr` (207), `mesh_search.tcyr` (361), `mesh_carve.tcyr` (281), `mesh_erode.tcyr` (165), `smooth.tcyr` (192), `corridor.tcyr` (214), `mesh3d.tcyr` (516), `tiled.tcyr` (3,312), `multilayer.tcyr` (451), `region_mesh.tcyr` (104), `collider_nav.tcyr` (147), `heightfield.tcyr` (897), `voxel.tcyr` (181), `steer.tcyr` (238), `blend.tcyr` (69), `agent.tcyr` (140), `formation.tcyr` (218), `rvo.tcyr` (2,524), `crowd.tcyr` (171) and `logging.tcyr` (550 golden rows and 56 assertions). `raasta.fcyr` fuzzes the foundation with memory that
 runs out, `json.fcyr` damages 105,000 documents, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition. `grid_theta.fcyr` does the same for sight, legs and the paths at any angle over 4,000 more. `grid_flow.fcyr` holds the fields over 6,000 grids to least costs found by trying every step, and `influence.fcyr` keeps 3,000 maps
 beside a plain list of their values. `dstar.fcyr` changes 3,000 grids under an agent that moves, and holds each path and step to a plain solver. `batch.fcyr` runs 900 rounds of searches and batches over maps that change,
 with memory that runs out, and holds each answer to a plain solver. `hpa.fcyr` asks for paths over 1,300 graphs while their maps change, and holds each to what can be walked now. `triangulate.fcyr` cuts 12,000 outlines, simple and tangled, and joins
@@ -552,9 +564,10 @@ whole numbers and each path to one that a filter gives. `mesh_erode.fcyr` erodes
 that a point's string is the shortest, and that an agent's keeps the distance that it tells. `corridor.fcyr` moves, pushes and turns agents on 1,200 boards of squares whose doors open and close, and holds every corridor to be a chain, and every string to keep off the walls.
 `mesh3d.fcyr` asks 4,000 grounds of level tiles, ramps and walls, on one floor or two, for points, heights, random points and paths, judges them in whole numbers and by trying every step, and writes, damages and reads each. `tiled.fcyr` changes 700 worlds of nine tiles, with memory that runs out, keeps a table of what is joined beside them, and holds every path to the cheapest. `multilayer.fcyr` does so for 900 meshes of up to five layers, whose connections it keeps in a list of its own.
 `collider_nav.fcyr` bakes 2,500 boundaries with colliders on half cells, and `heightfield.fcyr` 1,500 scenes of floors, ceilings, walls, boxes and ramps, whole and step by step, with memory that runs out: whole numbers say what each column holds and which cell is in which mesh. `voxel.fcyr` changes 700 volumes and holds each path to the cheapest.
-`raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr`, `hpa.bcyr`, `triangulate.bcyr`, `mesh.bcyr`, `mesh_search.bcyr`, `mesh_carve.bcyr`, `mesh_erode.bcyr`, `smooth.bcyr`, `tiled.bcyr` and `bake.bcyr` hold the bench twins.
+`motion.fcyr` runs 3,000 rounds of pushes, blends, walks and places on whole numbers, with right triangles for the distances, and damages documents of eight types. `crowd.fcyr` steps 420 groups of up to 25 agents, finds each one's neighbours again by looking at all, and holds each velocity, and 8,400 more for random half-planes, against its rivals.
+`raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr`, `hpa.bcyr`, `triangulate.bcyr`, `mesh.bcyr`, `mesh_search.bcyr`, `mesh_carve.bcyr`, `mesh_erode.bcyr`, `smooth.bcyr`, `tiled.bcyr`, `bake.bcyr` and `motion.bcyr` hold the bench twins.
 
-The Rust test ledger stands at 541 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). Of the 55 benches 46 have their twins.
+The Rust test ledger stands at 686 of 744 (732 unit, 10 integration, 2 doc); 14 of the unit tests are the bridge's, which is held (D19). All 55 benches have their twins.
 
 ## Dependencies
 
@@ -571,10 +584,10 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-M7: motion, which is `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo` and `crowd` (plan §7), on the maintainer's word. It needs an answer to **E9** (above). P4's notes for it are in [`port-parity.md`](port-parity.md), "steering, ORCA and crowds".
+M8: `parallel`, batches on worker threads in a bundle of their own, `debug_draw` and `soorat`, the visualization structs (plan §7), on the maintainer's word.
 
 Floors above each other are `multilayer`'s: `RaastaPathCorridor` works on one mesh, whose polygons are taken to lie side by side (row 142).
 
 **Backlog, not for 2.0.0**: `raasta_path_corridor_smooth_path` works out the walls of the whole mesh on each call. A caller with many agents would want to do that once for a mesh.
 
-**On a quiet host**: twenty-two bench twins, marked "— ³" in [`benchmarks-rust-v-cyrius.md`](../benchmarks-rust-v-cyrius.md).
+**On a quiet host**: thirty-one bench twins, marked "— ³" in [`benchmarks-rust-v-cyrius.md`](../benchmarks-rust-v-cyrius.md).

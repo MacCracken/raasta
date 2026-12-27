@@ -6,7 +6,7 @@ from itertools import product
 import mpfr_ref as M
 from model import agent as agents, rvo, steer
 from model.paths import lengths_along
-from model.rules import EPSILON
+from model.rules import EPSILON, F32_MAX
 from truth import motion as truth, orca, real as R
 from truth.exact import Wrong, distance, point, q
 
@@ -86,12 +86,9 @@ def among_others(rng, rules, t):
         if rng.random() < .1:
             others.append(p)
         s, radius = M.f32(rng.uniform(.1, 9)), M.f32(size * rng.choice((.5, 1, 2)))
-        gaps = [(o, d) for o in others if EPSILON < (d := dist(o, p)) < radius]
-        push = math.hypot(*(sum((a - b) / d ** 2 for o, d in gaps for a, b in [(p[k], o[k])]) for k in (0, 1)))
-        lost = sum(1 / d for _, d in gaps) * HAIR
-        room = s * (2 if push <= 4 * lost else lost / push) + s * HAIR
-        close(t, "separation", steer.separation(p, others, radius, s, rules), [truth.separation(p, others, radius, s)], room,
-              says=f"{p} {others} {radius} {s}")
+        for way, some in (("some", others), ("one", others[:1])):
+            close(t, f"separation from {way}", steer.separation(p, some, radius, s, rules), [truth.separation(p, some, radius, s)], s * HAIR * (1 + len(some)),
+                  says=f"{p} {some} {radius} {s}")
         for name, own, them in (("cohesion", p, others), ("alignment", *flock(rng))):
             want = getattr(truth, name)(own, them, s)
             mean = math.hypot(*(sum(o[k] - own[k] for o in them) for k in (0, 1))) if them else 1
@@ -183,7 +180,7 @@ def slots(rng, rules, t):
         close(t, "the leader's direction", f.forward, [(R.Real(forward[0]) / n, R.Real(forward[1]) / n) if n > 0 else (R.Real(1), R.Real(0))], HAIR,
               says=f"{forward}", stored=True)
         if rng.random() < .2:                                   # read from a file, it need not have length 1
-            f.forward = near(rng, STILL, 3)
+            f.forward = rng.choice((near(rng, STILL, 3), near(rng, STILL, 3), STILL, (0.0, M.f32(1e-30))))
         for index in (0, 1, 2, rng.randint(3, 40), rng.randint(3, 10 ** 6)):
             want = truth.slot_position(shape, at, f.forward, index)
             reach = math.hypot(*map(float, truth.slot_offset(shape, index))) if index else 0.0
@@ -420,6 +417,23 @@ def speeds(rng, rules, t):
                     limit * 1.01 * rvo.SLACK + noise)
 
 
+@sweep(6)
+def without_limit(rng, rules, t):
+    """The same with a speed limit far above any speed that counts, and with none. A best velocity that a limit of 10¹⁸ does not hold is the
+    best under any greater one."""
+    done = 0
+    while done < 60:
+        planes, limit = some_planes(rng), M.f32(rng.choice((1e3, 1e6, 1e9, 1e14, 1e18, F32_MAX, INF)))
+        want = rng.choice((near(rng, STILL, 3), near(rng, STILL, 3), STILL, near(rng, STILL, 1e4)))
+        best, _ = orca.best_velocity(planes, want, min(limit, 1e18))
+        size, reach = math.hypot(*map(float, best)), max(math.hypot(*p) for p, _ in planes)
+        if limit > 1e18 and size > 1e15:
+            continue
+        done += 1
+        t.judge("solve_velocity without a limit", f"{planes} {want} {limit}", speed_judge, rvo.solve_velocity(planes, want, limit, rules), planes, want,
+                min(limit, 1e18), size * 2.0 ** -23 + (size + reach) * 1.01 * rvo.SLACK)
+
+
 # ── crowds ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def scene(rng):
@@ -545,11 +559,15 @@ def odd_motion(rng, rules, t):
     says("to nowhere", steer.stored(steer.arrive(STILL, (INF, 0.0), 5.0, 1.0, rules)), STILL)
     says("S8: a threat that is just met", steer.stored(steer.pursuit(STILL, (5.0, 0.0), (-5.0, 0.0), 5.0, rules, True)), STILL)
     says("too slow to follow", [steer.stored(steer.pursuit(STILL, (5.0, 0.0), (0.0, 1.0), s, rules)) for s in (0.0, f(1e-7))], [STILL] * 2)
-    says("a neighbour on the same spot", steer.stored(steer.separation(STILL, [(f(1e-7), 0.0), (0.0, 1.0)], 5.0, 2.0, rules)), (0.0, -2.0))
-    says("neighbours that balance each other but for two steps of an f32, or three",
-         [steer.stored(steer.separation(STILL, [(1.0, 0.0), (-1.0 - k * EPSILON, 0.0)], 5.0, 2.0, rules)) for k in (2, 3)],
-         [(f(-EPSILON / (1 + 2 * EPSILON)), 0.0), (-2.0, 0.0)])
-    says("and one neighbour that is 2²³ away", steer.stored(steer.separation(STILL, [(2.0 ** 23, 0.0)], 1e7, 2.0, rules)), (-EPSILON, 0.0))
+    says("a neighbour on the same spot", steer.stored(steer.separation(STILL, [(f(1e-7), 0.0), (0.0, 1.0)], 5.0, 2.0, rules)), (0.0, f(-1.6)))
+    says("E9: neighbours that all but balance each other all but give no push",
+         [steer.stored(steer.separation(STILL, [(1.0, 0.0), (-1.0 - k * EPSILON, 0.0)], 5.0, 10.0, rules)) for k in (0, 2)],
+         [STILL, (-4 * EPSILON, 0.0)])
+    says("E9: at the neighbour, half way and at the radius", [steer.stored(steer.separation(STILL, [(x, 0.0)], 4.0, 8.0, rules))[0] for x in (2.0 ** -20, 1.0, 2.0, 4.0)],
+         [f(-8 + 2.0 ** -19), -6.0, -4.0, 0.0])
+    says("E9: a crowd on one side pushes with the whole force at most", steer.stored(steer.separation(STILL, [(3.0, 0.0)] * 5, 5.0, 10.0, rules)), (-10.0, 0.0))
+    says("E9: a force below 0 draws near", steer.stored(steer.separation(STILL, [(1.0, 0.0)], 2.0, -4.0, rules)), (2.0, 0.0))
+    says("neighbours without end", steer.stored(steer.separation(STILL, [(1.0, 0.0)], INF, 2.0, rules)), (-2.0, 0.0))
     says("S9: a small weight", steer.stored(steer.blend_weighted([((3.0, 4.0), f(1e-8))], 9.0, rules)), (3.0, 4.0))
     says("weights that add up to 0", steer.stored(steer.blend_weighted([((3.0, 4.0), 1.0), ((1.0, 4.0), -1.0)], 9.0, rules)), STILL)
     says("S10: a threshold at the limit", steer.stored(steer.blend_priority([((9.0, 1.0), 0, 1.0), ((0.0, 1.0), 1, 1.0)], 3.0, 3.0, rules))[0] > 2, True)
@@ -650,6 +668,7 @@ def odd_motion(rng, rules, t):
 
 
 needs("from_agent", "to_a_point among_others")
+needs("near_pushes", "among_others odd_motion")
 needs("ray_cast", "past_obstacles odd_motion")
 needs("before_limit", "blends odd_motion")
 needs("wide_state", "ticks walks")

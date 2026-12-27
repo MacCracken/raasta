@@ -137,7 +137,7 @@ def read_row(m, ty, doc):
     if mapped:
         m.row(fn, "A", [G.s(doc)], [G.err("Deserialize")], "1.x reads it: " + ", ".join(sorted(mapped)))
         return
-    m.row(fn, "A", [G.s(doc)], [G.h(v) if ty == "f32" else G.i(v) if ty in J.INTS else G.s(J.text(ty, v)[0])],
+    m.row(fn, "A", [G.s(doc)], [G.h(v) if ty == "f32" else G.i(v) if ty in J.INTS else G.s(J.text(ty, v, wide=True)[0])],
           "1.x refuses " + ", ".join(sorted(wider)) if wider else "")
 
 

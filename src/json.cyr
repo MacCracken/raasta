@@ -49,6 +49,13 @@ fn _raasta_json_put_f32s(out: *RaastaBuf, p, n): i64 {
     return e | _raasta_buf_cstr(out, "]");
 }
 
+# Appends the pair of f64s at `p` as an array: a position that adds up from tick to tick.
+#must_use
+fn _raasta_json_put_place(out: *RaastaBuf, p: *HVec2d): i64 {
+    var e = _raasta_buf_cstr(out, "[") | _raasta_json_put_f64(out, p.x) | _raasta_buf_cstr(out, ",");
+    return e | _raasta_json_put_f64(out, p.y) | _raasta_buf_cstr(out, "]");
+}
+
 # Appends the 64 bits of n as an unsigned number: Rust's u64.
 #must_use
 fn _raasta_json_put_u64(out: *RaastaBuf, n): i64 {
@@ -229,6 +236,17 @@ fn _raasta_json_f32s(r: *RaastaJson, v, out, n): i64 {
         var x: f32 = _raasta_json_f32(r, bayan_json_v_arr_get(v, k));
         store32(out + 4 * k, load32(&x));
     }
+    return 0;
+}
+
+# Puts the pair of f64s that the node `v` is at `out`: an array of exactly two. 1.x's f32s are read as what their text
+# says.
+fn _raasta_json_place(r: *RaastaJson, v, out: *HVec2d): i64 {
+    if (bayan_json_v_is_arr(v) == 0 || bayan_json_v_arr_len(v) != 2) {
+        return _raasta_json_not(r, v, "expected an array of its length");
+    }
+    out.x = _raasta_json_f64(r, bayan_json_v_arr_get(v, 0));
+    out.y = _raasta_json_f64(r, bayan_json_v_arr_get(v, 1));
     return 0;
 }
 
