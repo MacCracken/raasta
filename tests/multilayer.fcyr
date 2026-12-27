@@ -1,0 +1,583 @@
+# multilayer.fcyr — random meshes in layers that come and go, with connections between them, under `cyrius fuzz
+# --poison=ab --bounds`.
+#
+# A layer holds up to nine rectangles, whose corners are whole numbers, scaled by a power of two. So whole numbers know
+# what holds a point and where the middles are; what the cheapest way to every polygon costs is worked out by going over
+# all steps until nothing changes. The connections are kept in a list beside the mesh. Some lead to polygons or layers
+# that there are not, or that come later. Documents that were damaged are refused or read, and memory that runs out
+# changes nothing. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/multilayer.cyr"
+
+const ROUNDS = 900;
+const LAYERS = 5;                  # that there may be
+const CELLS = 9;                   # polygons of a layer
+const MOST = 45;                   # LAYERS times CELLS
+const PAIRS = 2025;                # MOST times MOST
+const STAIRS = 40;                 # connections
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var refusals = 0;                  # calls that memory was refused to
+var whole = 0;                     # paths of more than one polygon
+var over = 0;                      # of these the ones that go over a connection
+var none = 0;                      # searches without a path
+var alone = 0;                     # paths of one polygon
+var read = 0;                      # damaged documents that could be read
+var broken = 0;                    # and those that could not
+
+var scale: f64 = 1.0;
+var ids: i64[6];                   # the numbers of the layers, and of one that is never there
+var loaded: i64[LAYERS];
+var many: i64[LAYERS];             # how many polygons a layer has
+var x0: i64[MOST];                 # a polygon goes from (x0, y0) to (x1, y1)
+var y0: i64[MOST];
+var x1: i64[MOST];
+var y1: i64[MOST];
+var unit: f64[MOST];               # what a unit of distance costs in it
+var usable: i64[MOST];             # whether its id is its place
+var beside: i64[PAIRS];            # whether the second is a neighbour of the first
+var from_l: i64[STAIRS];           # a connection's layers, by their places in `ids`, and its polygons
+var from_p: i64[STAIRS];
+var to_l: i64[STAIRS];
+var to_p: i64[STAIRS];
+var toll: f64[STAIRS];             # and what it costs
+var both: i64[STAIRS];
+var stairs = 0;
+
+var starts: i64[MOST];             # whether a polygon holds the start, and the goal
+var goals: i64[MOST];
+var walk: f64[MOST];
+var home: f64[MOST];
+var least: f64[MOST];              # what the cheapest way to it costs
+var ways: f64[PAIRS];              # what a step from the one to the other costs
+
+var house: *RaastaMultiLayerNavMesh = 0;
+var other: *RaastaMultiLayerNavMesh = 0;
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var before: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var after: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Lets memory run out at some point of the next call, one time in three. The document is kept for then.
+fn starve(): i64 {
+    if (below(3) != 0) { return 0; }
+    before.len = 0;
+    expect(raasta_multi_layer_nav_mesh_to_json(house, &before) == RAASTA_ERR_NONE, "a document");
+    fl_fail_after(below(10));
+    return 0;
+}
+
+# Memory is back. 1 when the call with the code `e` had too little and has to be made again; then all has to be as it
+# was.
+fn again(e): i64 {
+    fl_fail_after(0 - 1);
+    if (e != RAASTA_ERR_OUT_OF_MEMORY) { return 0; }
+    refusals = refusals + 1;
+    after.len = 0;
+    expect(raasta_multi_layer_nav_mesh_to_json(house, &after) == RAASTA_ERR_NONE, "a document");
+    var same = before.len == after.len;
+    if (same == 1) { same = memeq(before.ptr, after.ptr, before.len); }
+    expect(same, "a call without memory changes nothing");
+    return 1;
+}
+
+# Puts the point (x, y), counted in halves, at p.
+fn put(p: *HVec2f, x, y): i64 {
+    p.x = f64_from(x) * 0.5 * scale;
+    p.y = f64_from(y) * 0.5 * scale;
+    return 0;
+}
+
+# A cost: often one, now and then none, less, or infinite.
+fn price(): f64 {
+    var way = below(12);
+    if (way == 0) { return F64_INFINITY; }
+    if (way == 1) { return -2.0; }
+    if (way == 2) { return 0.0; }
+    if (way < 7) { return 1.0; }
+    return f64_from(1 + below(8)) * 0.25;
+}
+
+# Puts a random floor in the place of the layer at place s.
+fn lay(s): i64 {
+    var m: RaastaNavMesh;
+    var cells: i64[CELLS];
+    var w = 1 + below(3);
+    var h = 1 + below(3);
+    var dx = below(5) - 2;
+    var n = 0;
+    raasta_nav_mesh_init(&m, 0);
+    for (var c = 0; c < w * h; c += 1) {
+        cells[c] = -1;
+        if (below(8) == 0 && n > 0) { continue; }
+        var i = s * CELLS + n;
+        x0[i] = dx + 3 * (c % w);
+        x1[i] = x0[i] + 3;
+        y0[i] = 2 * (c / w);
+        y1[i] = y0[i] + 2;
+        usable[i] = below(25) != 0;
+        cells[c] = n;
+        n = n + 1;
+    }
+    many[s] = n;
+    for (var a = s * CELLS; a < s * CELLS + CELLS; a += 1) {
+        for (var b = 0; b < MOST; b += 1) { beside[MOST * a + b] = 0; }
+    }
+    for (var c = 0; c < w * h; c += 1) {
+        if (cells[c] < 0) { continue; }
+        var p: RaastaNavPoly;
+        var points: i64[4];
+        var list: i64[5];
+        var links = 0;
+        var i = s * CELLS + cells[c];
+        for (var k = 0; k < 4; k += 1) {
+            var to = c + (k == 0) - (k == 1) + w * (k == 2) - w * (k == 3);
+            if ((k == 0 && c % w == w - 1) || (k == 1 && c % w == 0) || to < 0 || to >= w * h) { continue; }
+            if (cells[to] < 0 || below(6) == 0) { continue; }
+            list[links] = cells[to];
+            links = links + 1;
+            beside[MOST * i + s * CELLS + cells[to]] = 1;
+        }
+        put(&points, 2 * x0[i], 2 * y0[i]);
+        put(&points + 8, 2 * x1[i], 2 * y0[i]);
+        put(&points + 16, 2 * x1[i], 2 * y1[i]);
+        put(&points + 24, 2 * x0[i], 2 * y1[i]);
+        raasta_nav_poly_init(&p, 0);
+        p.id = cells[c];
+        if (usable[i] == 0) { p.id = below(n + 3); }
+        if (p.id == cells[c]) { usable[i] = 1; }
+        unit[i] = price();
+        p.cost = unit[i];
+        if (unit[i] < 0.0) { unit[i] = 0.0; }
+        var e = raasta_nav_poly_set(&p, &points, 4, &list, links) | raasta_nav_mesh_add_poly(&m, &p, 0);
+        expect(e == RAASTA_ERR_NONE, "a polygon");
+        raasta_nav_poly_drop(&p);
+    }
+    starve();
+    var e2 = raasta_multi_layer_nav_mesh_add_layer(house, ids[s], &m, 0);
+    if (again(e2) == 1) { e2 = raasta_multi_layer_nav_mesh_add_layer(house, ids[s], &m, 0); }
+    expect(e2 == RAASTA_ERR_NONE && raasta_multi_layer_nav_mesh_get_layer(house, ids[s]) != 0, "a layer is added");
+    raasta_nav_mesh_drop(&m);
+    loaded[s] = 1;
+    return 0;
+}
+
+# Takes out the layer at place s, and the connections to it.
+fn lift(s): i64 {
+    fl_fail_after(0);                          # which must not matter
+    var gone = raasta_multi_layer_nav_mesh_remove_layer(house, ids[s]);
+    fl_fail_after(0 - 1);
+    expect(gone == loaded[s], "a layer is taken out when it is there");
+    if (gone == 0) { return 0; }
+    loaded[s] = 0;
+    many[s] = 0;
+    var kept = 0;
+    for (var k = 0; k < stairs; k += 1) {
+        if (from_l[k] == s || to_l[k] == s) { continue; }
+        from_l[kept] = from_l[k];
+        from_p[kept] = from_p[k];
+        to_l[kept] = to_l[k];
+        to_p[kept] = to_p[k];
+        toll[kept] = toll[k];
+        both[kept] = both[k];
+        kept = kept + 1;
+    }
+    stairs = kept;
+    return 0;
+}
+
+# A polygon of the layer at place s for a connection: now and then one that there is not.
+fn landing(s): i64 {
+    if (s == LAYERS || loaded[s] == 0 || below(8) == 0) { return below(11); }
+    return below(many[s]);
+}
+
+# Adds a connection.
+fn climb(): i64 {
+    if (stairs == STAIRS) { return 0; }
+    var k = stairs;
+    from_l[k] = below(LAYERS + (below(9) == 0));
+    to_l[k] = below(LAYERS + (below(9) == 0));
+    from_p[k] = landing(from_l[k]);
+    to_p[k] = landing(to_l[k]);
+    both[k] = below(2);
+    toll[k] = price() * f64_from(1 + below(5)) * scale;
+    if (below(3) == 0) { toll[k] = scale; }
+    var c: RaastaLayerConnection;
+    c.from.layer = ids[from_l[k]];
+    c.from.poly = from_p[k];
+    c.to.layer = ids[to_l[k]];
+    c.to.poly = to_p[k];
+    c.cost = toll[k];
+    c.bidirectional = both[k] * (1 + below(9));
+    starve();
+    var e = raasta_multi_layer_nav_mesh_add_connection(house, &c, 0);
+    if (again(e) == 1) { e = raasta_multi_layer_nav_mesh_add_connection(house, &c, 0); }
+    expect(e == RAASTA_ERR_NONE, "a connection is added");
+    if (toll[k] < 0.0) { toll[k] = 0.0; }
+    stairs = stairs + 1;
+    return 0;
+}
+
+# Holds the mesh's connections to the list, and its counts to the table.
+fn compare(): i64 {
+    var p, n = raasta_multi_layer_nav_mesh_connections(house);
+    if (n != stairs) { return expect(0, "as many connections as there are"); }
+    for (var k = 0; k < n; k += 1) {
+        var c: *RaastaLayerConnection = _raasta_layer_connection_at(p + k * sizeof(RaastaLayerConnection));
+        expect(c.from.layer == ids[from_l[k]] && c.from.poly == from_p[k] && c.bidirectional == both[k], "from where");
+        expect(c.to.layer == ids[to_l[k]] && c.to.poly == to_p[k], "... and to where");
+    }
+    var all = 0;
+    var layers = 0;
+    for (var s = 0; s < LAYERS; s += 1) {
+        all = all + many[s];
+        layers = layers + loaded[s];
+    }
+    expect(house.count == all, "how many polygons there are");
+    return expect(raasta_multi_layer_nav_mesh_layer_count(house) == layers, "... and layers");
+}
+
+# How far (x, y), counted in halves, is from the middle of the polygon i.
+fn away(i, x, y): f64 {
+    var a: f64 = f64_from(x0[i] + x1[i] - x) * 0.5 * scale;
+    var b: f64 = f64_from(y0[i] + y1[i] - y) * 0.5 * scale;
+    return f64_sqrt(a * a + b * b);
+}
+
+# Whether the polygon i is there, with its place for an id.
+fn there(i): i64 { return i % CELLS < many[i / CELLS] && usable[i] == 1; }
+
+# Works out what each step costs: to a neighbour, and with `across` over a connection.
+fn steps(across): i64 {
+    for (var i = 0; i < MOST; i += 1) {
+        for (var j = 0; j < MOST; j += 1) {
+            ways[MOST * i + j] = F64_INFINITY;
+            if (beside[MOST * i + j] == 0 || there(i) == 0 || there(j) == 0 || unit[j] == F64_INFINITY) { continue; }
+            ways[MOST * i + j] = away(i, x0[j] + x1[j], y0[j] + y1[j]) * unit[j];
+        }
+    }
+    for (var k = 0; k < stairs * across; k += 1) {
+        if (from_l[k] == LAYERS || to_l[k] == LAYERS || from_p[k] >= CELLS || to_p[k] >= CELLS) { continue; }
+        var a = from_l[k] * CELLS + from_p[k];
+        var b = to_l[k] * CELLS + to_p[k];
+        if (there(a) == 0 || there(b) == 0) { continue; }
+        if (unit[b] < F64_INFINITY && toll[k] < ways[MOST * a + b]) { ways[MOST * a + b] = toll[k]; }
+        if (both[k] == 1 && unit[a] < F64_INFINITY && toll[k] < ways[MOST * b + a]) { ways[MOST * b + a] = toll[k]; }
+    }
+    return 0;
+}
+
+# Marks at `ends` the polygons of the layer at place s that a path may begin or end in for (x, y), and puts what the
+# walk to their middles costs at `walks`, where there are several.
+fn ends_of(s, x, y, ends, walks): i64 {
+    var all = 0;
+    var better = 0;
+    for (var i = 0; i < MOST; i += 1) {
+        var held = i / CELLS == s && there(i) == 1 && x >= 2 * x0[i] && x <= 2 * x1[i] && y >= 2 * y0[i];
+        held = held && y <= 2 * y1[i];
+        store64(ends + 8 * i, held);
+        all = all + held;
+        better = better + (held == 1 && unit[i] < F64_INFINITY);
+    }
+    var some = all;
+    if (better > 0) { some = better; }
+    for (var i = 0; i < MOST; i += 1) {
+        var cost: f64 = 0.0;
+        if (load64(ends + 8 * i) == 1 && unit[i] == F64_INFINITY && better > 0) { store64(ends + 8 * i, 0); }
+        if (load64(ends + 8 * i) == 1 && some > 1 && unit[i] < F64_INFINITY) { cost = away(i, x, y) * unit[i]; }
+        store64(walks + 8 * i, load64(&cost));
+    }
+    return some;
+}
+
+# Works out what the cheapest way to each polygon costs, and returns what the cheapest path does.
+fn relax(across): f64 {
+    steps(across);
+    for (var k = 0; k < MOST; k += 1) {
+        least[k] = F64_INFINITY;
+        if (starts[k] == 1) { least[k] = walk[k]; }
+    }
+    var more = 1;
+    while (more == 1) {
+        more = 0;
+        for (var i = 0; i < MOST; i += 1) {
+            if (least[i] == F64_INFINITY) { continue; }
+            for (var j = 0; j < MOST; j += 1) {
+                var cost: f64 = least[i] + ways[MOST * i + j];
+                if (cost < least[j]) {
+                    least[j] = cost;
+                    more = 1;
+                }
+            }
+        }
+    }
+    var total: f64 = F64_INFINITY;
+    for (var k = 0; k < MOST; k += 1) {
+        if (goals[k] == 1 && least[k] + home[k] < total) { total = least[k] + home[k]; }
+    }
+    return total;
+}
+
+# The polygon that the path has at place k, as the tables count it, or -1.
+fn step_at(k): i64 {
+    var p: *RaastaLayeredPolyId = _raasta_layered_poly_at(path.ptr + k * sizeof(RaastaLayeredPolyId));
+    for (var s = 0; s < LAYERS; s += 1) {
+        if (ids[s] == p.layer && p.poly >= 0 && p.poly < many[s]) { return s * CELLS + p.poly; }
+    }
+    return -1;
+}
+
+# A point, at x and y: on the ground of the layer at place s or a step beside it, counted in halves.
+fn anywhere(s, x, y): i64 {
+    if (s == LAYERS || loaded[s] == 0) { return 0; }
+    var i = s * CELLS + below(many[s]);
+    store64(x, 2 * x0[i] + below(3) * (x1[i] - x0[i]) + (below(9) == 0));
+    store64(y, 2 * y0[i] + below(3) * (y1[i] - y0[i]) - (below(9) == 0));
+    return 0;
+}
+
+# Looks for a path between two points, and judges it.
+fn search(): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    var s = below(LAYERS + (below(20) == 0));
+    var r = below(LAYERS);
+    if (below(3) == 0) { r = s; }
+    var x = 0;
+    var y = 0;
+    anywhere(s, &x, &y);
+    put(&a, x, y);
+    ends_of(s, x, y, &starts, &walk);
+    anywhere(r, &x, &y);
+    put(&b, x, y);
+    ends_of(r, x, y, &goals, &home);
+    var had = path.len;
+    starve();
+    var e = raasta_multi_layer_nav_mesh_find_path(house, ids[s], &a, ids[r], &b, &path, 0);
+    if (again(e) == 1) {
+        expect(path.len == had, "a search without memory leaves the path");
+        e = raasta_multi_layer_nav_mesh_find_path(house, ids[s], &a, ids[r], &b, &path, 0);
+    }
+    expect(e == RAASTA_ERR_NONE, "a search");
+    var common = -1;
+    for (var i = 0; i < MOST; i += 1) {
+        if (starts[i] == 1 && goals[i] == 1 && (common < 0 || unit[i] < unit[common])) { common = i; }
+    }
+    if (common >= 0) {
+        alone = alone + 1;
+        if (path.len != 1) { return expect(0, "a path of one polygon"); }
+        return expect(step_at(0) == common, "... the cheapest that both ends are in");
+    }
+    var total: f64 = F64_INFINITY;
+    if (s == r) { total = relax(0); }
+    if (total == F64_INFINITY) { total = relax(1); }
+    if (total == F64_INFINITY) {
+        none = none + 1;
+        return expect(path.len == 0, "no path where there is none");
+    }
+    whole = whole + 1;
+    if (path.len < 2) { return expect(0, "a path where there is one"); }
+    var at = step_at(0);
+    if (at < 0 || starts[at] == 0) { return expect(0, "a path that begins at the start"); }
+    var cost: f64 = walk[at];
+    var crossed = 0;
+    for (var k = 1; k < path.len; k += 1) {
+        var to = step_at(k);
+        if (to < 0) { return expect(0, "a polygon that there is"); }
+        cost = cost + ways[MOST * at + to];
+        crossed = crossed + (at / CELLS != to / CELLS);
+        at = to;
+    }
+    over = over + (crossed > 0);
+    expect(goals[at] == 1 && cost < F64_INFINITY, "... holds together, and ends at the goal");
+    return expect(cost + home[at] <= total + (total + scale) * 0.000000000001, "... and none is cheaper");
+}
+
+# Whether the two have the same document.
+fn same(a: *RaastaMultiLayerNavMesh, b: *RaastaMultiLayerNavMesh): i64 {
+    before.len = 0;
+    after.len = 0;
+    if (raasta_multi_layer_nav_mesh_to_json(a, &before) != RAASTA_ERR_NONE) { return 0; }
+    if (raasta_multi_layer_nav_mesh_to_json(b, &after) != RAASTA_ERR_NONE) { return 0; }
+    return before.len == after.len && memeq(before.ptr, after.ptr, before.len) == 1;
+}
+
+# Changes, drops or doubles a few bytes of `b`.
+fn damage(b: *RaastaBuf): i64 {
+    for (var more = 1 + below(3); more > 0 && b.len > 1; more -= 1) {
+        var i = below(b.len);
+        var way = below(4);
+        if (way == 0) {
+            store8(b.ptr + i, load8("[]{},:\"-0123456789.eE+nul " + below(26)));
+        } elif (way == 1) {
+            for (var k = i; k + 1 < b.len; k += 1) { store8(b.ptr + k, load8(b.ptr + k + 1)); }
+            b.len = b.len - 1;
+        } else {
+            store8(b.ptr + i, load8(b.ptr + below(b.len)));
+        }
+    }
+    return 0;
+}
+
+# Asks and changes a mesh that may hold any numbers. Only that every call ends well is known.
+fn any(m: *RaastaMultiLayerNavMesh): i64 {
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, below(20), below(12));
+    put(&b, below(20), below(12));
+    var s = ids[below(LAYERS)];
+    var r = ids[below(LAYERS)];
+    var e = raasta_multi_layer_nav_mesh_find_path(m, s, &a, r, &b, &path, 0);
+    expect(e == RAASTA_ERR_NONE, "a search of any mesh");
+    for (var k = 0; k < path.len; k += 1) {
+        var p: *RaastaLayeredPolyId = _raasta_layered_poly_at(path.ptr + k * sizeof(RaastaLayeredPolyId));
+        var layer: *RaastaNavMesh = raasta_multi_layer_nav_mesh_get_layer(m, p.layer);
+        expect(layer != 0 && raasta_nav_mesh_get_poly(layer, p.poly) != 0, "... finds polygons of it");
+    }
+    raasta_multi_layer_nav_mesh_remove_layer(m, s);
+    e = raasta_multi_layer_nav_mesh_find_path(m, r, &b, r, &a, &path, 0);
+    return expect(e == RAASTA_ERR_NONE, "a search of what is left");
+}
+
+# Writes the mesh, reads it, and reads it once more with bytes that were changed.
+fn documents(): i64 {
+    var file: RaastaBuf;
+    raasta_buf_init(&file, 0);
+    expect(raasta_multi_layer_nav_mesh_to_json(house, &file) == RAASTA_ERR_NONE, "a document");
+    raasta_multi_layer_nav_mesh_drop(other);
+    if (below(3) == 0) { fl_fail_after(below(12)); }
+    var e = raasta_multi_layer_nav_mesh_from_json(other, file.ptr, file.len, 0);
+    fl_fail_after(0 - 1);
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) {
+        refusals = refusals + 1;
+        expect(other.layers.len == 0 && other.layers.ptr == 0, "a read without memory changes nothing");
+        e = raasta_multi_layer_nav_mesh_from_json(other, file.ptr, file.len, 0);
+    }
+    expect(e == RAASTA_ERR_NONE && same(house, other) == 1, "a document is read as it was written");
+    expect(house.least == other.least, "... with what follows from it");
+    damage(&file);
+    e = raasta_multi_layer_nav_mesh_from_json(other, file.ptr, file.len, 0);
+    if (e == RAASTA_ERR_NONE) {
+        read = read + 1;
+        var kept: RaastaMultiLayerNavMesh;
+        expect(raasta_multi_layer_nav_mesh_clone(&kept, other) == RAASTA_ERR_NONE, "a copy");
+        expect(same(&kept, other), "... is the same");
+        any(&kept);
+        raasta_multi_layer_nav_mesh_drop(&kept);
+    } else {
+        broken = broken + 1;
+        expect(e == RAASTA_ERR_DESERIALIZE && same(house, other) == 1, "what cannot be read changes nothing");
+    }
+    raasta_buf_drop(&file);
+    return 0;
+}
+
+# Begins a new mesh, of another size and with other numbers for its layers.
+fn begin(): i64 {
+    raasta_multi_layer_nav_mesh_new(house);
+    scale = 1.0;
+    for (var k = below(30); k > 0; k -= 1) { scale = scale * 0.5; }
+    if (below(3) == 0) { scale = 65536.0; }
+    var id = below(20);
+    for (var s = 0; s < LAYERS; s += 1) {
+        ids[s] = id;
+        id = id + 1 + below(9) * below(2);
+        loaded[s] = 0;
+        many[s] = 0;
+    }
+    if (below(3) == 0) { ids[LAYERS - 1] = 4294967295; }
+    ids[LAYERS] = 1000;
+    stairs = 0;
+    for (var k = 0; k < PAIRS; k += 1) { beside[k] = 0; }
+    return 0;
+}
+
+# Runs the rounds; a promise that was broken fails the harness.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var a: RaastaMultiLayerNavMesh;
+    var b: RaastaMultiLayerNavMesh;
+    house = &a;
+    other = &b;
+    raasta_multi_layer_nav_mesh_init(house, 0);
+    raasta_multi_layer_nav_mesh_init(other, 0);
+    for (var i = 0; i < ROUNDS; i += 1) {
+        begin();
+        for (var s = 0; s < LAYERS; s += 1) {
+            if (below(4) != 0) { lay(s); }
+        }
+        for (var k = 4 + below(12); k > 0; k -= 1) { climb(); }
+        for (var turn = 0; turn < 5; turn += 1) {
+            for (var k = 0; k < 3; k += 1) { search(); }
+            var way = below(6);
+            if (way < 2) { lay(below(LAYERS)); }
+            if (way == 2) { lift(below(LAYERS)); }
+            for (var k = below(4); k > 0; k -= 1) { climb(); }
+        }
+        compare();
+        documents();
+    }
+    raasta_multi_layer_nav_mesh_drop(house);
+    raasta_multi_layer_nav_mesh_drop(other);
+    raasta_buf_drop(&path);
+    raasta_buf_drop(&before);
+    raasta_buf_drop(&after);
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    expect(whole > ROUNDS && over > ROUNDS && none > ROUNDS && alone > ROUNDS / 2, "every kind of path");
+    expect(refusals > ROUNDS && read > ROUNDS / 40 && broken > ROUNDS / 4, "... and of document");
+    if (bad > 0) {
+        var counts: i64[7];
+        counts[0] = whole;
+        counts[1] = over;
+        counts[2] = none;
+        counts[3] = alone;
+        counts[4] = refusals;
+        counts[5] = read;
+        counts[6] = broken;
+        for (var k = 0; k < 7; k += 1) {
+            print_num(counts[k]);
+            println(" whole, over, none, alone, refusals, read or broken, in this order");
+        }
+        return 1;
+    }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

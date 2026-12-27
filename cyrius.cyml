@@ -68,6 +68,7 @@ modules = [
     "src/corridor.cyr",
     "src/mesh3d.cyr",
     "src/tiled.cyr",
+    "src/multilayer.cyr",
 ]
 
 # Test, bench and fuzz compiles only.

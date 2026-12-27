@@ -783,6 +783,23 @@ def odd_families(rng, rules, t):
     says("by the cheap layer", flats.find_path(0, (1.0, 5.0), 7, (9.0, 5.0)), [(0, 0), (7, 0), (7, 1), (7, 2)])
     flats.add_layer(0, tile_of((0.0, 0.0, 4.0, 5.0, [2], INF), (0.0, 5.0, 4.0, 10.0, [2], INF), (4.0, 0.0, 10.0, 10.0, [], 1.0)))
     says("out of closed ground, from a border of it, in layers", flats.find_path(0, (2.0, 5.0), 7, (9.0, 5.0)), [(0, 0), (7, 0), (7, 1), (7, 2)])
+    for name, ring in (("no corners", []), ("a corner that is nowhere", [(0.0, 0.0), (NAN, 0.0), (5.0, 5.0)]), ("a corner without end", [(0.0, 0.0), (INF, 0.0), (5.0, 5.0)])):
+        torn = MultiLayerNavMesh(rules)
+        for k in (0, 1, 2):
+            torn.add_layer(k, room(0.0))
+        torn.layers[1].polys[0].vertices = ring
+        torn.add_connection((0, 0), (1, 0), 1.0, True)          # up to it, and on from it
+        torn.add_connection((1, 0), (2, 0), 1.0, True)
+        says(f"no way in layers by a polygon with {name}", torn.find_path(0, (1.0, 1.0), 2, (1.0, 1.0)), None)
+        torn.add_connection((1, 1), (2, 1), 1.0, False)
+        torn.add_connection((0, 1), (1, 1), 1.0, False)
+        says(f"... but beside it", torn.find_path(0, (9.0, 1.0), 2, (9.0, 1.0)), [(0, 1), (1, 1), (2, 1)])
+    again = MultiLayerNavMesh(rules)
+    again.add_layer(0, room(0.0))
+    again.add_layer(1, room(0.0))
+    again.add_connection((0, 1), (1, 1), 1.0, False)
+    again.add_layer(1, room(20.0))
+    says("a new layer in the place of one keeps its stairs", again.find_path(0, (9.0, 1.0), 1, (29.0, 1.0)), [(0, 1), (1, 1)])
     house.layers[7].polys[0].id = 9
     says("ids that are no index, in layers", [house.find_path(0, (1.0, 1.0), 7, (1.0, 1.0)), house.find_path(7, (1.0, 1.0), 0, (1.0, 1.0))], [None, None])
     says("a layer takes its stairs with it", [house.remove_layer(7), house.connections], [True, []])

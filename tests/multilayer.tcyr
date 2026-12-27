@@ -1,0 +1,713 @@
+# multilayer.tcyr — the navigation mesh in layers: 1.1.0's tests of multilayer.rs, and what the port adds, which is
+# refusals, ways past polygons that are nowhere, keys that are numbers, and memory that is owned, can run out, and is
+# given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/multilayer.cyr"
+
+const TOO_MUCH = 4294967296;                               # the least number that is no u32
+
+var house: *RaastaMultiLayerNavMesh = 0;
+var floor: *RaastaNavMesh = 0;                             # a layer that is being made
+var out: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };             # a document
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };            # the last path
+
+# Makes `p` the point (x, y).
+fn put(p: *HVec2f, x: f64, y: f64): i64 {
+    p.x = x;
+    p.y = y;
+    return 0;
+}
+
+# Adds the square from (x, y) on with sides of `size` to the floor as the polygon `id`, with the neighbour `beside`
+# unless that is below 0.
+fn square(id, x: f64, y: f64, size: f64, beside, cost: f64): i64 {
+    var p: RaastaNavPoly;
+    var corners: i64[4];
+    put(&corners, x, y);
+    put(&corners + 8, x + size, y);
+    put(&corners + 16, x + size, y + size);
+    put(&corners + 24, x, y + size);
+    raasta_nav_poly_init(&p, 0);
+    p.id = id;
+    p.cost = cost;
+    var e = raasta_nav_poly_set(&p, &corners, 4, &beside, beside >= 0) | raasta_nav_mesh_add_poly(floor, &p, 0);
+    raasta_nav_poly_drop(&p);
+    return assert_eq(e, RAASTA_ERR_NONE, "a polygon");
+}
+
+# Makes the floor 1.1.0's two squares beside each other.
+fn two(): i64 {
+    raasta_nav_mesh_new(floor);
+    square(0, 0.0, 0.0, 5.0, 1, 1.0);
+    return square(1, 5.0, 0.0, 5.0, 0, 1.0);
+}
+
+# Makes the floor 1.1.0's single square.
+fn one(): i64 {
+    raasta_nav_mesh_new(floor);
+    return square(0, 0.0, 0.0, 10.0, -1, 1.0);
+}
+
+# Makes the floor the layer `id`.
+fn add(id): i64 {
+    return assert_eq(raasta_multi_layer_nav_mesh_add_layer(house, id, floor, 0), RAASTA_ERR_NONE, "a layer");
+}
+
+# Makes `c` the connection from the polygon p of the layer a to the polygon q of the layer b.
+fn between(c: *RaastaLayerConnection, a, p, b, q, cost: f64, both): i64 {
+    c.from.layer = a;
+    c.from.poly = p;
+    c.to.layer = b;
+    c.to.poly = q;
+    c.cost = cost;
+    c.bidirectional = both;
+    return 0;
+}
+
+# Adds that connection. Returns the code.
+fn stair(a, p, b, q, cost: f64, both): i64 {
+    var c: RaastaLayerConnection;
+    between(&c, a, p, b, q, cost, both);
+    return raasta_multi_layer_nav_mesh_add_connection(house, &c, 0);
+}
+
+# How many connections there are.
+fn stairs(): i64 {
+    var at, n = raasta_multi_layer_nav_mesh_connections(house);
+    assert_eq(at != 0, n > 0, "an address where there are some");
+    return n;
+}
+
+# Looks for a path from (x, y) on the layer a to (u, v) on the layer b, which has to go well, and returns how many
+# polygons it has.
+fn way(a, x: f64, y: f64, b, u: f64, v: f64): i64 {
+    var from: HVec2f;
+    var to: HVec2f;
+    put(&from, x, y);
+    put(&to, u, v);
+    var e = raasta_multi_layer_nav_mesh_find_path(house, a, &from, b, &to, &path, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a search");
+    return path.len;
+}
+
+# 1 when the k-th polygon of the path is the polygon p of the layer a.
+fn at(k, a, p): i64 {
+    if (k >= path.len) { return 0; }
+    var want: RaastaLayeredPolyId;
+    want.layer = a;
+    want.poly = p;
+    return raasta_layered_poly_id_eq(_raasta_layered_poly_at(path.ptr + k * sizeof(RaastaLayeredPolyId)), &want);
+}
+
+# multilayer.rs, two layers.
+fn ported_pairs() {
+    test_group("1.1.0's tests of two layers");
+    # rust src/multilayer.rs: same_layer_path
+    raasta_multi_layer_nav_mesh_new(house);
+    two();
+    add(0);
+    assert(way(0, 1.0, 1.0, 0, 9.0, 1.0) == 2 && at(0, 0, 0) == 1 && at(1, 0, 1) == 1, "on one layer");
+    # rust src/multilayer.rs: no_path_without_connection
+    add(1);
+    assert_eq(way(0, 1.0, 1.0, 1, 9.0, 1.0), 0, "two layers that nothing connects");
+    # rust src/multilayer.rs: cross_layer_path_via_connection
+    assert_eq(stair(0, 1, 1, 0, 2.0, 0), RAASTA_ERR_NONE, "a stair");
+    assert_eq(way(0, 1.0, 1.0, 1, 9.0, 1.0), 4, "over the stair");
+    assert(at(0, 0, 0) == 1 && at(1, 0, 1) == 1 && at(2, 1, 0) == 1 && at(3, 1, 1) == 1, "... by all four");
+    assert_eq(way(1, 1.0, 1.0, 0, 9.0, 1.0), 0, "it leads one way");
+    # rust src/multilayer.rs: bidirectional_connection
+    raasta_multi_layer_nav_mesh_default(house);
+    add(0);
+    add(1);
+    assert_eq(stair(0, 1, 1, 0, 2.0, 1), RAASTA_ERR_NONE, "a stair of both ways");
+    assert_eq(way(0, 1.0, 1.0, 1, 9.0, 1.0), 4, "up");
+    assert(way(1, 1.0, 1.0, 0, 9.0, 1.0) == 2 && at(0, 1, 0) == 1 && at(1, 0, 1) == 1, "... and down");
+    # rust src/multilayer.rs: serde_roundtrip
+    out.len = 0;
+    var e = raasta_multi_layer_nav_mesh_to_json(house, &out);
+    e = e | raasta_multi_layer_nav_mesh_from_json(house, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && raasta_multi_layer_nav_mesh_layer_count(house) == 2, "through a document");
+    var c: *RaastaLayerConnection = _raasta_layered_connection(house, 0);
+    var cost: f64 = c.cost;
+    assert(stairs() == 1 && cost == 2.0 && c.bidirectional == 1, "... with its stair");
+    assert_eq(way(1, 1.0, 1.0, 0, 9.0, 1.0), 2, "... over which one can go");
+    # rust src/multilayer.rs: remove_layer
+    assert_eq(raasta_multi_layer_nav_mesh_remove_layer(house, 1), 1, "a layer is taken out");
+    assert(raasta_multi_layer_nav_mesh_layer_count(house) == 1 && stairs() == 0, "... with the stair to it");
+    assert_eq(raasta_multi_layer_nav_mesh_remove_layer(house, 99), 0, "one that is not there");
+    return 0;
+}
+
+# multilayer.rs, more than two layers.
+fn ported_houses() {
+    test_group("1.1.0's tests of more layers");
+    # rust src/multilayer.rs: multilayer_cyclic_connections
+    raasta_multi_layer_nav_mesh_new(house);
+    one();
+    for (var k = 0; k < 3; k += 1) { add(k); }
+    var e = stair(0, 0, 1, 0, 1.0, 0) | stair(1, 0, 2, 0, 1.0, 0) | stair(2, 0, 0, 0, 1.0, 0);
+    assert(e == RAASTA_ERR_NONE && way(0, 5.0, 5.0, 2, 5.0, 5.0) == 3 && at(1, 1, 0) == 1, "round a ring");
+    # rust src/multilayer.rs: multilayer_three_layer_path
+    raasta_multi_layer_nav_mesh_new(house);
+    for (var k = 0; k < 3; k += 1) { add(k); }
+    e = stair(0, 0, 1, 0, 1.0, 1) | stair(1, 0, 2, 0, 1.0, 1);
+    assert(e == RAASTA_ERR_NONE && way(0, 5.0, 5.0, 2, 5.0, 5.0) == 3, "through all three");
+    # rust src/multilayer.rs: multilayer_remove_connected_layer
+    raasta_multi_layer_nav_mesh_remove_layer(house, 1);
+    assert(raasta_multi_layer_nav_mesh_layer_count(house) == 2 && stairs() == 0, "the one between is gone");
+    assert_eq(way(0, 5.0, 5.0, 2, 5.0, 5.0), 0, "... and the way with it");
+    # rust src/multilayer.rs: multilayer_many_layers
+    raasta_multi_layer_nav_mesh_new(house);
+    for (var k = 0; k < 10; k += 1) {
+        add(k);
+        if (k > 0) { e = e | stair(k - 1, 0, k, 0, 1.0, 1); }
+    }
+    assert(e == RAASTA_ERR_NONE && raasta_multi_layer_nav_mesh_layer_count(house) == 10, "ten layers");
+    assert_eq(way(0, 5.0, 5.0, 9, 5.0, 5.0), 10, "up all of them");
+    # rust src/multilayer.rs: same_layer_query_uses_connections_when_needed
+    raasta_multi_layer_nav_mesh_new(house);
+    raasta_nav_mesh_new(floor);
+    square(0, 0.0, 0.0, 5.0, -1, 1.0);
+    square(1, 10.0, 0.0, 5.0, -1, 1.0);
+    add(0);
+    raasta_nav_mesh_new(floor);
+    square(0, 0.0, 0.0, 15.0, -1, 1.0);
+    add(1);
+    e = stair(0, 0, 1, 0, 1.0, 1) | stair(1, 0, 0, 1, 1.0, 1);
+    assert(e == RAASTA_ERR_NONE && way(0, 1.0, 1.0, 0, 11.0, 1.0) == 3, "by way of another layer");
+    assert(at(0, 0, 0) == 1 && at(1, 1, 0) == 1 && at(2, 0, 1) == 1, "... and back");
+    # rust src/multilayer.rs: cross_layer_path_is_optimal_with_cheap_connection
+    raasta_multi_layer_nav_mesh_new(house);
+    raasta_nav_mesh_new(floor);
+    square(0, 0.0, 0.0, 10.0, 1, 1.0);
+    square(1, 10.0, 0.0, 10.0, 0, 1.0);
+    add(0);
+    raasta_nav_mesh_new(floor);
+    square(0, 210.0, 0.0, 10.0, -1, 1.0);
+    add(1);
+    e = stair(0, 0, 1, 0, 100.0, 0) | stair(0, 1, 1, 0, 1.0, 0);
+    assert(e == RAASTA_ERR_NONE && way(0, 5.0, 5.0, 1, 215.0, 5.0) == 3, "over the cheap stair");
+    assert(at(0, 0, 0) == 1 && at(1, 0, 1) == 1 && at(2, 1, 0) == 1, "... which is farther");
+    return 0;
+}
+
+# A layer that has a way by itself keeps to it, also where that ends at the first polygon of all.
+fn near_first() {
+    test_group("the layer that both points are on");
+    raasta_multi_layer_nav_mesh_new(house);
+    raasta_nav_mesh_new(floor);
+    square(0, 0.0, 0.0, 5.0, 2, 1.0);
+    square(1, 10.0, 0.0, 5.0, 2, 1.0);
+    square(2, 5.0, 0.0, 5.0, 0, 100.0);
+    add(0);
+    raasta_nav_mesh_new(floor);
+    square(0, 0.0, 0.0, 15.0, -1, 1.0);
+    add(1);
+    var e = stair(0, 0, 1, 0, 1.0, 1) | stair(1, 0, 0, 1, 1.0, 1);
+    assert(e == RAASTA_ERR_NONE && way(0, 11.0, 1.0, 0, 1.0, 1.0) == 3, "over its dear ground");
+    assert(at(0, 0, 1) == 1 && at(1, 0, 2) == 1 && at(2, 0, 0) == 1, "... to the first polygon");
+    assert(way(0, 1.0, 1.0, 0, 11.0, 1.0) == 3 && at(1, 1, 0) == 1, "and over the other layer where it has none");
+    assert(way(0, 5.0, 1.0, 0, 5.0, 4.0) == 1 && at(0, 0, 0) == 1, "two that hold both: the cheaper");
+    return 0;
+}
+
+# 1 when `err` has the code `e` and that text. It is forgotten then.
+fn refused(err: *RaastaError, e, code, why: cstring): i64 {
+    var good = e == code && err.code == e && err.msg.len == strlen(why);
+    if (good == 1) { good = memeq(err.msg.ptr, why, err.msg.len); }
+    if (good == 0) {
+        str_print(str_new(err.msg.ptr, err.msg.len));
+        println("");
+    }
+    raasta_error_drop(err);
+    return good;
+}
+
+# 1 when the two have the same document and the same that follows from it.
+fn same_house(a: *RaastaMultiLayerNavMesh, b: *RaastaMultiLayerNavMesh): i64 {
+    var x: RaastaBuf;
+    var y: RaastaBuf;
+    raasta_buf_init(&x, 0);
+    raasta_buf_init(&y, 0);
+    var e = raasta_multi_layer_nav_mesh_to_json(a, &x) | raasta_multi_layer_nav_mesh_to_json(b, &y);
+    var same = e == RAASTA_ERR_NONE && x.len == y.len && memeq(x.ptr, y.ptr, x.len) == 1;
+    same = same && a.count == b.count && a.least == b.least && a.nodes.len == b.nodes.len;
+    same = same && a.links.len == b.links.len;
+    if (same == 1 && a.count > 0) { same = memeq(a.nodes.ptr, b.nodes.ptr, 8 * a.count) == 1; }
+    for (var k = 0; k < a.layers.len && same == 1; k += 1) {
+        var p: *RaastaLayer = _raasta_layered_layer(a, k);
+        var q: *RaastaLayer = _raasta_layered_layer(b, k);
+        same = p.first == q.first && p.id == q.id;
+    }
+    raasta_buf_drop(&x);
+    raasta_buf_drop(&y);
+    return same;
+}
+
+# What is refused, with the mesh as it was, and what nothing leads over.
+fn refusals() {
+    test_group("what is refused");
+    var err: RaastaError;
+    var kept: RaastaMultiLayerNavMesh;
+    var c: RaastaLayerConnection;
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    raasta_error_init(&err, 0);
+    raasta_multi_layer_nav_mesh_new(house);
+    two();
+    add(0);
+    add(4294967295);
+    var e = stair(0, 1, 4294967295, 0, 2.0, 1);
+    assert(e == RAASTA_ERR_NONE && way(0, 1.0, 1.0, 4294967295, 9.0, 1.0) == 4, "the last layer there is");
+    assert_eq(raasta_multi_layer_nav_mesh_clone(&kept, house), RAASTA_ERR_NONE, "a copy");
+    for (var k = 0; k < 2; k += 1) {
+        e = raasta_multi_layer_nav_mesh_add_layer(house, TOO_MUCH * k - 1 + k, floor, &err);
+        assert_eq(refused(&err, e, bad, "a layer that is no 32-bit count"), 1, "a layer that cannot be");
+    }
+    for (var k = 0; k < 9; k += 1) {
+        between(&c, 0, 0, 0, 1, 1.0, 1);
+        var odd = TOO_MUCH * (k % 2) - (k % 2 == 0);
+        if (k / 2 == 0) { c.from.layer = odd; }
+        if (k / 2 == 1) { c.from.poly = odd; }
+        if (k / 2 == 2) { c.to.layer = odd; }
+        if (k / 2 == 3) { c.to.poly = odd; }
+        if (k == 8) { c.cost = F32_NAN; }
+        e = raasta_multi_layer_nav_mesh_add_connection(house, &c, &err);
+        assert_eq(refused(&err, e, bad, "a connection with a bad layer, polygon or cost"), 1, "a stair that cannot be");
+        out.len = 3;
+        if (k < 8) { assert(raasta_layer_connection_to_json(&c, &out) == bad && out.len == 3, "... has no document"); }
+    }
+    assert(same_house(house, &kept) == 1 && raasta_multi_layer_nav_mesh_get_layer(house, 7) == 0, "all is as it was");
+    raasta_multi_layer_nav_mesh_drop(&kept);
+    # Points that are nowhere, and layers that are not there.
+    assert(way(0, F64_NAN, 1.0, 0, 1.0, 1.0) == 0 && way(0, 1.0, 1.0, 0, 1.0, F64_INFINITY) == 0, "no points");
+    assert(way(0, 1.0, 1.0, 1, 1.0, 1.0) == 0 && way(1, 1.0, 1.0, 0, 1.0, 1.0) == 0, "no layer");
+    assert(way(0, 1.0, 1.0, 0, 50.0, 1.0) == 0 && way(0, 50.0, 1.0, 0, 1.0, 1.0) == 0, "no ground");
+    # A stair leads over no polygon that is nowhere, into none that is closed, and out of one that is.
+    for (var k = 0; k < 4; k += 1) {
+        raasta_multi_layer_nav_mesh_new(house);
+        one();
+        add(0);
+        add(2);
+        raasta_nav_mesh_new(floor);
+        square(k == 3, 0.0, 0.0, 10.0, -1, 1.0);               # the last has another's id
+        if (k == 2) { raasta_nav_mesh_set_poly_cost(floor, 0, F32_INFINITY); }
+        var p: *RaastaNavPoly = _raasta_mesh_poly(floor, 0);
+        if (k == 0) { p.vertices.len = 0; }
+        if (k == 1) { store32(p.vertices.ptr + 12, 2143289344); }
+        floor.points.len = p.vertices.len;
+        out.len = 0;
+        e = raasta_nav_mesh_to_bytes(floor, &out) | raasta_nav_mesh_from_bytes(floor, out.ptr, out.len, 0);
+        add(1);
+        e = e | stair(0, 0, 1, 0, 1.0, 1) | stair(1, 0, 2, 0, 1.0, 1);
+        assert(e == RAASTA_ERR_NONE && way(0, 5.0, 5.0, 2, 5.0, 5.0) == 0, "no way over it");
+        if (k == 2) { assert_eq(way(1, 5.0, 5.0, 2, 5.0, 5.0), 2, "out of closed ground"); }
+    }
+    return 0;
+}
+
+# 1 when the document `doc` is refused as a mesh in layers, or as what `kind` says, for that reason.
+fn unread(kind, doc: cstring, why: cstring): i64 {
+    var err: RaastaError;
+    var c: RaastaLayerConnection;
+    var g: RaastaLayeredPolyId;
+    raasta_error_init(&err, 0);
+    c.from.poly = 7;
+    g.poly = 7;
+    var had = house.layers.len;
+    var n = strlen(doc);
+    var e = RAASTA_ERR_NONE;
+    if (kind == 0) { e = raasta_multi_layer_nav_mesh_from_json(house, doc, n, &err); }
+    if (kind == 1) { e = raasta_layer_connection_from_json(&c, doc, n, &err); }
+    if (kind == 2) { e = raasta_layered_poly_id_from_json(&g, doc, n, &err); }
+    var kept = house.layers.len == had && c.from.poly == 7 && g.poly == 7;
+    return refused(&err, e, RAASTA_ERR_DESERIALIZE, why) & kept;
+}
+
+# 1 when a layer whose key is `key` in a document is read as the layer `id`.
+fn keyed(key: cstring, id): i64 {
+    out.len = 0;
+    var e = _raasta_buf_cstr(&out, "[{") | _raasta_buf_cstr(&out, key) | _raasta_buf_cstr(&out, ":[[]]},[]]");
+    e = e | raasta_multi_layer_nav_mesh_from_json(house, out.ptr, out.len, 0);
+    return e == RAASTA_ERR_NONE && raasta_multi_layer_nav_mesh_get_layer(house, id) != 0;
+}
+
+# Documents that are none, and what is said of them; keys; and what is written.
+fn documents() {
+    test_group("documents");
+    raasta_multi_layer_nav_mesh_new(house);
+    two();
+    add(5);
+    assert_eq(unread(0, "{}", "layers: missing"), 1, "a mesh without anything");
+    assert_eq(unread(0, "[{}]", "connections: missing"), 1, "... without connections");
+    assert_eq(unread(0, "[[],[]]", "layers: expected an object"), 1, "layers that are a list");
+    var key = "layers: expected a 32-bit count for a key";
+    assert_eq(unread(0, "[{\"01\":[[]]},[]]", key), 1, "a leading 0");
+    assert_eq(unread(0, "[{\"1\":[[]],\"\":[[]]},[]]", key), 1, "a key behind a good one that is empty");
+    assert_eq(unread(0, "[{\"4294967296\":[[]]},[]]", key), 1, "one that is too large");
+    assert_eq(unread(0, "[{\"18446744073709551617\":[[]]},[]]", key), 1, "... by far");
+    assert_eq(unread(0, "[{\"-1\":[[]]},[]]", key) & unread(0, "[{\"1.0\":[[]]},[]]", key), 1, "no counts");
+    assert_eq(unread(0, "[{\"1:\":[[]]},[]]", key) & unread(0, "[{\"1/\":[[]]},[]]", key), 1, "what is beside digits");
+    assert_eq(unread(0, "[{\"1\":7},[]]", "layers: expected an object with the type's fields"), 1, "no mesh");
+    assert_eq(unread(0, "[{\"1\":[7]},[]]", "polys: expected an array"), 1, "a mesh without a list");
+    var poly = "polys: expected an object with the type's fields";
+    assert_eq(unread(0, "[{\"1\":[[]],\"2\":[[7]]},[]]", poly), 1, "... or with something else in it");
+    assert_eq(unread(0, "[{},7]", "connections: expected an array"), 1, "connections that are no list");
+    var none = "connections: expected an object with the type's fields";
+    assert_eq(unread(0, "[{},[[[0,0],[0,0],1,true],7]]", none), 1, "one behind a good one that is none");
+    assert_eq(unread(1, "[[0,0],[0,-1],1,true]", "poly: expected a 32-bit count"), 1, "a polygon");
+    assert_eq(unread(1, "[[0,0],[0,1],1,1]", "bidirectional: expected true or false"), 1, "whether it leads back");
+    assert_eq(unread(1, "[[0,0],[0,1],1]", "bidirectional: missing"), 1, "... which is not said");
+    assert_eq(unread(2, "[0]", "poly: missing"), 1, "a layer alone");
+    assert(keyed("\"0\"", 0) == 1 && keyed("\"4294967295\"", 4294967295) == 1, "the least key and the largest");
+    assert_eq(keyed("\"1\\u0032\"", 12), 1, "a digit as an escape");
+
+    var twice = "[{\"9\":[[[0,[[0,0]],[1],1,0]]],\"10\":[[]],\"9\":[[]]},[]]";
+    var e = raasta_multi_layer_nav_mesh_from_json(house, twice, strlen(twice), 0);
+    var held: *RaastaNavMesh = raasta_multi_layer_nav_mesh_get_layer(house, 9);
+    assert(e == RAASTA_ERR_NONE && house.layers.len == 2 && held.polys.len == 0, "of one layer twice the last counts");
+    out.len = 0;
+    e = _raasta_buf_cstr(&out, "[") | raasta_multi_layer_nav_mesh_to_json(house, &out);
+    var text = "[{\"layers\":{\"9\":{\"polys\":[]},\"10\":{\"polys\":[]}},\"connections\":[]}";
+    assert(e == RAASTA_ERR_NONE && out.len == strlen(text) && memeq(out.ptr, text, out.len) == 1, "by their numbers");
+    var g: RaastaLayeredPolyId;
+    var h: RaastaLayeredPolyId;
+    g.layer = 3;
+    g.poly = 4;
+    out.len = 0;
+    e = raasta_layered_poly_id_to_json(&g, &out) | raasta_layered_poly_id_from_json(&h, out.ptr, out.len, 0);
+    assert(e == RAASTA_ERR_NONE && raasta_layered_poly_id_eq(&g, &h) == 1, "a polygon's id");
+    var none_such = RAASTA_ERR_INVALID_PARAMETER;
+    out.len = 3;
+    h.poly = -1;
+    assert(raasta_layered_poly_id_to_json(&h, &out) == none_such && out.len == 3, "one below 0");
+    h.poly = 4;
+    h.layer = TOO_MUCH;
+    assert(raasta_layered_poly_id_to_json(&h, &out) == none_such && out.len == 3, "one past the u32s");
+    h.layer = 5;
+    assert_eq(raasta_layered_poly_id_eq(&g, &h), 0, "... another layer");
+    h.layer = 3;
+    h.poly = 5;
+    assert_eq(raasta_layered_poly_id_eq(&g, &h), 0, "... another polygon");
+    var c: RaastaLayerConnection;
+    between(&c, 1, 2, 3, 4, F64_INFINITY, 7);                  # any number but 0 is true
+    out.len = 0;
+    e = raasta_layer_connection_to_json(&c, &out) | raasta_layer_connection_from_json(&c, out.ptr, out.len, 0);
+    var cost: f64 = c.cost;
+    assert(e == RAASTA_ERR_NONE && cost == F64_INFINITY && c.bidirectional == 1 && c.to.poly == 4, "a closed stair");
+    return 0;
+}
+
+# Layers that are the mesh's own, and what follows from what comes and goes.
+fn places() {
+    test_group("layers and connections that come and go");
+    var fresh: RaastaMultiLayerNavMesh;
+    fresh.count = 7;
+    fresh.least = 7.0;
+    raasta_multi_layer_nav_mesh_init(&fresh, 0);
+    assert(fresh.count == 0 && fresh.least == 1.0 && fresh.layers.len == 0, "a new mesh");
+    raasta_multi_layer_nav_mesh_new(house);
+    var at_none, none = raasta_multi_layer_nav_mesh_connections(house);
+    assert(at_none == 0 && none == 0, "no connections");
+    two();
+    for (var k = 0; k < 40; k += 1) { add((k * 7) % 40); }
+    var good = 1;
+    for (var k = 0; k < 40; k += 1) {
+        var l: *RaastaLayer = _raasta_layered_layer(house, k);
+        good = good && l.id == k && l.first == 2 * k;
+    }
+    assert(good == 1 && house.count == 80, "layers by their numbers");
+    # One of the mesh's own for another layer, while its layers move.
+    raasta_nav_mesh_new(floor);
+    square(0, 0.0, 0.0, 10.0, -1, 0.5);
+    add(39);
+    for (var k = 0; k < 40; k += 1) {
+        var own: *RaastaNavMesh = raasta_multi_layer_nav_mesh_get_layer(house, 39);
+        var e = raasta_multi_layer_nav_mesh_add_layer(house, 100 - k, own, 0);
+        var copy: *RaastaNavMesh = raasta_multi_layer_nav_mesh_get_layer(house, 100 - k);
+        assert(e == RAASTA_ERR_NONE && copy.polys.len == 1, "a copy of another layer");
+    }
+    assert(house.count == 78 + 41 && house.least == 0.5, "polygons, and the least cost");
+    # The least cost for each unit follows what comes and goes, connections too.
+    raasta_multi_layer_nav_mesh_new(house);
+    two();
+    add(0);
+    add(1);
+    var e2 = stair(0, 0, 1, 1, 1.0, 0);
+    assert(e2 == RAASTA_ERR_NONE && house.least == 0.2, "a stair of 1 over a distance of 5");
+    e2 = stair(1, 0, 1, 0, 0.0, 1);
+    assert(e2 == RAASTA_ERR_NONE && house.least == 0.2, "one that leads nowhere else has no distance");
+    raasta_nav_mesh_new(floor);
+    square(0, 0.0, 0.0, 5.0, -1, 0.125);
+    add(2);
+    assert(house.least == 0.125, "cheap ground");
+    raasta_multi_layer_nav_mesh_remove_layer(house, 2);
+    assert(house.least == 0.2, "... goes");
+    e2 = stair(0, 0, 1, 1, -3.0, 0);
+    assert(e2 == RAASTA_ERR_NONE && house.least == 0.0, "a free stair");
+    raasta_multi_layer_nav_mesh_remove_layer(house, 1);
+    assert(house.least == 1.0 && stairs() == 0, "... goes too");
+    # A layer in the place of another keeps the stairs, which lead to its own polygons.
+    two();
+    add(1);
+    e2 = stair(0, 1, 1, 1, 1.0, 1) | stair(1, 1, 0, 0, 1.0, 1);
+    one();
+    add(1);
+    assert(e2 == RAASTA_ERR_NONE && stairs() == 2 && way(0, 9.0, 1.0, 1, 1.0, 1.0) == 0, "no polygon 1 there");
+    two();
+    add(1);
+    assert_eq(way(0, 9.0, 1.0, 1, 9.0, 1.0), 2, "... and one again");
+    # One of the mesh's own connections, while they move.
+    for (var k = 0; k < 40; k += 1) {
+        var err = raasta_multi_layer_nav_mesh_add_connection(house, _raasta_layered_connection(house, k % 2), 0);
+        assert_eq(err, RAASTA_ERR_NONE, "a stair that is there already");
+    }
+    var c: *RaastaLayerConnection = _raasta_layered_connection(house, 41);
+    assert(stairs() == 42 && c.from.layer == 1 && c.to.poly == 0, "... another time");
+    return 0;
+}
+
+# Connections that are added one by one are linked as those of a document are.
+fn chained() {
+    test_group("the order of the connections");
+    raasta_multi_layer_nav_mesh_new(house);
+    two();
+    for (var k = 0; k < 3; k += 1) { add(k); }
+    var seed = 77;
+    var e = RAASTA_ERR_NONE;
+    var other: RaastaMultiLayerNavMesh;
+    raasta_multi_layer_nav_mesh_init(&other, 0);
+    var good = 1;
+    for (var k = 0; k < 60; k += 1) {
+        seed = (seed * 1664525 + 1013904223) & 4294967295;
+        var w = seed >> 8;
+        e = e | stair(w % 3, w / 3 % 2, w / 6 % 4, w / 24 % 3, f64_from(w / 72 % 5), w / 360 % 2);
+        out.len = 0;
+        e = e | raasta_multi_layer_nav_mesh_to_json(house, &out);
+        e = e | raasta_multi_layer_nav_mesh_from_json(&other, out.ptr, out.len, 0);
+        for (var g = 0; g < house.count; g += 1) {
+            var a = load64(house.nodes.ptr + 8 * g);
+            var b = load64(other.nodes.ptr + 8 * g);
+            while ((a & 4294967295) != 0 && a == b) {
+                var link = a & 4294967295;
+                a = load64(house.links.ptr + 8 * link - 8);
+                b = load64(other.links.ptr + 8 * link - 8);
+                if ((a & 4294967295) != 0) { good = good && (a & 4294967295) > link; }
+            }
+            good = good && a == b;
+        }
+    }
+    raasta_multi_layer_nav_mesh_drop(&other);
+    assert(e == RAASTA_ERR_NONE && good == 1 && stairs() == 60, "each polygon's in the order in which they came");
+    return 0;
+}
+
+# A mesh whose counts are past what its index can hold has no room for more, however much memory there is.
+fn most() {
+    test_group("the most that a mesh in layers holds");
+    var full = 4294967295;
+    var m: RaastaMultiLayerNavMesh;
+    raasta_multi_layer_nav_mesh_init(&m, 0);
+    m.nodes.cap = 1000 * full;                                 # bytes that are not there: so no block has to grow
+    m.links.cap = 1000 * full;
+    assert_eq(_raasta_layered_index_room(&m, full, 0), RAASTA_ERR_NONE, "as many polygons as there can be");
+    assert_eq(_raasta_layered_index_room(&m, full + 1, 0), RAASTA_ERR_OUT_OF_MEMORY, "one more");
+    assert_eq(_raasta_layered_index_room(&m, 0, full / 2), RAASTA_ERR_NONE, "as many connections");
+    assert_eq(_raasta_layered_index_room(&m, 0, full / 2 + 1), RAASTA_ERR_OUT_OF_MEMORY, "one more");
+    return 0;
+}
+
+var given = 0;                     # blocks that the Allocator below handed out
+
+# Hands out a block of the freelist, and counts it.
+fn count_alloc(state, n): i64 {
+    given = given + 1;
+    return fl_alloc(n);
+}
+
+# Takes a block back.
+fn count_free(state, p): i64 { return fl_free(p); }
+
+# The k-th of the calls that can run out of memory, on a mesh that holds something. Each leaves it as it was, or a new
+# record empty: 1 when it did, or went well. The code is put at `code`.
+fn try(k, allowed, code): i64 {
+    var err: RaastaError;
+    var m: RaastaMultiLayerNavMesh;
+    var m2: RaastaMultiLayerNavMesh;
+    var text: RaastaBuf;
+    var a: HVec2f;
+    var b: HVec2f;
+    var c: RaastaLayerConnection;
+    raasta_error_init(&err, bump_allocator());                 # so that its message is not refused too
+    m2.count = 7;                                              # a new record may hold anything
+    m2.least = 7.0;
+    if (k != 0) { raasta_multi_layer_nav_mesh_init(&m2, 0); }
+    raasta_buf_init(&text, 0);
+    put(&a, 1.0, 1.0);
+    put(&b, 9.0, 1.0);
+    between(&c, 1, 0, 0, 0, 0.25, 1);
+    var e = raasta_multi_layer_nav_mesh_clone(&m, house);
+    out.len = 0;
+    if (k == 4) { e = e | raasta_multi_layer_nav_mesh_to_json(house, &out); }
+    if (k == 6) { e = e | _raasta_buf_append(&text, &a, 2, 8); }
+    else {                                     # a block that has room for the first two bytes, and no more
+        e = e | _raasta_buf_cstr(&text, "[");
+        while (text.len < text.cap - 2) { e = e | _raasta_buf_cstr(&text, "."); }
+    }
+    var had = text.len;
+    if (k == 6) { text.len = 1; }                              # one polygon of 16 bytes
+    assert_eq(e, RAASTA_ERR_NONE, "what is there before");
+    fl_fail_after(allowed);
+    if (k == 0) { e = raasta_multi_layer_nav_mesh_clone(&m2, &m); }
+    if (k == 1 || k == 2) { e = raasta_multi_layer_nav_mesh_add_layer(&m, 2 * k - 1, floor, &err); }
+    if (k == 3) { e = raasta_multi_layer_nav_mesh_add_connection(&m, &c, &err); }
+    if (k == 4) { e = raasta_multi_layer_nav_mesh_from_json(&m2, out.ptr, out.len, &err); }
+    if (k == 5) { e = raasta_multi_layer_nav_mesh_to_json(&m, &text); }
+    if (k == 6) { e = raasta_multi_layer_nav_mesh_find_path(&m, 0, &a, 1, &b, &text, &err); }
+    if (k == 7) { e = raasta_layer_connection_to_json(&c, &text); }
+    if (k == 8) { e = raasta_layered_poly_id_to_json(_raasta_layered_poly_at(&c), &text); }
+    fl_fail_after(0 - 1);
+    var good = 1;
+    if (e != RAASTA_ERR_NONE) {
+        good = e == RAASTA_ERR_OUT_OF_MEMORY && same_house(house, &m) == 1 && m2.layers.ptr == 0 && m2.links.ptr == 0;
+        good = good && m2.count == 0 && m2.least == 1.0;
+        if (k == 6) { good = good && text.len == 1 && load64(text.ptr) == load64(&a); }
+        else { good = good && text.len == had; }
+        if ((k > 0 && k < 5) || k == 6) { good = good && err.code == e && err.msg.len > 0; }
+    } else {
+        if (k == 0 || k == 4) { good = same_house(house, &m2); }
+        if (k == 1) { good = m.layers.len == 2 && m.count == 3 && m.connections.len == 1; }
+        if (k == 2) { good = m.layers.len == 3 && m.count == 5 && m.connections.len == 1; }
+        if (k == 3) { good = m.connections.len == 2 && m.least == 1.0; }
+        if (k == 5 || k > 6) { good = text.len > had; }
+        if (k == 6) { good = text.len == 4; }
+    }
+    store64(code, e);
+    raasta_multi_layer_nav_mesh_drop(&m);
+    raasta_multi_layer_nav_mesh_drop(&m2);
+    raasta_buf_drop(&text);
+    return good;
+}
+
+# What a mesh holds is its Allocator's `a`, whichever way it came to it, and what it held before is given back.
+fn owners(a) {
+    test_group("whose memory it is");
+    var m: RaastaMultiLayerNavMesh;
+    var other: RaastaMultiLayerNavMesh;
+    var c: RaastaLayerConnection;
+    raasta_multi_layer_nav_mesh_init(&m, a);
+    between(&c, 0, 1, 1, 1, 1.0, 1);
+    two();
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < 2; k += 1) {                           # the second time each has something already
+        e = e | raasta_multi_layer_nav_mesh_add_layer(&m, 0, floor, 0);
+        e = e | raasta_multi_layer_nav_mesh_add_layer(&m, 1, floor, 0);
+        e = e | raasta_multi_layer_nav_mesh_add_connection(&m, &c, 0);
+        for (var x = 0; x < 2; x += 1) {
+            var held: *RaastaNavMesh = raasta_multi_layer_nav_mesh_get_layer(&m, x);
+            var p: *RaastaNavPoly = raasta_nav_mesh_get_poly(held, 1);
+            assert(held.polys.owner == a && held.links.owner == a, "a layer's mesh");
+            assert(p.vertices.owner == a && p.neighbors.owner == a, "... and its polygons");
+        }
+        assert(e == RAASTA_ERR_NONE && m.layers.owner == a && m.connections.owner == a, "a mesh's lists");
+        out.len = 0;
+        e = raasta_multi_layer_nav_mesh_to_json(&m, &out);
+        e = e | raasta_multi_layer_nav_mesh_from_json(&m, out.ptr, out.len, 0);
+        var first: *RaastaNavMesh = raasta_multi_layer_nav_mesh_get_layer(&m, 0);
+        assert(e == RAASTA_ERR_NONE && m.nodes.owner == a && first.points.owner == a, "one that is read");
+    }
+    e = raasta_multi_layer_nav_mesh_clone(&other, &m);
+    assert(e == RAASTA_ERR_NONE && other.layers.owner == a && other.nodes.owner == a, "a copy's");
+    raasta_multi_layer_nav_mesh_drop(&m);
+    raasta_multi_layer_nav_mesh_drop(&other);
+    assert(m.layers.owner == a && m.links.owner == a, "one that is dropped keeps it");
+    return 0;
+}
+
+# Every allocation of every call is refused in turn.
+fn memory() {
+    test_group("memory that runs out");
+    raasta_multi_layer_nav_mesh_new(house);
+    two();
+    add(0);
+    add(1);
+    var e = stair(0, 1, 1, 0, 5.0, 1);
+    one();
+    out.len = 0;
+    e = e | _raasta_buf_reserve(&out, 8192, 1);
+    assert_eq(e, RAASTA_ERR_NONE, "a house, and room for its document");
+    var live = fl_live_count();
+    for (var k = 0; k < 9; k += 1) {
+        var good = 1;
+        var refusals = 0;
+        for (var allowed = 0; allowed < 90; allowed += 1) {
+            var code = 0;
+            good = good & try(k, allowed, &code);
+            if (code == RAASTA_ERR_NONE) { break; }
+            refusals = refusals + 1;
+        }
+        assert(good == 1 && refusals > 0 && refusals < 90, "a call without memory changes nothing");
+    }
+    assert_eq(fl_live_count(), live, "every block is given back");
+    # Nothing is asked for when a layer goes.
+    fl_fail_after(0);
+    var gone = raasta_multi_layer_nav_mesh_remove_layer(house, 0);
+    fl_fail_after(0 - 1);
+    assert(gone == 1 && house.count == 2 && way(1, 1.0, 1.0, 1, 9.0, 1.0) == 2, "a layer goes without any memory");
+    raasta_multi_layer_nav_mesh_drop(house);
+    raasta_nav_mesh_drop(floor);
+    raasta_buf_drop(&path);
+    live = fl_live_count();
+    var a = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    owners(a);
+    raasta_nav_mesh_drop(floor);
+    assert(given > 0 && fl_live_count() == live, "nothing of what was replaced is left");
+    return 0;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    var m: RaastaMultiLayerNavMesh;
+    var f: RaastaNavMesh;
+    house = &m;
+    floor = &f;
+    raasta_multi_layer_nav_mesh_init(house, 0);
+    raasta_nav_mesh_init(floor, 0);
+    ported_pairs();
+    ported_houses();
+    near_first();
+    refusals();
+    documents();
+    places();
+    chained();
+    most();
+    memory();
+    raasta_multi_layer_nav_mesh_drop(house);
+    raasta_nav_mesh_drop(floor);
+    raasta_buf_drop(&out);
+    raasta_buf_drop(&path);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

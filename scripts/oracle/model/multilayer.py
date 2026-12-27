@@ -4,7 +4,7 @@ A polygon is (layer, id), and ties in the heap go by that. A connection costs wh
 from math import inf, isnan
 
 from .mesh import cheapest
-from .plane import as_middle, between, middle
+from .plane import as_middle, between, finite
 from .rules import EPSILON, PORT
 
 
@@ -30,7 +30,10 @@ class MultiLayerNavMesh:
         return True
 
     def _known(self, u):
-        return u[0] in self.layers and self.layers[u[0]].get(u[1]) is not None
+        """Whether a path can go over a polygon: it is there, by its id, and all its corners are somewhere. What a connection costs does not
+        depend on where the polygon is, and so would not keep a path from one that is nowhere."""
+        poly = self.layers[u[0]].get(u[1]) if u[0] in self.layers else None
+        return poly is not None and (not self.rules.finite_only or bool(poly.vertices) and finite(*poly.vertices))
 
     def _weight(self, u):
         w = self.layers[u[0]]._weight(u[1], None)
@@ -55,7 +58,7 @@ class MultiLayerNavMesh:
 
         def at(u):
             if u not in middles:
-                middles[u] = middle(self.layers[u[0]].polys[u[1]].vertices, rules)
+                middles[u] = self.layers[u[0]]._middle(u[1])
             return middles[u]
         scale = min(m.scale() for m in self.layers.values())
         for a, b, cost, both in self.connections:

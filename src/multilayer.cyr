@@ -1,0 +1,813 @@
+# multilayer.cyr — a navigation mesh in layers that lie over each other, such as the floors of a house or a bridge and
+# the ground: its layers, the connections between them, paths over all of it, and its documents.
+# spec: multilayer.rs
+#
+# Each layer is a mesh of its own, and all are in the same plane: what tells two of them apart is their number, not a
+# height. A connection leads from a polygon of one to a polygon of another, such as a stair or a lift, and costs what it
+# says, whatever lies between.
+#
+# The polygons are counted through all layers, by the layers' numbers. That order decides between ways that cost the
+# same (ADR 008), and it is the order in which the layers are written.
+
+# ── polygons and connections ────────────────────────────────────────────────────────────────────────────────────────
+
+# A polygon of a layer: the layer's number, and the polygon's id there.
+struct RaastaLayeredPolyId { layer; poly; }
+
+# A way from one polygon to another, and with `bidirectional` not 0 back. It costs `cost`, a cost below 0 counting as 0;
+# an infinite one closes it.
+struct RaastaLayerConnection { from: RaastaLayeredPolyId; to: RaastaLayeredPolyId; cost: f32; bidirectional; }
+
+# The address p as a polygon of a layer.
+#must_use
+#inline
+fn _raasta_layered_poly_at(p): *RaastaLayeredPolyId { return p; }
+
+# The address p as a connection.
+#must_use
+#inline
+fn _raasta_layer_connection_at(p): *RaastaLayerConnection { return p; }
+
+# 1 when the two are the same polygon: Rust's `==`.
+#must_use
+fn raasta_layered_poly_id_eq(a: *RaastaLayeredPolyId, b: *RaastaLayeredPolyId): i64 {
+    return a.layer == b.layer && a.poly == b.poly;
+}
+
+# Whether both numbers of `p` are u32s.
+#must_use
+fn _raasta_layered_poly_fits(p: *RaastaLayeredPolyId): i64 {
+    return _raasta_is_u32(p.layer) == 1 && _raasta_is_u32(p.poly) == 1;
+}
+
+# Whether the numbers of both ends of `c` are u32s.
+#must_use
+fn _raasta_layer_connection_fits(c: *RaastaLayerConnection): i64 {
+    var p = c;
+    return _raasta_layered_poly_fits(p + offsetof(RaastaLayerConnection, from)) == 1
+    && _raasta_layered_poly_fits(p + offsetof(RaastaLayerConnection, to)) == 1;
+}
+
+# ── the layers ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A layer: its number, the number of its first polygon among all, and its mesh.
+struct RaastaLayer { id; first; mesh: RaastaNavMesh; }
+
+# A mesh in layers. `layers` has a RaastaLayer for each, by their numbers, and `connections` a RaastaLayerConnection for
+# each, in the order in which they were added.
+#
+# The rest follows from these: there are `count` polygons; `nodes` and `links` are as _raasta_ways_link has them, with
+# two links for each connection, the one there and the one back, in the order of the connections. No way costs less for
+# each unit of its length than `least`, be it over ground or over a connection.
+#
+# Call raasta_multi_layer_nav_mesh_init on a new record before anything else, and raasta_multi_layer_nav_mesh_drop when
+# done with it.
+struct RaastaMultiLayerNavMesh {
+    layers: RaastaBuf;
+    connections: RaastaBuf;
+    nodes: RaastaBuf;
+    links: RaastaBuf;
+    count;
+    least: f64;
+}
+
+# The address p as a layer.
+#must_use
+#inline
+fn _raasta_layer_at(p): *RaastaLayer { return p; }
+
+# The buffer of `m` at `offset`.
+#must_use
+#inline
+fn _raasta_layered_buf(m: *RaastaMultiLayerNavMesh, offset): *RaastaBuf {
+    var p = m;
+    return p + offset;
+}
+
+# The layer at place k.
+#must_use
+#inline
+fn _raasta_layered_layer(m: *RaastaMultiLayerNavMesh, k): *RaastaLayer {
+    return _raasta_layer_at(m.layers.ptr + k * sizeof(RaastaLayer));
+}
+
+# The address p as a mesh.
+#must_use
+#inline
+fn _raasta_nav_mesh_at(p): *RaastaNavMesh { return p; }
+
+# The mesh of the layer at place k.
+#must_use
+#inline
+fn _raasta_layered_mesh(m: *RaastaMultiLayerNavMesh, k): *RaastaNavMesh {
+    return _raasta_nav_mesh_at(m.layers.ptr + k * sizeof(RaastaLayer) + offsetof(RaastaLayer, mesh));
+}
+
+# The k-th connection.
+#must_use
+#inline
+fn _raasta_layered_connection(m: *RaastaMultiLayerNavMesh, k): *RaastaLayerConnection {
+    return _raasta_layer_connection_at(m.connections.ptr + k * sizeof(RaastaLayerConnection));
+}
+
+# Makes `m` a mesh without layers, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
+# Returns RAASTA_ERR_NONE.
+fn raasta_multi_layer_nav_mesh_init(m: *RaastaMultiLayerNavMesh, owner): i64 {
+    m.count = 0;
+    m.least = 1.0;                             # lit: a normal cost
+    raasta_buf_init(_raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, layers)), owner);
+    raasta_buf_init(_raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, connections)), owner);
+    raasta_buf_init(_raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, nodes)), owner);
+    return raasta_buf_init(_raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, links)), owner);
+}
+
+# Frees what `m` holds and leaves it as raasta_multi_layer_nav_mesh_init does, with the same owner.
+fn raasta_multi_layer_nav_mesh_drop(m: *RaastaMultiLayerNavMesh): i64 {
+    for (var k = 0; k < m.layers.len; k += 1) { raasta_nav_mesh_drop(_raasta_layered_mesh(m, k)); }
+    raasta_buf_drop(_raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, layers)));
+    raasta_buf_drop(_raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, connections)));
+    raasta_buf_drop(_raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, nodes)));
+    raasta_buf_drop(_raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, links)));
+    return raasta_multi_layer_nav_mesh_init(m, m.layers.owner);
+}
+
+# Copies the buffer of `src` at `offset`, whose elements have `esize` bytes, to that of `dst`.
+#must_use
+fn _raasta_layered_copy(dst: *RaastaMultiLayerNavMesh, src: *RaastaMultiLayerNavMesh, offset, esize): i64 {
+    return _raasta_buf_clone(_raasta_layered_buf(dst, offset), _raasta_layered_buf(src, offset), esize);
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` as raasta_multi_layer_nav_mesh_init does.
+#must_use
+fn raasta_multi_layer_nav_mesh_clone(dst: *RaastaMultiLayerNavMesh, src: *RaastaMultiLayerNavMesh): i64 {
+    var size = sizeof(RaastaLayerConnection);
+    var e = _raasta_layered_copy(dst, src, offsetof(RaastaMultiLayerNavMesh, layers), sizeof(RaastaLayer));
+    e = e | _raasta_layered_copy(dst, src, offsetof(RaastaMultiLayerNavMesh, connections), size);
+    e = e | _raasta_layered_copy(dst, src, offsetof(RaastaMultiLayerNavMesh, nodes), 8);
+    e = e | _raasta_layered_copy(dst, src, offsetof(RaastaMultiLayerNavMesh, links), 8);
+    dst.layers.len = 0;                        # each counts from when its mesh is its own
+    for (var k = 0; k < src.layers.len && e == RAASTA_ERR_NONE; k += 1) {
+        e = raasta_nav_mesh_clone(_raasta_layered_mesh(dst, k), _raasta_layered_mesh(src, k));
+        dst.layers.len = k + 1;
+    }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_multi_layer_nav_mesh_drop(dst);
+        return e;
+    }
+    dst.count = src.count;
+    dst.least = src.least;
+    return e;
+}
+
+# Makes `m` a mesh without layers, in place of what it was. Returns RAASTA_ERR_NONE.
+fn raasta_multi_layer_nav_mesh_new(m: *RaastaMultiLayerNavMesh): i64 { return raasta_multi_layer_nav_mesh_drop(m); }
+
+# raasta_multi_layer_nav_mesh_new: Rust's `Default`.
+fn raasta_multi_layer_nav_mesh_default(m: *RaastaMultiLayerNavMesh): i64 { return raasta_multi_layer_nav_mesh_drop(m); }
+
+# How many layers there are.
+#must_use
+fn raasta_multi_layer_nav_mesh_layer_count(m: *RaastaMultiLayerNavMesh): i64 { return m.layers.len; }
+
+# The address of the connections, a RaastaLayerConnection each, in the order in which they were added, and how many
+# there are; (0, 0) when there is none. They are the mesh's own, to be read and not changed, and hold until one is added
+# or a layer is taken out.
+#must_use
+fn raasta_multi_layer_nav_mesh_connections(m: *RaastaMultiLayerNavMesh): (i64, i64) {
+    if (m.connections.len == 0) { return (0, 0); }
+    return (m.connections.ptr, m.connections.len);
+}
+
+# The place of the first layer whose number is not less than `id`.
+#must_use
+fn _raasta_layered_slot(m: *RaastaMultiLayerNavMesh, id): i64 {
+    var low = 0;
+    var high = m.layers.len;
+    while (low < high) {
+        var k = (low + high) / 2;
+        var l: *RaastaLayer = _raasta_layered_layer(m, k);
+        if (l.id < id) { low = k + 1; } else { high = k; }
+    }
+    return low;
+}
+
+# Whether the layer at place k, which there may not be, is the layer `id`.
+#must_use
+#inline
+fn _raasta_layered_is(m: *RaastaMultiLayerNavMesh, k, id): i64 {
+    if (k >= m.layers.len) { return 0; }
+    var l: *RaastaLayer = _raasta_layered_layer(m, k);
+    return l.id == id;
+}
+
+# The place of the layer `id`, or -1 when there is none.
+#must_use
+fn _raasta_layered_find(m: *RaastaMultiLayerNavMesh, id): i64 {
+    var k = _raasta_layered_slot(m, id);
+    if (_raasta_layered_is(m, k, id) == 1) { return k; }
+    return -1;
+}
+
+# The mesh of the layer `id`, or 0 when there is none. It is the layer's own, to be read and not changed, and holds
+# until a layer is added or taken out.
+#must_use
+fn raasta_multi_layer_nav_mesh_get_layer(m: *RaastaMultiLayerNavMesh, id): *RaastaNavMesh {
+    var k = _raasta_layered_find(m, id);
+    if (k < 0) { return 0; }
+    return _raasta_layered_mesh(m, k);
+}
+
+# ── what follows from the layers and the connections ────────────────────────────────────────────────────────────────
+
+# Counts the polygons through all layers. Returns how many there are.
+fn _raasta_layered_number(m: *RaastaMultiLayerNavMesh): i64 {
+    var many = 0;
+    for (var k = 0; k < m.layers.len; k += 1) {
+        var l: *RaastaLayer = _raasta_layered_layer(m, k);
+        l.first = many;
+        many = many + l.mesh.polys.len;
+    }
+    m.count = many;
+    return many;
+}
+
+# Makes room for `nodes` and `links` where there are so many polygons and connections. RAASTA_ERR_OUT_OF_MEMORY leaves
+# what they hold.
+#must_use
+fn _raasta_layered_index_room(m: *RaastaMultiLayerNavMesh, polys, connections): i64 {
+    if (polys > _RAASTA_WAYS_LOW || 2 * connections > _RAASTA_WAYS_LOW) { return RAASTA_ERR_OUT_OF_MEMORY; }
+    var e = _raasta_buf_reserve(_raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, nodes)), polys, 8);
+    var links: *RaastaBuf = _raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, links));
+    return e | _raasta_buf_reserve(links, 2 * connections, 8);
+}
+
+# The number of the polygon `id`, or -1 when no path can go over it: it is not there, its id is not its place, or it has
+# no corner or one that is not finite. That a connection leads there would not show it, for what that costs does not
+# depend on where the polygon is.
+#must_use
+fn _raasta_layered_node(m: *RaastaMultiLayerNavMesh, id: *RaastaLayeredPolyId): i64 {
+    var k = _raasta_layered_find(m, id.layer);
+    if (k < 0) { return -1; }
+    var mesh: *RaastaNavMesh = _raasta_layered_mesh(m, k);
+    if (_raasta_mesh_get(mesh, id.poly) == 0 || _raasta_mesh_whole(mesh, id.poly) == 0) { return -1; }
+    var l: *RaastaLayer = _raasta_layered_layer(m, k);
+    return l.first + id.poly;
+}
+
+# The place of the layer that has the polygon g.
+#must_use
+#inline
+fn _raasta_layered_layer_of(m: *RaastaMultiLayerNavMesh, g): i64 { return load64(m.nodes.ptr + 8 * g) >> 32; }
+
+# The shape of the polygon g.
+#must_use
+fn _raasta_layered_shape(m: *RaastaMultiLayerNavMesh, g): *RaastaPolyShape {
+    var l: *RaastaLayer = _raasta_layered_layer(m, _raasta_layered_layer_of(m, g));
+    return _raasta_poly_shape_at(l.mesh.shapes.ptr + (g - l.first) * sizeof(RaastaPolyShape));
+}
+
+# The distance between the middles of the polygons i and j, as if both were on one layer.
+#must_use
+fn _raasta_layered_apart(m: *RaastaMultiLayerNavMesh, i, j): f64 {
+    var a: *RaastaPolyShape = _raasta_layered_shape(m, i);
+    var b: *RaastaPolyShape = _raasta_layered_shape(m, j);
+    var ax: f64 = a.from.x;
+    var ay: f64 = a.from.y;
+    var bx: f64 = b.from.x;
+    var by: f64 = b.from.y;
+    var x: f64 = (ax - bx) + (a.dx - b.dx);
+    var y: f64 = (ay - by) + (a.dy - b.dy);
+    return f64_sqrt(x * x + y * y);
+}
+
+# What a unit of distance in the polygon g costs: infinity where it is not to be entered.
+#must_use
+fn _raasta_layered_unit(m: *RaastaMultiLayerNavMesh, g): f64 {
+    var l: *RaastaLayer = _raasta_layered_layer(m, _raasta_layered_layer_of(m, g));
+    var p: *RaastaNavPoly = _raasta_nav_poly_at(l.mesh.polys.ptr + (g - l.first) * sizeof(RaastaNavPoly));
+    var cost: f64 = p.cost;
+    return _raasta_mesh_cost(cost);
+}
+
+# Lowers `least` to what the connection at place i costs for each unit between its polygons, and links them: the way
+# there is its first link and the way back its second. There is none into ground of infinite cost, though one leads out
+# of it. The links go behind those that the polygons have with `behind`, and else in front of them.
+fn _raasta_layered_connect(m: *RaastaMultiLayerNavMesh, i, behind): i64 {
+    var c: *RaastaLayerConnection = _raasta_layered_connection(m, i);
+    var p = c;
+    var a = _raasta_layered_node(m, p + offsetof(RaastaLayerConnection, from));
+    if (a < 0) { return 0; }
+    var b = _raasta_layered_node(m, p + offsetof(RaastaLayerConnection, to));
+    if (b < 0 || b == a) { return 0; }         # nor does one lead anywhere from a polygon to itself
+    var cost: f64 = c.cost;
+    var each: f64 = _raasta_mesh_cost(cost) / _raasta_layered_apart(m, a, b);
+    if (each < m.least) { m.least = each; }    # which no number, or infinity, is not, where both are in one place
+    if (_raasta_layered_unit(m, b) < F64_INFINITY) { _raasta_layered_link(m, 2 * i + 1, a, b, behind); }
+    if (c.bidirectional != 0 && _raasta_layered_unit(m, a) < F64_INFINITY) {
+        _raasta_layered_link(m, 2 * i + 2, b, a, behind);
+    }
+    return 0;
+}
+
+# Links the polygon g to `other` by `link`: behind the links that it has, or in front of them.
+fn _raasta_layered_link(m: *RaastaMultiLayerNavMesh, link, g, other, behind): i64 {
+    var last = load64(m.nodes.ptr + 8 * g) & _RAASTA_WAYS_LOW;
+    if (behind == 0 || last == 0) { return _raasta_ways_link(m.nodes.ptr, m.links.ptr, link, g, other); }
+    var held = load64(m.links.ptr + 8 * last - 8);
+    while ((held & _RAASTA_WAYS_LOW) != 0) {
+        last = held & _RAASTA_WAYS_LOW;
+        held = load64(m.links.ptr + 8 * last - 8);
+    }
+    store64(m.links.ptr + 8 * last - 8, held | link);
+    return store64(m.links.ptr + 8 * link - 8, other << 32);
+}
+
+# Makes `least`, `nodes` and `links`, for which there is room, anew from the layers, which are numbered, and the
+# connections.
+fn _raasta_layered_index(m: *RaastaMultiLayerNavMesh): i64 {
+    m.least = 1.0;                             # lit: a normal cost
+    for (var k = 0; k < m.layers.len; k += 1) {
+        var l: *RaastaLayer = _raasta_layered_layer(m, k);
+        _raasta_fill_words(m.nodes.ptr + 8 * l.first, k << 32, l.mesh.polys.len);
+        var cost: f64 = l.mesh.min_cost;
+        m.least = _raasta_min(m.least, _raasta_max(cost, 0.0));
+    }
+    for (var i = m.connections.len - 1; i >= 0; i -= 1) { _raasta_layered_connect(m, i, 0); }
+    m.nodes.len = m.count;
+    m.links.len = 2 * m.connections.len;
+    return 0;
+}
+
+# ── layers and connections that come and go ─────────────────────────────────────────────────────────────────────────
+
+# Takes the layer at place k out of the list, without freeing its mesh.
+fn _raasta_layered_cut(m: *RaastaMultiLayerNavMesh, k): i64 {
+    var p = m.layers.ptr + k * sizeof(RaastaLayer);
+    memmove(p, p + sizeof(RaastaLayer), (m.layers.len - k - 1) * sizeof(RaastaLayer));
+    m.layers.len = m.layers.len - 1;
+    return _raasta_layered_number(m);
+}
+
+# Makes a place for the layer `id`, for which there is room, before the one at place k. Its mesh is empty.
+fn _raasta_layered_insert(m: *RaastaMultiLayerNavMesh, k, id): i64 {
+    var p = m.layers.ptr + k * sizeof(RaastaLayer);
+    memmove(p + sizeof(RaastaLayer), p, (m.layers.len - k) * sizeof(RaastaLayer));
+    m.layers.len = m.layers.len + 1;
+    var l: *RaastaLayer = _raasta_layered_layer(m, k);
+    l.id = id;
+    return raasta_nav_mesh_init(_raasta_layered_mesh(m, k), m.layers.owner);
+}
+
+# Makes a copy of `mesh`, which stays the caller's, the layer `id`, in place of the one that there may be; it may be one
+# of the mesh's own. The connections stay: those to a layer that is replaced lead to the polygons that have their ids
+# in the new one. RAASTA_ERR_INVALID_PARAMETER for an id that is no u32, and RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it
+# was.
+#must_use
+fn raasta_multi_layer_nav_mesh_add_layer(m: *RaastaMultiLayerNavMesh, id, mesh: *RaastaNavMesh,
+  err: *RaastaError): i64 {
+    if (_raasta_is_u32(id) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a layer that is no 32-bit count");
+    }
+    var own: RaastaNavMesh;
+    var e = _raasta_mesh_clone_to(&own, mesh, m.layers.owner);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_layered_put(m, id, &own); }
+    raasta_nav_mesh_drop(&own);                # what was there before, or the copy when it could not be put there
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a layer"); }
+    return e;
+}
+
+# Puts `mesh` in the place of the layer `id`, whose own then is in `mesh`. A code leaves both as they were.
+#must_use
+fn _raasta_layered_put(m: *RaastaMultiLayerNavMesh, id, mesh: *RaastaNavMesh): i64 {
+    var layers: *RaastaBuf = _raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, layers));
+    var k = _raasta_layered_slot(m, id);
+    var had = _raasta_layered_is(m, k, id);
+    var e = _raasta_buf_reserve(layers, m.layers.len + 1, sizeof(RaastaLayer));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    if (had == 0) { _raasta_layered_insert(m, k, id); }
+    var l: *RaastaLayer = _raasta_layered_layer(m, k);
+    var held: RaastaNavMesh = l.mesh;
+    l.mesh = *mesh;
+    e = _raasta_layered_index_room(m, _raasta_layered_number(m), m.connections.len);
+    if (e == RAASTA_ERR_NONE) {
+        *mesh = held;
+        _raasta_layered_index(m);
+        return e;
+    }
+    l.mesh = held;
+    if (had == 0) { _raasta_layered_cut(m, k); } else { _raasta_layered_number(m); }
+    return e;
+}
+
+# Takes the layer `id` out, with the connections from it and to it. Returns 1, or 0 when there is none.
+fn raasta_multi_layer_nav_mesh_remove_layer(m: *RaastaMultiLayerNavMesh, id): i64 {
+    var k = _raasta_layered_find(m, id);
+    if (k < 0) { return 0; }
+    raasta_nav_mesh_drop(_raasta_layered_mesh(m, k));
+    _raasta_layered_cut(m, k);
+    var many = 0;
+    for (var i = 0; i < m.connections.len; i += 1) {
+        var c: *RaastaLayerConnection = _raasta_layered_connection(m, i);
+        if (c.from.layer == id || c.to.layer == id) { continue; }
+        *_raasta_layered_connection(m, many) = *c;
+        many = many + 1;
+    }
+    m.connections.len = many;
+    _raasta_layered_index(m);                  # for which there is room, as there is less of all of it
+    return 1;
+}
+
+# Adds a copy of the connection `conn`, behind the others. Whether its two polygons are there is not asked: over one
+# that leads to a polygon that is not, or whose id is not its place, or that is nowhere, no path leads, until a layer is
+# added that has it. RAASTA_ERR_INVALID_PARAMETER for a layer or a polygon that is no u32 and for a cost that is NaN,
+# and RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
+#must_use
+fn raasta_multi_layer_nav_mesh_add_connection(m: *RaastaMultiLayerNavMesh, conn: *RaastaLayerConnection,
+  err: *RaastaError): i64 {
+    var cost: f64 = conn.cost;
+    if (_raasta_layer_connection_fits(conn) == 0 || cost != cost) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a connection with a bad layer, polygon or cost");
+    }
+    var c: RaastaLayerConnection = *conn;      # it may be one of the mesh's own, which move
+    c.bidirectional = conn.bidirectional != 0;
+    var many = m.connections.len;
+    var held: *RaastaBuf = _raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, connections));
+    var e = _raasta_layered_index_room(m, m.count, many + 1);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_append(held, &c, 1, sizeof(RaastaLayerConnection)); }
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a connection between layers"); }
+    m.links.len = 2 * many + 2;
+    _raasta_layered_connect(m, many, 1);
+    return e;
+}
+
+# ── paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A search over the layers of `m`, whose polygons it counts by their numbers. `seen` has a byte for each layer, as
+# _raasta_ways_touch wants it. With `across` it goes over connections, and else it stays in its layer.
+struct RaastaLayeredSearch { s: RaastaMeshSearch; m; seen: RaastaBuf; across; }
+
+# The address p as a mesh in layers.
+#must_use
+#inline
+fn _raasta_multi_layer_at(p): *RaastaMultiLayerNavMesh { return p; }
+
+# The address p as a search over layers.
+#must_use
+#inline
+fn _raasta_layered_search_at(p): *RaastaLayeredSearch { return p; }
+
+# The search inside `q`.
+#must_use
+#inline
+fn _raasta_layered_search_s(q: *RaastaLayeredSearch): *RaastaMeshSearch {
+    var p = q;
+    return p + offsetof(RaastaLayeredSearch, s);
+}
+
+# The bytes of `q` for the layers.
+#must_use
+#inline
+fn _raasta_layered_search_seen(q: *RaastaLayeredSearch): *RaastaBuf {
+    var p = q;
+    return p + offsetof(RaastaLayeredSearch, seen);
+}
+
+# The distance between the middles of the polygons i and j of the mesh that `q` searches.
+#must_use
+fn _raasta_layered_far(q: *RaastaLayeredSearch, i, j): f64 {
+    return _raasta_layered_apart(_raasta_multi_layer_at(q.m), i, j);
+}
+
+# Makes the polygons of the layer at place k ready to be reached, unless they are.
+fn _raasta_layered_touch(q: *RaastaLayeredSearch, k): i64 {
+    var l: *RaastaLayer = _raasta_layered_layer(_raasta_multi_layer_at(q.m), k);
+    return _raasta_ways_touch(_raasta_layered_search_s(q), q.seen.ptr, k, l.first, l.mesh.polys.len);
+}
+
+# Looks at the ways that lead on from the polygon g: to its neighbours, in their order, and with `across` over
+# connections, in the order in which they were added.
+#must_use
+fn _raasta_layered_ways(s: *RaastaMeshSearch, g): i64 {
+    var q: *RaastaLayeredSearch = _raasta_layered_search_at(s.of);
+    var m: *RaastaMultiLayerNavMesh = _raasta_multi_layer_at(q.m);
+    var k = _raasta_layered_layer_of(m, g);
+    var l: *RaastaLayer = _raasta_layered_layer(m, k);
+    var e = _raasta_ways_within(s, _raasta_layered_mesh(m, k), l.first, g);
+    if (e != RAASTA_ERR_NONE || q.across == 0) { return e; }
+    var here: f64 = load64(s.q.cost.ptr + 8 * g);
+    var link = load64(m.nodes.ptr + 8 * g) & _RAASTA_WAYS_LOW;
+    while (link != 0) {
+        var held = load64(m.links.ptr + 8 * link - 8);
+        var to = held >> 32;
+        var c: *RaastaLayerConnection = _raasta_layered_connection(m, (link - 1) / 2);
+        var cost: f64 = c.cost;
+        link = held & _RAASTA_WAYS_LOW;
+        _raasta_layered_touch(q, _raasta_layered_layer_of(m, to));
+        if (_raasta_ways_closed(s, to) == 1) { continue; }
+        e = _raasta_ways_reach(s, to, g, here + _raasta_mesh_cost(cost));
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return e;
+}
+
+# Appends to the ends of `q` the polygons of the layer at place k that a path may begin or end in for the point `p`.
+#must_use
+fn _raasta_layered_ends(q: *RaastaLayeredSearch, k, p: *HVec2f): i64 {
+    var m: *RaastaMultiLayerNavMesh = _raasta_multi_layer_at(q.m);
+    var s: *RaastaMeshSearch = _raasta_layered_search_s(q);
+    var l: *RaastaLayer = _raasta_layered_layer(m, k);
+    var first = s.ends.len;
+    var x: f64 = p.x;
+    var y: f64 = p.y;
+    var e, inside = _raasta_mesh_search_held(s, _raasta_layered_mesh(m, k), x, y, l.first);
+    if (e == RAASTA_ERR_NONE) { _raasta_mesh_search_open(s, first); }
+    return e;
+}
+
+# Searches from the ends that are known: over all layers with `across`, and else in the one that has both. Nothing is on
+# the open list, neither at first nor after a search that found no path.
+#must_use
+fn _raasta_layered_go(q: *RaastaLayeredSearch, across): i64 {
+    var m: *RaastaMultiLayerNavMesh = _raasta_multi_layer_at(q.m);
+    var s: *RaastaMeshSearch = _raasta_layered_search_s(q);
+    q.across = across;
+    memset(q.seen.ptr, 0, m.layers.len);
+    for (var i = 0; i < s.ends.len; i += 1) {
+        var end: *RaastaMeshEnd = _raasta_mesh_end(s, i);
+        _raasta_layered_touch(q, _raasta_layered_layer_of(m, end.at));
+    }
+    return _raasta_ways_go(s);
+}
+
+# Looks for the cheapest path from `start` on the layer at place `from` to `goal` on the one at place `to`.
+#must_use
+fn _raasta_layered_run(q: *RaastaLayeredSearch, from, start: *HVec2f, to, goal: *HVec2f): i64 {
+    var m: *RaastaMultiLayerNavMesh = _raasta_multi_layer_at(q.m);
+    var s: *RaastaMeshSearch = _raasta_layered_search_s(q);
+    s.of = q;
+    s.far = &_raasta_layered_far;
+    s.ways = &_raasta_layered_ways;
+    var e = _raasta_layered_ends(q, from, start);
+    s.starts = s.ends.len;
+    if (e == RAASTA_ERR_NONE) { e = _raasta_layered_ends(q, to, goal); }
+    if (e != RAASTA_ERR_NONE || s.starts == 0 || s.starts == s.ends.len) { return e; }
+    var both = _raasta_mesh_search_both(s);
+    if (both >= 0) {
+        s.found = both;
+        s.alone = 1;
+        return e;
+    }
+    var a: *RaastaLayer = _raasta_layered_layer(m, from);
+    var b: *RaastaLayer = _raasta_layered_layer(m, to);
+    _raasta_mesh_search_walks(s, _raasta_layered_mesh(m, from), a.first, 0, s.starts, start);
+    _raasta_mesh_search_walks(s, _raasta_layered_mesh(m, to), b.first, s.starts, s.ends.len, goal);
+    e = _raasta_search_room(_raasta_mesh_search_q(s), m.count);
+    e = e | _raasta_buf_reserve(_raasta_layered_search_seen(q), m.layers.len, 1);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    if (from == to) {
+        var cost: f64 = a.mesh.min_cost;
+        s.scale = _raasta_clamp(cost, 0.0, 1.0);               # lit: no unit of distance costs more than normal
+        e = _raasta_layered_go(q, 0);
+        if (e != RAASTA_ERR_NONE || s.found >= 0) { return e; }
+    }
+    s.scale = m.least;
+    return _raasta_layered_go(q, 1);
+}
+
+# Makes `path` the polygons on the way that `q` found, or leaves it without any where none was. RAASTA_ERR_OUT_OF_MEMORY
+# leaves `path` as it was.
+#must_use
+fn _raasta_layered_path(q: *RaastaLayeredSearch, path: *RaastaBuf): i64 {
+    var m: *RaastaMultiLayerNavMesh = _raasta_multi_layer_at(q.m);
+    var s: *RaastaMeshSearch = _raasta_layered_search_s(q);
+    var g = s.found;
+    var n = 1;
+    if (s.alone == 0) { n = _raasta_search_steps(_raasta_mesh_search_q(s), g); }
+    var e = _raasta_buf_reserve(path, n, sizeof(RaastaLayeredPolyId));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    path.len = n;
+    while (n > 0) {
+        n = n - 1;
+        var l: *RaastaLayer = _raasta_layered_layer(m, _raasta_layered_layer_of(m, g));
+        var p: *RaastaLayeredPolyId = _raasta_layered_poly_at(path.ptr + n * sizeof(RaastaLayeredPolyId));
+        p.layer = l.id;
+        p.poly = g - l.first;
+        if (n > 0) { g = load64(s.q.from.ptr + 8 * g) - 1; }
+    }
+    return e;
+}
+
+# Makes `path`, a buffer of RaastaLayeredPolyId records, the polygons on a cheapest path from `start` on the layer
+# `start_layer` to `goal` on `goal_layer`. On a layer it costs the distances between the middles of its polygons, each
+# times the cost of the polygon entered, and over a connection what that says.
+#
+# Where both are on one layer that is searched by itself first, and the others only when it has no way: so where it has
+# one, that is taken though there may be a cheaper over another layer. A connection does not lead into a polygon of
+# infinite cost.
+#
+# The path has no polygon when there is none, or no such layer, or no polygon there that holds one of the two.
+# RAASTA_ERR_OUT_OF_MEMORY leaves `path` as it was.
+#must_use
+fn raasta_multi_layer_nav_mesh_find_path(m: *RaastaMultiLayerNavMesh, start_layer, start: *HVec2f, goal_layer,
+  goal: *HVec2f, path: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::multilayer::find_path");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var from = _raasta_layered_find(m, start_layer);
+    var to = _raasta_layered_find(m, goal_layer);
+    if (from < 0 || to < 0) {
+        path.len = 0;
+        return RAASTA_ERR_NONE;
+    }
+    var q: RaastaLayeredSearch;
+    var s: *RaastaMeshSearch = _raasta_layered_search_s(&q);
+    q.m = m;
+    _raasta_mesh_search_init(s);
+    raasta_buf_init(_raasta_layered_search_seen(&q), 0);
+    s.found = -1;
+    s.alone = 0;
+    var e = _raasta_layered_run(&q, from, start, to, goal);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_layered_path(&q, path); }
+    raasta_buf_drop(_raasta_layered_search_seen(&q));
+    _raasta_mesh_search_drop(s);
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a search over layers"); }
+    return e;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the polygon's id as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a number that is
+# no u32.
+#must_use
+fn raasta_layered_poly_id_to_json(p: *RaastaLayeredPolyId, out: *RaastaBuf): i64 {
+    if (_raasta_layered_poly_fits(p) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "layer") | _raasta_buf_int(out, p.layer);
+    e = e | _raasta_json_put_key(out, "poly") | _raasta_buf_int(out, p.poly) | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# The node `v` as a polygon of a layer, at `out`. What is there after a read that failed is of no use.
+fn _raasta_json_layered_poly(r: *RaastaJson, v, out: *RaastaLayeredPolyId): i64 {
+    var at = _raasta_json_struct(r, v, 2);
+    out.layer = _raasta_json_u32(r, _raasta_json_field(r, at, 0, "layer"));
+    out.poly = _raasta_json_u32(r, _raasta_json_field(r, at, 1, "poly"));
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `LayeredPolyId`.
+#must_use
+fn raasta_layered_poly_id_from_json(out: *RaastaLayeredPolyId, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaLayeredPolyId;
+    _raasta_json_layered_poly(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Appends the connection as serde writes it. RAASTA_ERR_INVALID_PARAMETER, with nothing written, for a number that is no
+# u32. A cost that is not finite is `null`, which is read again as infinity.
+#must_use
+fn raasta_layer_connection_to_json(c: *RaastaLayerConnection, out: *RaastaBuf): i64 {
+    if (_raasta_layer_connection_fits(c) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var before = out.len;
+    var p = c;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "from");
+    e = e | raasta_layered_poly_id_to_json(p + offsetof(RaastaLayerConnection, from), out);
+    e = e | _raasta_json_put_key(out, "to");
+    e = e | raasta_layered_poly_id_to_json(p + offsetof(RaastaLayerConnection, to), out);
+    e = e | _raasta_json_put_key(out, "cost") | _raasta_json_put_f32(out, c.cost);
+    e = e | _raasta_json_put_key(out, "bidirectional") | _raasta_json_put_bool(out, c.bidirectional);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# The node `v` as a connection, at `out`. What is there after a read that failed is of no use.
+fn _raasta_json_layer_connection(r: *RaastaJson, v, out: *RaastaLayerConnection): i64 {
+    var at = _raasta_json_struct(r, v, 4);
+    var p = out;
+    _raasta_json_layered_poly(r, _raasta_json_field(r, at, 0, "from"), p + offsetof(RaastaLayerConnection, from));
+    _raasta_json_layered_poly(r, _raasta_json_field(r, at, 1, "to"), p + offsetof(RaastaLayerConnection, to));
+    out.cost = _raasta_json_cost(r, _raasta_json_field(r, at, 2, "cost"));
+    out.bidirectional = _raasta_json_bool(r, _raasta_json_field(r, at, 3, "bidirectional"));
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `LayerConnection`. A cost that is `null` is infinity.
+#must_use
+fn raasta_layer_connection_from_json(out: *RaastaLayerConnection, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaLayerConnection;
+    _raasta_json_layer_connection(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Appends the mesh as serde writes it: the layers by their numbers, each with its own for a key, and the connections in
+# their order.
+#must_use
+fn raasta_multi_layer_nav_mesh_to_json(m: *RaastaMultiLayerNavMesh, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "layers") | _raasta_buf_cstr(out, "{");
+    for (var k = 0; k < m.layers.len && e == RAASTA_ERR_NONE; k += 1) {
+        var l: *RaastaLayer = _raasta_layered_layer(m, k);
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | _raasta_buf_cstr(out, "\"") | _raasta_buf_int(out, l.id) | _raasta_buf_cstr(out, "\":");
+        e = e | raasta_nav_mesh_to_json(_raasta_layered_mesh(m, k), out);
+    }
+    e = e | _raasta_buf_cstr(out, "}") | _raasta_json_put_key(out, "connections") | _raasta_buf_cstr(out, "[");
+    for (var i = 0; i < m.connections.len && e == RAASTA_ERR_NONE; i += 1) {
+        if (i > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | raasta_layer_connection_to_json(_raasta_layered_connection(m, i), out);
+    }
+    e = e | _raasta_buf_cstr(out, "]}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# The key `key` of an object as a u32: its digits, without a sign, a blank or a leading 0. serde wants them as they
+# stand; here a digit may be written as an escape too.
+fn _raasta_json_key_u32(r: *RaastaJson, key: Str): i64 {
+    var p = str_data(key);
+    var len = str_len(key);
+    var n = 0;
+    var good = len > 0 && len < 11 && (len == 1 || load8(p) != 48);
+    for (var i = 0; i < len && good == 1; i += 1) {
+        var d = load8(p + i) - 48;
+        good = d >= 0 && d <= 9;
+        n = 10 * n + d;
+    }
+    if (good == 1 && _raasta_is_u32(n) == 1) { return n; }
+    return _raasta_json_refuse(r, "expected a 32-bit count for a key");
+}
+
+# Gives `m`, which is new, the layers of the object node `v`, of which the last counts where there are several of one
+# number.
+fn _raasta_json_layers(r: *RaastaJson, v, m: *RaastaMultiLayerNavMesh): i64 {
+    if (bayan_json_v_is_obj(v) == 0) { return _raasta_json_not(r, v, "expected an object"); }
+    var n = bayan_json_v_obj_len(v);
+    var layers: *RaastaBuf = _raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, layers));
+    if (_raasta_buf_reserve(layers, n, sizeof(RaastaLayer)) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    for (var i = 0; i < n && r.code == RAASTA_ERR_NONE; i += 1) {
+        r.name = "layers";
+        var id = _raasta_json_key_u32(r, bayan_json_v_obj_key(v, i));
+        var mesh = _raasta_json_struct(r, bayan_json_v_obj_val(v, i), 1);
+        var polys = _raasta_json_field(r, mesh, 0, "polys");
+        if (r.code != RAASTA_ERR_NONE) { return 0; }
+        var k = _raasta_layered_slot(m, id);
+        if (_raasta_layered_is(m, k, id) == 1) {
+            raasta_nav_mesh_drop(_raasta_layered_mesh(m, k));
+        } else {
+            _raasta_layered_insert(m, k, id);
+        }
+        _raasta_json_polys(r, polys, _raasta_layered_mesh(m, k));
+    }
+    return 0;
+}
+
+# Gives `m`, which is new, the connections of the array node `v`.
+fn _raasta_json_connections(r: *RaastaJson, v, m: *RaastaMultiLayerNavMesh): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    var held: *RaastaBuf = _raasta_layered_buf(m, offsetof(RaastaMultiLayerNavMesh, connections));
+    if (_raasta_buf_reserve(held, n, sizeof(RaastaLayerConnection)) != RAASTA_ERR_NONE) {
+        return _raasta_json_no_room(r);
+    }
+    for (var i = 0; i < n && r.code == RAASTA_ERR_NONE; i += 1) {
+        r.name = "connections";
+        _raasta_json_layer_connection(r, bayan_json_v_arr_get(v, i), _raasta_layered_connection(m, i));
+        held.len = i + 1;
+    }
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `MultiLayerNavMesh`, into the mesh at `out`, in place of what it was. A
+# cost that is `null` is infinity.
+#must_use
+fn raasta_multi_layer_nav_mesh_from_json(out: *RaastaMultiLayerNavMesh, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var made: RaastaMultiLayerNavMesh;
+    raasta_multi_layer_nav_mesh_init(&made, out.layers.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    _raasta_json_layers(&r, _raasta_json_field(&r, v, 0, "layers"), &made);
+    _raasta_json_connections(&r, _raasta_json_field(&r, v, 1, "connections"), &made);
+    if (r.code == RAASTA_ERR_NONE) {
+        var room = _raasta_layered_index_room(&made, _raasta_layered_number(&made), made.connections.len);
+        if (room != RAASTA_ERR_NONE) { _raasta_json_no_room(&r); }
+    }
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_multi_layer_nav_mesh_drop(&made);
+        return e;
+    }
+    _raasta_layered_index(&made);
+    raasta_multi_layer_nav_mesh_drop(out);
+    *out = made;
+    return e;
+}

@@ -1,0 +1,173 @@
+# parity_multilayer.cyr — the replay of the golden module `multilayer`, for tests/parity.tcyr.
+# scripts/oracle/emit/multilayer.py says how a row is written. It needs tests/parity_tiled.cyr for the steps of a
+# script.
+#
+# Ways are asked of three meshes: the one that the script made, a copy of it, and one that is read from its document.
+
+# Appends the ways from the layer a to the layer b between the pairs of points among the `n` f32s at `ask`, with `;`
+# between them.
+fn _par_put_layered(out: *RaastaBuf, m: *RaastaMultiLayerNavMesh, a, b, ask, n): i64 {
+    var path: RaastaBuf;
+    var e = RAASTA_ERR_NONE;
+    raasta_buf_init(&path, 0);
+    for (var k = 0; k + 3 < n; k += 4) {
+        if (k > 0) { e = e | _raasta_buf_cstr(out, ";"); }
+        var from: *HVec2f = _raasta_vec2_at(ask + 4 * k);
+        var to: *HVec2f = _raasta_vec2_at(ask + 4 * k + 8);
+        e = e | raasta_multi_layer_nav_mesh_find_path(m, a, from, b, to, &path, 0);
+        if (path.len == 0) { e = e | _raasta_buf_cstr(out, "-"); }
+        for (var i = 0; i < path.len; i += 1) {
+            var p: *RaastaLayeredPolyId = _raasta_layered_poly_at(path.ptr + i * sizeof(RaastaLayeredPolyId));
+            if (i > 0) { e = e | _raasta_buf_cstr(out, ">"); }
+            e = e | _raasta_buf_int(out, p.layer) | _raasta_buf_cstr(out, "/") | _raasta_buf_int(out, p.poly);
+        }
+    }
+    raasta_buf_drop(&path);
+    return e;
+}
+
+# _par_put_layered for `m`, and for its copy and the one that its document gives, if that can be read. Where one of them
+# has other ways it says so. A connection of the cost -∞ is free, and closed in the document, where it is `null` (ADR
+# 005 row 128): then that is not asked.
+fn _par_put_all_layered(out: *RaastaBuf, m: *RaastaMultiLayerNavMesh, a, b, ask, n): i64 {
+    var from = out.len;
+    var e = _par_put_layered(out, m, a, b, ask, n);
+    var size = out.len - from;
+    var ways = 2;
+    for (var k = 0; k < m.connections.len; k += 1) {
+        var c: *RaastaLayerConnection = _raasta_layered_connection(m, k);
+        var cost: f64 = c.cost;
+        if (cost == -F64_INFINITY) { ways = 1; }
+    }
+    for (var way = 0; way < ways; way += 1) {
+        var other: RaastaMultiLayerNavMesh;
+        var text: RaastaBuf;
+        raasta_buf_init(&text, 0);
+        var there = RAASTA_ERR_NONE;
+        if (way == 0) {
+            there = raasta_multi_layer_nav_mesh_clone(&other, m);
+        } else {
+            raasta_multi_layer_nav_mesh_init(&other, 0);
+            there = raasta_multi_layer_nav_mesh_to_json(m, &text);
+            there = there | raasta_multi_layer_nav_mesh_from_json(&other, text.ptr, text.len, 0);
+        }
+        text.len = 0;
+        if (there == RAASTA_ERR_NONE) {
+            e = e | _par_put_layered(&text, &other, a, b, ask, n);
+            var same = text.len == size;
+            if (same == 1) { same = memeq(text.ptr, out.ptr + from, size); }
+            if (same == 0) { e = e | _raasta_buf_cstr(out, "!another"); }
+        }
+        raasta_buf_drop(&text);
+        raasta_multi_layer_nav_mesh_drop(&other);
+    }
+    return e;
+}
+
+# Does one step to `m`, and appends what it gave to `gave`.
+fn _par_layered_step(m: *RaastaMultiLayerNavMesh, way, s: *ParStep, held: *RaastaBuf, gave: *RaastaBuf): i64 {
+    var e = RAASTA_ERR_NONE;
+    if (way == 68) {                           # `D`
+        e = raasta_multi_layer_nav_mesh_from_json(m, s.at, s.end - s.at, 0);
+        e = e | _raasta_buf_int(gave, raasta_multi_layer_nav_mesh_layer_count(m)) | _raasta_buf_cstr(gave, "/");
+        return e | _raasta_buf_int(gave, m.connections.len);
+    }
+    var a = _par_signed(s);
+    if (way == 82) { return _raasta_buf_int(gave, raasta_multi_layer_nav_mesh_remove_layer(m, a)); }          # `R`
+    if (way == 71) {                           # `G`
+        var there: *RaastaNavMesh = raasta_multi_layer_nav_mesh_get_layer(m, a);
+        if (there == 0) { return _raasta_buf_cstr(gave, "-"); }
+        return _raasta_buf_int(gave, there.polys.len);
+    }
+    if (way == 76) {                           # `L`
+        var mesh: RaastaNavMesh;
+        raasta_nav_mesh_init(&mesh, 0);
+        var size = _par_step_bytes(s, held);
+        e = raasta_nav_mesh_from_bytes(&mesh, held.ptr, size, 0);
+        e = e | raasta_multi_layer_nav_mesh_add_layer(m, a, &mesh, 0);
+        raasta_nav_mesh_drop(&mesh);
+        return e | _raasta_buf_int(gave, raasta_multi_layer_nav_mesh_layer_count(m));
+    }
+    var b = _par_signed(s);
+    if (way == 80) {                           # `P`
+        var n = _par_step_f32s(s, held);
+        return _par_put_all_layered(gave, m, a, b, held.ptr, n);
+    }
+    var c: RaastaLayerConnection;              # `C`
+    c.from.layer = a;
+    c.from.poly = b;
+    c.to.layer = _par_signed(s);
+    c.to.poly = _par_signed(s);
+    c.cost = _par_digits(s.at);
+    s.at = s.at + 9;
+    c.bidirectional = _par_signed(s);
+    e = raasta_multi_layer_nav_mesh_add_connection(m, &c, 0);
+    if (e == RAASTA_ERR_INVALID_PARAMETER) { return _raasta_buf_cstr(gave, "!"); }
+    var at, many = raasta_multi_layer_nav_mesh_connections(m);
+    if (at != m.connections.ptr) { return RAASTA_ERR_INVALID_PARAMETER; }
+    return e | _raasta_buf_int(gave, many);
+}
+
+# MultiLayerNavMesh: a script.
+fn _par_house(): i64 {
+    var m: RaastaMultiLayerNavMesh;
+    var held: RaastaBuf;
+    var gave: RaastaBuf;
+    var text: RaastaBuf;
+    var len = 0;
+    raasta_multi_layer_nav_mesh_init(&m, 0);
+    raasta_buf_init(&held, 0);
+    raasta_buf_init(&gave, bump_allocator());
+    raasta_buf_init(&text, bump_allocator());
+    var script = _par_in_text(0, &len);
+    var e = RAASTA_ERR_NONE;
+    var i = 0;
+    while (i < len && e == RAASTA_ERR_NONE) {
+        var s: ParStep;
+        s.at = script + i + 1;
+        s.end = s.at;
+        while (s.end < script + len && load8(s.end) != 32) { s.end = s.end + 1; }
+        var way = load8(script + i);
+        i = s.end + 1 - script;
+        if (gave.len > 0) { e = _raasta_buf_cstr(&gave, " "); }
+        e = e | _par_layered_step(&m, way, &s, &held, &gave);
+    }
+    e = e | raasta_multi_layer_nav_mesh_to_json(&m, &text);
+    if (_par_got_refusal(e) == 0) {
+        _par_got_bytes(115, gave.ptr, gave.len);
+        _par_got_bytes(115, text.ptr, text.len);
+    }
+    raasta_buf_drop(&held);
+    raasta_multi_layer_nav_mesh_drop(&m);
+    return 1;
+}
+
+# A document of one of the three types of multilayer.rs, for _par_through; -1 for another.
+fn _par_layered_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
+    var e = RAASTA_ERR_NONE;
+    if (_par_eq(fp, fn_len, "serde_json::from_str<LayeredPolyId>") == 1) {
+        var id: RaastaLayeredPolyId;
+        e = raasta_layered_poly_id_from_json(&id, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_layered_poly_id_to_json(&id, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<LayerConnection>") == 1) {
+        var c: RaastaLayerConnection;
+        e = raasta_layer_connection_from_json(&c, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_layer_connection_to_json(&c, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<MultiLayerNavMesh>") == 0) { return -1; }
+    var m: RaastaMultiLayerNavMesh;
+    raasta_multi_layer_nav_mesh_init(&m, 0);
+    e = raasta_multi_layer_nav_mesh_from_json(&m, p, n, 0);
+    if (e == RAASTA_ERR_NONE) { e = raasta_multi_layer_nav_mesh_to_json(&m, out); }
+    raasta_multi_layer_nav_mesh_drop(&m);
+    return e;
+}
+
+# multilayer: meshes in layers.
+fn _par_multilayer(fp, n): i64 {
+    if (_par_eq(fp, n, "MultiLayerNavMesh") == 1) { return _par_house(); }
+    return 0;
+}

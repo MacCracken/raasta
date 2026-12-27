@@ -298,12 +298,13 @@ fn _raasta_mesh_search_both(s: *RaastaMeshSearch): i64 {
     return both;
 }
 
-# Makes `walk` of the ends from place `first` to before `last`, which hold the point `at`, what the walk costs.
-fn _raasta_mesh_search_walks(s: *RaastaMeshSearch, m: *RaastaNavMesh, first, last, at: *HVec2f): i64 {
+# Makes `walk` of the ends from place `first` to before `last`, which hold the point `at`, what the walk costs. They are
+# polygons of `m`, which are counted from `base` on.
+fn _raasta_mesh_search_walks(s: *RaastaMeshSearch, m: *RaastaNavMesh, base, first, last, at: *HVec2f): i64 {
     for (var k = first; k < last; k += 1) {
         var end: *RaastaMeshEnd = _raasta_mesh_end(s, k);
         var far: f64 = 0.0;
-        if (last - first > 1 && end.walk < F64_INFINITY) { far = _raasta_mesh_from(m, end.at, at) * end.walk; }
+        if (last - first > 1 && end.walk < F64_INFINITY) { far = _raasta_mesh_from(m, end.at - base, at) * end.walk; }
         end.walk = far;
     }
     return 0;
@@ -533,8 +534,8 @@ fn _raasta_mesh_search_run(s: *RaastaMeshSearch, m: *RaastaNavMesh, start: *HVec
         s.alone = 1;
         return e;
     }
-    _raasta_mesh_search_walks(s, m, 0, s.starts, start);
-    _raasta_mesh_search_walks(s, m, s.starts, s.ends.len, goal);
+    _raasta_mesh_search_walks(s, m, 0, 0, s.starts, start);
+    _raasta_mesh_search_walks(s, m, 0, s.starts, s.ends.len, goal);
     if (s.starts == 0 || s.starts == s.ends.len) { return e; }
     e = _raasta_mesh_search_start(s, m);
     while (e == RAASTA_ERR_NONE) {
@@ -652,6 +653,51 @@ fn _raasta_ways_go(s: *RaastaMeshSearch): i64 {
         e = callptr(s.ways, s, next);
     }
     return e;
+}
+
+# ── a search over several meshes ────────────────────────────────────────────────────────────────────────────────────
+# The polygons of several meshes, tiles or layers, are counted through all of them. `nodes` has a word for each: the
+# place of its mesh in the upper half, and in the lower its first link. `links` has a word for each: the polygon that it
+# leads to in the upper half, and in the lower the next link of the same polygon. A link is its place in `links` and 1
+# more, so that 0 is none.
+
+# The lower half of such a word, and the most polygons or links that it can count.
+const _RAASTA_WAYS_LOW = 4294967295;
+
+# Makes `link` the first link of the polygon g, to the polygon `other`.
+fn _raasta_ways_link(nodes, links, link, g, other): i64 {
+    var held = load64(nodes + 8 * g);
+    store64(links + 8 * link - 8, other << 32 | (held & _RAASTA_WAYS_LOW));
+    store64(nodes + 8 * g, (held >> 32 << 32) | link);
+    return 0;
+}
+
+# Makes the polygons of the mesh at place k, which are `many` from the number `first` on, ready to be reached, unless
+# they are: `seen` has a byte for each mesh, 1 once that is done. So a search touches the meshes that it comes to,
+# however many there are.
+fn _raasta_ways_touch(s: *RaastaMeshSearch, seen, k, first, many): i64 {
+    if (load8(seen + k) == 1) { return 0; }
+    store8(seen + k, 1);
+    _raasta_fill_words(s.q.cost.ptr + 8 * first, load64(&F64_INFINITY), many);
+    if (many > 0) { memset(s.q.closed.ptr + first, 0, many); }
+    return 0;
+}
+
+# Looks at the ways from the polygon g to its neighbours in its own mesh `m`, whose polygons are counted from `first`
+# on, in their order.
+#must_use
+fn _raasta_ways_within(s: *RaastaMeshSearch, m: *RaastaNavMesh, first, g): i64 {
+    var p: *RaastaNavPoly = _raasta_mesh_poly(m, g - first);
+    var here: f64 = load64(s.q.cost.ptr + 8 * g);
+    for (var k = 0; k < p.neighbors.len; k += 1) {
+        var j = load64(p.neighbors.ptr + 8 * k);
+        if (_raasta_mesh_get(m, j) == 0) { continue; }
+        if (_raasta_ways_closed(s, first + j) == 1) { continue; }
+        var far: f64 = _raasta_mesh_apart(m, g - first, j) * _raasta_mesh_unit(s, m, j);
+        var e = _raasta_ways_reach(s, first + j, g, here + far);
+        if (e != RAASTA_ERR_NONE) { return e; }
+    }
+    return RAASTA_ERR_NONE;
 }
 
 # ── what a caller asks for ──────────────────────────────────────────────────────────────────────────────────────────

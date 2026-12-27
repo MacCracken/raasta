@@ -5,7 +5,7 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**457 of 744 tests, 43 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**469 of 744 tests, 43 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
@@ -13,7 +13,7 @@
 | M2 | 156 of 156 | 22 of 22 |  |
 | M3 | 77 of 77 | 4 of 4 |  |
 | M4 | 160 of 160 | 15 of 15 |  |
-| M5 | 50 of 62 | 2 of 2 |  |
+| M5 | 62 of 62 | 2 of 2 |  |
 | M6 | 0 of 72 | 0 of 3 |  |
 | M7 | 0 of 145 | 0 of 9 |  |
 | M8 | 0 of 32 |  |  |
@@ -536,18 +536,18 @@
 | `src/mesh3d.rs` | `random_point_uniform_in_quad` | M5 | `tests/mesh3d.tcyr:341` |
 | `src/mesh3d.rs` | `find_path_optimal_with_cheap_polygons` | M5 | `tests/mesh3d.tcyr:392` |
 | `src/mesh3d.rs` | `to_bytes_capacity_is_exact` | M5 | `tests/mesh3d.tcyr:300` |
-| `src/multilayer.rs` | `same_layer_path` | M5 | — |
-| `src/multilayer.rs` | `cross_layer_path_via_connection` | M5 | — |
-| `src/multilayer.rs` | `no_path_without_connection` | M5 | — |
-| `src/multilayer.rs` | `bidirectional_connection` | M5 | — |
-| `src/multilayer.rs` | `remove_layer` | M5 | — |
-| `src/multilayer.rs` | `serde_roundtrip` | M5 | — |
-| `src/multilayer.rs` | `multilayer_cyclic_connections` | M5 | — |
-| `src/multilayer.rs` | `multilayer_many_layers` | M5 | — |
-| `src/multilayer.rs` | `multilayer_three_layer_path` | M5 | — |
-| `src/multilayer.rs` | `multilayer_remove_connected_layer` | M5 | — |
-| `src/multilayer.rs` | `same_layer_query_uses_connections_when_needed` | M5 | — |
-| `src/multilayer.rs` | `cross_layer_path_is_optimal_with_cheap_connection` | M5 | — |
+| `src/multilayer.rs` | `same_layer_path` | M5 | `tests/multilayer.tcyr:120` |
+| `src/multilayer.rs` | `cross_layer_path_via_connection` | M5 | `tests/multilayer.tcyr:128` |
+| `src/multilayer.rs` | `no_path_without_connection` | M5 | `tests/multilayer.tcyr:125` |
+| `src/multilayer.rs` | `bidirectional_connection` | M5 | `tests/multilayer.tcyr:133` |
+| `src/multilayer.rs` | `remove_layer` | M5 | `tests/multilayer.tcyr:149` |
+| `src/multilayer.rs` | `serde_roundtrip` | M5 | `tests/multilayer.tcyr:140` |
+| `src/multilayer.rs` | `multilayer_cyclic_connections` | M5 | `tests/multilayer.tcyr:159` |
+| `src/multilayer.rs` | `multilayer_many_layers` | M5 | `tests/multilayer.tcyr:174` |
+| `src/multilayer.rs` | `multilayer_three_layer_path` | M5 | `tests/multilayer.tcyr:165` |
+| `src/multilayer.rs` | `multilayer_remove_connected_layer` | M5 | `tests/multilayer.tcyr:170` |
+| `src/multilayer.rs` | `same_layer_query_uses_connections_when_needed` | M5 | `tests/multilayer.tcyr:182` |
+| `src/multilayer.rs` | `cross_layer_path_is_optimal_with_cheap_connection` | M5 | `tests/multilayer.tcyr:194` |
 | `src/offmesh.rs` | `registry_add_remove` | M4 | `tests/offmesh.tcyr:59` |
 | `src/offmesh.rs` | `registry_enable_disable` | M4 | `tests/offmesh.tcyr:66` |
 | `src/offmesh.rs` | `bidirectional_links` | M4 | `tests/offmesh.tcyr:76` |

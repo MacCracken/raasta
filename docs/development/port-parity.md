@@ -582,6 +582,33 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Meshes in layers, M5 part 3
+
+**The model was corrected first.** A path goes over no polygon that is nowhere, for want of corners or with one that is no number. In a flat mesh, in space and over tiles its distance sees to that, which is no number either. A connection between layers costs what it says, and so led up to such a polygon and on
+from it (ADR 005 row 148). The model asks for the polygon itself now, and the port does the same.
+
+**The reference reader learnt maps** whose keys are numbers, from serde_json 1.0.157's `MapKey`: the digits between the quotes, as they stand. The port reads a key after its string has been decoded, and so takes a digit that is written as an escape too (row 149).
+
+The first replay agreed on 890 of 892 rows. The other two asked a mesh with a connection of the cost -∞ for its ways, and then the one that its document gives. JSON has no number for -∞, so the connection is `null` there and comes back closed, as row 128 has it for polygons. The replay does not ask for that now.
+
+**The suite found one difference of order**, which no answer shows: a connection from a polygon to itself was linked the other way round when it was added than when it came from a document. It leads nowhere, and has no links now. **The fuzzer found nothing**, with its own seed and 46 others, nor did other golden rows:
+twelve other seeds of the generators, 9,996 rows, all alike. Its first form hardly ever found a way over a connection, which its own count of the kinds of path showed.
+
+**What `tiled` and `multilayer` share** was moved to `mesh_search` before the second was written. `tiled`'s suite, rows and fuzzer pass as before, and the faults planted in what moved are caught by the tests of both.
+
+**Planted faults: 434 of 457 are caught** in `multilayer`, in what `mesh_search` gained, and in what changed in `tiled`: every simple change of every line. An untouched copy passes. The 23 that are left change no answer:
+
+- eleven take away a quick look before an exact one, a hint, or a check that is made again elsewhere;
+- five add an offset of 0 the other way, and three move a tie;
+- two add the same number to every way, one goes on after an error that is reported anyway, and one takes away the trace span.
+
+The first round left 25 of 459, with one gap among them, which is closed: the document of a polygon whose layer or id is no 32-bit count.
+
+**Do the sweeps see a fault?** 37, made in the same way in the model: 35 are found, and two change nothing.
+
+**The gate** objected once at the first run, to two words in a comment of the new fuzzer that read like a deferral. All else passed on x86_64, PE (wine) and aarch64 (qemu). With the comment put right the groups that look at that file, and the planted faults of the one
+that had objected, were run again and passed. 600,465 sweep cases with 0 wrong, each of the 77 repairs needed, and 46 of 46 planted faults caught.
+
 ## Meshes in tiles, M5 part 2
 
 **The model was corrected first**, in three things that P4's sweeps had not asked about:

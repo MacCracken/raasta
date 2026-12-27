@@ -95,10 +95,8 @@ struct RaastaTileJoin { from: RaastaGlobalPolyId; to: RaastaGlobalPolyId; cost: 
 # `joins` a RaastaTileJoin for each pair that is joined, in the order that raasta_tiled_nav_mesh_rebuild_connections
 # gives them, or that of the document they come from.
 #
-# The rest follows from these: there are `count` polygons, whose least cost is `least`. `nodes` has a word for each, its
-# tile's place in the upper half, and in the lower its first link; `links` has a word for either end of each pair, the
-# number of the polygon at the other end in the upper half, and in the lower the next link of the same polygon. A link
-# is its place in `links` and 1 more, so that 0 is none. Those of a polygon are in the order of `joins`.
+# The rest follows from these: there are `count` polygons, whose least cost is `least`; `nodes` and `links` are as
+# _raasta_ways_link has them, with a link for either end of each pair. Those of a polygon are in the order of `joins`.
 #
 # Call raasta_tiled_nav_mesh_init on a new record before anything else, and raasta_tiled_nav_mesh_drop when done with
 # it.
@@ -111,9 +109,6 @@ struct RaastaTiledNavMesh {
     nodes: RaastaBuf;
     links: RaastaBuf;
 }
-
-# The lower half of a word of `nodes` or `links`, and the most polygons or links that it can count.
-const _RAASTA_TILED_LOW = 4294967295;
 
 # The address p as a tile in its place.
 #must_use
@@ -365,7 +360,7 @@ fn _raasta_tiled_number(t: *RaastaTiledNavMesh): i64 {
 # they hold.
 #must_use
 fn _raasta_tiled_index_room(t: *RaastaTiledNavMesh, polys, joins): i64 {
-    if (polys > _RAASTA_TILED_LOW || 2 * joins > _RAASTA_TILED_LOW) { return RAASTA_ERR_OUT_OF_MEMORY; }
+    if (polys > _RAASTA_WAYS_LOW || 2 * joins > _RAASTA_WAYS_LOW) { return RAASTA_ERR_OUT_OF_MEMORY; }
     var e = _raasta_buf_reserve(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, nodes)), polys, 8);
     return e | _raasta_buf_reserve(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, links)), 2 * joins, 8);
 }
@@ -413,19 +408,11 @@ fn _raasta_tiled_index(t: *RaastaTiledNavMesh): i64 {
         if (a < 0) { continue; }
         from = _raasta_tiled_tile_of(t, a);
         to = _raasta_tiled_tile_of(t, b);
-        _raasta_tiled_link(t, 2 * i + 1, a, b);
-        _raasta_tiled_link(t, 2 * i + 2, b, a);
+        _raasta_ways_link(t.nodes.ptr, t.links.ptr, 2 * i + 1, a, b);
+        _raasta_ways_link(t.nodes.ptr, t.links.ptr, 2 * i + 2, b, a);
     }
     t.nodes.len = t.count;
     t.links.len = 2 * t.joins.len;
-    return 0;
-}
-
-# Makes `link` the first link of the polygon g, to the polygon `other`.
-fn _raasta_tiled_link(t: *RaastaTiledNavMesh, link, g, other): i64 {
-    var held = load64(t.nodes.ptr + 8 * g);
-    store64(t.links.ptr + 8 * link - 8, other << 32 | (held & _RAASTA_TILED_LOW));
-    store64(t.nodes.ptr + 8 * g, (held >> 32 << 32) | link);
     return 0;
 }
 
@@ -853,9 +840,8 @@ fn raasta_tiled_nav_mesh_unload_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileC
 
 # ── paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-# A search over the world `t`, whose polygons it counts by their numbers. `seen` has a byte for each tile, 1 once its
-# polygons are ready to be reached: so a search touches the tiles that it comes to, however many there are. With
-# `across` it goes from tile to tile, and else it stays in each.
+# A search over the world `t`, whose polygons it counts by their numbers. `seen` has a byte for each tile, as
+# _raasta_ways_touch wants it. With `across` it goes from tile to tile, and else it stays in each.
 struct RaastaTiledSearch { s: RaastaMeshSearch; t; seen: RaastaBuf; across; }
 
 # The address p as a world.
@@ -896,13 +882,8 @@ fn _raasta_tiled_apart(q: *RaastaTiledSearch, i, j): f64 {
 
 # Makes the polygons of the tile at place k ready to be reached, unless they are.
 fn _raasta_tiled_touch(q: *RaastaTiledSearch, k): i64 {
-    if (load8(q.seen.ptr + k) == 1) { return 0; }
-    store8(q.seen.ptr + k, 1);
     var p: *RaastaTilePlace = _raasta_tiled_place(_raasta_tiled_at(q.t), k);
-    var many = p.tile.mesh.polys.len;
-    _raasta_fill_words(q.s.q.cost.ptr + 8 * p.first, load64(&F64_INFINITY), many);
-    if (many > 0) { memset(q.s.q.closed.ptr + p.first, 0, many); }
-    return 0;
+    return _raasta_ways_touch(_raasta_tiled_search_s(q), q.seen.ptr, k, p.first, p.tile.mesh.polys.len);
 }
 
 # Looks at the ways that lead on from the polygon g: to its neighbours, in their order, and with `across` over the
@@ -912,33 +893,24 @@ fn _raasta_tiled_ways(s: *RaastaMeshSearch, g): i64 {
     var q: *RaastaTiledSearch = _raasta_tiled_search_at(s.of);
     var t: *RaastaTiledNavMesh = _raasta_tiled_at(q.t);
     var at: *RaastaTilePlace = _raasta_tiled_place(t, _raasta_tiled_tile_of(t, g));
-    var m: *RaastaNavMesh = _raasta_tiled_mesh(t, _raasta_tiled_tile_of(t, g));
-    var p: *RaastaNavPoly = _raasta_mesh_poly(m, g - at.first);
+    var e = _raasta_ways_within(s, _raasta_tiled_mesh(t, _raasta_tiled_tile_of(t, g)), at.first, g);
+    if (e != RAASTA_ERR_NONE || q.across == 0) { return e; }
     var here: f64 = load64(s.q.cost.ptr + 8 * g);
-    for (var k = 0; k < p.neighbors.len; k += 1) {
-        var j = load64(p.neighbors.ptr + 8 * k);
-        if (_raasta_mesh_get(m, j) == 0) { continue; }
-        if (_raasta_ways_closed(s, at.first + j) == 1) { continue; }
-        var far: f64 = _raasta_mesh_apart(m, g - at.first, j) * _raasta_mesh_unit(s, m, j);
-        var e = _raasta_ways_reach(s, at.first + j, g, here + far);
-        if (e != RAASTA_ERR_NONE) { return e; }
-    }
-    if (q.across == 0) { return RAASTA_ERR_NONE; }
-    var link = load64(t.nodes.ptr + 8 * g) & _RAASTA_TILED_LOW;
+    var link = load64(t.nodes.ptr + 8 * g) & _RAASTA_WAYS_LOW;
     while (link != 0) {
         var held = load64(t.links.ptr + 8 * link - 8);
         var to = held >> 32;
         var other = _raasta_tiled_tile_of(t, to);
-        link = held & _RAASTA_TILED_LOW;
+        link = held & _RAASTA_WAYS_LOW;
         _raasta_tiled_touch(q, other);
         if (_raasta_ways_closed(s, to) == 1) { continue; }
         var there: *RaastaTilePlace = _raasta_tiled_place(t, other);
         var unit: f64 = _raasta_mesh_unit(s, _raasta_tiled_mesh(t, other), to - there.first);
         var over: f64 = _raasta_tiled_apart(q, g, to) * unit;
-        var e2 = _raasta_ways_reach(s, to, g, here + over);
-        if (e2 != RAASTA_ERR_NONE) { return e2; }
+        e = _raasta_ways_reach(s, to, g, here + over);
+        if (e != RAASTA_ERR_NONE) { return e; }
     }
-    return RAASTA_ERR_NONE;
+    return e;
 }
 
 # Appends to the ends of `q` the polygons that a path may begin or end in for the position `p`: those of its own tile

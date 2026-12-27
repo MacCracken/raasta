@@ -245,6 +245,29 @@ class Reader:
                 got[name] = None
         return [got[name] for name, _ in pairs]
 
+    def numbered(self, key, ty):
+        """A map with integers for keys: `MapKey::deserialize_number` takes the digits between the quotes as they stand. The port's parser has
+        read the string before, and knows no difference between a digit and its escape."""
+        if self.blank() != "{":
+            raise Refused("not a map")
+        self.open("{")
+        held, first = {}, True
+        while self.more("}", first):
+            first = False
+            if self.blank() != '"':
+                raise Refused("a key must be a string")
+            start = self.i + 1
+            text = self.string()
+            lo, hi = J.INTS[key]
+            if not re.fullmatch(r"-?(0|[1-9][0-9]*)", text, re.ASCII) or text == "-0" or not lo <= int(text) <= hi:
+                raise Refused(f"no {key} for a key")
+            if self.s[start:self.i - 1] != text:
+                self.wider.add("an escape in a number's digits")
+            self.colon()
+            held[int(text)] = self.read(ty)
+        self.depth -= 1
+        return sorted(held.items())
+
     def enum(self, ty):
         """A name, or an object of one name and its payload: null for a unit variant, a struct's fields for the others."""
         c = self.blank()
@@ -294,6 +317,8 @@ class Reader:
         if (m := re.fullmatch(r"HashMap<(\w+),(\w+)>", ty)) and m[1] in J.STRUCTS:       # deserialize_tile_map: pairs, of which the last for a key counts
             held = {tuple(k): v for k, v in self.seq((), f"({m[1]},{m[2]})")}
             return [[list(k), held[k]] for k in sorted(held)]
+        if m and J.NEWTYPES.get(m[1]) in J.INTS:                 # an object whose keys are numbers; the last of equal ones counts, and the port writes them in order
+            return self.numbered(J.NEWTYPES[m[1]], m[2])
         return self.seq(J.items(ty, None))                   # a vector, an array or a tuple; a ValueError for a type without a reader
 
 
@@ -365,6 +390,8 @@ def self_checks():
                           ("TiledNavMesh", b'[5,[[[1,0],[[[]],[5,0]]],[[0,7],[[[]],[1,2]]],[[1,0],[[[]],[3,4]]]],[[[[0,7],1],[[9,9],2],null]]]',
                            '{"tile_size":5.0,"tiles":[[{"x":0,"y":7},{"mesh":{"polys":[]},"origin":[1.0,2.0]}],[{"x":1,"y":0},{"mesh":{"polys":[]},"origin":[3.0,4.0]}]],'
                            '"connections":[{"from":{"tile":{"x":0,"y":7},"local":1},"to":{"tile":{"x":9,"y":9},"local":2},"cost":null}]}'),
+                          ("MultiLayerNavMesh", b'{"layers":{"7":[[]],"0":{"polys":[]}, "7" :[[]]},"connections":[[[0,1],[7,2],null,true]]}',
+                           '{"layers":{"0":{"polys":[]},"7":{"polys":[]}},"connections":[{"from":{"layer":0,"poly":1},"to":{"layer":7,"poly":2},"cost":null,"bidirectional":true}]}'),
                           ("InfluenceMap", b"[1,2,1e39,[1,-2]]", '{"width":1,"height":2,"cell_size":3.4028235e+38,"values":[1.0,-2.0]}')):
         v, *_ = read(ty, doc)
         assert J.text(ty, v)[0] == want, (ty, doc, v)
@@ -376,6 +403,7 @@ def self_checks():
                     ("f32", b"1 2"), ("f32", b""), ("GridPos", b"[2147483648,0]"), ("GridPos", b"[-0,0]"), ("NavGrid", b"[2,1,0,[1],[1,1],true]"),
                     ("NavGrid", b"[2,1,1,[1],[1],true]"), ("NavGrid", b"[2,1,1,[],[1,1],true]"), ("NavGrid", b"[2,1,1,[-1],[1,1],true]"),
                     ("NavGrid", b"[4294967296,4294967296,1,[],[],true]"), ("NavGrid", b"[2,1,1,[1],[1,1],1]"),
+                    *(("MultiLayerNavMesh", b'{"layers":{%s:[[]]},"connections":[]}' % k) for k in (b"7", b'"01"', b'"-0"', b'"-1"', b'" 1"', b'"1 "', b'"1.0"', b'"1e0"', b'""', b'"4294967296"', b'"x"', b'"+1"')),
                     ("InfluenceMap", b"[2,1,0,[1,1]]"), ("InfluenceMap", b"[2,1,1,[1,null]]"), ("InfluenceMap", b"[4294967296,4294967296,1,[]]")):
         try:
             got = read(ty, doc)
