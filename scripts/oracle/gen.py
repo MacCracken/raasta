@@ -34,6 +34,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from emit import batch as emit_batch, dstar as emit_dstar, grid as emit_grid, grid_search as emit_search, incremental as emit_incremental  # noqa: E402
+from emit import draw as emit_draw  # noqa: E402
 from emit import heightfield as emit_heightfield  # noqa: E402
 from emit import hpa as emit_hpa, influence as emit_influence, json as emit_json, logging as emit_logging, path as emit_path, query as emit_query  # noqa: E402
 from emit import collider_nav as emit_colliders  # noqa: E402
@@ -240,7 +241,8 @@ MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json
            emit_mesh_erode.emit, emit_smooth.emit, emit_corridor.emit, emit_mesh3d.emit, emit_tiled.emit, emit_multilayer.emit,
            emit_colliders.region_mesh, emit_colliders.collider_nav, emit_heightfield.emit, emit_voxel.emit,
            emit_steer.steering, emit_steer.in_space, emit_steer.blending, emit_agent.follow, emit_agent.ticks, emit_agent.formation,
-           emit_rvo.groups, emit_rvo.crowds)
+           emit_rvo.groups, emit_rvo.crowds,
+           emit_draw.drawings, emit_draw.overlays, emit_draw.batches)
 
 
 def committed():

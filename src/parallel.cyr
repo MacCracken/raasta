@@ -1,0 +1,340 @@
+# parallel.cyr — many paths, or many flow fields, at once: batches over one grid or one mesh on several threads.
+# spec: parallel.rs
+#
+# dist/raasta-parallel.cyr is the library with this module, to be included in place of dist/raasta.cyr. So only who
+# wants it carries threads (ADR 003).
+#
+# A call starts its threads, works along with them, and ends when all is done. Whoever is free takes the next request,
+# so a long search holds nobody up. The answers stand in the order of the requests, and each is what the search gives
+# by itself, bit for bit: how many threads there are cannot be seen from them. Meanwhile nobody may change the grid or
+# the mesh.
+#
+# `workers` is how many threads work, the caller's own among them: at least 1, and 0 for RAASTA_WORKERS. No more than
+# there are requests take part, and no more than 64. Where the system starts fewer, or none, those that there are do
+# all of it. To start a thread costs some tens of microseconds, so a few short searches are done sooner by one.
+#
+# sakshi keeps one stack of spans for the whole process. So a batch has one span, and the searches in it have none.
+
+# How many threads work for a caller who does not say.
+const RAASTA_WORKERS = 8;
+
+# The most that a call starts.
+const _RAASTA_WORKERS_MAX = 64;
+
+# What a batch asks for. Append-only.
+enum RaastaCrewKind {
+    # Paths by A*.
+    _RAASTA_CREW_PATHS = 0;
+    # The same, as path results in the world.
+    _RAASTA_CREW_RESULTS = 1;
+    # Paths by jump point search.
+    _RAASTA_CREW_JPS = 2;
+    # Paths by Theta*.
+    _RAASTA_CREW_THETA = 3;
+    # Paths by a function of the caller's.
+    _RAASTA_CREW_CUSTOM = 4;
+    # Flow fields.
+    _RAASTA_CREW_FLOW = 5;
+    # Paths over a mesh.
+    _RAASTA_CREW_MESH = 6;
+}
+
+# A batch that is being worked on: `n` requests at `requests`, over the grid or the mesh at `over`, answered at
+# `answers`, a RaastaBuf or a RaastaPathResult each. `codes` has a word for each, what its search came to. `next` is the
+# first request that nobody has taken, and `stop` is 1 once one has failed: the threads share these two.
+struct RaastaCrew { kind; over; requests; n; answers; codes; next; stop; algorithm; ctx; }
+
+# The address p as a buffer.
+#must_use
+#inline
+fn _raasta_buf_at(p): *RaastaBuf { return p; }
+
+# The address p as a path result.
+#must_use
+#inline
+fn _raasta_path_result_at(p): *RaastaPathResult { return p; }
+
+# The address p as a grid.
+#must_use
+#inline
+fn _raasta_nav_grid_at(p): *RaastaNavGrid { return p; }
+
+# Answers the request from `start` to `goal` over a grid, with the memory of `q`, into `path`.
+#must_use
+fn _raasta_crew_path(c: *RaastaCrew, q: *RaastaSearch, start: *RaastaGridPos, goal: *RaastaGridPos,
+  path: *RaastaBuf): i64 {
+    var g: *RaastaNavGrid = _raasta_nav_grid_at(c.over);
+    if (c.kind == _RAASTA_CREW_CUSTOM) { return callptr(c.algorithm, c.ctx, g, start, goal, path); }
+    if (c.kind == _RAASTA_CREW_THETA) { return _raasta_search_theta(q, g, start, goal, 0, path, 0); }
+    if (c.kind == _RAASTA_CREW_JPS && g.allow_diagonal == 1 && g.non_unit_costs == 0) {
+        return _raasta_search_jps(q, g, start, goal, path, 0);
+    }
+    return _raasta_search_astar(q, g, start, goal, 1.0, path, 0);              # lit: the weight of plain A*
+}
+
+# Answers request k as a path result, with the memory of `q` and `cells`.
+#must_use
+fn _raasta_crew_result(c: *RaastaCrew, q: *RaastaSearch, cells: *RaastaBuf, k): i64 {
+    var g: *RaastaNavGrid = _raasta_nav_grid_at(c.over);
+    var out: *RaastaPathResult = _raasta_path_result_at(c.answers + k * sizeof(RaastaPathResult));
+    var at = c.requests + 2 * k * sizeof(RaastaGridPos);
+    var goal: *RaastaGridPos = _raasta_grid_pos_at(at + sizeof(RaastaGridPos));
+    var e = _raasta_search_astar(q, g, _raasta_grid_pos_at(at), goal, 1.0, cells, 0);      # lit: as above
+    if (e != RAASTA_ERR_NONE) { return e; }
+    if (cells.len == 0) { return raasta_path_result_not_found(out); }
+    for (var i = 0; i < cells.len; i += 1) {   # a point takes the place of its cell, which is as long
+        var cell: RaastaGridPos = *_raasta_grid_pos_at(cells.ptr + i * sizeof(RaastaGridPos));
+        raasta_nav_grid_grid_to_world(g, &cell, _raasta_vec2_at(cells.ptr + i * sizeof(HVec2f)));
+    }
+    return raasta_path_result_found(out, cells.ptr, cells.len, 0);
+}
+
+# Answers request k, with the memory of `q` and `cells`.
+#must_use
+fn _raasta_crew_answer(c: *RaastaCrew, q: *RaastaSearch, cells: *RaastaBuf, k): i64 {
+    if (c.kind == _RAASTA_CREW_RESULTS) { return _raasta_crew_result(c, q, cells, k); }
+    var out: *RaastaBuf = _raasta_buf_at(c.answers + k * sizeof(RaastaBuf));
+    if (c.kind == _RAASTA_CREW_FLOW) {
+        var to: *RaastaGridPos = _raasta_grid_pos_at(c.requests + k * sizeof(RaastaGridPos));
+        return _raasta_search_flow(q, _raasta_nav_grid_at(c.over), to, out, 0);
+    }
+    if (c.kind == _RAASTA_CREW_MESH) {
+        var from = c.requests + 2 * k * sizeof(HVec2f);
+        var m: *RaastaNavMesh = _raasta_nav_mesh_at(c.over);
+        var s: RaastaMeshSearch;
+        _raasta_mesh_search_init(&s);
+        var e = _raasta_mesh_search_run(&s, m, _raasta_vec2_at(from), _raasta_vec2_at(from + sizeof(HVec2f)));
+        return _raasta_mesh_search_end(&s, e, out, 0);
+    }
+    var at = c.requests + 2 * k * sizeof(RaastaGridPos);
+    return _raasta_crew_path(c, q, _raasta_grid_pos_at(at), _raasta_grid_pos_at(at + sizeof(RaastaGridPos)), out);
+}
+
+# What each thread does: takes the next request until there is none, or one has failed. Requests are taken in order, and
+# who has taken one ends it; so of those that fail the first in the list is always among those that were tried.
+fn _raasta_crew_work(c: *RaastaCrew): i64 {
+    var p = c;
+    var next = p + offsetof(RaastaCrew, next);
+    var stop = p + offsetof(RaastaCrew, stop);
+    var q: RaastaSearch;
+    var cells: RaastaBuf;
+    _raasta_search_init(&q, 0);
+    raasta_buf_init(&cells, 0);
+    while (atomic_load_acquire(stop) == 0) {
+        var k = atomic_fetch_add(next, 1);
+        if (k >= c.n) { break; }
+        var e = _raasta_crew_answer(c, &q, &cells, k);
+        store64(c.codes + 8 * k, e);
+        if (e != RAASTA_ERR_NONE) { atomic_store_release(stop, 1); }
+    }
+    raasta_buf_drop(&cells);
+    _raasta_search_drop(&q);
+    return 0;
+}
+
+# Works on `c` with `workers` threads, the caller's own among them, and waits until all are done.
+fn _raasta_crew_run(c: *RaastaCrew, workers): i64 {
+    var hands: i64[_RAASTA_WORKERS_MAX];
+    var many = 0;
+    if (workers == 0) { workers = RAASTA_WORKERS; }
+    if (workers > _RAASTA_WORKERS_MAX) { workers = _RAASTA_WORKERS_MAX; }
+    if (workers > c.n) { workers = c.n; }
+    while (many + 1 < workers && THREADS_CONCURRENT == 1) {
+        hands[many] = thread_create(&_raasta_crew_work, c);
+        if (hands[many] == 0) { break; }       # the system has no more
+        many = many + 1;
+    }
+    _raasta_crew_work(c);
+    for (var k = 0; k < many; k += 1) { thread_join(hands[k]); }
+    return 0;
+}
+
+# Frees the answers of `answers`, whose kind is `kind`, and its own block.
+fn _raasta_crew_free(answers: *RaastaBuf, kind): i64 {
+    for (var k = 0; k < answers.len; k += 1) {
+        if (kind == _RAASTA_CREW_RESULTS) {
+            raasta_path_result_drop(_raasta_path_result_at(answers.ptr + k * sizeof(RaastaPathResult)));
+        } else {
+            raasta_buf_drop(_raasta_buf_at(answers.ptr + k * sizeof(RaastaBuf)));
+        }
+    }
+    return raasta_buf_drop(answers);
+}
+
+# Gives each answer of `made` memory from its owner, which only the caller's thread asks for any: it need not bear
+# several. RAASTA_ERR_OUT_OF_MEMORY leaves some with it and some without.
+#must_use
+fn _raasta_crew_settle(made: *RaastaBuf, kind, esize): i64 {
+    if (made.owner == 0) { return RAASTA_ERR_NONE; }
+    for (var k = 0; k < made.len; k += 1) {
+        var b: *RaastaBuf = _raasta_buf_at(made.ptr + k * sizeof(RaastaBuf));
+        if (kind == _RAASTA_CREW_RESULTS) {
+            b = _raasta_path_points(_raasta_path_result_at(made.ptr + k * sizeof(RaastaPathResult)));
+        }
+        var own: RaastaBuf;
+        var e = _raasta_buf_clone_to(&own, b, esize, made.owner);
+        if (e != RAASTA_ERR_NONE) { return e; }
+        raasta_buf_drop(b);
+        *b = own;
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# Answers the `n` requests of `c`, whose kind, map and requests are set, in place of what `out` holds. An answer's
+# elements have `esize` bytes.
+#must_use
+fn _raasta_crew_call(c: *RaastaCrew, n, workers, out: *RaastaBuf, esize, err: *RaastaError): i64 {
+    if (n < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a count of requests below 0"); }
+    if (workers < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a count of workers below 0"); }
+    var made: RaastaBuf;
+    var codes: RaastaBuf;
+    var size = sizeof(RaastaBuf);
+    if (c.kind == _RAASTA_CREW_RESULTS) { size = sizeof(RaastaPathResult); }
+    raasta_buf_init(&made, out.owner);
+    raasta_buf_init(&codes, 0);
+    var e = _raasta_buf_reserve(&made, n, size);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(&codes, n, 8); }
+    if (e == RAASTA_ERR_NONE) {
+        for (var k = 0; k < n; k += 1) {
+            if (c.kind == _RAASTA_CREW_RESULTS) {
+                raasta_path_result_init(_raasta_path_result_at(made.ptr + k * size), 0);
+            } else {
+                raasta_buf_init(_raasta_buf_at(made.ptr + k * size), 0);
+            }
+        }
+        made.len = n;
+        c.n = n;
+        c.answers = made.ptr;
+        c.codes = codes.ptr;
+        c.next = 0;
+        c.stop = 0;
+        _raasta_crew_run(c, workers);
+        # All before the first that failed were tried, so this comes to no code that was never written.
+        for (var k = 0; k < n && e == RAASTA_ERR_NONE; k += 1) { e = load64(codes.ptr + 8 * k); }
+    }
+    raasta_buf_drop(&codes);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_crew_settle(&made, c.kind, esize); }
+    if (e != RAASTA_ERR_NONE) {
+        _raasta_crew_free(&made, c.kind);
+        return _raasta_fail(err, e, "a batch of searches");
+    }
+    _raasta_crew_free(out, c.kind);
+    *out = made;
+    return e;
+}
+
+# _raasta_crew_call over the grid `g`, whose requests are of the kind `kind`.
+#must_use
+fn _raasta_crew_grid(g: *RaastaNavGrid, kind, requests, n, workers, out: *RaastaBuf, err: *RaastaError): i64 {
+    var c: RaastaCrew;
+    c.kind = kind;
+    c.over = g;
+    c.requests = requests;
+    return _raasta_crew_call(&c, n, workers, out, sizeof(RaastaGridPos), err);
+}
+
+# Finds a path over `g` for each of `n` requests, as raasta_nav_grid_find_path does. At `requests` are two RaastaGridPos
+# for each, from where and to where. `paths` becomes a buffer of RaastaBuf, one for each request in their order: its
+# path, a RaastaGridPos for each cell, and none when there is no path. What `paths` held before is freed, so it may be
+# used again and again; it begins empty, and raasta_paths_drop frees it. The answers have their memory from its owner.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a count of requests or of workers below 0, and RAASTA_ERR_OUT_OF_MEMORY, leave
+# `paths` as it was.
+#must_use
+fn raasta_find_paths_parallel(g: *RaastaNavGrid, requests, n, workers, paths: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::parallel::find_paths_parallel");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_crew_grid(g, _RAASTA_CREW_PATHS, requests, n, workers, paths, err);
+}
+
+# raasta_find_paths_parallel with paths in the world: `results` becomes a buffer of RaastaPathResult, whose waypoints
+# are the middles of the cells. raasta_path_results_drop frees it. A buffer that holds paths is none for results, nor
+# the other way round: each call frees what is there as its own kind.
+#must_use
+fn raasta_find_path_results_parallel(g: *RaastaNavGrid, requests, n, workers, results: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::parallel::find_path_results_parallel");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_crew_grid(g, _RAASTA_CREW_RESULTS, requests, n, workers, results, err);
+}
+
+# raasta_find_paths_parallel over the mesh `m`, as raasta_nav_mesh_find_path does. At `requests` are two HVec2f for
+# each, which is a RaastaPathRequest; and a path has a word for the id of each polygon.
+#must_use
+fn raasta_find_mesh_paths_parallel(m: *RaastaNavMesh, requests, n, workers, paths: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::parallel::find_mesh_paths_parallel");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var c: RaastaCrew;
+    c.kind = _RAASTA_CREW_MESH;
+    c.over = m;
+    c.requests = requests;
+    return _raasta_crew_call(&c, n, workers, paths, 8, err);
+}
+
+# raasta_find_paths_parallel by jump point search, as raasta_nav_grid_find_path_jps does.
+#must_use
+fn raasta_find_paths_jps_parallel(g: *RaastaNavGrid, requests, n, workers, paths: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::parallel::find_paths_jps_parallel");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_crew_grid(g, _RAASTA_CREW_JPS, requests, n, workers, paths, err);
+}
+
+# raasta_find_paths_parallel by Theta*, as raasta_nav_grid_find_path_theta does.
+#must_use
+fn raasta_find_paths_theta_parallel(g: *RaastaNavGrid, requests, n, workers, paths: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::parallel::find_paths_theta_parallel");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_crew_grid(g, _RAASTA_CREW_THETA, requests, n, workers, paths, err);
+}
+
+# raasta_find_paths_parallel by a function of the caller's, which may take another way for each request:
+# `algorithm(ctx, g, start, goal, path)`, with the two ends as *RaastaGridPos and an empty `path` for its answer, a
+# buffer of RaastaGridPos. It returns RAASTA_ERR_NONE, or a code that ends the batch: of several the one whose request
+# comes first is returned. Several threads call it at once, so what `ctx` points at must bear that.
+#
+# With -D RAASTA_LOGGING it is called on the caller's thread alone, for a search that it calls may open a span.
+#must_use
+fn raasta_find_paths_custom_parallel(g: *RaastaNavGrid, requests, n, workers, algorithm, ctx, paths: *RaastaBuf,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    if (workers > 1 || workers == 0) { workers = 1; }
+    #endif
+    var c: RaastaCrew;
+    c.kind = _RAASTA_CREW_CUSTOM;
+    c.over = g;
+    c.requests = requests;
+    c.algorithm = algorithm;
+    c.ctx = ctx;
+    return _raasta_crew_call(&c, n, workers, paths, sizeof(RaastaGridPos), err);
+}
+
+# Makes a flow field over `g` for each of the `n` RaastaGridPos at `goals`, as raasta_nav_grid_flow_field does: `fields`
+# becomes a buffer of RaastaBuf, one for each goal, with a step for each cell. For the rest it is as
+# raasta_find_paths_parallel.
+#must_use
+fn raasta_flow_fields_parallel(g: *RaastaNavGrid, goals, n, workers, fields: *RaastaBuf, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::parallel::flow_fields_parallel");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return _raasta_crew_grid(g, _RAASTA_CREW_FLOW, goals, n, workers, fields, err);
+}
+
+# Frees the paths or the flow fields of `paths`, a buffer of RaastaBuf, and its own block: what Rust does when the `Vec`
+# goes.
+fn raasta_paths_drop(paths: *RaastaBuf): i64 { return _raasta_crew_free(paths, _RAASTA_CREW_PATHS); }
+
+# Frees the results of `results`, a buffer of RaastaPathResult, and its own block.
+fn raasta_path_results_drop(results: *RaastaBuf): i64 { return _raasta_crew_free(results, _RAASTA_CREW_RESULTS); }

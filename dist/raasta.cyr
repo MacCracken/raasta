@@ -1194,8 +1194,13 @@ fn _raasta_path_empty(r: *RaastaPathResult, status): i64 {
 
 # The length of the line through the `n` HVec2f records at `p`. The segments add up in f64 (ADR 007).
 #must_use
-fn _raasta_path_length(p, n): f32 {
+fn _raasta_path_length(p, n): f32 { return _raasta_path_lengths(p, n, 0); }
+
+# _raasta_path_length, with the length up to each point as an f32 at `along`, unless that is 0.
+#must_use
+fn _raasta_path_lengths(p, n, along): f32 {
     var total: f64 = 0.0;
+    if (along != 0 && n > 0) { store32(along, 0); }                            # nothing lies before the first
     for (var k = 1; k < n; k += 1) {
         var a: *HVec2f = _raasta_vec2_at(p + (k - 1) * sizeof(HVec2f));
         var b: *HVec2f = _raasta_vec2_at(p + k * sizeof(HVec2f));
@@ -1207,6 +1212,10 @@ fn _raasta_path_length(p, n): f32 {
         var dy: f64 = by - ay;
         var step: f64 = f64_sqrt(dx * dx + dy * dy);
         total = total + step;
+        if (along != 0) {
+            var so_far: f32 = total;
+            store32(along + 4 * k, load32(&so_far));
+        }
     }
     var once: f32 = total;
     return once;
@@ -3492,30 +3501,39 @@ fn raasta_nav_grid_flow_field(g: *RaastaNavGrid, goal: *RaastaGridPos, field: *R
     _raasta_span(SK_INFO, "raasta::grid::flow_field");
     defer { sakshi_span_exit_at(SK_INFO); }
     #endif
-    var n = g.width * g.height;
     var q: RaastaSearch;
     _raasta_search_init(&q, 0);
+    var e = _raasta_search_flow(&q, g, goal, field, err);
+    _raasta_search_drop(&q);
+    return e;
+}
+
+# A flow field with the memory of `q`.
+#must_use
+fn _raasta_search_flow(q: *RaastaSearch, g: *RaastaNavGrid, goal: *RaastaGridPos, field: *RaastaBuf,
+  err: *RaastaError): i64 {
+    var n = g.width * g.height;
+    var open = raasta_nav_grid_is_walkable(g, goal.x, goal.y);
     var e = RAASTA_ERR_NONE;
-    if (raasta_nav_grid_is_walkable(g, goal.x, goal.y) == 1) {
+    if (open == 1) {
         var all: RaastaCells;
         _raasta_nav_grid_all(g, &all);
-        e = _raasta_search_reset(&q, g, &all);
+        e = _raasta_search_reset(q, g, &all);
         q.backwards = 1;
-        if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(&q, g, goal.x, goal.y); }
-        if (e == RAASTA_ERR_NONE) { e = _raasta_search_run(&q, g); }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(q, g, goal.x, goal.y); }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_run(q, g); }
     }
     if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(field, n, sizeof(RaastaGridPos)); }
     if (e == RAASTA_ERR_NONE) {
         _raasta_fill_words(field.ptr, 0, n);
-        _raasta_search_arrows(&q, field.ptr);
+        if (open == 1) { _raasta_search_arrows(q, field.ptr); }
         field.len = n;
     }
-    _raasta_search_drop(&q);
     return _raasta_search_end(e, err);
 }
 
 # Writes for each cell of `q`, whose rectangle is a whole grid, the step to the cell before it at p, which holds zeros:
-# none for the start and for what was not reached. A search that was never made ready has no cells.
+# none for the start and for what was not reached.
 fn _raasta_search_arrows(q: *RaastaSearch, p): i64 {
     var w = q.width;
     var i = 0;
@@ -8031,6 +8049,11 @@ fn raasta_nav_poly_centroid(p: *RaastaNavPoly, out: *HVec2f): i64 {
     _raasta_span(SK_INFO, "raasta::mesh::centroid");
     defer { sakshi_span_exit_at(SK_INFO); }
     #endif
+    return _raasta_nav_poly_middle(p, out);
+}
+
+# raasta_nav_poly_centroid, for the library itself.
+fn _raasta_nav_poly_middle(p: *RaastaNavPoly, out: *HVec2f): i64 {
     out.x = 0.0;
     out.y = 0.0;
     if (p.vertices.len < 1) { return RAASTA_ERR_NONE; }
@@ -8328,6 +8351,11 @@ fn _raasta_mesh_poly(m: *RaastaNavMesh, k): *RaastaNavPoly {
 fn _raasta_mesh_shape(m: *RaastaNavMesh, k): *RaastaPolyShape {
     return _raasta_poly_shape_at(m.shapes.ptr + k * sizeof(RaastaPolyShape));
 }
+
+# The address p as a mesh.
+#must_use
+#inline
+fn _raasta_nav_mesh_at(p): *RaastaNavMesh { return p; }
 
 # Makes `m` a mesh without polygons, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
 # Returns RAASTA_ERR_NONE.
@@ -17002,11 +17030,6 @@ fn _raasta_layered_layer(m: *RaastaMultiLayerNavMesh, k): *RaastaLayer {
     return _raasta_layer_at(m.layers.ptr + k * sizeof(RaastaLayer));
 }
 
-# The address p as a mesh.
-#must_use
-#inline
-fn _raasta_nav_mesh_at(p): *RaastaNavMesh { return p; }
-
 # The mesh of the layer at place k.
 #must_use
 #inline
@@ -23399,4 +23422,1053 @@ fn raasta_crowd_simulation_step(s: *RaastaCrowdSimulation, dt: f32): i64 {
         store64(s.wants.ptr + i * sizeof(HVec2d) + 8, load64(&wy));
     }
     return _raasta_rvo_step(_raasta_crowd_group(s), dt, s.wants.ptr);
+}
+
+# --- debug_draw.cyr ---
+
+# debug_draw.cyr — debug drawing: the lines and points that show a mesh, a path, a flow field or a grid.
+# spec: debug_draw.rs
+#
+# It draws nothing itself: a consumer hands the lines and points to its own graphics. Where they lie is reckoned in f64
+# from the cells and rounded once.
+#
+# Each raasta_debug_draw_draw_* adds to what is there, in order. It returns RAASTA_ERR_NONE;
+# RAASTA_ERR_INVALID_PARAMETER for a count below 0, or RAASTA_ERR_OUT_OF_MEMORY, with nothing added.
+
+# A line from `start` to `end`. A colour is red, green, blue and how opaque it is; nothing here reads it.
+struct RaastaDebugLine { start: HVec2f; end: HVec2f; color: HVec4f; }
+
+# A point.
+struct RaastaDebugPoint { position: HVec2f; color: HVec4f; }
+
+# What has been drawn: `lines` holds RaastaDebugLine, `points` RaastaDebugPoint. Call raasta_debug_draw_init on a new
+# record before anything else, and raasta_debug_draw_drop when done with it.
+struct RaastaDebugDraw { lines: RaastaBuf; points: RaastaBuf; }
+
+# The address p as a line.
+#must_use
+#inline
+fn _raasta_debug_line_at(p): *RaastaDebugLine { return p; }
+
+# The address p as a point.
+#must_use
+#inline
+fn _raasta_debug_point_at(p): *RaastaDebugPoint { return p; }
+
+# The lines of `d`.
+#must_use
+#inline
+fn _raasta_debug_lines(d: *RaastaDebugDraw): *RaastaBuf {
+    var p = d;
+    return p + offsetof(RaastaDebugDraw, lines);
+}
+
+# The points of `d`.
+#must_use
+#inline
+fn _raasta_debug_points(d: *RaastaDebugDraw): *RaastaBuf {
+    var p = d;
+    return p + offsetof(RaastaDebugDraw, points);
+}
+
+# Makes `d` empty, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing. Returns
+# RAASTA_ERR_NONE.
+fn raasta_debug_draw_init(d: *RaastaDebugDraw, owner): i64 {
+    raasta_buf_init(_raasta_debug_lines(d), owner);
+    return raasta_buf_init(_raasta_debug_points(d), owner);
+}
+
+# Frees what `d` holds and leaves it empty, with the same owner.
+fn raasta_debug_draw_drop(d: *RaastaDebugDraw): i64 {
+    raasta_buf_drop(_raasta_debug_lines(d));
+    return raasta_buf_drop(_raasta_debug_points(d));
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` empty.
+#must_use
+fn raasta_debug_draw_clone(dst: *RaastaDebugDraw, src: *RaastaDebugDraw): i64 {
+    raasta_debug_draw_init(dst, src.lines.owner);
+    var e = _raasta_buf_clone(_raasta_debug_lines(dst), _raasta_debug_lines(src), sizeof(RaastaDebugLine));
+    if (e == RAASTA_ERR_NONE) {
+        e = _raasta_buf_clone(_raasta_debug_points(dst), _raasta_debug_points(src), sizeof(RaastaDebugPoint));
+    }
+    if (e != RAASTA_ERR_NONE) { raasta_debug_draw_drop(dst); }
+    return e;
+}
+
+# Makes `d` empty, in place of what it was. Returns RAASTA_ERR_NONE.
+fn raasta_debug_draw_default(d: *RaastaDebugDraw): i64 { return raasta_debug_draw_drop(d); }
+
+# raasta_debug_draw_default.
+fn raasta_debug_draw_new(d: *RaastaDebugDraw): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::debug_draw::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return raasta_debug_draw_default(d);
+}
+
+# Takes out all that has been drawn. The memory stays, for the next frame.
+fn raasta_debug_draw_clear(d: *RaastaDebugDraw): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::debug_draw::clear");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    d.lines.len = 0;
+    d.points.len = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# ── drawing ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes room for so many more lines and points.
+#must_use
+fn _raasta_debug_room(d: *RaastaDebugDraw, lines, points): i64 {
+    var e = _raasta_buf_reserve(_raasta_debug_lines(d), d.lines.len + lines, sizeof(RaastaDebugLine));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    return _raasta_buf_reserve(_raasta_debug_points(d), d.points.len + points, sizeof(RaastaDebugPoint));
+}
+
+# Adds a line, for which there is room.
+fn _raasta_debug_line(d: *RaastaDebugDraw, from: *HVec2f, to: *HVec2f, color: *HVec4f): i64 {
+    var line: *RaastaDebugLine = _raasta_debug_line_at(d.lines.ptr + d.lines.len * sizeof(RaastaDebugLine));
+    line.start = *from;
+    line.end = *to;
+    line.color = *color;
+    d.lines.len = d.lines.len + 1;
+    return 0;
+}
+
+# Adds a point, for which there is room.
+fn _raasta_debug_point(d: *RaastaDebugDraw, at: *HVec2f, color: *HVec4f): i64 {
+    var point: *RaastaDebugPoint = _raasta_debug_point_at(d.points.ptr + d.points.len * sizeof(RaastaDebugPoint));
+    point.position = *at;
+    point.color = *color;
+    d.points.len = d.points.len + 1;
+    return 0;
+}
+
+# Draws the sides of each polygon of `m`, the last of them back to its first corner, and its middle as a point.
+#must_use
+fn raasta_debug_draw_draw_navmesh(d: *RaastaDebugDraw, m: *RaastaNavMesh, color: *HVec4f): i64 {
+    var sides = 0;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var one: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        sides = sides + one.vertices.len;
+    }
+    var e = _raasta_debug_room(d, sides, m.polys.len);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var poly: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        var p = poly.vertices.ptr;
+        var n = poly.vertices.len;
+        for (var i = 0; i < n; i += 1) {
+            var from: *HVec2f = _raasta_vec2_at(p + i * sizeof(HVec2f));
+            _raasta_debug_line(d, from, _raasta_vec2_at(p + (i + 1) % n * sizeof(HVec2f)), color);
+        }
+        var middle: HVec2f;
+        _raasta_nav_poly_middle(poly, &middle);
+        _raasta_debug_point(d, &middle, color);
+    }
+    return e;
+}
+
+# Draws the path through the `n` HVec2f records at `waypoints`: a line for each step, and a point for each of them.
+#must_use
+fn raasta_debug_draw_draw_path(d: *RaastaDebugDraw, waypoints, n, color: *HVec4f): i64 {
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var e = _raasta_debug_room(d, n, n);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var k = 0; k < n; k += 1) {
+        var at: *HVec2f = _raasta_vec2_at(waypoints + k * sizeof(HVec2f));
+        if (k > 0) { _raasta_debug_line(d, _raasta_vec2_at(waypoints + (k - 1) * sizeof(HVec2f)), at, color); }
+        _raasta_debug_point(d, at, color);
+    }
+    return e;
+}
+
+# raasta_debug_draw_draw_path through the middles of the `n` RaastaGridPos at `path`, which are cells of `g`.
+#must_use
+fn raasta_debug_draw_draw_grid_path(d: *RaastaDebugDraw, g: *RaastaNavGrid, path, n, color: *HVec4f): i64 {
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var e = _raasta_debug_room(d, n, n);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var last: HVec2f;
+    for (var k = 0; k < n; k += 1) {
+        var at: HVec2f;
+        raasta_nav_grid_grid_to_world(g, _raasta_grid_pos_at(path + k * sizeof(RaastaGridPos)), &at);
+        if (k > 0) { _raasta_debug_line(d, &last, &at, color); }
+        _raasta_debug_point(d, &at, color);
+        last = at;
+    }
+    return e;
+}
+
+# Draws a flow field over `g`, which is the `n` RaastaGridPos at `field`, a step for each cell row by row, as
+# raasta_nav_grid_flow_field makes it: from the middle of each cell that has a step an arrow along it, 2/5 of a cell
+# long. A field with too few steps ends where it ends, and what it has too many are left out.
+#must_use
+fn raasta_debug_draw_draw_flow_field(d: *RaastaDebugDraw, g: *RaastaNavGrid, field, n, color: *HVec4f): i64 {
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    if (n > g.width * g.height) { n = g.width * g.height; }
+    var arrows = 0;
+    for (var k = 0; k < n; k += 1) {
+        var one: *RaastaGridPos = _raasta_grid_pos_at(field + k * sizeof(RaastaGridPos));
+        if (one.x != 0 || one.y != 0) { arrows = arrows + 1; }
+    }
+    var e = _raasta_debug_room(d, arrows, 0);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var size: f64 = g.cell_size;
+    var reach: f64 = size * 0.4;
+    for (var k = 0; k < n; k += 1) {
+        var step: *RaastaGridPos = _raasta_grid_pos_at(field + k * sizeof(RaastaGridPos));
+        if (step.x == 0 && step.y == 0) { continue; }
+        var ux, uy = _raasta_step_unit(step);
+        var x: f64 = _raasta_cell_centre(k % g.width, size);
+        var y: f64 = _raasta_cell_centre(k / g.width, size);
+        var from: HVec2f;
+        var tip: HVec2f;
+        from.x = x;
+        from.y = y;
+        tip.x = x + ux * reach;
+        tip.y = y + uy * reach;
+        _raasta_debug_line(d, &from, &tip, color);
+    }
+    return e;
+}
+
+# The direction of a step, (0, 0) for none.
+#must_use
+fn _raasta_step_unit(step: *RaastaGridPos): (f64, f64) {
+    var x: f64 = f64_from(step.x);
+    var y: f64 = f64_from(step.y);
+    var n: f64 = f64_sqrt(x * x + y * y);
+    if (n == 0.0) { return (0.0, 0.0); }       # lit: glam's normalize_or_zero
+    var ux: f64 = x / n;
+    var uy: f64 = y / n;
+    return (ux, uy);
+}
+
+# Draws a square in each cell of `g`, row by row, whose sides are 4/5 of the cell's: with the colour `walkable` where
+# the cell is open, and `blocked` where it is closed.
+#must_use
+fn raasta_debug_draw_draw_grid_walkability(d: *RaastaDebugDraw, g: *RaastaNavGrid, walkable: *HVec4f,
+  blocked: *HVec4f): i64 {
+    var e = _raasta_debug_room(d, 4 * g.width * g.height, 0);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var size: f64 = g.cell_size;
+    var half: f64 = size * 0.4;
+    for (var y = 0; y < g.height; y += 1) {
+        for (var x = 0; x < g.width; x += 1) {
+            var cx: f64 = _raasta_cell_centre(x, size);
+            var cy: f64 = _raasta_cell_centre(y, size);
+            var color: *HVec4f = blocked;
+            if (raasta_nav_grid_is_walkable(g, x, y) == 1) { color = walkable; }
+            var at: f32[8];                    # the corners, counter-clockwise from the lowest, x and y in turn
+            at[0] = cx - half;
+            at[1] = cy - half;
+            at[2] = cx + half;
+            at[3] = cy - half;
+            at[4] = cx + half;
+            at[5] = cy + half;
+            at[6] = cx - half;
+            at[7] = cy + half;
+            for (var k = 0; k < 4; k += 1) {
+                var from: *HVec2f = _raasta_vec2_at(&at + k * sizeof(HVec2f));
+                _raasta_debug_line(d, from, _raasta_vec2_at(&at + (k + 1) % 4 * sizeof(HVec2f)), color);
+            }
+        }
+    }
+    return e;
+}
+
+# ── serde ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the line as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_debug_line_to_json(line: *RaastaDebugLine, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = line;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "start") | _raasta_json_put_f32s(out, p, 2);
+    e = e | _raasta_json_put_key(out, "end") | _raasta_json_put_f32s(out, p + offsetof(RaastaDebugLine, end), 2);
+    e = e | _raasta_json_put_key(out, "color") | _raasta_json_put_f32s(out, p + offsetof(RaastaDebugLine, color), 4);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Puts the line that the node `v` is at `out`.
+fn _raasta_json_debug_line(r: *RaastaJson, v, out: *RaastaDebugLine): i64 {
+    v = _raasta_json_struct(r, v, 3);
+    _raasta_json_f32s(r, _raasta_json_field(r, v, 0, "start"), out, 2);
+    var p = out;
+    _raasta_json_f32s(r, _raasta_json_field(r, v, 1, "end"), p + offsetof(RaastaDebugLine, end), 2);
+    return _raasta_json_f32s(r, _raasta_json_field(r, v, 2, "color"), p + offsetof(RaastaDebugLine, color), 4);
+}
+
+# Reads the `n` bytes at `p` as serde reads a `DebugLine`, into the record at `out`.
+#must_use
+fn raasta_debug_line_from_json(out: *RaastaDebugLine, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaDebugLine;
+    _raasta_json_debug_line(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Appends the point as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_debug_point_to_json(point: *RaastaDebugPoint, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = point;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "position") | _raasta_json_put_f32s(out, p, 2);
+    e = e | _raasta_json_put_key(out, "color") | _raasta_json_put_f32s(out, p + offsetof(RaastaDebugPoint, color), 4);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Puts the point that the node `v` is at `out`.
+fn _raasta_json_debug_point(r: *RaastaJson, v, out: *RaastaDebugPoint): i64 {
+    v = _raasta_json_struct(r, v, 2);
+    _raasta_json_f32s(r, _raasta_json_field(r, v, 0, "position"), out, 2);
+    var p = out;
+    return _raasta_json_f32s(r, _raasta_json_field(r, v, 1, "color"), p + offsetof(RaastaDebugPoint, color), 4);
+}
+
+# Reads the `n` bytes at `p` as serde reads a `DebugPoint`, into the record at `out`.
+#must_use
+fn raasta_debug_point_from_json(out: *RaastaDebugPoint, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaDebugPoint;
+    _raasta_json_debug_point(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Appends what is drawn as serde writes it, each line and point as above.
+#must_use
+fn raasta_debug_draw_to_json(d: *RaastaDebugDraw, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "lines") | _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < d.lines.len && e == RAASTA_ERR_NONE; k += 1) {
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | raasta_debug_line_to_json(_raasta_debug_line_at(d.lines.ptr + k * sizeof(RaastaDebugLine)), out);
+    }
+    e = e | _raasta_buf_cstr(out, "]") | _raasta_json_put_key(out, "points") | _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < d.points.len && e == RAASTA_ERR_NONE; k += 1) {
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | raasta_debug_point_to_json(_raasta_debug_point_at(d.points.ptr + k * sizeof(RaastaDebugPoint)), out);
+    }
+    e = e | _raasta_buf_cstr(out, "]}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the lines of the array node `v` into `d`, or its points.
+fn _raasta_json_drawn(r: *RaastaJson, v, d: *RaastaDebugDraw, points): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    var e = RAASTA_ERR_NONE;
+    if (points == 0) { e = _raasta_debug_room(d, n, 0); } else { e = _raasta_debug_room(d, 0, n); }
+    if (e != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
+        var one = bayan_json_v_arr_get(v, k);
+        if (points == 0) {
+            _raasta_json_debug_line(r, one, _raasta_debug_line_at(d.lines.ptr + k * sizeof(RaastaDebugLine)));
+            d.lines.len = k + 1;
+        } else {
+            _raasta_json_debug_point(r, one, _raasta_debug_point_at(d.points.ptr + k * sizeof(RaastaDebugPoint)));
+            d.points.len = k + 1;
+        }
+    }
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `DebugDraw`, into `out`, in place of what it held and with its owner.
+#must_use
+fn raasta_debug_draw_from_json(out: *RaastaDebugDraw, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaDebugDraw;
+    raasta_debug_draw_init(&read, out.lines.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    _raasta_json_drawn(&r, _raasta_json_field(&r, v, 0, "lines"), &read, 0);
+    _raasta_json_drawn(&r, _raasta_json_field(&r, v, 1, "points"), &read, 1);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_debug_draw_drop(&read);
+        return e;
+    }
+    raasta_debug_draw_drop(out);
+    *out = read;
+    return e;
+}
+
+# --- soorat.cyr ---
+
+# soorat.cyr — overlays: a mesh, a path, a flow field, a crowd and clusters as records that a renderer such as soorat
+# takes as they are.
+# spec: integration/soorat.rs
+#
+# The ground is the floor of space: (x, y) of the plane is (x, 0, y). Each record owns copies, and what it was made from
+# may change or go. An `_init` makes a new record empty, its memory to come from the Allocator `owner` (0: the
+# freelist), and frees nothing. A `_drop` frees what it holds and leaves it empty, with the same owner. A `_clone` makes
+# `dst`, a new record, a copy with memory of its own from the same owner. A `_from_…` puts what it makes in place of
+# what `out` held.
+#
+# Each of the last two returns RAASTA_ERR_NONE. RAASTA_ERR_OUT_OF_MEMORY, or RAASTA_ERR_INVALID_PARAMETER for a count
+# below 0, leaves `out` as it was, and `dst` empty. So does a `_from_json` that fails.
+
+# The buffer that starts `at` bytes into the record p.
+#must_use
+#inline
+fn _raasta_overlay_buf(p, at): *RaastaBuf { return p + at; }
+
+# 1 when the buffers that start `at` bytes into the records p and q, of f32s, `width` to an element, are equal as Rust's
+# `==` has it: a NaN is equal to nothing.
+#must_use
+fn _raasta_overlay_same(p, q, at, width): i64 {
+    var a: *RaastaBuf = _raasta_overlay_buf(p, at);
+    var b: *RaastaBuf = _raasta_overlay_buf(q, at);
+    if (a.len != b.len) { return 0; }
+    for (var k = 0; k < width * a.len; k += 1) {
+        var x: f32 = load32(a.ptr + 4 * k);
+        var y: f32 = load32(b.ptr + 4 * k);
+        if (x != y) { return 0; }
+    }
+    return 1;
+}
+
+# Copies the buffer that starts `at` bytes into the record `src` to its place in `dst`.
+#must_use
+fn _raasta_overlay_copy(dst, src, at, esize): i64 {
+    return _raasta_buf_clone(_raasta_overlay_buf(dst, at), _raasta_overlay_buf(src, at), esize);
+}
+
+# The address p as a point of space.
+#must_use
+#inline
+fn _raasta_overlay_point(p): *HVec3f { return p; }
+
+# Writes the place (x, y) of the ground to p, as a point of space.
+#inline
+fn _raasta_overlay_floor(p, x: f32, y: f32): i64 {
+    var at: *HVec3f = _raasta_overlay_point(p);
+    at.x = x;
+    at.y = 0.0;
+    at.z = y;
+    return 0;
+}
+
+# ── a mesh ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A side of a polygon.
+struct RaastaWireEdge { start: HVec3f; end: HVec3f; }
+
+# The sides of all polygons of a mesh, in order: `edges` holds RaastaWireEdge. `poly_count` is how many polygons there
+# are.
+struct RaastaNavMeshWireframe { edges: RaastaBuf; poly_count; }
+
+# See the top of this file.
+fn raasta_nav_mesh_wireframe_init(w: *RaastaNavMeshWireframe, owner): i64 {
+    w.poly_count = 0;
+    return raasta_buf_init(_raasta_overlay_buf(w, offsetof(RaastaNavMeshWireframe, edges)), owner);
+}
+
+# See the top of this file.
+fn raasta_nav_mesh_wireframe_drop(w: *RaastaNavMeshWireframe): i64 {
+    raasta_buf_drop(_raasta_overlay_buf(w, offsetof(RaastaNavMeshWireframe, edges)));
+    return raasta_nav_mesh_wireframe_init(w, w.edges.owner);
+}
+
+# See the top of this file.
+#must_use
+fn raasta_nav_mesh_wireframe_clone(dst: *RaastaNavMeshWireframe, src: *RaastaNavMeshWireframe): i64 {
+    raasta_nav_mesh_wireframe_init(dst, src.edges.owner);
+    var e = _raasta_overlay_copy(dst, src, offsetof(RaastaNavMeshWireframe, edges), sizeof(RaastaWireEdge));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    dst.poly_count = src.poly_count;
+    return e;
+}
+
+# 1 when the two are equal: Rust's `==`. A NaN is equal to nothing.
+#must_use
+fn raasta_nav_mesh_wireframe_eq(a: *RaastaNavMeshWireframe, b: *RaastaNavMeshWireframe): i64 {
+    if (a.poly_count != b.poly_count) { return 0; }
+    return _raasta_overlay_same(a, b, offsetof(RaastaNavMeshWireframe, edges), 6);
+}
+
+# Makes `out` the sides of the polygons of `m`, the last of each back to its first corner.
+#must_use
+fn raasta_nav_mesh_wireframe_from_navmesh(out: *RaastaNavMeshWireframe, m: *RaastaNavMesh): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::integration::soorat::from_navmesh");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var edges: *RaastaBuf = _raasta_overlay_buf(out, offsetof(RaastaNavMeshWireframe, edges));
+    var sides = 0;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var one: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        sides = sides + one.vertices.len;
+    }
+    var e = _raasta_buf_reserve(edges, sides, sizeof(RaastaWireEdge));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var at = edges.ptr;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var poly: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        for (var i = 0; i < poly.vertices.len; i += 1) {
+            var a: *HVec2f = _raasta_vec2_at(poly.vertices.ptr + i * sizeof(HVec2f));
+            var b: *HVec2f = _raasta_vec2_at(poly.vertices.ptr + (i + 1) % poly.vertices.len * sizeof(HVec2f));
+            _raasta_overlay_floor(at + offsetof(RaastaWireEdge, start), a.x, a.y);
+            _raasta_overlay_floor(at + offsetof(RaastaWireEdge, end), b.x, b.y);
+            at = at + sizeof(RaastaWireEdge);
+        }
+    }
+    edges.len = sides;
+    out.poly_count = m.polys.len;
+    return e;
+}
+
+# Appends the wireframe as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_nav_mesh_wireframe_to_json(w: *RaastaNavMeshWireframe, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "edges") | _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < w.edges.len && e == RAASTA_ERR_NONE; k += 1) {
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | _raasta_json_put_vectors(out, w.edges.ptr + k * sizeof(RaastaWireEdge), 2, 3);
+    }
+    e = e | _raasta_buf_cstr(out, "]") | _raasta_json_put_key(out, "poly_count") | _raasta_buf_int(out, w.poly_count);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `NavMeshWireframe`, into `out`. The count need not be that of the edges'
+# polygons: they do not tell.
+#must_use
+fn raasta_nav_mesh_wireframe_from_json(out: *RaastaNavMeshWireframe, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaNavMeshWireframe;
+    raasta_nav_mesh_wireframe_init(&read, out.edges.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    var list = _raasta_json_field(&r, v, 0, "edges");
+    var edges: *RaastaBuf = _raasta_overlay_buf(&read, offsetof(RaastaNavMeshWireframe, edges));
+    if (bayan_json_v_is_arr(list) == 0) { _raasta_json_not(&r, list, "expected an array"); }
+    var many = bayan_json_v_arr_len(list);
+    if (_raasta_buf_reserve(edges, many, sizeof(RaastaWireEdge)) != RAASTA_ERR_NONE) { _raasta_json_no_room(&r); }
+    for (var k = 0; k < many && r.code == RAASTA_ERR_NONE; k += 1) {
+        var pair = bayan_json_v_arr_get(list, k);
+        if (bayan_json_v_is_arr(pair) == 0 || bayan_json_v_arr_len(pair) != 2) {
+            _raasta_json_not(&r, pair, "expected an array of its length");
+        }
+        var at = edges.ptr + k * sizeof(RaastaWireEdge);
+        _raasta_json_f32s(&r, bayan_json_v_arr_get(pair, 0), at + offsetof(RaastaWireEdge, start), 3);
+        _raasta_json_f32s(&r, bayan_json_v_arr_get(pair, 1), at + offsetof(RaastaWireEdge, end), 3);
+        edges.len = k + 1;
+    }
+    read.poly_count = _raasta_json_count(&r, _raasta_json_field(&r, v, 1, "poly_count"));
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_nav_mesh_wireframe_drop(&read);
+        return e;
+    }
+    raasta_nav_mesh_wireframe_drop(out);
+    *out = read;
+    return e;
+}
+
+# ── a path ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The points of a path, HVec3f in `waypoints`, and for each how far along the path it is, an f32 in `costs`.
+# `total_cost` is the length of all of it.
+struct RaastaPathVisualization { waypoints: RaastaBuf; costs: RaastaBuf; total_cost: f32; }
+
+# See the top of this file.
+fn raasta_path_visualization_init(v: *RaastaPathVisualization, owner): i64 {
+    v.total_cost = 0.0;
+    raasta_buf_init(_raasta_overlay_buf(v, offsetof(RaastaPathVisualization, waypoints)), owner);
+    return raasta_buf_init(_raasta_overlay_buf(v, offsetof(RaastaPathVisualization, costs)), owner);
+}
+
+# See the top of this file.
+fn raasta_path_visualization_drop(v: *RaastaPathVisualization): i64 {
+    raasta_buf_drop(_raasta_overlay_buf(v, offsetof(RaastaPathVisualization, waypoints)));
+    raasta_buf_drop(_raasta_overlay_buf(v, offsetof(RaastaPathVisualization, costs)));
+    return raasta_path_visualization_init(v, v.waypoints.owner);
+}
+
+# See the top of this file.
+#must_use
+fn raasta_path_visualization_clone(dst: *RaastaPathVisualization, src: *RaastaPathVisualization): i64 {
+    raasta_path_visualization_init(dst, src.waypoints.owner);
+    var e = _raasta_overlay_copy(dst, src, offsetof(RaastaPathVisualization, waypoints), sizeof(HVec3f));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_overlay_copy(dst, src, offsetof(RaastaPathVisualization, costs), 4); }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_path_visualization_drop(dst);
+        return e;
+    }
+    dst.total_cost = src.total_cost;
+    return e;
+}
+
+# 1 when the two are equal: Rust's `==`. A NaN is equal to nothing.
+#must_use
+fn raasta_path_visualization_eq(a: *RaastaPathVisualization, b: *RaastaPathVisualization): i64 {
+    if (a.total_cost != b.total_cost) { return 0; }
+    if (_raasta_overlay_same(a, b, offsetof(RaastaPathVisualization, waypoints), 3) == 0) { return 0; }
+    return _raasta_overlay_same(a, b, offsetof(RaastaPathVisualization, costs), 1);
+}
+
+# Makes `out` the path of `result`: its lengths add up in f64, and each is rounded once.
+#must_use
+fn raasta_path_visualization_from_path_result(out: *RaastaPathVisualization, result: *RaastaPathResult): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::integration::soorat::from_path_result");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var points: *RaastaBuf = _raasta_overlay_buf(out, offsetof(RaastaPathVisualization, waypoints));
+    var costs: *RaastaBuf = _raasta_overlay_buf(out, offsetof(RaastaPathVisualization, costs));
+    var n = result.waypoints.len;
+    var e = _raasta_buf_reserve(points, n, sizeof(HVec3f));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(costs, n, 4); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var k = 0; k < n; k += 1) {
+        var at: *HVec2f = _raasta_vec2_at(result.waypoints.ptr + k * sizeof(HVec2f));
+        _raasta_overlay_floor(points.ptr + k * sizeof(HVec3f), at.x, at.y);
+    }
+    points.len = n;
+    costs.len = n;
+    out.total_cost = _raasta_path_lengths(result.waypoints.ptr, n, costs.ptr);
+    return e;
+}
+
+# Appends the path as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_path_visualization_to_json(v: *RaastaPathVisualization, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "waypoints");
+    e = e | _raasta_json_put_vectors(out, v.waypoints.ptr, v.waypoints.len, 3);
+    e = e | _raasta_json_put_key(out, "costs") | _raasta_json_put_f32s(out, v.costs.ptr, v.costs.len);
+    e = e | _raasta_json_put_key(out, "total_cost") | _raasta_json_put_f32(out, v.total_cost);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `PathVisualization`, into `out`. There may be more waypoints than costs,
+# or fewer, as in 1.x.
+#must_use
+fn raasta_path_visualization_from_json(out: *RaastaPathVisualization, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaPathVisualization;
+    raasta_path_visualization_init(&read, out.waypoints.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    var points: *RaastaBuf = _raasta_overlay_buf(&read, offsetof(RaastaPathVisualization, waypoints));
+    var costs: *RaastaBuf = _raasta_overlay_buf(&read, offsetof(RaastaPathVisualization, costs));
+    _raasta_json_vectors(&r, _raasta_json_field(&r, v, 0, "waypoints"), 3, points);
+    _raasta_json_numbers(&r, _raasta_json_field(&r, v, 1, "costs"), costs, 0);
+    read.total_cost = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "total_cost"));
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_path_visualization_drop(&read);
+        return e;
+    }
+    raasta_path_visualization_drop(out);
+    *out = read;
+    return e;
+}
+
+# ── a flow field ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The directions of a flow field, HVec2f in `directions`, each of length 1 or 0, for a grid of `dimensions` cells, along
+# x and along z, from `origin` on, each cell `cell_size` wide.
+struct RaastaFlowFieldVisualization { directions: RaastaBuf; dimensions: i64[2]; cell_size: f32; origin: HVec2f; }
+
+# See the top of this file.
+fn raasta_flow_field_visualization_init(v: *RaastaFlowFieldVisualization, owner): i64 {
+    v.dimensions[0] = 0;
+    v.dimensions[1] = 0;
+    v.cell_size = 0.0;
+    v.origin.x = 0.0;
+    v.origin.y = 0.0;
+    return raasta_buf_init(_raasta_overlay_buf(v, offsetof(RaastaFlowFieldVisualization, directions)), owner);
+}
+
+# See the top of this file.
+fn raasta_flow_field_visualization_drop(v: *RaastaFlowFieldVisualization): i64 {
+    raasta_buf_drop(_raasta_overlay_buf(v, offsetof(RaastaFlowFieldVisualization, directions)));
+    return raasta_flow_field_visualization_init(v, v.directions.owner);
+}
+
+# See the top of this file.
+#must_use
+fn raasta_flow_field_visualization_clone(dst: *RaastaFlowFieldVisualization, src: *RaastaFlowFieldVisualization): i64 {
+    raasta_flow_field_visualization_init(dst, src.directions.owner);
+    var e = _raasta_overlay_copy(dst, src, offsetof(RaastaFlowFieldVisualization, directions), sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    dst.dimensions[0] = src.dimensions[0];
+    dst.dimensions[1] = src.dimensions[1];
+    dst.cell_size = src.cell_size;
+    dst.origin.x = src.origin.x;
+    dst.origin.y = src.origin.y;
+    return e;
+}
+
+# 1 when the two are equal: Rust's `==`. A NaN is equal to nothing.
+#must_use
+fn raasta_flow_field_visualization_eq(a: *RaastaFlowFieldVisualization, b: *RaastaFlowFieldVisualization): i64 {
+    if (a.dimensions[0] != b.dimensions[0] || a.dimensions[1] != b.dimensions[1]) { return 0; }
+    if (a.cell_size != b.cell_size || a.origin.x != b.origin.x || a.origin.y != b.origin.y) { return 0; }
+    return _raasta_overlay_same(a, b, offsetof(RaastaFlowFieldVisualization, directions), 2);
+}
+
+# Makes `out` the directions of the `n` RaastaGridPos at `flow`, a step for each cell of `g` row by row, as
+# raasta_nav_grid_flow_field makes it. There is a direction for each step that is given, however many cells there are.
+#must_use
+fn raasta_flow_field_visualization_from_flow_field(out: *RaastaFlowFieldVisualization, flow, n,
+  g: *RaastaNavGrid): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::integration::soorat::from_flow_field");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var directions: *RaastaBuf = _raasta_overlay_buf(out, offsetof(RaastaFlowFieldVisualization, directions));
+    var e = _raasta_buf_reserve(directions, n, sizeof(HVec2f));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var k = 0; k < n; k += 1) {
+        var x, y = _raasta_step_unit(_raasta_grid_pos_at(flow + k * sizeof(RaastaGridPos)));
+        var at: *HVec2f = _raasta_vec2_at(directions.ptr + k * sizeof(HVec2f));
+        at.x = x;
+        at.y = y;
+    }
+    directions.len = n;
+    out.dimensions[0] = g.width;
+    out.dimensions[1] = g.height;
+    out.cell_size = g.cell_size;
+    out.origin.x = 0.0;
+    out.origin.y = 0.0;
+    return e;
+}
+
+# Appends the flow field as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_flow_field_visualization_to_json(v: *RaastaFlowFieldVisualization, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = v;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "directions");
+    e = e | _raasta_json_put_vectors(out, v.directions.ptr, v.directions.len, 2);
+    e = e | _raasta_json_put_key(out, "dimensions");
+    e = e | _raasta_json_put_u64s(out, p + offsetof(RaastaFlowFieldVisualization, dimensions), 2);
+    e = e | _raasta_json_put_key(out, "cell_size") | _raasta_json_put_f32(out, v.cell_size);
+    e = e | _raasta_json_put_key(out, "origin");
+    e = e | _raasta_json_put_f32s(out, p + offsetof(RaastaFlowFieldVisualization, origin), 2);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Puts the pair of counts that the node `v` is at p: an array of exactly two.
+fn _raasta_json_pair(r: *RaastaJson, v, p): i64 {
+    if (bayan_json_v_is_arr(v) == 0 || bayan_json_v_arr_len(v) != 2) {
+        return _raasta_json_not(r, v, "expected an array of its length");
+    }
+    store64(p, _raasta_json_count(r, bayan_json_v_arr_get(v, 0)));
+    store64(p + 8, _raasta_json_count(r, bayan_json_v_arr_get(v, 1)));
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `FlowFieldVisualization`, into `out`.
+#must_use
+fn raasta_flow_field_visualization_from_json(out: *RaastaFlowFieldVisualization, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaFlowFieldVisualization;
+    raasta_flow_field_visualization_init(&read, out.directions.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 4);
+    var directions: *RaastaBuf = _raasta_overlay_buf(&read, offsetof(RaastaFlowFieldVisualization, directions));
+    _raasta_json_vectors(&r, _raasta_json_field(&r, v, 0, "directions"), 2, directions);
+    var size = _raasta_json_field(&r, v, 1, "dimensions");
+    _raasta_json_pair(&r, size, &read + offsetof(RaastaFlowFieldVisualization, dimensions));
+    read.cell_size = _raasta_json_f32(&r, _raasta_json_field(&r, v, 2, "cell_size"));
+    var origin = _raasta_json_field(&r, v, 3, "origin");
+    _raasta_json_f32s(&r, origin, &read + offsetof(RaastaFlowFieldVisualization, origin), 2);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_flow_field_visualization_drop(&read);
+        return e;
+    }
+    raasta_flow_field_visualization_drop(out);
+    *out = read;
+    return e;
+}
+
+# ── a crowd ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Where the agents of a crowd are, HVec3f in `positions`, how fast they go, HVec2f in `velocities`, and an f32 in
+# `radii` for each.
+struct RaastaCrowdVisualization { positions: RaastaBuf; velocities: RaastaBuf; radii: RaastaBuf; }
+
+# See the top of this file.
+fn raasta_crowd_visualization_init(v: *RaastaCrowdVisualization, owner): i64 {
+    raasta_buf_init(_raasta_overlay_buf(v, offsetof(RaastaCrowdVisualization, positions)), owner);
+    raasta_buf_init(_raasta_overlay_buf(v, offsetof(RaastaCrowdVisualization, velocities)), owner);
+    return raasta_buf_init(_raasta_overlay_buf(v, offsetof(RaastaCrowdVisualization, radii)), owner);
+}
+
+# See the top of this file.
+fn raasta_crowd_visualization_drop(v: *RaastaCrowdVisualization): i64 {
+    raasta_buf_drop(_raasta_overlay_buf(v, offsetof(RaastaCrowdVisualization, positions)));
+    raasta_buf_drop(_raasta_overlay_buf(v, offsetof(RaastaCrowdVisualization, velocities)));
+    raasta_buf_drop(_raasta_overlay_buf(v, offsetof(RaastaCrowdVisualization, radii)));
+    return RAASTA_ERR_NONE;
+}
+
+# See the top of this file.
+#must_use
+fn raasta_crowd_visualization_clone(dst: *RaastaCrowdVisualization, src: *RaastaCrowdVisualization): i64 {
+    raasta_crowd_visualization_init(dst, src.positions.owner);
+    var e = _raasta_overlay_copy(dst, src, offsetof(RaastaCrowdVisualization, positions), sizeof(HVec3f));
+    if (e == RAASTA_ERR_NONE) {
+        e = _raasta_overlay_copy(dst, src, offsetof(RaastaCrowdVisualization, velocities), sizeof(HVec2f));
+    }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_overlay_copy(dst, src, offsetof(RaastaCrowdVisualization, radii), 4); }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_crowd_visualization_drop(dst);
+        return e;
+    }
+    return e;
+}
+
+# 1 when the two are equal: Rust's `==`. A NaN is equal to nothing.
+#must_use
+fn raasta_crowd_visualization_eq(a: *RaastaCrowdVisualization, b: *RaastaCrowdVisualization): i64 {
+    if (_raasta_overlay_same(a, b, offsetof(RaastaCrowdVisualization, positions), 3) == 0) { return 0; }
+    if (_raasta_overlay_same(a, b, offsetof(RaastaCrowdVisualization, velocities), 2) == 0) { return 0; }
+    return _raasta_overlay_same(a, b, offsetof(RaastaCrowdVisualization, radii), 1);
+}
+
+# Makes `out` the agents of `crowd`, in their order. A position, which is an f64 there, is rounded here.
+#must_use
+fn raasta_crowd_visualization_from_crowd(out: *RaastaCrowdVisualization, crowd: *RaastaCrowdSimulation): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::integration::soorat::from_crowd");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var positions: *RaastaBuf = _raasta_overlay_buf(out, offsetof(RaastaCrowdVisualization, positions));
+    var velocities: *RaastaBuf = _raasta_overlay_buf(out, offsetof(RaastaCrowdVisualization, velocities));
+    var radii: *RaastaBuf = _raasta_overlay_buf(out, offsetof(RaastaCrowdVisualization, radii));
+    var n = crowd.rvo.agents.len;
+    var e = _raasta_buf_reserve(positions, n, sizeof(HVec3f));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(velocities, n, sizeof(HVec2f)); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(radii, n, 4); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var k = 0; k < n; k += 1) {
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(crowd.rvo.agents.ptr + k * sizeof(RaastaRvoAgent));
+        var x: f32 = a.position.x;
+        var y: f32 = a.position.y;
+        _raasta_overlay_floor(positions.ptr + k * sizeof(HVec3f), x, y);
+        var speed: *HVec2f = _raasta_vec2_at(velocities.ptr + k * sizeof(HVec2f));
+        *speed = a.velocity;
+        var radius: f32 = a.radius;
+        store32(radii.ptr + 4 * k, load32(&radius));
+    }
+    positions.len = n;
+    velocities.len = n;
+    radii.len = n;
+    return e;
+}
+
+# Appends the crowd as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_crowd_visualization_to_json(v: *RaastaCrowdVisualization, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "positions");
+    e = e | _raasta_json_put_vectors(out, v.positions.ptr, v.positions.len, 3);
+    e = e | _raasta_json_put_key(out, "velocities");
+    e = e | _raasta_json_put_vectors(out, v.velocities.ptr, v.velocities.len, 2);
+    e = e | _raasta_json_put_key(out, "radii") | _raasta_json_put_f32s(out, v.radii.ptr, v.radii.len);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `CrowdVisualization`, into `out`. The three lists may differ in length, as
+# in 1.x.
+#must_use
+fn raasta_crowd_visualization_from_json(out: *RaastaCrowdVisualization, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaCrowdVisualization;
+    raasta_crowd_visualization_init(&read, out.positions.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 3);
+    var positions: *RaastaBuf = _raasta_overlay_buf(&read, offsetof(RaastaCrowdVisualization, positions));
+    var velocities: *RaastaBuf = _raasta_overlay_buf(&read, offsetof(RaastaCrowdVisualization, velocities));
+    var radii: *RaastaBuf = _raasta_overlay_buf(&read, offsetof(RaastaCrowdVisualization, radii));
+    _raasta_json_vectors(&r, _raasta_json_field(&r, v, 0, "positions"), 3, positions);
+    _raasta_json_vectors(&r, _raasta_json_field(&r, v, 1, "velocities"), 2, velocities);
+    _raasta_json_numbers(&r, _raasta_json_field(&r, v, 2, "radii"), radii, 0);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_crowd_visualization_drop(&read);
+        return e;
+    }
+    raasta_crowd_visualization_drop(out);
+    *out = read;
+    return e;
+}
+
+# ── clusters ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Two clusters that an entrance joins, by their places in the list of rectangles: `a` is the lower one.
+struct RaastaClusterPair { a; b; }
+
+# The address p as a pair.
+#must_use
+#inline
+fn _raasta_cluster_pair_at(p): *RaastaClusterPair { return p; }
+
+# The address p as a rectangle.
+#must_use
+#inline
+fn _raasta_rect_at(p): *HVec4f { return p; }
+
+# The clusters of a grid. `clusters` holds an HVec4f for each, row by row: the least x and z of its cells, and the
+# greatest. `connections` holds RaastaClusterPair, one for every two that are joined, however many entrances there are.
+struct RaastaHpaOverlay { clusters: RaastaBuf; connections: RaastaBuf; }
+
+# See the top of this file.
+fn raasta_hpa_overlay_init(v: *RaastaHpaOverlay, owner): i64 {
+    raasta_buf_init(_raasta_overlay_buf(v, offsetof(RaastaHpaOverlay, clusters)), owner);
+    return raasta_buf_init(_raasta_overlay_buf(v, offsetof(RaastaHpaOverlay, connections)), owner);
+}
+
+# See the top of this file.
+fn raasta_hpa_overlay_drop(v: *RaastaHpaOverlay): i64 {
+    raasta_buf_drop(_raasta_overlay_buf(v, offsetof(RaastaHpaOverlay, clusters)));
+    raasta_buf_drop(_raasta_overlay_buf(v, offsetof(RaastaHpaOverlay, connections)));
+    return RAASTA_ERR_NONE;
+}
+
+# See the top of this file.
+#must_use
+fn raasta_hpa_overlay_clone(dst: *RaastaHpaOverlay, src: *RaastaHpaOverlay): i64 {
+    raasta_hpa_overlay_init(dst, src.clusters.owner);
+    var e = _raasta_overlay_copy(dst, src, offsetof(RaastaHpaOverlay, clusters), sizeof(HVec4f));
+    if (e == RAASTA_ERR_NONE) {
+        e = _raasta_overlay_copy(dst, src, offsetof(RaastaHpaOverlay, connections), sizeof(RaastaClusterPair));
+    }
+    if (e != RAASTA_ERR_NONE) {
+        raasta_hpa_overlay_drop(dst);
+        return e;
+    }
+    return e;
+}
+
+# 1 when the two are equal: Rust's `==`. A NaN is equal to nothing.
+#must_use
+fn raasta_hpa_overlay_eq(a: *RaastaHpaOverlay, b: *RaastaHpaOverlay): i64 {
+    if (a.connections.len != b.connections.len) { return 0; }
+    for (var k = 0; k < a.connections.len; k += 1) {
+        var one: *RaastaClusterPair = _raasta_cluster_pair_at(a.connections.ptr + k * sizeof(RaastaClusterPair));
+        var two: *RaastaClusterPair = _raasta_cluster_pair_at(b.connections.ptr + k * sizeof(RaastaClusterPair));
+        if (one.a != two.a || one.b != two.b) { return 0; }
+    }
+    return _raasta_overlay_same(a, b, offsetof(RaastaHpaOverlay, clusters), 4);
+}
+
+# Makes `out` the clusters of `c` over `g`, the grid that they were made of. Each edge lies where cells meet, and is
+# rounded once. Of a cluster that lies past `g`, the greatest are below the least.
+#must_use
+fn raasta_hpa_overlay_from_clusters(out: *RaastaHpaOverlay, c: *RaastaGridClusters, g: *RaastaNavGrid): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::integration::soorat::from_clusters");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var rects: *RaastaBuf = _raasta_overlay_buf(out, offsetof(RaastaHpaOverlay, clusters));
+    var joined: *RaastaBuf = _raasta_overlay_buf(out, offsetof(RaastaHpaOverlay, connections));
+    var many = c.clusters_wide * c.clusters_high;
+    var e = _raasta_buf_reserve(rects, many, sizeof(HVec4f));
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(joined, c.entrances.len, sizeof(RaastaClusterPair)); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var size: f64 = g.cell_size;
+    for (var k = 0; k < many; k += 1) {
+        var id: RaastaClusterId;
+        var low: RaastaGridPos;
+        var high: RaastaGridPos;
+        id.cx = k % c.clusters_wide;
+        id.cy = k / c.clusters_wide;
+        e = e | raasta_grid_clusters_cluster_bounds(c, &id, g, &low, &high);   # always RAASTA_ERR_NONE: they are u32s
+        var rect: *HVec4f = _raasta_rect_at(rects.ptr + k * sizeof(HVec4f));
+        var x: f64 = f64_from(low.x);
+        var y: f64 = f64_from(low.y);
+        rect.x = x * size;
+        rect.y = y * size;
+        x = f64_from(high.x + 1);
+        y = f64_from(high.y + 1);
+        rect.z = x * size;
+        rect.w = y * size;
+    }
+    rects.len = many;
+    joined.len = 0;
+    for (var k = 0; k < c.entrances.len; k += 1) {
+        var n: *RaastaEntrance = _raasta_entrance_at(c.entrances.ptr + k * sizeof(RaastaEntrance));
+        var pair: RaastaClusterPair;           # the second lies right of the first or below it: always the later one
+        pair.a = n.cluster_a.cy * c.clusters_wide + n.cluster_a.cx;
+        pair.b = n.cluster_b.cy * c.clusters_wide + n.cluster_b.cx;
+        if (joined.len > 0) {                  # the entrances of two clusters stand together
+            var end = joined.ptr + joined.len * sizeof(RaastaClusterPair);
+            var last: *RaastaClusterPair = _raasta_cluster_pair_at(end - sizeof(RaastaClusterPair));
+            if (last.a == pair.a && last.b == pair.b) { continue; }
+        }
+        var next: *RaastaClusterPair = _raasta_cluster_pair_at(joined.ptr + joined.len * sizeof(RaastaClusterPair));
+        *next = pair;
+        joined.len = joined.len + 1;
+    }
+    return e;
+}
+
+# Appends the clusters as serde writes them. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_hpa_overlay_to_json(v: *RaastaHpaOverlay, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "clusters");
+    e = e | _raasta_json_put_vectors(out, v.clusters.ptr, v.clusters.len, 4) | _raasta_json_put_key(out, "connections");
+    e = e | _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < v.connections.len && e == RAASTA_ERR_NONE; k += 1) {
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | _raasta_json_put_u64s(out, v.connections.ptr + k * sizeof(RaastaClusterPair), 2);
+    }
+    e = e | _raasta_buf_cstr(out, "]}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the `n` bytes at `p` as serde reads an `HpaOverlay`, into `out`. The pairs are taken as they are, as in 1.x:
+# there may be no such clusters.
+#must_use
+fn raasta_hpa_overlay_from_json(out: *RaastaHpaOverlay, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaHpaOverlay;
+    raasta_hpa_overlay_init(&read, out.clusters.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    var joined: *RaastaBuf = _raasta_overlay_buf(&read, offsetof(RaastaHpaOverlay, connections));
+    var rects: *RaastaBuf = _raasta_overlay_buf(&read, offsetof(RaastaHpaOverlay, clusters));
+    _raasta_json_vectors(&r, _raasta_json_field(&r, v, 0, "clusters"), 4, rects);
+    var list = _raasta_json_field(&r, v, 1, "connections");
+    if (bayan_json_v_is_arr(list) == 0) { _raasta_json_not(&r, list, "expected an array"); }
+    var many = bayan_json_v_arr_len(list);
+    if (_raasta_buf_reserve(joined, many, sizeof(RaastaClusterPair)) != RAASTA_ERR_NONE) { _raasta_json_no_room(&r); }
+    for (var k = 0; k < many && r.code == RAASTA_ERR_NONE; k += 1) {
+        _raasta_json_pair(&r, bayan_json_v_arr_get(list, k), joined.ptr + k * sizeof(RaastaClusterPair));
+        joined.len = k + 1;
+    }
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_hpa_overlay_drop(&read);
+        return e;
+    }
+    raasta_hpa_overlay_drop(out);
+    *out = read;
+    return e;
 }

@@ -1,0 +1,244 @@
+# parallel.fcyr — random batches, under `cyrius fuzz --poison=ab --bounds`.
+#
+# Each answer is held against the search made again by itself, whatever the number of threads. Memory that runs out in
+# one of them, wherever that is, leaves the last batch as it was and nothing behind. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/grid_jps.cyr"
+include "src/grid_theta.cyr"
+include "src/grid_flow.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/parallel.cyr"
+
+const ROUNDS = 1200;
+const MOST = 48;                   # requests
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var kinds: i64[10];                # how many batches of each kind had all the memory, and how many were refused some
+var answers: i64[2];               # how many answers were none, and how many were not
+var asked: i64[96];                # two RaastaGridPos, or two HVec2f, for each request
+var g: *RaastaNavGrid = 0;
+var m: *RaastaNavMesh = 0;
+var made: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The address p as a grid.
+fn grid_at(p): *RaastaNavGrid { return p; }
+
+# The address p as a mesh.
+fn mesh_at(p): *RaastaNavMesh { return p; }
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(kept, what: cstring): i64 {
+    if (kept == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Makes `g` a new grid with walls, and sometimes with dear and cheap ground.
+fn ground(): i64 {
+    raasta_nav_grid_drop(g);
+    expect(raasta_nav_grid_try_new(g, 1 + below(24), 1 + below(24), 1.0, 0) == RAASTA_ERR_NONE, "a new grid");
+    g.allow_diagonal = below(4) > 0;
+    var walls = below(5);
+    for (var k = 0; k < g.width * g.height; k += 1) {
+        if (below(10) < walls) { raasta_nav_grid_set_walkable(g, k % g.width, k / g.width, 0); }
+    }
+    if (below(2) == 0) { return 0; }
+    for (var k = 0; k < 30; k += 1) {
+        raasta_nav_grid_set_cost(g, below(g.width), below(g.height), f64_from(1 + below(40)) / 8.0);
+    }
+    return 0;
+}
+
+# Makes `m` a new mesh: a board of squares, some of them left out, each beside those that are there.
+fn board(): i64 {
+    raasta_nav_mesh_drop(m);
+    var gone = below(1 << 25);
+    for (var k = 0; k < 25; k += 1) {
+        if (gone >> k & 1) { continue; }
+        var p: RaastaNavPoly;
+        var at: f32[8];
+        var beside: i64[4];
+        var n = 0;
+        var x: f64 = f64_from(k % 5);
+        var y: f64 = f64_from(k / 5);
+        at[0] = x;
+        at[1] = y;
+        at[2] = x + 1.0;
+        at[3] = y;
+        at[4] = x + 1.0;
+        at[5] = y + 1.0;
+        at[6] = x;
+        at[7] = y + 1.0;
+        for (var j = 0; j < 25; j += 1) {
+            var far = (j % 5 - k % 5) * (j % 5 - k % 5) + (j / 5 - k / 5) * (j / 5 - k / 5);
+            if (far == 1 && (gone >> j & 1) == 0) {
+                beside[n] = j;
+                n = n + 1;
+            }
+        }
+        raasta_nav_poly_init(&p, 0);
+        p.id = k;
+        p.cost = f64_from(1 + below(8)) / 2.0;
+        var e = raasta_nav_poly_set(&p, &at, 4, &beside, n) | raasta_nav_mesh_add_poly(m, &p, 0);
+        expect(e == RAASTA_ERR_NONE, "a new square");
+        raasta_nav_poly_drop(&p);
+    }
+    return 0;
+}
+
+# The caller's own search: one of four, by where it starts.
+#must_use
+fn own_way(ctx, on: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, out: *RaastaBuf): i64 {
+    var way = (start.x + goal.y) & 3;
+    if (way == 0) { return raasta_nav_grid_find_path_lazy_theta(on, start, goal, out, 0); }
+    if (way == 1) { return raasta_nav_grid_find_path_bidirectional(on, start, goal, out, 0); }
+    if (way == 2) { return raasta_nav_grid_find_path_fringe(on, start, goal, out, 0); }
+    return raasta_nav_grid_find_path_partial(on, start, goal, out, 0);
+}
+
+# Works on n requests of a kind with so many threads.
+#must_use
+fn batch(kind, n, workers): i64 {
+    if (kind == 0) { return raasta_find_paths_parallel(g, &asked, n, workers, &made, 0); }
+    if (kind == 1) { return raasta_find_path_results_parallel(g, &asked, n, workers, &made, 0); }
+    if (kind == 2) { return raasta_find_paths_jps_parallel(g, &asked, n, workers, &made, 0); }
+    if (kind == 3) { return raasta_find_paths_theta_parallel(g, &asked, n, workers, &made, 0); }
+    if (kind == 4) { return raasta_find_paths_custom_parallel(g, &asked, n, workers, &own_way, 0, &made, 0); }
+    if (kind == 5) { return raasta_flow_fields_parallel(g, &asked, n, workers, &made, 0); }
+    return raasta_find_mesh_paths_parallel(m, &asked, n, workers, &made, 0);
+}
+
+# Makes the search for request k by itself, into `path`.
+#must_use
+fn alone(kind, k): i64 {
+    var p = &asked + 16 * k;
+    var from: *RaastaGridPos = _raasta_grid_pos_at(p);
+    var to: *RaastaGridPos = _raasta_grid_pos_at(p + 8);
+    if (kind == 2) { return raasta_nav_grid_find_path_jps(g, from, to, &path, 0); }
+    if (kind == 3) { return raasta_nav_grid_find_path_theta(g, from, to, &path, 0); }
+    if (kind == 4) { return own_way(0, g, from, to, &path); }
+    if (kind == 5) { return raasta_nav_grid_flow_field(g, _raasta_grid_pos_at(&asked + 8 * k), &path, 0); }
+    if (kind == 6) { return raasta_nav_mesh_find_path(m, _raasta_vec2_at(p), _raasta_vec2_at(p + 8), &path, 0); }
+    return raasta_nav_grid_find_path(g, from, to, &path, 0);
+}
+
+# Holds the batch against the searches made again.
+fn judge(kind): i64 {
+    for (var k = 0; k < made.len; k += 1) {
+        expect(alone(kind, k) == RAASTA_ERR_NONE, "a search by itself");
+        answers[path.len > 0] = answers[path.len > 0] + 1;
+        if (kind != 1) {
+            var b: *RaastaBuf = _raasta_buf_at(made.ptr + k * sizeof(RaastaBuf));
+            expect(b.len == path.len && memeq(b.ptr, path.ptr, 8 * path.len) == 1, "an answer is its search's");
+            continue;
+        }
+        var r: *RaastaPathResult = _raasta_path_result_at(made.ptr + k * sizeof(RaastaPathResult));
+        expect(raasta_path_result_is_found(r) == (path.len > 0) && r.waypoints.len == path.len,
+            "a result is its search's");
+        for (var i = 0; i < path.len && i < r.waypoints.len; i += 1) {
+            var middle: HVec2f;
+            raasta_nav_grid_grid_to_world(g, _raasta_grid_pos_at(path.ptr + 8 * i), &middle);
+            expect(memeq(&middle, r.waypoints.ptr + 8 * i, 8), "... through the middles of its cells");
+        }
+    }
+    return 0;
+}
+
+# One batch, sometimes with too little memory.
+fn round(kind): i64 {
+    var n = below(MOST + 1);
+    for (var k = 0; k < 2 * n; k += 1) {
+        var p = &asked + 8 * k;
+        if (kind == 6) {
+            var at: *HVec2f = _raasta_vec2_at(p);
+            at.x = f64_from(below(56) - 2) / 10.0;
+            at.y = f64_from(below(56) - 2) / 10.0;
+        } else {
+            store32(p, below(g.width + 2) - 1);
+            store32(p + 4, below(g.height + 2) - 1);
+        }
+    }
+    var workers = below(10);
+    var short = below(3) == 0;
+    var live = fl_live_count();
+    var had = made.ptr;
+    var many = made.len;
+    if (short == 1) { fl_fail_after(below(4 + 6 * n)); }
+    var e = batch(kind, n, workers);
+    fl_fail_after(-1);
+    if (e == RAASTA_ERR_NONE) {
+        if (short == 0) { kinds[kind] = kinds[kind] + 1; }
+        expect(made.len == n, "an answer for each request");
+        judge(kind);
+        return 0;
+    }
+    kinds[7] = kinds[7] + 1;
+    expect(e == RAASTA_ERR_OUT_OF_MEMORY && short == 1, "only memory can be refused");
+    return expect(made.ptr == had && made.len == many && fl_live_count() == live, "... and then nothing has changed");
+}
+
+# Runs the rounds.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    g = grid_at(alloc(sizeof(RaastaNavGrid)));
+    m = mesh_at(alloc(sizeof(RaastaNavMesh)));
+    raasta_nav_grid_init(g, 0);
+    raasta_nav_mesh_init(m, 0);
+    for (var k = 0; k < ROUNDS; k += 1) {
+        var kind = k % 7;
+        if (k % 7 == 0) {
+            ground();
+            board();
+        }
+        for (var j = 0; j < 2; j += 1) { round(kind); }
+        if (kind == 1) { raasta_path_results_drop(&made); } else { raasta_paths_drop(&made); }
+    }
+    raasta_nav_grid_drop(g);
+    raasta_nav_mesh_drop(m);
+    raasta_buf_drop(&path);
+    expect(fl_live_count() == live, "every block was given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    print("batches by kind:", 16);
+    for (var k = 0; k < 8; k += 1) {                       # the last depends on which thread was first: it is not told
+        if (k < 7) {
+            print(" ", 1);
+            print_num(kinds[k]);
+        }
+        expect(kinds[k] > 20, "every kind of batch came up");
+    }
+    println("");
+    expect(answers[0] > 1000 && answers[1] > 1000, "answers of both kinds came up");
+    print_num(bad);
+    println(" broken promises");
+    return bad > 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -1,0 +1,391 @@
+# parity_draw.cyr — the replay of the golden modules `debug_draw`, `soorat` and `parallel`, for tests/parity.tcyr.
+# scripts/oracle/emit/draw.py says how a row is written.
+#
+# All drawings go into one record that is cleared between them, and all overlays of a kind into one that keeps what it
+# had: an answer may not lean on what was there. Batches are worked on by a few threads.
+
+# Each is made at the first row that needs it.
+var _par_canvas: *RaastaDebugDraw = 0;
+var _par_wire: *RaastaNavMeshWireframe = 0;
+var _par_way: *RaastaPathVisualization = 0;
+var _par_flow: *RaastaFlowFieldVisualization = 0;
+var _par_swarmed: *RaastaCrowdVisualization = 0;
+var _par_blocks: *RaastaHpaOverlay = 0;
+
+# The address p as each of them.
+fn _par_canvas_at(p): *RaastaDebugDraw { return p; }
+fn _par_wire_at(p): *RaastaNavMeshWireframe { return p; }
+fn _par_way_at(p): *RaastaPathVisualization { return p; }
+fn _par_flow_at(p): *RaastaFlowFieldVisualization { return p; }
+fn _par_swarmed_at(p): *RaastaCrowdVisualization { return p; }
+fn _par_blocks_at(p): *RaastaHpaOverlay { return p; }
+
+# Makes the six records.
+fn _par_canvases(): i64 {
+    if (_par_canvas != 0) { return 0; }
+    _par_canvas = _par_canvas_at(alloc(sizeof(RaastaDebugDraw)));
+    _par_wire = _par_wire_at(alloc(sizeof(RaastaNavMeshWireframe)));
+    _par_way = _par_way_at(alloc(sizeof(RaastaPathVisualization)));
+    _par_flow = _par_flow_at(alloc(sizeof(RaastaFlowFieldVisualization)));
+    _par_swarmed = _par_swarmed_at(alloc(sizeof(RaastaCrowdVisualization)));
+    _par_blocks = _par_blocks_at(alloc(sizeof(RaastaHpaOverlay)));
+    raasta_debug_draw_init(_par_canvas, 0);
+    raasta_nav_mesh_wireframe_init(_par_wire, 0);
+    raasta_path_visualization_init(_par_way, 0);
+    raasta_flow_field_visualization_init(_par_flow, 0);
+    raasta_crowd_visualization_init(_par_swarmed, 0);
+    return raasta_hpa_overlay_init(_par_blocks, 0);
+}
+
+# Appends the digits of the `n` f32s at p, those of every NaN alike.
+fn _par_put_reals(out: *RaastaBuf, p, n): i64 {
+    if (_raasta_buf_reserve(out, out.len + 8 * n, 1) != RAASTA_ERR_NONE) { return 0; }
+    for (var k = 0; k < n; k += 1) {
+        var x: f32 = load32(p + 4 * k);
+        if (x == x) { _par_put_hex(out, load32(p + 4 * k), 8); } else { _par_put_hex(out, 0x7FC00000, 8); }
+    }
+    return 0;
+}
+
+# Records the `n` f32s at p as such a text.
+fn _par_got_reals(p, n): i64 {
+    var text: RaastaBuf;
+    raasta_buf_init(&text, bump_allocator());
+    _par_put_reals(&text, p, n);
+    return _par_got_bytes(115, text.ptr, text.len);
+}
+
+# The pairs of i32s that input k spells, which are RaastaGridPos as they stand. Returns their number.
+fn _par_pairs(k, out: *RaastaBuf): i64 {
+    out.len = _par_f32s(k, out) / 2;
+    return out.len;
+}
+
+# Makes `g` the grid of inputs 0 to 3: its sides, its cells, and how long one is.
+fn _par_sized(g: *RaastaNavGrid): i64 {
+    if (_par_map(g, 0) == 0) { return 0; }
+    g.cell_size = _par_h(3);
+    return 1;
+}
+
+# Makes `m` the mesh whose bytes input 0 spells.
+fn _par_mesh_in(m: *RaastaNavMesh): i64 {
+    var bytes: RaastaBuf;
+    raasta_buf_init(&bytes, bump_allocator());
+    raasta_nav_mesh_init(m, 0);
+    if (_par_hex(0, &bytes) < 0) { return 0; }
+    return raasta_nav_mesh_from_bytes(m, bytes.ptr, bytes.len, 0) == RAASTA_ERR_NONE;
+}
+
+# DebugDraw::draw_*: records the lines and the points.
+fn _par_drawing(fp, n): i64 {
+    var g: RaastaNavGrid;
+    var m: RaastaNavMesh;
+    var some: RaastaBuf;
+    var ink: RaastaBuf;
+    var rust: RaastaBuf;
+    raasta_buf_init(&some, 0);
+    raasta_buf_init(&ink, bump_allocator());
+    raasta_buf_init(&rust, bump_allocator());
+    raasta_nav_grid_init(&g, 0);
+    raasta_nav_mesh_init(&m, 0);
+    raasta_debug_draw_clear(_par_canvas);
+    var last = _par_in_n - 1;
+    if (_par_f32s(last, &ink) != 4) { return 0; }
+    var color: *HVec4f = _raasta_rect_at(ink.ptr);
+    var e = -1;
+    if (_par_eq(fp, n, "DebugDraw::draw_navmesh") == 1 && _par_mesh_in(&m) == 1) {
+        e = raasta_debug_draw_draw_navmesh(_par_canvas, &m, color);
+    }
+    if (_par_eq(fp, n, "DebugDraw::draw_path") == 1) {
+        var many = _par_f32s(0, &some) / 2;
+        e = raasta_debug_draw_draw_path(_par_canvas, some.ptr, many, color);
+    }
+    if (_par_eq(fp, n, "DebugDraw::draw_grid_path") == 1 && _par_sized(&g) == 1) {
+        var cells = _par_pairs(4, &some);
+        e = raasta_debug_draw_draw_grid_path(_par_canvas, &g, some.ptr, cells, color);
+    }
+    if (_par_eq(fp, n, "DebugDraw::draw_flow_field") == 1 && _par_sized(&g) == 1) {
+        var steps = _par_pairs(4, &some);
+        e = raasta_debug_draw_draw_flow_field(_par_canvas, &g, some.ptr, steps, color);
+    }
+    if (_par_eq(fp, n, "DebugDraw::draw_grid_walkability") == 1 && _par_sized(&g) == 1 && _par_f32s(4, &rust) == 4) {
+        e = raasta_debug_draw_draw_grid_walkability(_par_canvas, &g, _raasta_rect_at(rust.ptr), color);
+    }
+    raasta_buf_drop(&some);
+    raasta_nav_grid_drop(&g);
+    raasta_nav_mesh_drop(&m);
+    if (e != RAASTA_ERR_NONE) { return e != -1; }
+    _par_got_reals(_par_canvas.lines.ptr, 8 * _par_canvas.lines.len);
+    _par_got_reals(_par_canvas.points.ptr, 6 * _par_canvas.points.len);
+    return 1;
+}
+
+# NavMeshWireframe, PathVisualization and FlowFieldVisualization.
+fn _par_overlay(fp, n): i64 {
+    var g: RaastaNavGrid;
+    var m: RaastaNavMesh;
+    var r: RaastaPathResult;
+    var some: RaastaBuf;
+    raasta_nav_grid_init(&g, 0);
+    raasta_nav_mesh_init(&m, 0);
+    raasta_path_result_init(&r, 0);
+    raasta_buf_init(&some, 0);
+    var known = 1;
+    if (_par_eq(fp, n, "NavMeshWireframe::from_navmesh") == 1 && _par_mesh_in(&m) == 1) {
+        if (raasta_nav_mesh_wireframe_from_navmesh(_par_wire, &m) == RAASTA_ERR_NONE) {
+            _par_got_reals(_par_wire.edges.ptr, 6 * _par_wire.edges.len);
+            _par_got(105, _par_wire.poly_count);
+        }
+    } elif (_par_eq(fp, n, "PathVisualization::from_path_result") == 1) {
+        var many = _par_f32s(0, &some) / 2;
+        var e = raasta_path_result_found(&r, some.ptr, many, 0);
+        if (e == RAASTA_ERR_NONE && raasta_path_visualization_from_path_result(_par_way, &r) == RAASTA_ERR_NONE) {
+            _par_got_reals(_par_way.waypoints.ptr, 3 * _par_way.waypoints.len);
+            _par_got_reals(_par_way.costs.ptr, _par_way.costs.len);
+            _par_got_h(_par_way.total_cost);
+        }
+    } elif (_par_eq(fp, n, "FlowFieldVisualization::from_flow_field") == 1 && _par_sized(&g) == 1) {
+        var steps = _par_pairs(4, &some);
+        if (raasta_flow_field_visualization_from_flow_field(_par_flow, some.ptr, steps, &g) == RAASTA_ERR_NONE) {
+            _par_got_reals(_par_flow.directions.ptr, 2 * _par_flow.directions.len);
+            _par_got(105, _par_flow.dimensions[0]);
+            _par_got(105, _par_flow.dimensions[1]);
+            _par_got_h(_par_flow.cell_size);
+            var p = _par_flow;
+            _par_got_reals(p + offsetof(RaastaFlowFieldVisualization, origin), 2);
+        }
+    } else {
+        known = 0;
+    }
+    raasta_buf_drop(&some);
+    raasta_path_result_drop(&r);
+    raasta_nav_mesh_drop(&m);
+    raasta_nav_grid_drop(&g);
+    return known;
+}
+
+# CrowdVisualization::from_crowd, of agents of five numbers each: a position, a velocity and a radius.
+fn _par_crowd_shown(): i64 {
+    var s: RaastaCrowdSimulation;
+    raasta_crowd_simulation_init(&s, 0);
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < _par_in_n / 5; k += 1) {
+        var a: RaastaRvoAgent;
+        var still: HVec2f;
+        still.x = 0.0;
+        still.y = 0.0;
+        raasta_rvo_agent_new(&a, &still, _par_h(5 * k + 4), 1.0);
+        a.position = *_par_wide(5 * k);
+        a.velocity.x = _par_h(5 * k + 2);
+        a.velocity.y = _par_h(5 * k + 3);
+        e = e | raasta_crowd_simulation_add_agent(&s, &a, 0);
+    }
+    if (e == RAASTA_ERR_NONE && raasta_crowd_visualization_from_crowd(_par_swarmed, &s) == RAASTA_ERR_NONE) {
+        _par_got_reals(_par_swarmed.positions.ptr, 3 * _par_swarmed.positions.len);
+        _par_got_reals(_par_swarmed.velocities.ptr, 2 * _par_swarmed.velocities.len);
+        _par_got_reals(_par_swarmed.radii.ptr, _par_swarmed.radii.len);
+    }
+    raasta_crowd_simulation_drop(&s);
+    return 1;
+}
+
+# HpaOverlay::from_clusters: a map, the size of a cell and of a cluster, and the sides of the grid it is shown over.
+fn _par_blocks_shown(): i64 {
+    var g: RaastaNavGrid;
+    var over: RaastaNavGrid;
+    var c: RaastaGridClusters;
+    raasta_nav_grid_init(&g, 0);
+    raasta_nav_grid_init(&over, 0);
+    raasta_grid_clusters_init(&c, 0);
+    var k = _par_ground(&g, 0);
+    if (k < 0) { return 0; }
+    var e = raasta_grid_clusters_build(&c, &g, _par_i(k + 1), 0);
+    if (e == RAASTA_ERR_NONE) { e = raasta_nav_grid_try_new(&over, _par_i(k + 2), _par_i(k + 3), _par_h(k), 0); }
+    if (e == RAASTA_ERR_NONE) { e = raasta_hpa_overlay_from_clusters(_par_blocks, &c, &over); }
+    if (e == RAASTA_ERR_NONE) {
+        _par_got_reals(_par_blocks.clusters.ptr, 4 * _par_blocks.clusters.len);
+        var text: RaastaBuf;
+        raasta_buf_init(&text, bump_allocator());
+        for (var i = 0; i < _par_blocks.connections.len; i += 1) {
+            var pair: *RaastaClusterPair = _raasta_cluster_pair_at(_par_blocks.connections.ptr + 16 * i);
+            if (i > 0) { e = e | _raasta_buf_cstr(&text, ";"); }
+            e = e | _raasta_buf_int(&text, pair.a) | _raasta_buf_cstr(&text, ",") | _raasta_buf_int(&text, pair.b);
+        }
+        _par_got_bytes(115, text.ptr, text.len);
+    }
+    raasta_grid_clusters_drop(&c);
+    raasta_nav_grid_drop(&over);
+    raasta_nav_grid_drop(&g);
+    return 1;
+}
+
+# ── batches ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The caller's own search that find_paths_custom_parallel is given.
+fn _par_own_way(ctx, g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, path: *RaastaBuf): i64 {
+    atomic_fetch_add(ctx, 1);
+    return raasta_nav_grid_find_path_lazy_theta(g, start, goal, path, 0);
+}
+
+# Appends a path over a grid to `out`, `-` for one without cells.
+#must_use
+fn _par_put_cells(out: *RaastaBuf, path: *RaastaBuf): i64 {
+    if (path.len == 0) { return _raasta_buf_cstr(out, "-"); }
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < path.len; k += 1) {
+        if (k > 0) { e = e | _raasta_buf_cstr(out, ";"); }
+        e = e | _par_put_cell(out, _raasta_grid_pos_at(path.ptr + k * sizeof(RaastaGridPos)));
+    }
+    return e;
+}
+
+# Appends the steps of a field to `out`, a digit for each.
+#must_use
+fn _par_put_steps(out: *RaastaBuf, field: *RaastaBuf): i64 {
+    var e = _raasta_buf_reserve(out, out.len + field.len, 1);
+    for (var k = 0; k < field.len && e == RAASTA_ERR_NONE; k += 1) {
+        var d: *RaastaGridPos = _raasta_grid_pos_at(field.ptr + k * sizeof(RaastaGridPos));
+        store8(out.ptr + out.len, 48 + (d.y + 1) * 3 + d.x + 1);
+        out.len = out.len + 1;
+    }
+    return e;
+}
+
+# Appends a result to `out`: its status, its points and its length.
+#must_use
+fn _par_put_result(out: *RaastaBuf, r: *RaastaPathResult): i64 {
+    var e = _raasta_buf_cstr(out, raasta_path_status_name(r.status)) | _raasta_buf_cstr(out, ":");
+    if (r.status != RAASTA_PATH_STATUS_FOUND) { return e; }
+    _par_put_reals(out, r.waypoints.ptr, 2 * r.waypoints.len);
+    e = e | _raasta_buf_cstr(out, ":");
+    var length: f32 = r.length;
+    _par_put_reals(out, &length, 1);
+    return e;
+}
+
+# A batch, by three threads: its answers in order, `|` between them, and how many there are.
+fn _par_batches(fp, n): i64 {
+    if (n < 9 || memeq(fp + n - 9, "_parallel", 9) == 0) { return 0; }
+    var g: RaastaNavGrid;
+    var m: RaastaNavMesh;
+    var asked: RaastaBuf;
+    var made: RaastaBuf;
+    var out: RaastaBuf;
+    var calls = 0;
+    raasta_nav_grid_init(&g, 0);
+    raasta_nav_mesh_init(&m, 0);
+    raasta_buf_init(&asked, 0);
+    raasta_buf_init(&made, 0);
+    raasta_buf_init(&out, bump_allocator());
+    var e = -1;
+    var results = _par_eq(fp, n, "find_path_results_parallel");
+    var fields = _par_eq(fp, n, "flow_fields_parallel");
+    var ids = _par_eq(fp, n, "find_mesh_paths_parallel");
+    if (ids == 1) {
+        if (_par_mesh_in(&m) == 0) { return 0; }
+        var points = _par_f32s(1, &asked);
+        e = raasta_find_mesh_paths_parallel(&m, asked.ptr, points / 4, 3, &made, 0);
+    } else {
+        var k = _par_ground(&g, 0);
+        if (k < 0) { return 0; }
+        var cells = _par_pairs(k, &asked);
+        if (fields == 1) { e = raasta_flow_fields_parallel(&g, asked.ptr, cells, 3, &made, 0); }
+        cells = cells / 2;
+        if (results == 1) { e = raasta_find_path_results_parallel(&g, asked.ptr, cells, 3, &made, 0); }
+        if (_par_eq(fp, n, "find_paths_parallel") == 1) {
+            e = raasta_find_paths_parallel(&g, asked.ptr, cells, 3, &made, 0);
+        }
+        if (_par_eq(fp, n, "find_paths_jps_parallel") == 1) {
+            e = raasta_find_paths_jps_parallel(&g, asked.ptr, cells, 3, &made, 0);
+        }
+        if (_par_eq(fp, n, "find_paths_theta_parallel") == 1) {
+            e = raasta_find_paths_theta_parallel(&g, asked.ptr, cells, 3, &made, 0);
+        }
+        if (_par_eq(fp, n, "find_paths_custom_parallel") == 1) {
+            e = raasta_find_paths_custom_parallel(&g, asked.ptr, cells, 3, &_par_own_way, &calls, &made, 0);
+            if (calls != cells) { e = RAASTA_ERR_INVALID_PARAMETER; }
+        }
+    }
+    if (e == RAASTA_ERR_NONE) {
+        _par_got(105, made.len);
+        for (var i = 0; i < made.len; i += 1) {
+            if (i > 0) { e = e | _raasta_buf_cstr(&out, "|"); }
+            var one: *RaastaBuf = _raasta_buf_at(made.ptr + i * sizeof(RaastaBuf));
+            if (results == 1) {
+                e = e | _par_put_result(&out, _raasta_path_result_at(made.ptr + i * sizeof(RaastaPathResult)));
+            } elif (fields == 1) {
+                e = e | _par_put_steps(&out, one);
+            } elif (ids == 1) {
+                e = e | _par_put_path(&out, one);
+            } else {
+                e = e | _par_put_cells(&out, one);
+            }
+        }
+        if (e == RAASTA_ERR_NONE) { _par_got_bytes(115, out.ptr, out.len); }
+    }
+    if (results == 1) { raasta_path_results_drop(&made); } else { raasta_paths_drop(&made); }
+    raasta_buf_drop(&asked);
+    raasta_nav_mesh_drop(&m);
+    raasta_nav_grid_drop(&g);
+    return e != -1;
+}
+
+# Every row of the three modules but the documents.
+fn _par_draw(fp, n): i64 {
+    _par_canvases();
+    if (n > 11 && memeq(fp, "DebugDraw::", 11) == 1) { return _par_drawing(fp, n); }
+    if (_par_eq(fp, n, "CrowdVisualization::from_crowd") == 1) { return _par_crowd_shown(); }
+    if (_par_eq(fp, n, "HpaOverlay::from_clusters") == 1) { return _par_blocks_shown(); }
+    if (_par_batches(fp, n) == 1) { return 1; }
+    return _par_overlay(fp, n);
+}
+
+# A document of one of the eight types, through the record that the last one went through; -1 for another type.
+fn _par_draw_through(fp, fn_len, p, n, out: *RaastaBuf): i64 {
+    var e = RAASTA_ERR_NONE;
+    _par_canvases();
+    if (_par_eq(fp, fn_len, "serde_json::from_str<DebugLine>") == 1) {
+        var line: RaastaDebugLine;
+        e = raasta_debug_line_from_json(&line, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_debug_line_to_json(&line, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<DebugPoint>") == 1) {
+        var point: RaastaDebugPoint;
+        e = raasta_debug_point_from_json(&point, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_debug_point_to_json(&point, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<DebugDraw>") == 1) {
+        e = raasta_debug_draw_from_json(_par_canvas, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_debug_draw_to_json(_par_canvas, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<NavMeshWireframe>") == 1) {
+        e = raasta_nav_mesh_wireframe_from_json(_par_wire, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_wireframe_to_json(_par_wire, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<PathVisualization>") == 1) {
+        e = raasta_path_visualization_from_json(_par_way, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_path_visualization_to_json(_par_way, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<FlowFieldVisualization>") == 1) {
+        e = raasta_flow_field_visualization_from_json(_par_flow, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_flow_field_visualization_to_json(_par_flow, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<CrowdVisualization>") == 1) {
+        e = raasta_crowd_visualization_from_json(_par_swarmed, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_crowd_visualization_to_json(_par_swarmed, out); }
+        return e;
+    }
+    if (_par_eq(fp, fn_len, "serde_json::from_str<HpaOverlay>") == 1) {
+        e = raasta_hpa_overlay_from_json(_par_blocks, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_hpa_overlay_to_json(_par_blocks, out); }
+        return e;
+    }
+    return -1;
+}

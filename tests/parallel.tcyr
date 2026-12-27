@@ -1,0 +1,437 @@
+# parallel.tcyr — batches on several threads: 1.1.0's tests of parallel.rs, and what the port adds, which is that any
+# number of threads gives what one search after the other does, which failure is told, and memory that is owned, can run
+# out, and is given back. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/grid_jps.cyr"
+include "src/grid_theta.cyr"
+include "src/grid_flow.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/parallel.cyr"
+
+const KINDS = 7;
+
+var g: *RaastaNavGrid = 0;                                 # what is searched: main's
+var m: *RaastaNavMesh = 0;
+var made: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };            # the last batch
+var cells: i64[200];                                       # requests over the grid, two RaastaGridPos each
+var points: i64[64];                                       # and over the mesh, two HVec2f each
+var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The address p as a grid.
+fn grid_at(p): *RaastaNavGrid { return p; }
+
+# The address p as a mesh.
+fn mesh_at(p): *RaastaNavMesh { return p; }
+
+# Makes `g` a new grid with cells of 1.
+fn ground(width, height): i64 {
+    raasta_nav_grid_drop(g);
+    return assert_eq(raasta_nav_grid_try_new(g, width, height, 1.0, 0), RAASTA_ERR_NONE, "a new grid");
+}
+
+# Makes request k the way from (x, y) to (to_x, to_y).
+fn ask(k, x, y, to_x, to_y): i64 {
+    var p = &cells + 16 * k;
+    store32(p, x);
+    store32(p + 4, y);
+    store32(p + 8, to_x);
+    store32(p + 12, to_y);
+    return 0;
+}
+
+# Puts (x, y) at p.
+fn put(p, x: f64, y: f64): i64 {
+    var at: *HVec2f = _raasta_vec2_at(p);
+    at.x = x;
+    at.y = y;
+    return 0;
+}
+
+# Adds a square of 10, whose lowest corner is (x, 0), as polygon `id` beside `next`.
+fn square(id, x: f64, next): i64 {
+    var p: RaastaNavPoly;
+    var at: i64[4];
+    var beside = next;
+    put(&at, x, 0.0);
+    put(&at + 8, x + 10.0, 0.0);
+    put(&at + 16, x + 10.0, 10.0);
+    put(&at + 24, x, 10.0);
+    raasta_nav_poly_init(&p, 0);
+    p.id = id;
+    var e = raasta_nav_poly_set(&p, &at, 4, &beside, 1) | raasta_nav_mesh_add_poly(m, &p, 0);
+    raasta_nav_poly_drop(&p);
+    return assert_eq(e, RAASTA_ERR_NONE, "a square");
+}
+
+# The k-th path or field of the batch.
+fn one(k): *RaastaBuf { return _raasta_buf_at(made.ptr + k * sizeof(RaastaBuf)); }
+
+# The k-th result of the batch.
+fn result(k): *RaastaPathResult { return _raasta_path_result_at(made.ptr + k * sizeof(RaastaPathResult)); }
+
+# How many cells the k-th path has.
+fn long(k): i64 {
+    var b: *RaastaBuf = one(k);
+    return b.len;
+}
+
+# Frees the batch.
+fn done(kind): i64 {
+    if (kind == 1) { return raasta_path_results_drop(&made); }
+    return raasta_paths_drop(&made);
+}
+
+# What a search of the caller's own is told, and keeps count of.
+struct Watch { calls; inside; most; want; fail_from; fail_every; }
+
+# The address p as that.
+fn watch_at(p): *Watch { return p; }
+
+# Lazy Theta*, as the caller's own search.
+#must_use
+fn own_way(ctx, on: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, out: *RaastaBuf): i64 {
+    var w: *Watch = watch_at(ctx);
+    atomic_fetch_add(ctx, 1);
+    if (w.fail_every > 0 && start.x >= w.fail_from && start.x % w.fail_every == 0) { return 100 + start.x; }
+    return raasta_nav_grid_find_path_lazy_theta(on, start, goal, out, 0);
+}
+
+# Waits until as many calls are inside at once as are wanted, but not for ever, and then a little: a thread more than
+# there should be would be seen.
+#must_use
+fn gather(ctx, on: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, out: *RaastaBuf): i64 {
+    var w: *Watch = watch_at(ctx);
+    var inside = ctx + offsetof(Watch, inside);
+    var most = ctx + offsetof(Watch, most);
+    var now = atomic_fetch_add(inside, 1) + 1;
+    var top = atomic_load_acquire(most);
+    while (top < now) {
+        atomic_cas(most, top, now);
+        top = atomic_load_acquire(most);
+    }
+    for (var k = 0; k < 400000000 && atomic_load_acquire(most) < w.want; k += 1) { }
+    for (var k = 0; k < 3000; k += 1) { atomic_load(inside); }
+    atomic_fetch_add(inside, -1);
+    return RAASTA_ERR_NONE;
+}
+
+# How many threads work on n requests when so many are asked for; or `want` where threads run one after the other, and
+# with the spans, where the caller's own search is called on one thread alone.
+#must_use
+fn hands(n, workers, want): i64 {
+    var w: Watch;
+    #ifdef RAASTA_LOGGING
+    return want;
+    #endif
+    if (THREADS_CONCURRENT == 0) { return want; }
+    memset(&w, 0, sizeof(Watch));
+    w.want = want;
+    if (raasta_find_paths_custom_parallel(g, &cells, n, workers, &gather, &w, &made,
+        0) != RAASTA_ERR_NONE) { return -1; }
+    if (made.len != n || w.inside != 0) { return -1; }
+    return w.most;
+}
+
+# Works on the first n requests of a kind with so many threads. Returns the code.
+#must_use
+fn batch(kind, n, workers): i64 {
+    var w: Watch;
+    memset(&w, 0, sizeof(Watch));
+    if (kind == 0) { return raasta_find_paths_parallel(g, &cells, n, workers, &made, 0); }
+    if (kind == 1) { return raasta_find_path_results_parallel(g, &cells, n, workers, &made, 0); }
+    if (kind == 2) { return raasta_find_paths_jps_parallel(g, &cells, n, workers, &made, 0); }
+    if (kind == 3) { return raasta_find_paths_theta_parallel(g, &cells, n, workers, &made, 0); }
+    if (kind == 4) { return raasta_find_paths_custom_parallel(g, &cells, n, workers, &own_way, &w, &made, 0); }
+    if (kind == 5) { return raasta_flow_fields_parallel(g, &cells, n, workers, &made, 0); }
+    return raasta_find_mesh_paths_parallel(m, &points, n, workers, &made, 0);
+}
+
+# Whether the k-th answer is what the search of its kind gives by itself.
+fn same(kind, k): i64 {
+    var at = &cells + 16 * k;
+    var from: *RaastaGridPos = _raasta_grid_pos_at(at);
+    var to: *RaastaGridPos = _raasta_grid_pos_at(at + 8);
+    var e = 0;
+    var size = 8;
+    if (kind == 0 || kind == 1) { e = raasta_nav_grid_find_path(g, from, to, &path, 0); }
+    if (kind == 2) { e = raasta_nav_grid_find_path_jps(g, from, to, &path, 0); }
+    if (kind == 3) { e = raasta_nav_grid_find_path_theta(g, from, to, &path, 0); }
+    if (kind == 4) { e = raasta_nav_grid_find_path_lazy_theta(g, from, to, &path, 0); }
+    if (kind == 5) { e = raasta_nav_grid_flow_field(g, _raasta_grid_pos_at(&cells + 8 * k), &path, 0); }
+    if (kind == 6) {
+        var p = &points + 16 * k;
+        e = raasta_nav_mesh_find_path(m, _raasta_vec2_at(p), _raasta_vec2_at(p + 8), &path, 0);
+    }
+    if (e != RAASTA_ERR_NONE) { return 0; }
+    if (kind != 1) {
+        var b: *RaastaBuf = one(k);
+        return b.len == path.len && memeq(b.ptr, path.ptr, size * path.len) == 1;
+    }
+    var r: *RaastaPathResult = result(k);
+    if (path.len == 0) { return r.status == RAASTA_PATH_STATUS_NOT_FOUND && r.waypoints.len == 0; }
+    var good = r.status == RAASTA_PATH_STATUS_FOUND && r.waypoints.len == path.len;
+    for (var i = 0; i < path.len && good == 1; i += 1) {
+        var middle: HVec2f;
+        raasta_nav_grid_grid_to_world(g, _raasta_grid_pos_at(path.ptr + 8 * i), &middle);
+        good = memeq(r.waypoints.ptr + 8 * i, &middle, 8);
+    }
+    var whole: f32 = _raasta_path_length(r.waypoints.ptr, r.waypoints.len);
+    return good == 1 && whole == r.length;
+}
+
+# parallel.rs's tests.
+fn ported() {
+    test_group("1.1.0's tests");
+    # rust src/parallel.rs: parallel_grid_paths, parallel_jps
+    ground(20, 20);
+    ask(0, 0, 0, 19, 19);
+    ask(1, 0, 0, 10, 10);
+    ask(2, 5, 5, 15, 15);
+    var e = batch(0, 3, 0);
+    assert(e == RAASTA_ERR_NONE && made.len == 3 && long(0) == 20 && long(1) == 11 && long(2) == 11, "three paths");
+    e = batch(2, 2, 0);
+    assert(e == RAASTA_ERR_NONE && made.len == 2 && long(0) == 20 && long(1) == 11, "two by jump point search");
+    # rust src/parallel.rs: parallel_custom_algorithm
+    e = batch(4, 1, 0);
+    assert(e == RAASTA_ERR_NONE && made.len == 1 && long(0) > 1, "one by the caller's own");
+    # rust src/parallel.rs: parallel_grid_paths_mixed
+    raasta_nav_grid_block_rect(g, 10, 0, 10, 19);
+    ask(0, 0, 0, 5, 5);
+    ask(1, 0, 0, 15, 15);
+    e = batch(0, 2, 0);
+    assert(e == RAASTA_ERR_NONE && long(0) == 6 && long(1) == 0, "one can be reached, and one not");
+    # rust src/parallel.rs: parallel_empty_requests
+    e = batch(0, 0, 0);
+    assert(e == RAASTA_ERR_NONE && made.len == 0, "nothing asked, nothing answered");
+    # rust src/parallel.rs: parallel_flow_fields
+    ground(10, 10);
+    ask(0, 0, 0, 9, 9);
+    e = batch(5, 2, 0);
+    assert(e == RAASTA_ERR_NONE && made.len == 2 && long(0) == 100 && long(1) == 100, "two flow fields");
+    done(5);
+    # rust src/parallel.rs: parallel_path_results
+    e = batch(1, 1, 0);
+    var r: *RaastaPathResult = result(0);
+    assert(e == RAASTA_ERR_NONE && made.len == 1 && raasta_path_result_is_found(r) == 1, "a result");
+    assert(r.length > 12.7 && r.length < 12.8, "... with its length");
+    done(1);
+    # rust src/parallel.rs: parallel_mesh_paths
+    put(&points, 5.0, 5.0);
+    put(&points + 8, 15.0, 5.0);
+    e = batch(6, 1, 0);
+    var ids: *RaastaBuf = one(0);
+    assert(e == RAASTA_ERR_NONE && ids.len == 2 && load64(ids.ptr) == 0 && load64(ids.ptr + 8) == 1,
+      "from one to the next");
+    # rust src/parallel.rs: parallel_many_requests
+    ground(50, 50);
+    var many: i64[200];
+    for (var i = 0; i < 100; i += 1) {
+        store64(&many + 16 * i, 0);
+        store32(&many + 16 * i + 8, i % 50);
+        store32(&many + 16 * i + 12, i / 2 % 50);
+    }
+    e = raasta_find_paths_parallel(g, &many, 100, 0, &made, 0);
+    assert(e == RAASTA_ERR_NONE && made.len == 100 && long(0) == 1 && long(49) == 50 && long(99) == 50,
+      "a hundred paths");
+    done(0);
+    return 0;
+}
+
+# Walls, dear ground, and 64 requests from anywhere to anywhere, some of them off the grid.
+fn rough(): i64 {
+    ground(37, 29);
+    for (var k = 0; k < 9; k += 1) {
+        raasta_nav_grid_block_rect(g, 4 * k, (k & 1) * 3, 4 * k, 25 + (k & 1) * 3);
+        raasta_nav_grid_set_cost(g, 3 * k + 1, 2 * k, 2.5);
+    }
+    for (var k = 0; k < 64; k += 1) { ask(k, k * 7 % 38, k * 11 % 30 - 1, 36 - k * 5 % 37, k * 13 % 29); }
+    for (var k = 0; k < 16; k += 1) {
+        put(&points + 16 * k, f64_from(k * 7 % 23) - 1.0, f64_from(k * 3 % 11));
+        put(&points + 16 * k + 8, f64_from(k * 5 % 21), f64_from(k % 10));
+    }
+    return 0;
+}
+
+# What the port adds.
+fn port_only() {
+    test_group("as one search after the other");
+    var numbers: i64[7];
+    numbers[0] = 1;
+    numbers[1] = 2;
+    numbers[2] = 3;
+    numbers[3] = 8;
+    numbers[4] = 0;
+    numbers[5] = 64;
+    numbers[6] = 4096;                                     # more than there are ever
+    rough();
+    for (var kind = 0; kind < KINDS; kind += 1) {
+        if (kind == 2) { raasta_nav_grid_set_cost_rect(g, 0, 0, 36, 28, 1.0); }            # jump points ask for that
+        for (var j = 0; j < 7; j += 1) {
+            var n = 64;
+            if (kind == 5) { n = 20; }
+            if (kind == 6) { n = 16; }
+            assert_eq(batch(kind, n, numbers[j]), RAASTA_ERR_NONE, "a batch");
+            var good = made.len == n;
+            var none = 0;
+            for (var k = 0; k < made.len; k += 1) {
+                good = good & same(kind, k);
+                if (kind != 1) { none = none + (long(k) == 0); }
+            }
+            assert_eq(good, 1, "each answer is its search's, and in its place");
+            assert(kind == 5 || kind == 1 || none > 0 && none < n, "... and some are none");
+        }
+        done(kind);
+    }
+    test_group("threads");
+    var w: Watch;
+    assert_eq(hands(5, 1, 1), 1, "one works alone");
+    assert_eq(hands(40, 2, 2), 2, "two at once");
+    assert_eq(hands(40, 5, 5), 5, "five");
+    assert_eq(hands(3, 9, 3), 3, "no more than there are requests");
+    assert_eq(hands(1, 0, 1), 1, "... though it be one");
+    assert_eq(hands(60, 0, RAASTA_WORKERS), RAASTA_WORKERS, "as many as there are for who does not say");
+    assert_eq(hands(100, 64, 64), 64, "sixty-four");
+    assert_eq(hands(100, 4096, 64), 64, "... and never more");
+    memset(&w, 0, sizeof(Watch));
+    for (var j = 0; j < 7; j += 1) {
+        w.calls = 0;
+        var e = raasta_find_paths_custom_parallel(g, &cells, 64, numbers[j], &own_way, &w, &made, 0);
+        assert(e == RAASTA_ERR_NONE && w.calls == 64, "each request is taken once");
+    }
+    test_group("what fails");
+    var err: RaastaError;
+    raasta_error_init(&err, 0);
+    for (var k = 0; k < 64; k += 1) { ask(k, k % 37, 1, 0, 1); }
+    var before = made.ptr;
+    for (var j = 0; j < 7; j += 1) {                       # 21, 28, 35 and so on fail, and 21 is told whoever took what
+        memset(&w, 0, sizeof(Watch));
+        w.fail_from = 20;
+        w.fail_every = 7;
+        var e = raasta_find_paths_custom_parallel(g, &cells, 37, numbers[j], &own_way, &w, &made, &err);
+        assert(e == 121 && err.code == 121 && made.len == 64 && made.ptr == before,
+          "the first in the list that failed");
+        assert(w.calls >= 22 && w.calls <= 37 && (numbers[j] != 1 || w.calls == 22),
+          "... and then nobody begins another");
+    }
+    var e = raasta_find_paths_parallel(g, &cells, -1, 2, &made, &err);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && made.len == 64, "a count of requests below 0");
+    var why = "a count of requests below 0";
+    assert(err.msg.len == strlen(why) && memeq(err.msg.ptr, why, err.msg.len) == 1, "... and it says so");
+    e = raasta_find_mesh_paths_parallel(m, &points, 1, -1, &made, &err);
+    why = "a count of workers below 0";
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && made.len == 64, "a count of workers below 0");
+    assert(err.msg.len == strlen(why) && memeq(err.msg.ptr, why, err.msg.len) == 1, "... and it says so");
+    raasta_error_drop(&err);
+    done(0);
+    return 0;
+}
+
+# Memory that runs out, and whose it is.
+fn memory() {
+    test_group("memory");
+    rough();
+    for (var kind = 0; kind < KINDS; kind += 1) {
+        assert_eq(batch(kind, 3, 1), RAASTA_ERR_NONE, "three answers");
+        var before = made.ptr;
+        var live = fl_live_count();
+        var room = 0;
+        while (room < 400) {
+            fl_fail_after(room);
+            var e = batch(kind, 5, 1);
+            fl_fail_after(-1);
+            if (e == RAASTA_ERR_NONE) { break; }
+            if (e != RAASTA_ERR_OUT_OF_MEMORY || made.len != 3 || made.ptr != before || fl_live_count() != live) {
+                assert_eq(room, -1, "without memory the last batch stays, and nothing is lost");
+            }
+            room = room + 1;
+        }
+        assert(room > 6 && room < 400 && made.len == 5, "until there is enough");
+        assert(same(kind, 0) == 1 && same(kind, 4) == 1, "... for all of it");
+        live = fl_live_count();
+        for (var k = 0; k < 24; k += 1) {                  # the threads run out of it wherever they are
+            fl_fail_after(3 * k);
+            var e = batch(kind, 9, 3);
+            fl_fail_after(-1);
+            if (e != RAASTA_ERR_NONE && (e != RAASTA_ERR_OUT_OF_MEMORY || fl_live_count() != live)) {
+                assert_eq(k, -1, "nor with several threads");
+            }
+            if (e == RAASTA_ERR_NONE) { live = fl_live_count(); }
+        }
+        assert_eq(batch(kind, 9, 3), RAASTA_ERR_NONE, "and then it goes on");
+        live = fl_live_count();
+        assert(batch(kind, 9, 2) == RAASTA_ERR_NONE && fl_live_count() == live, "the next batch frees the last");
+        done(kind);
+        assert(made.ptr == 0 && made.len == 0, "what is dropped is empty");
+        done(kind);
+        live = fl_live_count();
+        var whose = bump_allocator();
+        raasta_buf_init(&made, whose);
+        assert(batch(kind, 9, 3) == RAASTA_ERR_NONE && fl_live_count() == live, "all from the one it was given");
+        var good = made.owner == whose && same(kind, 8) == 1;
+        for (var k = 0; k < 9; k += 1) {
+            var b: *RaastaBuf = one(k);
+            if (kind == 1) { b = _raasta_path_points(result(k)); }
+            good = good & (b.owner == whose) & (b.cap == 8 * b.len);
+        }
+        assert_eq(good, 1, "... and so is each answer, with no more than it needs");
+        done(kind);
+        assert_eq(made.owner, whose, "... and it stays so");
+        raasta_buf_init(&made, fl_allocator());            # the freelist by its name, so that a copy can be refused
+        assert_eq(batch(kind, 3, 1), RAASTA_ERR_NONE, "three answers from an owner that may refuse");
+        before = made.ptr;
+        live = fl_live_count();
+        var last = 0;
+        for (room = 0; room < 400; room += 1) {
+            fl_fail_after(room);
+            var e = batch(kind, 5, 1);
+            fl_fail_after(-1);
+            if (e == RAASTA_ERR_NONE) { break; }
+            last = last + (e != RAASTA_ERR_OUT_OF_MEMORY || made.ptr != before || fl_live_count() != live);
+        }
+        assert(room < 400 && last == 0, "a copy that is refused leaves the last batch and nothing else");
+        assert(made.len == 5 && same(kind, 0) == 1 && same(kind, 4) == 1, "... until there is enough for all");
+        done(kind);
+        raasta_buf_init(&made, 0);
+    }
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    g = grid_at(alloc(sizeof(RaastaNavGrid)));
+    m = mesh_at(alloc(sizeof(RaastaNavMesh)));
+    raasta_nav_grid_init(g, 0);
+    raasta_nav_mesh_init(m, 0);
+    square(0, 0.0, 1);
+    square(1, 10.0, 0);
+    ported();
+    port_only();
+    memory();
+    raasta_nav_grid_drop(g);
+    raasta_nav_mesh_drop(m);
+    raasta_buf_drop(&path);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

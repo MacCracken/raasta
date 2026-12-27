@@ -19,3 +19,7 @@ Gate parallel pathfinding behind the `parallel` feature flag. The `raasta::paral
 
 The decision stands in Cyrius with other means (D6, [ADR 004](004-cyrius-port-rust-spec-accuracy-reference.md)): `parallel` is a bundle of its
 own, `dist/raasta-parallel.cyr`, so that only its users carry `lib/thread.cyr`. Its workers start for one call, in place of rayon's global pool.
+
+**Amended at M8 (2026-12-26).** A bundle has to compile by itself, and `cyrius distlib` holds it to that. So `dist/raasta-parallel.cyr` is not
+`parallel` alone but the whole library with it, 1.5 % larger, and a program includes it *in place of* `dist/raasta.cyr`. What was decided stays: who
+does not want threads carries none. `scripts/hygiene.sh` holds the two lists of modules in `cyrius.cyml` together.

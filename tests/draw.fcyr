@@ -1,0 +1,345 @@
+# draw.fcyr — random drawings and overlays, under `cyrius fuzz --poison=ab --bounds`.
+#
+# What is drawn is measured: an arrow is two fifths of a cell long and runs along its step, and squares keep a tenth of
+# a cell from its edge. The rectangles of clusters are held against the cluster of each cell, and what joins them
+# against a walk over all cells. Damaged documents are refused or read, and what is read is written the same twice.
+# Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/grid_flow.cyr"
+include "src/hpa.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/mesh.cyr"
+include "src/steer.cyr"
+include "src/blend.cyr"
+include "src/follow.cyr"
+include "src/agent.cyr"
+include "src/rvo.cyr"
+include "src/crowd.cyr"
+include "src/debug_draw.cyr"
+include "src/soorat.cyr"
+
+const ROUNDS = 700;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var kinds: i64[4];                 # arrows, joined clusters, documents read and documents refused
+var g: *RaastaNavGrid = 0;
+var c: *RaastaGridClusters = 0;
+var d: *RaastaDebugDraw = 0;
+var h: *RaastaHpaOverlay = 0;
+var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var again: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var room: i64[16];                 # for a record of any kind
+
+# The address p as a grid.
+fn grid_at(p): *RaastaNavGrid { return p; }
+
+# The address p as clusters.
+fn clusters_at(p): *RaastaGridClusters { return p; }
+
+# The address p as a drawing.
+fn drawing_at(p): *RaastaDebugDraw { return p; }
+
+# The address p as an overlay.
+fn overlay_at(p): *RaastaHpaOverlay { return p; }
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(kept, what: cstring): i64 {
+    if (kept == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# Whether two numbers are the same but for the rounding of f32s of the size of `size`.
+fn near(a: f64, b: f64, size: f64): i64 { return f64_abs(a - b) <= size * 0.0000002; }
+
+# Makes `g` a new grid with walls and its cells of any size, and the clusters of it.
+fn ground(): i64 {
+    var size: f64 = f64_from(1 + below(400)) / f64_from(1 + below(60));
+    raasta_nav_grid_drop(g);
+    var e = raasta_nav_grid_try_new(g, 1 + below(20), 1 + below(20), size, 0);
+    var walls = below(8);
+    for (var k = 0; k < g.width * g.height; k += 1) {
+        if (below(10) < walls) { raasta_nav_grid_set_walkable(g, k % g.width, k / g.width, 0); }
+    }
+    e = e | raasta_grid_clusters_build(c, g, 1 + below(7), 0);
+    return expect(e == RAASTA_ERR_NONE, "a grid and its clusters");
+}
+
+# Random steps over the grid, drawn and measured.
+fn arrows(ink: *HVec4f): i64 {
+    var field: RaastaBuf;
+    var n = below(g.width * g.height + 3);
+    raasta_buf_init(&field, 0);
+    expect(_raasta_buf_reserve(&field, n + 1, 8) == RAASTA_ERR_NONE, "room for a field");
+    var most = 3;
+    if (below(3) == 0) { most = 4294967295; }
+    for (var k = 0; k < n; k += 1) {
+        store32(field.ptr + 8 * k, below(most) - most / 2);
+        store32(field.ptr + 8 * k + 4, below(most) - most / 2);
+    }
+    var before = d.lines.len;
+    expect(raasta_debug_draw_draw_flow_field(d, g, field.ptr, n, ink) == RAASTA_ERR_NONE, "a field is drawn");
+    var at = before;
+    var size: f64 = g.cell_size;
+    for (var k = 0; k < n && k < g.width * g.height; k += 1) {
+        var step: *RaastaGridPos = _raasta_grid_pos_at(field.ptr + 8 * k);
+        if (step.x == 0 && step.y == 0) { continue; }
+        if (at >= d.lines.len) { return expect(0, "an arrow for each step"); }
+        var line: *RaastaDebugLine = _raasta_debug_line_at(d.lines.ptr + at * sizeof(RaastaDebugLine));
+        var x: f64 = line.start.x;
+        var y: f64 = line.start.y;
+        var dx: f64 = line.end.x;
+        var dy: f64 = line.end.y;
+        dx = dx - x;
+        dy = dy - y;
+        var far: f64 = size * 21.0;
+        var cx: f64 = f64_from(2 * (k % g.width) + 1);
+        var cy: f64 = f64_from(2 * (k / g.width) + 1);
+        expect(near(2.0 * x, cx * size, far) == 1 && near(2.0 * y, cy * size, far) == 1, "from the middle of its cell");
+        expect(near(f64_sqrt(dx * dx + dy * dy) * 5.0, 2.0 * size, 5.0 * far) == 1, "two fifths of a cell long");
+        var sx: f64 = f64_from(step.x);
+        var sy: f64 = f64_from(step.y);
+        var long: f64 = f64_sqrt(sx * sx + sy * sy);
+        expect(near(dx * sy / long, dy * sx / long, 2.0 * far) == 1 && dx * sx + dy * sy > 0.0, "along its step");
+        at = at + 1;
+        kinds[0] = kinds[0] + 1;
+    }
+    expect(at == d.lines.len, "and no arrow more");
+    return raasta_buf_drop(&field);
+}
+
+# The squares of all cells, measured.
+fn squares(open: *HVec4f, shut: *HVec4f): i64 {
+    raasta_debug_draw_clear(d);
+    expect(raasta_debug_draw_draw_grid_walkability(d, g, open, shut) == RAASTA_ERR_NONE, "the cells are drawn");
+    var size: f64 = g.cell_size;
+    var far: f64 = size * 21.0;
+    expect(d.lines.len == 4 * g.width * g.height, "four sides to a cell");
+    for (var k = 0; k < d.lines.len; k += 1) {
+        var line: *RaastaDebugLine = _raasta_debug_line_at(d.lines.ptr + k * sizeof(RaastaDebugLine));
+        var after = k / 4 * 4 + (k + 1) % 4;
+        var next: *RaastaDebugLine = _raasta_debug_line_at(d.lines.ptr + after * sizeof(RaastaDebugLine));
+        expect(line.end.x == next.start.x && line.end.y == next.start.y, "each side goes on where the last ended");
+        var x: f64 = line.start.x;
+        var y: f64 = line.start.y;
+        var x0: f64 = f64_from(k / 4 % g.width) * size;
+        var y0: f64 = f64_from(k / 4 / g.width) * size;
+        var side = k % 4;
+        var wx: f64 = 0.1;
+        var wy: f64 = 0.1;
+        if (side == 1 || side == 2) { wx = 0.9; }
+        if (side > 1) { wy = 0.9; }
+        expect(near(x, x0 + wx * size, far) == 1 && near(y, y0 + wy * size, far) == 1,
+          "a tenth of the cell from its edge");
+        var want: f32 = shut.x;
+        if (raasta_nav_grid_is_walkable(g, k / 4 % g.width, k / 4 / g.width) == 1) { want = open.x; }
+        expect(line.color.x == want, "in the colour of its cell");
+    }
+    return raasta_debug_draw_clear(d);
+}
+
+# The clusters against the cells.
+fn clusters(): i64 {
+    expect(raasta_hpa_overlay_from_clusters(h, c, g) == RAASTA_ERR_NONE, "the clusters are shown");
+    expect(h.clusters.len == c.clusters_wide * c.clusters_high, "a rectangle for each");
+    var size: f64 = g.cell_size;
+    var many = 0;
+    for (var k = 0; k < g.width * g.height; k += 1) {
+        var x = k % g.width;
+        var y = k / g.width;
+        var mine = y / c.cluster_size * c.clusters_wide + x / c.cluster_size;
+        var rect: *HVec4f = _raasta_rect_at(h.clusters.ptr + mine * sizeof(HVec4f));
+        var cx: f64 = (f64_from(x) + 0.5) * size;
+        var cy: f64 = (f64_from(y) + 0.5) * size;
+        var x0: f64 = rect.x;
+        var y0: f64 = rect.y;
+        var x1: f64 = rect.z;
+        var y1: f64 = rect.w;
+        expect(x0 < cx && cx < x1 && y0 < cy && cy < y1, "a cell is in its cluster's");
+        if (x % c.cluster_size == 0) { expect(near(x0, f64_from(x) * size, x1) == 1, "beginning with its first"); }
+        if (x == g.width - 1) { expect(near(x1, f64_from(x + 1) * size, x1) == 1, "and ends with the grid"); }
+        if (y % c.cluster_size == 0) { expect(near(y0, f64_from(y) * size, y1) == 1, "... as do its rows"); }
+        if (y == g.height - 1) { expect(near(y1, f64_from(y + 1) * size, y1) == 1, "... and end with it"); }
+    }
+    for (var a = 0; a < h.clusters.len; a += 1) {          # each two that touch, cell by cell along their border
+        for (var down = 0; down < 2; down += 1) {
+            var b = a + 1;
+            if (down == 1) { b = a + c.clusters_wide; }
+            if (down == 0 && b % c.clusters_wide == 0 || b >= h.clusters.len) { continue; }
+            var open = 0;
+            for (var i = 0; i < c.cluster_size; i += 1) {
+                var px = a % c.clusters_wide * c.cluster_size + i;
+                var py = a / c.clusters_wide * c.cluster_size + i;
+                if (down == 0) { px = b % c.clusters_wide * c.cluster_size - 1; }
+                if (down == 1) { py = b / c.clusters_wide * c.cluster_size - 1; }
+                var over = raasta_nav_grid_is_walkable(g, px + (1 - down), py + down);
+                open = open | (raasta_nav_grid_is_walkable(g, px, py) & over);
+            }
+            var times = 0;
+            for (var i = 0; i < h.connections.len; i += 1) {
+                var pair: *RaastaClusterPair = _raasta_cluster_pair_at(h.connections.ptr + 16 * i);
+                times = times + (pair.a == a && pair.b == b);
+            }
+            expect(times == open, "two are joined once when one can step across, and else not");
+            many = many + open;
+        }
+    }
+    kinds[1] = kinds[1] + many;
+    return expect(h.connections.len == many, "and no other two are");
+}
+
+# Reads the document of a kind at p into the record in `room`, and writes it to `out`. Returns the first code.
+#must_use
+fn through(kind, p, n, out: *RaastaBuf): i64 {
+    var at = &room;
+    var e = RAASTA_ERR_NONE;
+    memset(at, 0x55, 128);
+    if (kind == 0) {
+        raasta_debug_draw_init(at, 0);
+        e = raasta_debug_draw_from_json(at, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_debug_draw_to_json(at, out); }
+        raasta_debug_draw_drop(at);
+    }
+    if (kind == 1) {
+        raasta_hpa_overlay_init(at, 0);
+        e = raasta_hpa_overlay_from_json(at, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_hpa_overlay_to_json(at, out); }
+        raasta_hpa_overlay_drop(at);
+    }
+    if (kind == 2) {
+        raasta_nav_mesh_wireframe_init(at, 0);
+        e = raasta_nav_mesh_wireframe_from_json(at, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_wireframe_to_json(at, out); }
+        raasta_nav_mesh_wireframe_drop(at);
+    }
+    if (kind == 3) {
+        raasta_path_visualization_init(at, 0);
+        e = raasta_path_visualization_from_json(at, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_path_visualization_to_json(at, out); }
+        raasta_path_visualization_drop(at);
+    }
+    if (kind == 4) {
+        raasta_flow_field_visualization_init(at, 0);
+        e = raasta_flow_field_visualization_from_json(at, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_flow_field_visualization_to_json(at, out); }
+        raasta_flow_field_visualization_drop(at);
+    }
+    if (kind == 5) {
+        raasta_crowd_visualization_init(at, 0);
+        e = raasta_crowd_visualization_from_json(at, p, n, 0);
+        if (e == RAASTA_ERR_NONE) { e = raasta_crowd_visualization_to_json(at, out); }
+        raasta_crowd_visualization_drop(at);
+    }
+    return e;
+}
+
+# A document of each kind, damaged in a few places.
+fn documents(): i64 {
+    for (var kind = 0; kind < 6; kind += 1) {
+        var doc: cstring = "{\"lines\":[{\"start\":[1,-2.5],\"end\":[3e2,4],\"color\":[1,0,0.5,1]}],\"points\":[]}";
+        if (kind == 1) { doc = "{\"clusters\":[[0,0,8.5,8],[8,0,16,8]],\"connections\":[[0,1],[7,2]]}"; }
+        if (kind == 2) { doc = "{\"edges\":[[[1,0,2],[3,0,4.25]],[[3,0,4],[1,0,2]]],\"poly_count\":12}"; }
+        if (kind == 3) { doc = "{\"waypoints\":[[1,0,2],[3,0,4]],\"costs\":[0,2.8],\"total_cost\":2.8}"; }
+        if (kind == 4) { doc = "{\"directions\":[[1,0]],\"dimensions\":[2,1],\"cell_size\":2,\"origin\":[0,0]}"; }
+        if (kind == 5) { doc = "{\"positions\":[[1,0,2]],\"velocities\":[[0.5,1]],\"radii\":[0.25]}"; }
+        text.len = 0;
+        var e = _raasta_buf_cstr(&text, doc);
+        var hits = below(4);
+        for (var k = 0; k < hits; k += 1) {
+            var marks: cstring = "0123456789[]{},:.-e\"nul \\x";
+            var at = below(text.len);
+            if (below(2) == 0) { store8(text.ptr + at, load8(marks + below(27))); }
+            else { store8(text.ptr + at, load8(text.ptr + below(text.len))); }
+        }
+        if (below(9) == 0) { text.len = below(text.len); }
+        var live = fl_live_count();
+        var had = again.cap;
+        again.len = 0;
+        e = e | through(kind, text.ptr, text.len, &again);
+        expect(fl_live_count() == live + (had == 0 && again.cap > 0), "nothing is left behind");
+        if (e != RAASTA_ERR_NONE) {
+            kinds[3] = kinds[3] + 1;
+            expect(e == RAASTA_ERR_DESERIALIZE && hits > 0 || text.len < strlen(doc),
+              "only what is damaged is refused");
+            continue;
+        }
+        kinds[2] = kinds[2] + 1;
+        text.len = 0;
+        e = through(kind, again.ptr, again.len, &text);
+        expect(e == RAASTA_ERR_NONE && text.len == again.len && memeq(text.ptr, again.ptr, text.len) == 1,
+          "the same again");
+    }
+    return 0;
+}
+
+# Runs the rounds.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    g = grid_at(alloc(sizeof(RaastaNavGrid)));
+    c = clusters_at(alloc(sizeof(RaastaGridClusters)));
+    d = drawing_at(alloc(sizeof(RaastaDebugDraw)));
+    h = overlay_at(alloc(sizeof(RaastaHpaOverlay)));
+    raasta_nav_grid_init(g, 0);
+    raasta_grid_clusters_init(c, 0);
+    raasta_debug_draw_init(d, 0);
+    raasta_hpa_overlay_init(h, 0);
+    var one: HVec4f;
+    var two: HVec4f;
+    one.x = 1.0;
+    one.y = 0.0;
+    one.z = 0.0;
+    one.w = 1.0;
+    two = one;
+    two.x = 0.5;
+    for (var k = 0; k < ROUNDS; k += 1) {
+        ground();
+        arrows(&one);
+        squares(&one, &two);
+        clusters();
+        documents();
+    }
+    raasta_nav_grid_drop(g);
+    raasta_grid_clusters_drop(c);
+    raasta_debug_draw_drop(d);
+    raasta_hpa_overlay_drop(h);
+    raasta_buf_drop(&text);
+    raasta_buf_drop(&again);
+    expect(fl_live_count() == live, "every block was given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    print("arrows, joined clusters, documents read and refused:", 52);
+    for (var k = 0; k < 4; k += 1) {
+        print(" ", 1);
+        print_num(kinds[k]);
+        expect(kinds[k] > 500, "every kind of answer came up");
+    }
+    println("");
+    print_num(bad);
+    println(" broken promises");
+    return bad > 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

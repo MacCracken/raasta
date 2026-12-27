@@ -208,7 +208,8 @@ if group build; then
     if [ "$modules" -eq 0 ]; then
         skip "the bundle and its consumer (no module has landed: src/ holds the entry alone)"
     else
-        run distlib-check 'current: dist/raasta\.cyr' cyrius distlib --check
+        run distlib-check 'current: dist/raasta-parallel\.cyr' cyrius distlib --all --check
+        grep -aq 'current: dist/raasta\.cyr' "$OUT/steps/distlib-check.out" || fail "distlib-check (it did not look at both)" "$OUT/steps/distlib-check.out"
         # It only warns of a name that nothing defines, and a consumer would meet it at a call.
         ! grep -aq 'undefined' "$OUT/steps/distlib-check.out" || fail "distlib-check (the bundle uses a name nothing defines)" "$OUT/steps/distlib-check.out"
         # The bundle as a consumer takes it: included alone, built without a warning, and run, without spans and with them.
@@ -224,11 +225,43 @@ raasta_log_init();
 println("raasta bundle ready");
 sys_exit_group(0);
 EOF
+        cat > "$OUT/consumer-parallel.cyr" << 'EOF'
+include "dist/raasta-parallel.cyr"
+
+fn main() {
+    var g: RaastaNavGrid;
+    var paths: RaastaBuf;
+    var asked: i64[12];
+    alloc_init();
+    raasta_nav_grid_init(&g, 0);
+    raasta_buf_init(&paths, 0);
+    var e = raasta_nav_grid_try_new(&g, 9, 9, 1.0, 0);
+    for (var k = 0; k < 6; k += 1) {
+        asked[2 * k] = 0;
+        asked[2 * k + 1] = k;
+    }
+    e = e | raasta_find_paths_parallel(&g, &asked, 6, 3, &paths, 0);
+    print("a batch:", 8);
+    for (var k = 0; k < paths.len; k += 1) {
+        print(" ", 1);
+        print_num(load64(paths.ptr + k * sizeof(RaastaBuf) + offsetof(RaastaBuf, len)));
+    }
+    println("");
+    return e;
+}
+
+var r = main();
+sys_exit_group(r);
+EOF
         for t in elf aarch64 pe; do
             for_target $t build/gates/consumer
             run "consumer-$t-build" 'OK \(' cyrius build "${flag[@]}" build/gates/consumer.cyr "$exe"
             clean "consumer-$t-build"
             run "consumer-$t" '^raasta bundle ready.?$' "${how[@]}" "$exe"
+            for_target $t build/gates/consumer-parallel
+            run "parallel-$t-build" 'OK \(' cyrius build "${flag[@]}" build/gates/consumer-parallel.cyr "$exe"
+            clean "parallel-$t-build"
+            run "parallel-$t" '^a batch: 1 2 3 4 5 6.?$' "${how[@]}" "$exe"
             for_target $t build/gates/consumer-logging
             run "logging-$t-build" 'OK \(' cyrius build "${flag[@]}" -D RAASTA_LOGGING build/gates/consumer.cyr "$exe"
             clean "logging-$t-build"

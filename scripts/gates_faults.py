@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULE = "# spec: steer.rs\n\n# The area of a square.\nfn raasta_square_area(side: f64): f64 {\n    return side * side;\n}\n"
 CALLS = ('# The new module\'s.\nfn test_module() {\n    test_group("module");\n    var a: f64 = raasta_square_area(3.0);\n'
          '    assert_eq(f64_eq(a, 9.0), 1, "a square of side 3");\n    return 0;\n}\n\n# Runs the suite;')
-LIB = '    "src/error.cyr",\n'
+LISTS = ("[lib]\nmodules = [\n", "[lib.parallel]\nmodules = [\n")
 FEW = [("scripts/gates.sh", "truth_check.py --self-test", "truth_check.py --self-test --only orca"),
        ("scripts/gates.sh", "sweep.py --jobs", "sweep.py --only clusters --jobs"),
        ("scripts/gates.sh", "sweep.py --undo --first", "sweep.py --undo hpa_walls --first")]
@@ -37,8 +37,8 @@ IDLE = "# idle.cyr — functions that nothing calls.\n" + "".join(
 
 
 def module(text=MODULE):
-    """The edits that make a copy hold one module more, in its bundle and with a test."""
-    return [("src/square.cyr", None, text), ("cyrius.cyml", LIB, LIB + '    "src/square.cyr",\n'),
+    """The edits that make a copy hold one module more, in its bundles and with a test."""
+    return [("src/square.cyr", None, text), *(("cyrius.cyml", of, of + '    "src/square.cyr",\n') for of in LISTS),
             ("tests/raasta.tcyr", "# Runs the suite;", CALLS),
             ("tests/raasta.tcyr", "\n# The stdlib links.", '\ninclude "src/square.cyr"\n\n# The stdlib links.'),
             ("tests/raasta.tcyr", LAST_SUITE, LAST_SUITE + "    test_module();\n")]
@@ -58,7 +58,7 @@ FAULTS = [
     ("hygiene", "nothing", [], None),
     ("last", "nothing", [], None),
     ("truth", "nothing", FEW, None),
-    ("build", "nothing but a new module", [*module(), ("$", None, "cyrius distlib")], None),
+    ("build", "nothing but a new module", [*module(), ("$", None, "cyrius distlib --all")], None),
 
     ("hygiene", "a vendored file that was edited", [("lib/string.cyr", END, "# edited\n")], "deps-locked"),
     ("reference", "a golden digest that is not the corpus's", [("scripts/oracle/digests.txt", "  tests/golden/math.tsv", "0  tests/golden/math.tsv")], "gen-digests"),
@@ -68,9 +68,9 @@ FAULTS = [
                                                                "'grid_astar_10x10': '1098.8000'")], "spec-facts"),
     ("reference", "an edit to the frozen spec", [("rust-old/src/grid.rs", END, "// edited\n")], "spec-facts"),
     ("reference", "a literal with a zero dropped", module(MODULE.replace("side * side", "side * side * 0.001")), "literals "),
-    # A module of M8: this is a fault only until the module that it names has landed.
-    ("reference", "a module said to have landed", [("scripts/oracle/milestones.py", "LANDED = [", 'LANDED = ["debug_draw.rs", ')], "surface-parity"),
-    ("reference", "its tests, which nothing ports", [("scripts/oracle/milestones.py", "LANDED = [", 'LANDED = ["debug_draw.rs", "grid.rs", ')], "test-ledger "),
+    # The bridge is held until 2.1.0 (D19): this is a fault only until it has landed.
+    ("reference", "a module said to have landed", [("scripts/oracle/milestones.py", "LANDED = [", 'LANDED = ["bridge.rs", ')], "surface-parity"),
+    ("reference", "a test that nothing ports", [("tests/parallel.tcyr", "# rust src/parallel.rs: parallel_many_requests", "# parallel_many_requests")], "test-ledger "),
     ("reference", "a test that ports nothing of the spec", [("tests/raasta.tcyr", "# The stdlib links.", "# rust src/grid.rs: no_such_test")], "test-ledger "),
     ("reference", "a ledger that is not current", [("docs/development/rust-test-ledger.md", "of 744 tests", "of 745 tests")], "test-ledger "),
     ("reference", "a Rust time that was not recorded", [("docs/benchmarks-rust-v-cyrius.md", "| 5,652 |", "| 5,562 |")], "test-ledger "),
@@ -85,14 +85,17 @@ FAULTS = [
      "build-elf (1 warnings)"),
     ("build", "a program that does not run on one target", [("src/main.cyr", "    return 0;", "    #ifdef CYRIUS_TARGET_WIN\n    return 3;\n    #endif\n    return 0;")],
      "runs-pe"),
-    ("build", "a bundle that is not the modules'", [*module(), ("$", None, "cyrius distlib"), ("src/square.cyr", "side * side;", "side * side + 0.0;")],
+    ("build", "a bundle that is not the modules'", [*module(), ("$", None, "cyrius distlib --all"), ("src/square.cyr", "side * side;", "side * side + 0.0;")],
      "distlib-check"),
-    ("build", "a bundle that uses what nothing defines", [*module(MODULE.replace("return side", "_raasta_gone();\n    return side")), ("$", None, "cyrius distlib")],
+    ("build", "a bundle that uses what nothing defines", [*module(MODULE.replace("return side", "_raasta_gone();\n    return side")), ("$", None, "cyrius distlib --all")],
      "distlib-check"),
 
-    ("build", "a bundle that does not read RAASTA_LOG", [("src/logging.cyr", "getenv(\"RAASTA_LOG\")", "0"), ("$", None, "cyrius distlib")], "logging-elf "),
+    ("build", "a parallel bundle that was edited", [("dist/raasta-parallel.cyr", END, "# edited\n")], "distlib-check"),
+    ("build", "a batch that leaves out every second request", [("src/parallel.cyr", "atomic_fetch_add(next, 1)", "atomic_fetch_add(next, 2)"), ("$", None, "cyrius distlib --all")],
+     "parallel-elf "),
+    ("build", "a bundle that does not read RAASTA_LOG", [("src/logging.cyr", "getenv(\"RAASTA_LOG\")", "0"), ("$", None, "cyrius distlib --all")], "logging-elf "),
     ("build", "a span that stays open", [("src/logging.cyr", "    defer { sakshi_span_exit_at(SK_INFO); }\n    return _raasta_log_level;", "    return _raasta_log_level;"),
-                                         ("$", None, "cyrius distlib")], "logging-elf (2 spans open and 1 close"),
+                                         ("$", None, "cyrius distlib --all")], "logging-elf (2 spans open and 1 close"),
 
     ("reference", "a constant that is not the generator's", [("src/constants.cyr", "6.283185307179586", "6.283185307179587")], "gen-committed"),
     ("suites", "an answer that is not the reference's", [("src/heap.cyr", "return a.idx < b.idx;", "return a.idx > b.idx;")], "test-elf "),
@@ -113,6 +116,7 @@ FAULTS = [
     ("hygiene", "a function that no comment explains", [("src/main.cyr", "# Entry point", "fn bare() { return 0; }\n\n# Entry point")], "hygiene"),
     ("hygiene", "an abort path in a module", module(MODULE.replace("    return", "    if (side < 0.0) { panic(\"no\"); }\n    return")), "hygiene"),
     ("hygiene", "a module that includes another", module('include "src/main.cyr"\n\n' + MODULE), "hygiene"),
+    ("hygiene", "a module that one bundle lacks", [("cyrius.cyml", '    "src/soorat.cyr",\n    "src/parallel.cyr",\n', '    "src/parallel.cyr",\n')], "hygiene"),
     ("hygiene", "a step that says nothing and exits 0", [("scripts/hygiene.sh", "set -u\n", "exit 0\n")], "hygiene (no verdict"),
     ("hygiene", "a step that writes into lib/", [("scripts/hygiene.sh", "set -u\n", "set -u\necho '# written' >> lib/string.cyr\n")], "lib/ or cyrius.lock changed"),
     ("hygiene", "a step that stages", [("$", None, "git init -q ."), ("scripts/hygiene.sh", "set -u\n", "set -u\ngit add README.md\n")], "the run changed what is staged"),

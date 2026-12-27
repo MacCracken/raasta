@@ -99,6 +99,11 @@ fn raasta_nav_poly_centroid(p: *RaastaNavPoly, out: *HVec2f): i64 {
     _raasta_span(SK_INFO, "raasta::mesh::centroid");
     defer { sakshi_span_exit_at(SK_INFO); }
     #endif
+    return _raasta_nav_poly_middle(p, out);
+}
+
+# raasta_nav_poly_centroid, for the library itself.
+fn _raasta_nav_poly_middle(p: *RaastaNavPoly, out: *HVec2f): i64 {
     out.x = 0.0;
     out.y = 0.0;
     if (p.vertices.len < 1) { return RAASTA_ERR_NONE; }
@@ -396,6 +401,11 @@ fn _raasta_mesh_poly(m: *RaastaNavMesh, k): *RaastaNavPoly {
 fn _raasta_mesh_shape(m: *RaastaNavMesh, k): *RaastaPolyShape {
     return _raasta_poly_shape_at(m.shapes.ptr + k * sizeof(RaastaPolyShape));
 }
+
+# The address p as a mesh.
+#must_use
+#inline
+fn _raasta_nav_mesh_at(p): *RaastaNavMesh { return p; }
 
 # Makes `m` a mesh without polygons, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing.
 # Returns RAASTA_ERR_NONE.

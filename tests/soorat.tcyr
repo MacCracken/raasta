@@ -1,0 +1,477 @@
+# soorat.tcyr — overlays: 1.1.0's tests of integration/soorat.rs, and what the port adds, which is that each kind can
+# be made again in place of what it was, and memory that is owned, can run out, and is given back. Values are
+# parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/grid_flow.cyr"
+include "src/hpa.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/mesh.cyr"
+include "src/steer.cyr"
+include "src/blend.cyr"
+include "src/follow.cyr"
+include "src/agent.cyr"
+include "src/rvo.cyr"
+include "src/crowd.cyr"
+include "src/debug_draw.cyr"
+include "src/soorat.cyr"
+
+const KINDS = 5;
+
+var g: *RaastaNavGrid = 0;                                 # what overlays are made of: main's
+var c: *RaastaGridClusters = 0;
+var m: *RaastaNavMesh = 0;
+var r: *RaastaPathResult = 0;
+var s: *RaastaCrowdSimulation = 0;
+var field: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var one: *RaastaNavMeshWireframe = 0;                      # room for a record of any kind, and for another
+var two: *RaastaNavMeshWireframe = 0;
+var nil: *RaastaNavMeshWireframe = 0;                      # and for an empty one
+
+# The address p as a wireframe.
+fn wire_at(p): *RaastaNavMeshWireframe { return p; }
+
+# The address p as a path.
+fn way_at(p): *RaastaPathVisualization { return p; }
+
+# The address p as a flow field.
+fn flow_at(p): *RaastaFlowFieldVisualization { return p; }
+
+# The address p as the overlay of a crowd.
+fn crowd_at(p): *RaastaCrowdVisualization { return p; }
+
+# The address p as the overlay of clusters.
+fn hpa_at(p): *RaastaHpaOverlay { return p; }
+
+# The address p as a grid.
+fn grid_at(p): *RaastaNavGrid { return p; }
+
+# The address p as clusters.
+fn clusters_at(p): *RaastaGridClusters { return p; }
+
+# The address p as a mesh.
+fn mesh_at(p): *RaastaNavMesh { return p; }
+
+# The address p as a path result.
+fn result_at(p): *RaastaPathResult { return p; }
+
+# The address p as a crowd.
+fn sim_at(p): *RaastaCrowdSimulation { return p; }
+
+# Makes the record of a kind at p from what main has made, in place of what it holds. Returns the code.
+#must_use
+fn made(kind, p): i64 {
+    if (kind == 0) { return raasta_nav_mesh_wireframe_from_navmesh(wire_at(p), m); }
+    if (kind == 1) { return raasta_path_visualization_from_path_result(way_at(p), r); }
+    if (kind == 2) { return raasta_flow_field_visualization_from_flow_field(flow_at(p), field.ptr, field.len, g); }
+    if (kind == 3) { return raasta_crowd_visualization_from_crowd(crowd_at(p), s); }
+    return raasta_hpa_overlay_from_clusters(hpa_at(p), c, g);
+}
+
+# Its _init.
+fn begin(kind, p, owner): i64 {
+    if (kind == 0) { return raasta_nav_mesh_wireframe_init(wire_at(p), owner); }
+    if (kind == 1) { return raasta_path_visualization_init(way_at(p), owner); }
+    if (kind == 2) { return raasta_flow_field_visualization_init(flow_at(p), owner); }
+    if (kind == 3) { return raasta_crowd_visualization_init(crowd_at(p), owner); }
+    return raasta_hpa_overlay_init(hpa_at(p), owner);
+}
+
+# Its _drop.
+fn dropped(kind, p): i64 {
+    if (kind == 0) { return raasta_nav_mesh_wireframe_drop(wire_at(p)); }
+    if (kind == 1) { return raasta_path_visualization_drop(way_at(p)); }
+    if (kind == 2) { return raasta_flow_field_visualization_drop(flow_at(p)); }
+    if (kind == 3) { return raasta_crowd_visualization_drop(crowd_at(p)); }
+    return raasta_hpa_overlay_drop(hpa_at(p));
+}
+
+# Its _clone, of q to p.
+#must_use
+fn copied(kind, p, q): i64 {
+    if (kind == 0) { return raasta_nav_mesh_wireframe_clone(wire_at(p), wire_at(q)); }
+    if (kind == 1) { return raasta_path_visualization_clone(way_at(p), way_at(q)); }
+    if (kind == 2) { return raasta_flow_field_visualization_clone(flow_at(p), flow_at(q)); }
+    if (kind == 3) { return raasta_crowd_visualization_clone(crowd_at(p), crowd_at(q)); }
+    return raasta_hpa_overlay_clone(hpa_at(p), hpa_at(q));
+}
+
+# Its _eq.
+#must_use
+fn equal(kind, p, q): i64 {
+    if (kind == 0) { return raasta_nav_mesh_wireframe_eq(wire_at(p), wire_at(q)); }
+    if (kind == 1) { return raasta_path_visualization_eq(way_at(p), way_at(q)); }
+    if (kind == 2) { return raasta_flow_field_visualization_eq(flow_at(p), flow_at(q)); }
+    if (kind == 3) { return raasta_crowd_visualization_eq(crowd_at(p), crowd_at(q)); }
+    return raasta_hpa_overlay_eq(hpa_at(p), hpa_at(q));
+}
+
+# Its _to_json, to `text`.
+#must_use
+fn written(kind, p): i64 {
+    if (kind == 0) { return raasta_nav_mesh_wireframe_to_json(wire_at(p), &text); }
+    if (kind == 1) { return raasta_path_visualization_to_json(way_at(p), &text); }
+    if (kind == 2) { return raasta_flow_field_visualization_to_json(flow_at(p), &text); }
+    if (kind == 3) { return raasta_crowd_visualization_to_json(crowd_at(p), &text); }
+    return raasta_hpa_overlay_to_json(hpa_at(p), &text);
+}
+
+# Its _from_json.
+#must_use
+fn read(kind, p, doc, n): i64 {
+    if (kind == 0) { return raasta_nav_mesh_wireframe_from_json(wire_at(p), doc, n, 0); }
+    if (kind == 1) { return raasta_path_visualization_from_json(way_at(p), doc, n, 0); }
+    if (kind == 2) { return raasta_flow_field_visualization_from_json(flow_at(p), doc, n, 0); }
+    if (kind == 3) { return raasta_crowd_visualization_from_json(crowd_at(p), doc, n, 0); }
+    return raasta_hpa_overlay_from_json(hpa_at(p), doc, n, 0);
+}
+
+# Whether the f32 at p is x, but for a hair.
+fn near(p, x: f64): i64 {
+    var got: f32 = load32(p);
+    var wide: f64 = got;
+    return f64_abs(wide - x) < 0.000001;
+}
+
+# Makes `g` a grid with cells of `size`, and the clusters of it.
+fn ground(width, height, size: f32, cluster): i64 {
+    raasta_nav_grid_drop(g);
+    var e = raasta_nav_grid_try_new(g, width, height, size, 0) | raasta_grid_clusters_build(c, g, cluster, 0);
+    return assert_eq(e, RAASTA_ERR_NONE, "a grid and its clusters");
+}
+
+# Makes `m` a square, `r` a path of three points, `field` two steps, and `s` a crowd of one.
+fn things(): i64 {
+    var at: f32[8];
+    for (var k = 0; k < 8; k += 1) { at[k] = 0.0; }
+    at[2] = 10.0;
+    at[4] = 10.0;
+    at[5] = 10.0;
+    at[7] = 10.0;
+    var e = raasta_nav_mesh_bake(m, &at, 4, 0);
+    at[2] = 3.0;
+    at[3] = 4.0;
+    at[4] = 6.0;
+    at[5] = 8.0;
+    e = e | raasta_path_result_found(r, &at, 3, 0) | _raasta_buf_reserve(&field, 2, 8);
+    field.len = 2;
+    store64(field.ptr, 0x7FFFFFFF);                        # as far to the right as can be, and to the left and up
+    store64(field.ptr + 8, 0x8000000080000000);
+    var a: RaastaRvoAgent;
+    var p: HVec2f;
+    p.x = 1.0;
+    p.y = 2.0;
+    raasta_rvo_agent_new(&a, &p, 0.4, 2.0);
+    a.velocity.x = 0.5;
+    e = e | raasta_crowd_simulation_new(s, 1.0, 2.0, 4.0) | raasta_crowd_simulation_add_agent(s, &a, 0);
+    return assert_eq(e, RAASTA_ERR_NONE, "a mesh, a path, a field and a crowd");
+}
+
+# integration/soorat.rs's tests.
+fn ported() {
+    test_group("1.1.0's tests");
+    # rust src/integration/soorat.rs: navmesh_wireframe_from_mesh
+    var w: *RaastaNavMeshWireframe = one;
+    var e = begin(0, w, 0) | made(0, w);
+    assert(e == RAASTA_ERR_NONE && w.poly_count == 1 && w.edges.len == 4, "a square has four sides");
+    var side = w.edges.ptr + 3 * sizeof(RaastaWireEdge);
+    assert(near(side, 0.0) == 1 && near(side + 4, 0.0) == 1 && near(side + 8, 10.0) == 1,
+      "the last, from its last corner");
+    assert(near(side + 12, 0.0) == 1 && near(side + 16, 0.0) == 1 && near(side + 20, 0.0) == 1,
+      "... to its first, on the floor");
+    dropped(0, w);
+    # rust src/integration/soorat.rs: path_viz_from_result
+    var v: *RaastaPathVisualization = way_at(one);
+    e = begin(1, v, 0) | made(1, v);
+    assert(e == RAASTA_ERR_NONE && v.waypoints.len == 3 && v.costs.len == 3 && v.total_cost == 10.0,
+      "a path of length 10");
+    assert(near(v.costs.ptr, 0.0) == 1 && near(v.costs.ptr + 4, 5.0) == 1, "... and of 5 up to its middle");
+    var at = v.waypoints.ptr + sizeof(HVec3f);
+    assert(near(at, 3.0) == 1 && near(at + 4, 0.0) == 1 && near(at + 8, 4.0) == 1, "... which lies on the floor");
+    # rust src/integration/soorat.rs: path_viz_empty, path_viz_empty_has_no_costs
+    raasta_path_result_not_found(r);
+    e = made(1, v);
+    assert(e == RAASTA_ERR_NONE && v.waypoints.len == 0 && v.costs.len == 0 && v.total_cost == 0.0, "no path");
+    var p: HVec2f;
+    p.x = 1.0;
+    p.y = 2.0;
+    e = raasta_path_result_found(r, &p, 1, 0) | made(1, v);
+    assert(e == RAASTA_ERR_NONE && v.costs.len == 1 && near(v.costs.ptr, 0.0) == 1 && v.total_cost == 0.0,
+      "a path of one point");
+    dropped(1, v);
+    things();
+    # rust src/integration/soorat.rs: flow_field_from_grid
+    ground(4, 4, 1.0, 2);
+    var goal: RaastaGridPos;
+    var steps: RaastaBuf;
+    var f: *RaastaFlowFieldVisualization = flow_at(one);
+    raasta_buf_init(&steps, 0);
+    e = begin(2, f, 0) | raasta_grid_pos_new(&goal, 3, 3) | raasta_nav_grid_flow_field(g, &goal, &steps, 0);
+    e = e | raasta_flow_field_visualization_from_flow_field(f, steps.ptr, steps.len, g);
+    assert(e == RAASTA_ERR_NONE && f.dimensions[0] == 4 && f.dimensions[1] == 4 && f.directions.len == 16,
+      "a direction a cell");
+    assert(f.cell_size == 1.0 && f.origin.x == 0.0 && f.origin.y == 0.0, "... of 1, from the origin on");
+    assert(near(f.directions.ptr, 0.70710678) == 1 && near(f.directions.ptr + 15 * 8, 0.0) == 1,
+      "... and none at the goal");
+    raasta_buf_drop(&steps);
+    # rust src/integration/soorat.rs: flow_field_viz_extreme_directions_do_not_overflow
+    ground(2, 1, 1.0, 2);
+    e = made(2, f);
+    assert(e == RAASTA_ERR_NONE && near(f.directions.ptr, 1.0) == 1 && near(f.directions.ptr + 4, 0.0) == 1,
+      "a step without end");
+    var far = f.directions.ptr + 8;
+    assert(near(far, -0.70710678) == 1 && near(far + 4, -0.70710678) == 1, "... and one that way and up");
+    dropped(2, f);
+    # rust src/integration/soorat.rs: crowd_viz_from_simulation
+    var n: *RaastaCrowdVisualization = crowd_at(one);
+    e = begin(3, n, 0) | made(3, n);
+    assert(e == RAASTA_ERR_NONE && n.positions.len == 1 && n.velocities.len == 1 && n.radii.len == 1, "a crowd of one");
+    at = n.positions.ptr;
+    assert(near(at, 1.0) == 1 && near(at + 4, 0.0) == 1 && near(at + 8, 2.0) == 1, "... where it stands");
+    assert(near(n.radii.ptr, 0.4) == 1 && near(n.velocities.ptr, 0.5) == 1, "... how wide it is, and how fast");
+    dropped(3, n);
+    # rust src/integration/soorat.rs: hpa_overlay_from_clusters
+    ground(16, 16, 1.0, 8);
+    var h: *RaastaHpaOverlay = hpa_at(one);
+    e = begin(4, h, 0) | made(4, h);
+    assert(e == RAASTA_ERR_NONE && h.clusters.len == 4 && h.connections.len == 4,
+      "two clusters by two, each joined to two");
+    at = h.clusters.ptr + 16;
+    assert(near(at, 8.0) == 1 && near(at + 4, 0.0) == 1 && near(at + 8, 16.0) == 1 && near(at + 12, 8.0) == 1,
+      "the second");
+    var last: *RaastaClusterPair = _raasta_cluster_pair_at(h.connections.ptr + 3 * sizeof(RaastaClusterPair));
+    assert(last.a == 1 && last.b == 3, "the last pair, one above the other");
+    # rust src/integration/soorat.rs: hpa_overlay_degenerate_clusters
+    ground(16, 16, 1.0, 0);
+    assert(made(4, h) == RAASTA_ERR_NONE && h.clusters.len == 0 && h.connections.len == 0,
+      "clusters of 0 cells are none");
+    dropped(4, h);
+    ground(4, 4, 0.5, 2);
+    # rust src/integration/soorat.rs: navmesh_wireframe_serializes, path_viz_serde_roundtrip, flow_field_serde_roundtrip
+    # rust src/integration/soorat.rs: crowd_viz_serde_roundtrip, hpa_overlay_serde_roundtrip
+    for (var kind = 0; kind < KINDS; kind += 1) {
+        memset(one, 0x55, 128);
+        memset(two, 0x55, 128);
+        text.len = 0;
+        e = begin(kind, one, 0) | begin(kind, two, 0) | made(kind, one) | written(kind, one);
+        e = e | read(kind, two, text.ptr, text.len);
+        assert(e == RAASTA_ERR_NONE && equal(kind, one, two) == 1, "written and read, it is the same");
+        dropped(kind, one);
+        dropped(kind, two);
+    }
+    return 0;
+}
+
+# Makes `nil` the empty record of a kind, from a document.
+fn nothing(kind): i64 {
+    var doc: cstring = "{\"edges\":[],\"poly_count\":0}";
+    if (kind == 1) { doc = "{\"waypoints\":[],\"costs\":[],\"total_cost\":0}"; }
+    if (kind == 2) { doc = "{\"directions\":[],\"dimensions\":[0,0],\"cell_size\":0,\"origin\":[0,0]}"; }
+    if (kind == 3) { doc = "{\"positions\":[],\"velocities\":[],\"radii\":[]}"; }
+    if (kind == 4) { doc = "{\"clusters\":[],\"connections\":[]}"; }
+    begin(kind, nil, 0);
+    return assert_eq(read(kind, nil, doc, strlen(doc)), RAASTA_ERR_NONE, "an empty document");
+}
+
+# What each field of a record says to `_eq`: the documents that differ from the first in one thing each.
+fn differ(kind, docs, n) {
+    var e = begin(kind, one, 0) | begin(kind, two, 0) | read(kind, one, load64(docs), strlen(load64(docs)));
+    for (var k = 0; k < n; k += 1) {
+        var doc: cstring = load64(docs + 8 * k);
+        e = e | read(kind, two, doc, strlen(doc));
+        assert(e == RAASTA_ERR_NONE && equal(kind, one, two) == (k == 0) && equal(kind, two, one) == (k == 0), doc);
+        assert_eq(equal(kind, two, two), 1, "each is what it is");
+        memset(nil, 0x55, 128);
+        e = e | copied(kind, nil, two);
+        assert(e == RAASTA_ERR_NONE && equal(kind, nil, two) == 1, "... and so is its copy");
+        dropped(kind, nil);
+    }
+    dropped(kind, one);
+    dropped(kind, two);
+    return 0;
+}
+
+# What the port adds.
+fn port_only() {
+    test_group("equal in every part");
+    var docs: i64[8];
+    docs[0] = "{\"edges\":[[[1,2,3],[4,5,6]]],\"poly_count\":7}";
+    docs[1] = "{\"edges\":[[[1,2,3],[4,5,6]]],\"poly_count\":8}";
+    docs[2] = "{\"edges\":[[[1,2,3],[4,5,9]]],\"poly_count\":7}";
+    docs[3] = "{\"edges\":[],\"poly_count\":7}";
+    docs[4] = "{\"edges\":[[[1,2,3],[4,5,6]],[[1,2,3],[4,5,6]]],\"poly_count\":7}";
+    differ(0, &docs, 5);
+    docs[0] = "{\"waypoints\":[[1,2,3]],\"costs\":[4,5],\"total_cost\":6}";
+    docs[1] = "{\"waypoints\":[[1,2,4]],\"costs\":[4,5],\"total_cost\":6}";
+    docs[2] = "{\"waypoints\":[[1,2,3]],\"costs\":[4,6],\"total_cost\":6}";
+    docs[3] = "{\"waypoints\":[[1,2,3]],\"costs\":[4,5],\"total_cost\":5}";
+    docs[4] = "{\"waypoints\":[[1,2,3]],\"costs\":[4],\"total_cost\":6}";
+    differ(1, &docs, 5);
+    docs[0] = "{\"directions\":[[1,0]],\"dimensions\":[1,2],\"cell_size\":3,\"origin\":[4,5]}";
+    docs[1] = "{\"directions\":[[1,1]],\"dimensions\":[1,2],\"cell_size\":3,\"origin\":[4,5]}";
+    docs[2] = "{\"directions\":[[1,0]],\"dimensions\":[2,2],\"cell_size\":3,\"origin\":[4,5]}";
+    docs[3] = "{\"directions\":[[1,0]],\"dimensions\":[1,3],\"cell_size\":3,\"origin\":[4,5]}";
+    docs[4] = "{\"directions\":[[1,0]],\"dimensions\":[1,2],\"cell_size\":4,\"origin\":[4,5]}";
+    docs[5] = "{\"directions\":[[1,0]],\"dimensions\":[1,2],\"cell_size\":3,\"origin\":[5,5]}";
+    docs[6] = "{\"directions\":[[1,0]],\"dimensions\":[1,2],\"cell_size\":3,\"origin\":[4,4]}";
+    differ(2, &docs, 7);
+    docs[0] = "{\"positions\":[[1,2,3]],\"velocities\":[[4,5]],\"radii\":[6]}";
+    docs[1] = "{\"positions\":[[1,2,4]],\"velocities\":[[4,5]],\"radii\":[6]}";
+    docs[2] = "{\"positions\":[[1,2,3]],\"velocities\":[[4,6]],\"radii\":[6]}";
+    docs[3] = "{\"positions\":[[1,2,3]],\"velocities\":[[4,5]],\"radii\":[7]}";
+    differ(3, &docs, 4);
+    docs[0] = "{\"clusters\":[[1,2,3,4]],\"connections\":[[0,1]]}";
+    docs[1] = "{\"clusters\":[[1,2,3,5]],\"connections\":[[0,1]]}";
+    docs[2] = "{\"clusters\":[[1,2,3,4]],\"connections\":[[2,1]]}";
+    docs[3] = "{\"clusters\":[[1,2,3,4]],\"connections\":[[0,2]]}";
+    docs[4] = "{\"clusters\":[[1,2,3,4]],\"connections\":[]}";
+    differ(4, &docs, 5);
+    var v: *RaastaCrowdVisualization = crowd_at(one);
+    var nothing: f32 = f64_sqrt(-1.0);
+    var e = begin(3, v, 0) | made(3, v);
+    store32(v.radii.ptr, load32(&nothing));
+    assert(e == RAASTA_ERR_NONE && equal(3, v, v) == 0, "a NaN is equal to nothing");
+    dropped(3, v);
+    var f: *RaastaFlowFieldVisualization = flow_at(one);
+    var moved = "{\"directions\":[],\"dimensions\":[7,8],\"cell_size\":9,\"origin\":[4,5]}";
+    e = begin(2, f, 0) | read(2, f, moved, strlen(moved)) | made(2, f);
+    assert(e == RAASTA_ERR_NONE && f.origin.x == 0.0 && f.origin.y == 0.0,
+      "a field begins at the origin whatever was there");
+    assert_eq(raasta_flow_field_visualization_from_flow_field(f, field.ptr, -1, g), RAASTA_ERR_INVALID_PARAMETER,
+      "a count below 0");
+    assert(e == RAASTA_ERR_NONE && f.directions.len == 2 && f.dimensions[0] == 4 && f.cell_size == 0.5,
+      "... changes nothing");
+    dropped(2, f);
+    return 0;
+}
+
+# Memory that runs out, and whose it is, for each kind.
+fn memory() {
+    test_group("memory");
+    for (var kind = 0; kind < KINDS; kind += 1) {
+        memset(one, 0x55, 128);
+        memset(two, 0x55, 128);
+        nothing(kind);
+        var e = begin(kind, one, 0) | begin(kind, two, 0);
+        assert(equal(kind, one, nil) == 1 && equal(kind, two, nil) == 1, "a new record is empty");
+        e = e | made(kind, two);
+        var live = fl_live_count();
+        var room = 0;
+        while (room < 9) {
+            fl_fail_after(room);
+            e = made(kind, one);
+            fl_fail_after(-1);
+            if (e == RAASTA_ERR_NONE) { break; }
+            dropped(kind, one);                            # what it got stays with it: here it is given back
+            assert(e == RAASTA_ERR_OUT_OF_MEMORY && fl_live_count() == live, "no memory to make it");
+            room = room + 1;
+        }
+        var blocks = 1 + (kind == 1) + (kind == 3) * 2 + (kind == 4);          # one for each list
+        assert(room == blocks && equal(kind, one, two) == 1, "... until there is enough");
+        fl_fail_after(0);
+        e = made(kind, one);
+        fl_fail_after(-1);
+        assert(e == RAASTA_ERR_NONE && equal(kind, one, two) == 1, "made again it asks for none");
+        dropped(kind, two);
+        live = fl_live_count();
+        room = 0;
+        while (room < 9) {
+            memset(two, 0x55, 128);
+            fl_fail_after(room);
+            e = copied(kind, two, one);
+            fl_fail_after(-1);
+            if (e == RAASTA_ERR_NONE) { break; }
+            assert(e == RAASTA_ERR_OUT_OF_MEMORY && fl_live_count() == live, "no memory for a copy");
+            var blank: *RaastaNavMeshWireframe = two;
+            assert(blank.edges.ptr == 0 && equal(kind, two, nil) == 1, "... which is empty then");
+            room = room + 1;
+        }
+        assert(e == RAASTA_ERR_NONE && equal(kind, one, two) == 1 && one.edges.ptr != two.edges.ptr,
+          "a copy of its own");
+        text.len = 0;
+        e = written(kind, one);
+        live = fl_live_count();
+        room = 0;
+        while (room < 60) {
+            fl_fail_after(room);
+            e = e | read(kind, two, text.ptr, text.len);
+            fl_fail_after(-1);
+            if (e == RAASTA_ERR_NONE) { break; }
+            assert(e == RAASTA_ERR_OUT_OF_MEMORY && fl_live_count() == live, "no memory to read it");
+            assert_eq(equal(kind, one, two), 1, "... and it is what it was");
+            e = RAASTA_ERR_NONE;
+            room = room + 1;
+        }
+        assert(room == blocks + 1 && fl_live_count() == live, "... until there is enough, for the document too");
+        assert_eq(read(kind, two, text.ptr, text.len - 1), RAASTA_ERR_DESERIALIZE, "a document that is cut off");
+        assert(equal(kind, one, two) == 1 && fl_live_count() == live, "... changes nothing");
+        raasta_buf_drop(&text);
+        e = _raasta_buf_cstr(&text, "0123456789abcdef");
+        fl_fail_after(0);
+        e = e | written(kind, one);
+        fl_fail_after(-1);
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && text.len == 16, "no room to write, and the text ends as before");
+        dropped(kind, one);
+        dropped(kind, two);
+        assert(one.edges.ptr == 0 && one.edges.len == 0 && equal(kind, one, two) == 1, "what is dropped is empty");
+        var whose = bump_allocator();
+        live = fl_live_count();
+        e = begin(kind, one, whose) | made(kind, one) | copied(kind, two, one);
+        assert(e == RAASTA_ERR_NONE && one.edges.owner == whose && two.edges.owner == whose,
+          "from the one it was given");
+        assert(fl_live_count() == live && equal(kind, one, two) == 1, "... all of it");
+        dropped(kind, two);
+        assert(two.edges.owner == whose && equal(kind, two, nil) == 1, "... and it stays so");
+        dropped(kind, nil);
+    }
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    g = grid_at(alloc(sizeof(RaastaNavGrid)));
+    c = clusters_at(alloc(sizeof(RaastaGridClusters)));
+    m = mesh_at(alloc(sizeof(RaastaNavMesh)));
+    r = result_at(alloc(sizeof(RaastaPathResult)));
+    s = sim_at(alloc(sizeof(RaastaCrowdSimulation)));
+    one = wire_at(alloc(128));
+    two = wire_at(alloc(128));
+    nil = wire_at(alloc(128));
+    raasta_nav_grid_init(g, 0);
+    raasta_grid_clusters_init(c, 0);
+    raasta_nav_mesh_init(m, 0);
+    raasta_path_result_init(r, 0);
+    raasta_crowd_simulation_init(s, 0);
+    things();
+    ported();
+    port_only();
+    memory();
+    raasta_nav_grid_drop(g);
+    raasta_grid_clusters_drop(c);
+    raasta_nav_mesh_drop(m);
+    raasta_path_result_drop(r);
+    raasta_crowd_simulation_drop(s);
+    raasta_buf_drop(&field);
+    raasta_buf_drop(&text);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

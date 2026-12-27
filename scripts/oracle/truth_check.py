@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import mpfr_ref as M  # noqa: E402
-from truth import bake, exact, grid, mesh, motion, orca, plane, space  # noqa: E402
+from truth import bake, draw, exact, grid, mesh, motion, orca, plane, space  # noqa: E402
 from truth import real as R  # noqa: E402
 from truth.exact import Roots, Steps, Wrong, root  # noqa: E402
 
@@ -2058,6 +2058,41 @@ def audits(rng):
     return 34
 
 
+@check(2)
+def drawings(rng):
+    """Squares by their middles and sides, arrows by their size and direction, clusters from their corners, and what joins two border by border."""
+    n = 0
+    with localcontext() as c:
+        c.prec = 110
+        for _ in range(400):
+            cell, size = tuple(rng.randint(0, rng.choice((9, 2 ** 31))) for _ in "xy"), f32(rng, .01, 50)
+            s, (left, low, right, high) = F(size), draw.square(cell, size)
+            assert (left + right, low + high) == tuple((2 * k + 1) * s for k in cell) and right - left == high - low == s * 4 / 5
+            step = tuple(rng.randint(-m, m) for m in rng.choices((0, 1, 9, 2 ** 31), k=2))
+            if any(step):
+                start, tip = draw.arrow(cell, size, step)
+                assert all(2 * dec(a) == dec((2 * k + 1) * s) for a, k in zip(start, cell))
+                assert lies_along(draw.heading(step), [dec(k) for k in step], F(1))
+                assert all(close(dec(b) - dec(a), dec(d) * dec(s * 2 / 5)) for a, b, d in zip(start, tip, draw.heading(step)))
+            n += 1
+        for _ in range(150):
+            w, h, size, s = rng.randint(0, 9), rng.randint(0, 9), rng.randint(1, 5), f32(rng, .01, 50)
+            shut = {(rng.randrange(9), rng.randrange(9)) for _ in range(rng.choice((0, 9, 60)))}
+            wide, high = -(-w // size) if h else 0, -(-h // size) if w else 0
+            want = {(x, y): tuple(k * F(s) for k in (x * size, y * size, min(x * size + size, w), min(y * size + size, h))) for x in range(wide) for y in range(high)}
+            assert draw.cluster_rects(w, h, s, size) == want
+            joins = set()
+            for x, y in want:
+                right, below = (x + 1) * size, (y + 1) * size
+                if any(right < w and k < h and not {(right - 1, k), (right, k)} & shut for k in range(y * size, below)):
+                    joins.add(((x, y), (x + 1, y)))
+                if any(below < h and k < w and not {(k, below - 1), (k, below)} & shut for k in range(x * size, right)):
+                    joins.add(((x, y), (x, y + 1)))
+            assert draw.joined_clusters(w, h, lambda x, y: (x, y) not in shut, size) == joins
+            n += 1
+    return n
+
+
 # ── running ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def run(job):
@@ -2192,6 +2227,14 @@ FAULTS = (
     ("bake.py", "climbs(heights[a], heights[b], climb))) == 1:", "climbs(heights[a], heights[b], climb))) >= 1:", "bakes"),
     ("bake.py", "        if j == k:\n", "        if False:\n", "bakes"),
     ("bake.py", "        if k in want[j]:\n", "        if False:\n", "bakes"),
+    ("draw.py", "for part in (1, 9)", "for part in (1, 8)", "drawings"),
+    ("draw.py", "(k + F(1, 2)) * s for k in cell", "k * s for k in cell", "drawings"),
+    ("draw.py", "(s * F(2, 5))", "(s * F(1, 5))", "drawings"),
+    ("draw.py", "R.Real(c) / n for c in step", "R.Real(abs(c)) / n for c in step", "drawings"),
+    ("draw.py", "max(a[2], x)", "max(a[2], y)", "drawings"),
+    ("draw.py", "(x1 + 1) * s", "x1 * s", "drawings"),
+    ("draw.py", "for there in ((x + 1, y), (x, y + 1)):", "for there in ((x + 1, y),):", "drawings"),
+    ("draw.py", "open_(x, y) and open_(*there)", "open_(x, y)", "drawings"),
 )
 
 

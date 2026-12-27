@@ -39,6 +39,9 @@ while read -r f; do
     grep -q 'fl_poison_enable()' "$f" || fail "$f calls fl_live_count and never fl_poison_enable: it counts nothing"
 done < <(grep -l 'fl_live_count()' tests/*.tcyr tests/*.fcyr)
 cyrius vet src/main.cyr > /dev/null 2>&1 || fail "vet src/main.cyr"
+# The parallel bundle is the library with one module more (ADR 003).
+modules_of() { awk -v "of=$1" '/^\[/ { on = $0 == of } on && /^ +"src\// { print $1 }' cyrius.cyml; }
+[ "$(modules_of '[lib.parallel]')" = "$(modules_of '[lib]')"$'\n''"src/parallel.cyr",' ] || fail "cyrius.cyml: [lib.parallel] is not [lib] with src/parallel.cyr"
 shopt -s nullglob
 bundles=(dist/*.cyr)
 for b in "${bundles[@]}"; do

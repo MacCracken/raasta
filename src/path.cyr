@@ -145,8 +145,13 @@ fn _raasta_path_empty(r: *RaastaPathResult, status): i64 {
 
 # The length of the line through the `n` HVec2f records at `p`. The segments add up in f64 (ADR 007).
 #must_use
-fn _raasta_path_length(p, n): f32 {
+fn _raasta_path_length(p, n): f32 { return _raasta_path_lengths(p, n, 0); }
+
+# _raasta_path_length, with the length up to each point as an f32 at `along`, unless that is 0.
+#must_use
+fn _raasta_path_lengths(p, n, along): f32 {
     var total: f64 = 0.0;
+    if (along != 0 && n > 0) { store32(along, 0); }                            # nothing lies before the first
     for (var k = 1; k < n; k += 1) {
         var a: *HVec2f = _raasta_vec2_at(p + (k - 1) * sizeof(HVec2f));
         var b: *HVec2f = _raasta_vec2_at(p + k * sizeof(HVec2f));
@@ -158,6 +163,10 @@ fn _raasta_path_length(p, n): f32 {
         var dy: f64 = by - ay;
         var step: f64 = f64_sqrt(dx * dx + dy * dy);
         total = total + step;
+        if (along != 0) {
+            var so_far: f32 = total;
+            store32(along + 4 * k, load32(&so_far));
+        }
     }
     var once: f32 = total;
     return once;

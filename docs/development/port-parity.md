@@ -582,6 +582,41 @@ with 100 agents (3.6), and erosion, whose method is another one: 19 times alread
 **A trap found on the way**: `f32_from(n)` narrows the bits of an f64. Given an integer it returns 0, and nothing warns. An integer becomes an f32
 by `f32_from_i64(n)`, bound to a variable of type f32. The model's digests showed it in two loops.
 
+## Around the core, M8
+
+**What had no truth yet.** P4 had looked at the lengths along a path and at nothing else of these modules. So the truth came first here too: the edges of cells as exact rationals, arrows at 256 bits, the rectangle of a cluster from the cells that are in it, and what joins two from every step over their border. Its second method works in decimals and from the clusters' corners.
+Then the model, and three sweeps, `drawn_grids`, `overlays` and `odd_drawings`: 85,318 cases, 0 wrong, nor at four other seeds. As 1.1.0 computes, 21,610 are not the rounded ones, all by the last digits of an f32 but for the middles of polygons (E1) and the borders of infinite cost (row 34).
+
+**The first replay agreed on every row** of the three modules, once two slips of the replay itself were gone: a cell is two i32s and not two words, and a copy through an address without a type copies one word. Eight other seeds of the generators, 18,544 rows, are all alike.
+
+**A bundle of `parallel` alone cannot be.** `cyrius distlib` compiles each bundle by itself, and refuses one whose types are in another. So the parallel bundle is the library with one module more, and hygiene holds its list to the first one's.
+
+**Threads.** A call starts them, works along, and joins them. A request is taken by one atomic step, in order, and who has taken one ends it. So of the requests that fail the first in the list is always among those that were tried, and it is the one that is told. What a thread needs it has itself; only the freelist is shared, which has its own lock.
+Memory from an owner that the caller names is asked for by his thread alone. The suite counts the threads that are inside at once: as many as were asked for, no more than there are requests, and never more than 64.
+
+**The fuzzers.** `draw.fcyr` measures: the length of each arrow and its direction, each corner of a square, each cell against its cluster's rectangle. `parallel.fcyr` makes each search again by itself. With their own seeds and twelve others each they find nothing.
+
+**Speed.** 1.1.0 has no bench for these modules. On the busy host (load 13 to 20), by the fastest of twelve runs, 64 paths over a maze of 50 by 50 take 17.9 ms with one thread, 9.6 with two, 5.7 with four and 4.0 with eight; over one of 250 by 250 412, 218, 129 and 81 ms, and 61 with sixteen.
+On a map of 10 by 10 two threads take 0.60 ms where one takes 1.05, and eight 0.80: a thread costs some 30 µs to start.
+
+**Wine.** Three `cyrius test --win` at once, in one wine prefix, cut each other off: a run stopped in its middle and still ended with 0, in 18 of 23 rounds. It is not the threads, for `debug_draw`'s suite was cut off too, and 166 runs of the program itself, side by side, were all whole. The wine server that the first command starts ends with that command, and takes the others along; with one that was
+started before them 33 of 33 were whole. The gate gives each part a prefix of its own, as it did already.
+
+**Planted faults: 646 of 666 are caught** in the three modules and in what `path`, `mesh` and `grid_flow` gained: every simple change of every line. The 20 that are left change no answer:
+
+- eight take away a trace span, which `surface_parity.py` asks for;
+- three move an address by nothing, as the field that they reach is the first;
+- two are about threads that would have nothing to do, or that the system refuses, and one copies what need not be copied;
+- the other six take away a quick look, or set a number that is at its limit to that limit.
+
+The first round left 55 of 670. **Some twenty were gaps**, and are closed: how many threads work; memory that is refused to an owner's copy; a new record over memory that held something, and a copy that fails half-way; the origin of a flow field; half a line behind another text; and edges and pairs in a document that have three members. Two lines did nothing, and are gone.
+
+**Do the sweeps see a fault?** Of 37 in the model 33, now that one asks for a plain path too. The other four are in the branch that computes as 1.1.0 does.
+
+**The gate** looks at both bundles now: that they are current, and that a program which includes the parallel one gets six paths from three threads, on each target. It objected at the first run, to three things. That very program did not compile. Three zeros in `debug_draw` had no reason beside them. And the ledger had the line numbers of suites that were changed after it was written. None was
+in the library. All else passed on x86_64, PE (wine) and aarch64 (qemu), and the groups that look at what changed passed at the second run. 688,635 sweep cases with 0 wrong, each of the 78 repairs needed, 128 of 128 faults in the solvers caught, and 49 of 49 in the gate itself, three of them new. One had lost its meaning, since
+it named a module that had not landed: it takes the marker off a ported test now.
+
 ## Motion, M7
 
 **E9 was decided first.** 1.1.0's documentation says that closer neighbours push harder, and its code pushes with all of `max_force` at any distance. The maintainer chose the documentation, and of three formulas the linear one: each neighbour pushes with `max_force·(1 − distance/radius)`, and the pushes add up, to `max_force` at most. It is steady where a

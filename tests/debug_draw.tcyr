@@ -1,0 +1,340 @@
+# debug_draw.tcyr — debug drawing: 1.1.0's tests of debug_draw.rs, and what the port adds, which is that a drawing goes
+# on behind what is there, what is refused, and memory that is owned, can run out, and is given back. Values are
+# parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/grid_flow.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/mesh.cyr"
+include "src/debug_draw.cyr"
+
+var d: *RaastaDebugDraw = 0;                               # the drawing: main's
+var g: *RaastaNavGrid = 0;                                 # a grid
+var m: *RaastaNavMesh = 0;                                 # a mesh
+var red: HVec4f = HVec4f { 1.0, 0.0, 0.0, 1.0 };
+var blue: HVec4f = HVec4f { 0.0, 0.25, 1.0, 0.5 };
+var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+
+# The address p as a drawing.
+fn drawing_at(p): *RaastaDebugDraw { return p; }
+
+# The address p as a grid.
+fn grid_at(p): *RaastaNavGrid { return p; }
+
+# The address p as a mesh.
+fn mesh_at(p): *RaastaNavMesh { return p; }
+
+# The address of the f32s of line k.
+fn line(k) { return d.lines.ptr + k * sizeof(RaastaDebugLine); }
+
+# The address of the f32s of point k.
+fn point(k) { return d.points.ptr + k * sizeof(RaastaDebugPoint); }
+
+# Whether the two f32s at p are x and y.
+fn is2(p, x: f64, y: f64): i64 {
+    var gx: f32 = load32(p);
+    var gy: f32 = load32(p + 4);
+    var wx: f32 = x;
+    var wy: f32 = y;
+    return gx == wx && gy == wy;
+}
+
+# Whether the four at p are these.
+fn is4(p, x: f64, y: f64, z: f64, w: f64): i64 { return is2(p, x, y) == 1 && is2(p + 8, z, w) == 1; }
+
+# Whether there are so many lines and points.
+fn has(lines, points): i64 { return d.lines.len == lines && d.points.len == points; }
+
+# Makes `g` a new grid with cells of 1.
+fn ground(width, height): i64 {
+    raasta_nav_grid_drop(g);
+    return assert_eq(raasta_nav_grid_try_new(g, width, height, 1.0, 0), RAASTA_ERR_NONE, "a new grid");
+}
+
+# Makes `m` a mesh of one triangle, or of none.
+fn triangle(on): i64 {
+    raasta_nav_mesh_drop(m);
+    if (on == 0) { return 0; }
+    var p: RaastaNavPoly;
+    var at: f32[6];
+    at[0] = 0.0;
+    at[1] = 0.0;
+    at[2] = 1.0;
+    at[3] = 0.0;
+    at[4] = 0.5;
+    at[5] = 1.5;
+    raasta_nav_poly_init(&p, 0);
+    var e = raasta_nav_poly_set(&p, &at, 3, 0, 0) | raasta_nav_mesh_add_poly(m, &p, 0);
+    raasta_nav_poly_drop(&p);
+    return assert_eq(e, RAASTA_ERR_NONE, "a triangle");
+}
+
+# Makes the k-th cell, or step, at p the pair (x, y).
+fn cell(p, k, x, y): i64 {
+    store32(p + 8 * k, x);
+    store32(p + 8 * k + 4, y);
+    return 0;
+}
+
+# debug_draw.rs's tests.
+fn ported() {
+    test_group("1.1.0's tests");
+    # rust src/debug_draw.rs: draw_navmesh_produces_lines, empty_mesh_no_output
+    triangle(1);
+    raasta_debug_draw_new(d);
+    assert_eq(raasta_debug_draw_draw_navmesh(d, m, &red), RAASTA_ERR_NONE, "a triangle is drawn");
+    assert_eq(has(3, 1), 1, "three sides, and its middle");
+    assert(is4(line(0), 0.0, 0.0, 1.0, 0.0) == 1 && is4(line(2), 0.5, 1.5, 0.0, 0.0) == 1,
+        "... back to where it began");
+    assert(is2(point(0), 0.5, 0.5) == 1 && is4(point(0) + 8, 1.0, 0.0, 0.0, 1.0) == 1,
+        "... which is its area's, in red");
+    assert(is4(line(1) + 16, 1.0, 0.0, 0.0, 1.0) == 1, "... as its sides");
+    triangle(0);
+    raasta_debug_draw_new(d);
+    assert(raasta_debug_draw_draw_navmesh(d, m, &red) == RAASTA_ERR_NONE && has(0, 0) == 1, "nothing of no mesh");
+    # rust src/debug_draw.rs: draw_path_produces_segments, draw_grid_path
+    var way: f32[6];
+    way[0] = 0.0;
+    way[1] = 0.0;
+    way[2] = 1.0;
+    way[3] = 0.0;
+    way[4] = 2.0;
+    way[5] = 1.0;
+    assert(raasta_debug_draw_draw_path(d, &way, 3, &blue) == RAASTA_ERR_NONE && has(2, 3) == 1,
+        "a path of three points");
+    assert(is4(line(1), 1.0, 0.0, 2.0, 1.0) == 1 && is2(point(2), 2.0, 1.0) == 1, "... from one to the next");
+    assert(is4(line(1) + 16, 0.0, 0.25, 1.0, 0.5) == 1 && is4(point(2) + 8, 0.0, 0.25, 1.0, 0.5) == 1, "... in blue");
+    ground(5, 5);
+    var cells: i64[3];
+    for (var k = 0; k < 3; k += 1) { cell(&cells, k, k, k); }
+    raasta_debug_draw_new(d);
+    var e = raasta_debug_draw_draw_grid_path(d, g, &cells, 3, &blue);
+    assert(e == RAASTA_ERR_NONE && has(2, 3) == 1, "a path over a grid");
+    assert(is4(line(1), 1.5, 1.5, 2.5, 2.5) == 1 && is2(point(0), 0.5, 0.5) == 1,
+        "... through the middles of its cells");
+    # rust src/debug_draw.rs: draw_flow_field_produces_arrows, draw_grid_walkability
+    ground(3, 3);
+    var goal: RaastaGridPos;
+    var field: RaastaBuf;
+    raasta_buf_init(&field, 0);
+    e = raasta_grid_pos_new(&goal, 2, 2) | raasta_nav_grid_flow_field(g, &goal, &field, 0);
+    raasta_debug_draw_new(d);
+    e = e | raasta_debug_draw_draw_flow_field(d, g, field.ptr, field.len, &red);
+    assert(e == RAASTA_ERR_NONE && has(8, 0) == 1, "an arrow from each cell but the goal");
+    raasta_buf_drop(&field);
+    raasta_nav_grid_set_walkable(g, 1, 1, 0);
+    raasta_debug_draw_new(d);
+    assert_eq(raasta_debug_draw_draw_grid_walkability(d, g, &blue, &red), RAASTA_ERR_NONE, "nine cells");
+    assert_eq(has(36, 0), 1, "... of four sides each");
+    assert(is4(line(16), 1.1, 1.1, 1.9, 1.1) == 1 && is4(line(17), 1.9, 1.1, 1.9, 1.9) == 1,
+        "the fifth, from its corner on");
+    assert(is4(line(18), 1.9, 1.9, 1.1, 1.9) == 1 && is4(line(19), 1.1, 1.9, 1.1, 1.1) == 1, "... and round");
+    assert(is4(line(19) + 16, 1.0, 0.0, 0.0, 1.0) == 1 && is4(line(20) + 16, 0.0, 0.25, 1.0, 0.5) == 1,
+        "it alone is red");
+    # rust src/debug_draw.rs: clear_resets
+    e = raasta_debug_draw_draw_path(d, &way, 3, &red);
+    var room = d.lines.cap;
+    raasta_debug_draw_clear(d);
+    assert(e == RAASTA_ERR_NONE && has(0, 0) == 1 && d.lines.cap == room, "nothing is left but the room for it");
+    # rust src/debug_draw.rs: debug_draw_serde_roundtrip
+    e = raasta_debug_draw_draw_path(d, &way, 2, &red);
+    text.len = 0;
+    e = e | raasta_debug_draw_to_json(d, &text);
+    var again: RaastaDebugDraw;
+    memset(&again, 0x55, sizeof(RaastaDebugDraw));
+    raasta_debug_draw_init(&again, 0);
+    e = e | raasta_debug_draw_from_json(&again, text.ptr, text.len, 0);
+    assert(e == RAASTA_ERR_NONE && again.lines.len == 1 && again.points.len == 2, "written and read");
+    assert(memeq(again.lines.ptr, d.lines.ptr, 32) == 1 && memeq(again.points.ptr, d.points.ptr, 48) == 1,
+        "... the same");
+    raasta_debug_draw_drop(&again);
+    # rust src/debug_draw.rs: draw_flow_field_short_field_does_not_panic
+    raasta_debug_draw_new(d);
+    assert(raasta_debug_draw_draw_flow_field(d, g, 0, 0, &red) == RAASTA_ERR_NONE && has(0, 0) == 1, "no field");
+    cell(&cells, 0, 1, 0);
+    cell(&cells, 1, 0, 0);
+    cell(&cells, 2, 0, 1);
+    e = raasta_debug_draw_draw_flow_field(d, g, &cells, 3, &red);
+    assert(e == RAASTA_ERR_NONE && has(2, 0) == 1, "a field that ends early");
+    assert(is4(line(0), 0.5, 0.5, 0.9, 0.5) == 1 && is4(line(1), 2.5, 0.5, 2.5, 0.9) == 1,
+        "... two fifths of a cell each");
+    return 0;
+}
+
+# What the port adds.
+fn port_only() {
+    test_group("the port's own");
+    var way: f32[4];
+    way[0] = 7.0;
+    way[1] = 8.0;
+    way[2] = 9.0;
+    way[3] = 9.5;
+    triangle(1);
+    ground(2, 1);
+    raasta_debug_draw_new(d);
+    var cells: i64[3];
+    cell(&cells, 0, 0, 3);
+    cell(&cells, 1, -4, 0);
+    cell(&cells, 2, 5, 5);
+    var e = raasta_debug_draw_draw_path(d, &way, 2, &red) | raasta_debug_draw_draw_navmesh(d, m, &blue);
+    e = e | raasta_debug_draw_draw_grid_walkability(d, g, &red, &blue);
+    e = e | raasta_debug_draw_draw_flow_field(d, g, &cells, 3, &blue) | raasta_debug_draw_draw_grid_path(d, g, &cells,
+        2, &red);
+    assert(e == RAASTA_ERR_NONE && has(1 + 3 + 8 + 2 + 1, 2 + 1 + 0 + 0 + 2) == 1, "each goes on behind the last");
+    assert(is4(line(0), 7.0, 8.0, 9.0, 9.5) == 1 && is4(line(1), 0.0, 0.0, 1.0, 0.0) == 1, "... and moves nothing");
+    assert(is4(line(12), 0.5, 0.5, 0.5, 0.9) == 1 && is4(line(13), 1.5, 0.5, 1.1, 0.5) == 1,
+        "a step of any length, an arrow");
+    assert(is4(line(14), 0.5, 3.5, -3.5, 0.5) == 1 && is2(point(4), -3.5, 0.5) == 1,
+        "cells past the grid have a middle too");
+    assert(raasta_debug_draw_draw_path(d, 0, 0, &red) == RAASTA_ERR_NONE && has(15, 5) == 1, "a path of nothing");
+    assert(raasta_debug_draw_draw_path(d, &way, 1, &red) == RAASTA_ERR_NONE && has(15, 6) == 1, "a path of one point");
+    e = raasta_debug_draw_draw_path(d, &way, -1, &red);
+    assert_eq(e, RAASTA_ERR_INVALID_PARAMETER, "a count of points below 0");
+    e = raasta_debug_draw_draw_grid_path(d, g, &cells, -1, &red);
+    assert_eq(e, RAASTA_ERR_INVALID_PARAMETER, "a count of cells below 0");
+    e = raasta_debug_draw_draw_flow_field(d, g, &cells, -1, &red);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && has(15, 6) == 1, "a count of steps below 0");
+    return 0;
+}
+
+# One drawing of each kind, by its number.
+#must_use
+fn draw(into: *RaastaDebugDraw, kind): i64 {
+    var way: f32[4];
+    memset(&way, 0, 16);
+    var cells: i64[2];
+    cell(&cells, 0, 1, 1);
+    cell(&cells, 1, 1, 1);
+    if (kind == 0) { return raasta_debug_draw_draw_navmesh(into, m, &red); }
+    if (kind == 1) { return raasta_debug_draw_draw_path(into, &way, 2, &red); }
+    if (kind == 2) { return raasta_debug_draw_draw_grid_path(into, g, &cells, 2, &red); }
+    if (kind == 3) { return raasta_debug_draw_draw_flow_field(into, g, &cells, 2, &red); }
+    return raasta_debug_draw_draw_grid_walkability(into, g, &red, &blue);
+}
+
+# Memory that runs out, and whose it is.
+fn memory() {
+    test_group("memory");
+    var one: RaastaDebugDraw;
+    var two: RaastaDebugDraw;
+    triangle(1);
+    ground(2, 1);
+    for (var kind = 0; kind < 5; kind += 1) {
+        memset(&one, 0x55, sizeof(RaastaDebugDraw));
+        raasta_debug_draw_init(&one, 0);
+        var room = 0;
+        var e = RAASTA_ERR_OUT_OF_MEMORY;
+        while (room < 5) {
+            fl_fail_after(room);
+            e = draw(&one, kind);
+            fl_fail_after(-1);
+            if (e == RAASTA_ERR_NONE) { break; }
+            assert(e == RAASTA_ERR_OUT_OF_MEMORY && one.lines.len == 0 && one.points.len == 0,
+                "no room, nothing drawn");
+            raasta_debug_draw_drop(&one);
+            room = room + 1;
+        }
+        var want = 2;
+        if (kind > 2) { want = 1; }
+        assert(room == want && one.lines.len > 0, "one block for the lines, and one for points");
+        raasta_debug_draw_drop(&one);
+        assert(one.lines.ptr == 0 && one.points.ptr == 0, "what is dropped is empty");
+    }
+    raasta_debug_draw_new(d);
+    var e = draw(d, 0);
+    for (var room = 0; room < 3; room += 1) {
+        memset(&two, 0x55, sizeof(RaastaDebugDraw));
+        var live = fl_live_count();
+        if (room < 2) { fl_fail_after(room); }
+        e = raasta_debug_draw_clone(&two, d);
+        fl_fail_after(-1);
+        if (room == 2) { break; }
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && fl_live_count() == live && two.lines.len == 0, "no memory for a copy");
+    }
+    assert(e == RAASTA_ERR_NONE && two.lines.len == 3 && two.points.len == 1, "a copy");
+    raasta_debug_draw_clear(d);
+    e = draw(d, 1);
+    assert(is4(two.lines.ptr, 0.0, 0.0, 1.0, 0.0) == 1 && two.points.len == 1, "... of its own");
+    text.len = 0;
+    e = e | raasta_debug_draw_to_json(&two, &text);
+    raasta_debug_draw_drop(&two);
+    var room = 0;
+    while (room < 40) {                                    # a document, cut short of memory at every step
+        var live = fl_live_count();
+        fl_fail_after(room);
+        e = raasta_debug_draw_from_json(d, text.ptr, text.len, 0);
+        fl_fail_after(-1);
+        if (e == RAASTA_ERR_NONE) { break; }
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && has(1, 2) == 1 && fl_live_count() == live, "no memory to read it");
+        room = room + 1;
+    }
+    assert(room > 2 && room < 40 && has(3, 1) == 1, "... until there is enough");
+    var bad = "{\"lines\":[],\"points\":[{\"position\":[1,2],\"color\":[1,2,3]}]}";
+    var live = fl_live_count();
+    e = raasta_debug_draw_from_json(d, bad, strlen(bad), 0);
+    assert(e == RAASTA_ERR_DESERIALIZE && has(3, 1) == 1 && fl_live_count() == live,
+        "what cannot be read changes nothing");
+    var filled = text.len;
+    raasta_buf_drop(&text);
+    e = _raasta_buf_cstr(&text, "0123456789abcdef");
+    fl_fail_after(0);
+    e = e | raasta_debug_draw_to_json(d, &text);
+    fl_fail_after(-1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && text.len == 16 && filled > 99,
+        "no room to write, and the text ends as before");
+    var nothing: RaastaDebugLine;
+    memset(&nothing, 0, sizeof(RaastaDebugLine));
+    var spot = &nothing;                                   # its first fields are a point's
+    fl_fail_after(0);
+    e = raasta_debug_line_to_json(&nothing, &text);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && text.len == 16, "... nor for a line by itself");
+    e = raasta_debug_point_to_json(spot, &text);
+    fl_fail_after(-1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && text.len == 16, "... nor for a point");
+    var whose = bump_allocator();
+    raasta_debug_draw_init(&one, whose);
+    e = draw(&one, 0) | raasta_debug_draw_clone(&two, &one);
+    assert(e == RAASTA_ERR_NONE && two.lines.owner == whose && two.points.owner == whose,
+        "all from the one it was given");
+    raasta_debug_draw_drop(&two);
+    raasta_debug_draw_drop(&one);
+    assert(fl_live_count() == live - 1 + (text.ptr != 0) && one.lines.owner == whose, "... and it stays so");
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    d = drawing_at(alloc(sizeof(RaastaDebugDraw)));
+    g = grid_at(alloc(sizeof(RaastaNavGrid)));
+    m = mesh_at(alloc(sizeof(RaastaNavMesh)));
+    raasta_debug_draw_init(d, 0);
+    raasta_nav_grid_init(g, 0);
+    raasta_nav_mesh_init(m, 0);
+    ported();
+    port_only();
+    memory();
+    raasta_debug_draw_drop(d);
+    raasta_nav_grid_drop(g);
+    raasta_nav_mesh_drop(m);
+    raasta_buf_drop(&text);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

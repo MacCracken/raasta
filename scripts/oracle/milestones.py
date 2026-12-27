@@ -13,7 +13,8 @@ LANDED = ["error.rs", "logging.rs", "path.rs", "lib.rs", "grid.rs", "query.rs", 
           "batch.rs", "hpa.rs", "triangulate.rs", "offmesh.rs", "mesh.rs", "smooth.rs",
           "corridor.rs", "mesh3d.rs", "tiled.rs", "multilayer.rs",
           "region_mesh.rs", "collider_nav.rs", "heightfield.rs", "voxel.rs",
-          "steer.rs", "steer3d.rs", "blend.rs", "follow.rs", "agent.rs", "formation.rs", "rvo.rs", "crowd.rs"]
+          "steer.rs", "steer3d.rs", "blend.rs", "follow.rs", "agent.rs", "formation.rs", "rvo.rs", "crowd.rs",
+          "parallel.rs", "debug_draw.rs", "integration/soorat.rs", "integration/mod.rs"]
 
 ORDER = ["M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "held"]
 OF = {"M1": "error logging path lib", "M2": "grid query influence", "M3": "dstar incremental hpa batch",

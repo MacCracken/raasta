@@ -18,6 +18,9 @@ include "src/path.cyr"
 include "src/logging.cyr"
 include "src/grid.cyr"
 include "src/grid_search.cyr"
+include "src/grid_jps.cyr"
+include "src/grid_theta.cyr"
+include "src/grid_flow.cyr"
 include "src/plane.cyr"
 include "src/triangulate.cyr"
 include "src/offmesh.cyr"
@@ -26,6 +29,7 @@ include "src/mesh_search.cyr"
 include "src/mesh3d.cyr"
 include "src/region_mesh.cyr"
 include "src/heightfield.cyr"
+include "src/parallel.cyr"
 include "tests/parity_core.cyr"
 
 # What sakshi passed on since the last forget(): how many, and the text of all, each after its level and a colon.
@@ -286,6 +290,68 @@ fn turned() {
     return 0;
 }
 
+# Counts the call, and the calls that are inside at once.
+#must_use
+fn alone(ctx, g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, out: *RaastaBuf): i64 {
+    var inside = atomic_fetch_add(ctx, 1);
+    if (inside > 0) { store64(ctx + 8, load64(ctx + 8) + 1); }
+    var e = raasta_nav_grid_find_path_theta(g, start, goal, out, 0);
+    for (var k = 0; k < 20000; k += 1) { atomic_load(ctx); }
+    atomic_fetch_add(ctx, -1);
+    return e;
+}
+
+# A batch has one span, whatever its threads do; and one that calls the caller's own searches, whose spans it cannot
+# help, does that on one thread.
+fn batches() {
+    test_group("batches");
+    var g: RaastaNavGrid;
+    var made: RaastaBuf;
+    var asked: i64[32];
+    raasta_nav_grid_init(&g, 0);
+    raasta_buf_init(&made, 0);
+    sakshi_set_level(SK_FATAL);
+    var e = raasta_nav_grid_try_new(&g, 12, 12, 1.0, 0);
+    for (var k = 0; k < 16; k += 1) {
+        asked[2 * k] = 0;
+        asked[2 * k + 1] = 0x0000000B0000000B;
+    }
+    var names: i64[5];
+    names[0] = "find_paths_parallel ";
+    names[1] = "find_paths_jps_parallel ";
+    names[2] = "find_paths_theta_parallel ";
+    names[3] = "flow_fields_parallel ";
+    names[4] = "find_path_results_parallel ";
+    for (var kind = 0; kind < 5; kind += 1) {
+        forget(SK_TRACE);
+        if (kind == 0) { e = e | raasta_find_paths_parallel(&g, &asked, 16, 4, &made, 0); }
+        if (kind == 1) { e = e | raasta_find_paths_jps_parallel(&g, &asked, 16, 4, &made, 0); }
+        if (kind == 2) { e = e | raasta_find_paths_theta_parallel(&g, &asked, 16, 4, &made, 0); }
+        if (kind == 3) { e = e | raasta_flow_fields_parallel(&g, &asked, 32, 4, &made, 0); }
+        if (kind == 4) {
+            raasta_paths_drop(&made);
+            e = e | raasta_find_path_results_parallel(&g, &asked, 16, 4, &made, 0);
+        }
+        var name: cstring = names[kind];
+        var want = want_of(want_of("10:raasta::parallel::", name), want_of("11:raasta::parallel::", name));
+        assert(e == RAASTA_ERR_NONE && seen == 2, "one span for a batch");
+        assert_streq(&trail, want, "... its own");
+    }
+    raasta_path_results_drop(&made);
+    var inside: i64[2];
+    inside[0] = 0;
+    inside[1] = 0;
+    for (var workers = 0; workers < 5; workers += 4) {
+        forget(SK_INFO);
+        e = e | raasta_find_paths_custom_parallel(&g, &asked, 16, workers, &alone, &inside, &made, 0);
+        assert(e == RAASTA_ERR_NONE && seen == 32 && inside[1] == 0, "the caller's own, one at a time");
+    }
+    raasta_paths_drop(&made);
+    raasta_nav_grid_drop(&g);
+    assert_eq(sakshi_span_depth(), 0, "every span was closed");
+    return 0;
+}
+
 # Runs the suite.
 fn main(): i64 {
     alloc_init();
@@ -295,6 +361,7 @@ fn main(): i64 {
     spans();
     spans_balance();
     turned();
+    batches();
     test_group("golden levels");
     assert_eq(_par_file("tests/golden/logging.tsv") > 0, 1, "tests/golden/logging.tsv");
     _par_summary();

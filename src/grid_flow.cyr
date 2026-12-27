@@ -14,30 +14,39 @@ fn raasta_nav_grid_flow_field(g: *RaastaNavGrid, goal: *RaastaGridPos, field: *R
     _raasta_span(SK_INFO, "raasta::grid::flow_field");
     defer { sakshi_span_exit_at(SK_INFO); }
     #endif
-    var n = g.width * g.height;
     var q: RaastaSearch;
     _raasta_search_init(&q, 0);
+    var e = _raasta_search_flow(&q, g, goal, field, err);
+    _raasta_search_drop(&q);
+    return e;
+}
+
+# A flow field with the memory of `q`.
+#must_use
+fn _raasta_search_flow(q: *RaastaSearch, g: *RaastaNavGrid, goal: *RaastaGridPos, field: *RaastaBuf,
+  err: *RaastaError): i64 {
+    var n = g.width * g.height;
+    var open = raasta_nav_grid_is_walkable(g, goal.x, goal.y);
     var e = RAASTA_ERR_NONE;
-    if (raasta_nav_grid_is_walkable(g, goal.x, goal.y) == 1) {
+    if (open == 1) {
         var all: RaastaCells;
         _raasta_nav_grid_all(g, &all);
-        e = _raasta_search_reset(&q, g, &all);
+        e = _raasta_search_reset(q, g, &all);
         q.backwards = 1;
-        if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(&q, g, goal.x, goal.y); }
-        if (e == RAASTA_ERR_NONE) { e = _raasta_search_run(&q, g); }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(q, g, goal.x, goal.y); }
+        if (e == RAASTA_ERR_NONE) { e = _raasta_search_run(q, g); }
     }
     if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(field, n, sizeof(RaastaGridPos)); }
     if (e == RAASTA_ERR_NONE) {
         _raasta_fill_words(field.ptr, 0, n);
-        _raasta_search_arrows(&q, field.ptr);
+        if (open == 1) { _raasta_search_arrows(q, field.ptr); }
         field.len = n;
     }
-    _raasta_search_drop(&q);
     return _raasta_search_end(e, err);
 }
 
 # Writes for each cell of `q`, whose rectangle is a whole grid, the step to the cell before it at p, which holds zeros:
-# none for the start and for what was not reached. A search that was never made ready has no cells.
+# none for the start and for what was not reached.
 fn _raasta_search_arrows(q: *RaastaSearch, p): i64 {
     var w = q.width;
     var i = 0;

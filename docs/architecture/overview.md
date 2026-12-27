@@ -7,8 +7,8 @@ are ported from. What has landed is in [`state.md`](../development/state.md).
 
 ## Module map: Cyrius 2.0.0 (planned)
 
-One bundle, `dist/raasta.cyr`, and `dist/raasta-parallel.cyr` for `parallel` alone. The order is the dependency order in `cyrius.cyml`
-`[lib]`, and no `src/` file includes another.
+One bundle, `dist/raasta.cyr`; and `dist/raasta-parallel.cyr`, the same with `parallel`, for programs that want threads
+([ADR 003](../adr/003-feature-gated-parallel.md)). The order is the dependency order in `cyrius.cyml` `[lib]`, and no `src/` file includes another.
 
 | Module | Milestone | Content |
 |---|---|---|
@@ -24,7 +24,7 @@ One bundle, `dist/raasta.cyr`, and `dist/raasta-parallel.cyr` for `parallel` alo
 | `mesh3d`, `tiled`, `multilayer` | M5 | the navmesh in space, in tiles and in layers. Their paths come from one search in `mesh_search`, which asks each kind of mesh for the ways that lead on. In tiles and layers it counts the polygons through all of them, and touches only those that a path comes to |
 | `region_mesh`, `collider_nav`, `heightfield`, `voxel` | M6 | the bakers, and voxel volumes. Both bakers end in `region_mesh`, which makes polygons of cells: `collider_nav` gives it those that are clear, `heightfield` the ground of each column with its exact height. `voxel` searches in the memory of `grid_search` |
 | `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo`, `crowd` | M7 | steering, agents, formations, collision avoidance and crowds. All of it is reckoned from the agent, so that no answer depends on where the map lies, and only a position that adds up from tick to tick is an f64. `follow`, `agent` and `formation` steer by `steer`'s two ways to a point. `rvo` finds neighbours in a list that is in order of cells, which `crowd` counts its agents in too |
-| `parallel`, `debug_draw`, `soorat` | M8 | batches on worker threads; debug geometry; the visualization structs |
+| `parallel`, `debug_draw`, `soorat` | M8 | batches on worker threads; debug geometry; the visualization structs. A batch's threads each take the next request, search in memory of their own and write to the request's own place, so an answer does not depend on how many there are. They call the searches' inner forms, which open no spans, since sakshi has one stack of them for the whole process. Drawings are laid out from the cells themselves, not from middles that are rounded already |
 | `bridge` | 2.1.0 | held until the port, its audit and its repairs are done (D19) |
 
 ## The functional spec: Rust 1.1.0 (`rust-old/src/`)

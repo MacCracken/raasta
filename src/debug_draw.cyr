@@ -1,0 +1,380 @@
+# debug_draw.cyr — debug drawing: the lines and points that show a mesh, a path, a flow field or a grid.
+# spec: debug_draw.rs
+#
+# It draws nothing itself: a consumer hands the lines and points to its own graphics. Where they lie is reckoned in f64
+# from the cells and rounded once.
+#
+# Each raasta_debug_draw_draw_* adds to what is there, in order. It returns RAASTA_ERR_NONE;
+# RAASTA_ERR_INVALID_PARAMETER for a count below 0, or RAASTA_ERR_OUT_OF_MEMORY, with nothing added.
+
+# A line from `start` to `end`. A colour is red, green, blue and how opaque it is; nothing here reads it.
+struct RaastaDebugLine { start: HVec2f; end: HVec2f; color: HVec4f; }
+
+# A point.
+struct RaastaDebugPoint { position: HVec2f; color: HVec4f; }
+
+# What has been drawn: `lines` holds RaastaDebugLine, `points` RaastaDebugPoint. Call raasta_debug_draw_init on a new
+# record before anything else, and raasta_debug_draw_drop when done with it.
+struct RaastaDebugDraw { lines: RaastaBuf; points: RaastaBuf; }
+
+# The address p as a line.
+#must_use
+#inline
+fn _raasta_debug_line_at(p): *RaastaDebugLine { return p; }
+
+# The address p as a point.
+#must_use
+#inline
+fn _raasta_debug_point_at(p): *RaastaDebugPoint { return p; }
+
+# The lines of `d`.
+#must_use
+#inline
+fn _raasta_debug_lines(d: *RaastaDebugDraw): *RaastaBuf {
+    var p = d;
+    return p + offsetof(RaastaDebugDraw, lines);
+}
+
+# The points of `d`.
+#must_use
+#inline
+fn _raasta_debug_points(d: *RaastaDebugDraw): *RaastaBuf {
+    var p = d;
+    return p + offsetof(RaastaDebugDraw, points);
+}
+
+# Makes `d` empty, its memory to come from the Allocator `owner` (0: the freelist). It frees nothing. Returns
+# RAASTA_ERR_NONE.
+fn raasta_debug_draw_init(d: *RaastaDebugDraw, owner): i64 {
+    raasta_buf_init(_raasta_debug_lines(d), owner);
+    return raasta_buf_init(_raasta_debug_points(d), owner);
+}
+
+# Frees what `d` holds and leaves it empty, with the same owner.
+fn raasta_debug_draw_drop(d: *RaastaDebugDraw): i64 {
+    raasta_buf_drop(_raasta_debug_lines(d));
+    return raasta_buf_drop(_raasta_debug_points(d));
+}
+
+# Makes `dst`, a new record, a copy of `src` with memory of its own from the same owner. RAASTA_ERR_OUT_OF_MEMORY leaves
+# `dst` empty.
+#must_use
+fn raasta_debug_draw_clone(dst: *RaastaDebugDraw, src: *RaastaDebugDraw): i64 {
+    raasta_debug_draw_init(dst, src.lines.owner);
+    var e = _raasta_buf_clone(_raasta_debug_lines(dst), _raasta_debug_lines(src), sizeof(RaastaDebugLine));
+    if (e == RAASTA_ERR_NONE) {
+        e = _raasta_buf_clone(_raasta_debug_points(dst), _raasta_debug_points(src), sizeof(RaastaDebugPoint));
+    }
+    if (e != RAASTA_ERR_NONE) { raasta_debug_draw_drop(dst); }
+    return e;
+}
+
+# Makes `d` empty, in place of what it was. Returns RAASTA_ERR_NONE.
+fn raasta_debug_draw_default(d: *RaastaDebugDraw): i64 { return raasta_debug_draw_drop(d); }
+
+# raasta_debug_draw_default.
+fn raasta_debug_draw_new(d: *RaastaDebugDraw): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::debug_draw::new");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    return raasta_debug_draw_default(d);
+}
+
+# Takes out all that has been drawn. The memory stays, for the next frame.
+fn raasta_debug_draw_clear(d: *RaastaDebugDraw): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::debug_draw::clear");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    d.lines.len = 0;
+    d.points.len = 0;
+    return RAASTA_ERR_NONE;
+}
+
+# ── drawing ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes room for so many more lines and points.
+#must_use
+fn _raasta_debug_room(d: *RaastaDebugDraw, lines, points): i64 {
+    var e = _raasta_buf_reserve(_raasta_debug_lines(d), d.lines.len + lines, sizeof(RaastaDebugLine));
+    if (e != RAASTA_ERR_NONE) { return e; }
+    return _raasta_buf_reserve(_raasta_debug_points(d), d.points.len + points, sizeof(RaastaDebugPoint));
+}
+
+# Adds a line, for which there is room.
+fn _raasta_debug_line(d: *RaastaDebugDraw, from: *HVec2f, to: *HVec2f, color: *HVec4f): i64 {
+    var line: *RaastaDebugLine = _raasta_debug_line_at(d.lines.ptr + d.lines.len * sizeof(RaastaDebugLine));
+    line.start = *from;
+    line.end = *to;
+    line.color = *color;
+    d.lines.len = d.lines.len + 1;
+    return 0;
+}
+
+# Adds a point, for which there is room.
+fn _raasta_debug_point(d: *RaastaDebugDraw, at: *HVec2f, color: *HVec4f): i64 {
+    var point: *RaastaDebugPoint = _raasta_debug_point_at(d.points.ptr + d.points.len * sizeof(RaastaDebugPoint));
+    point.position = *at;
+    point.color = *color;
+    d.points.len = d.points.len + 1;
+    return 0;
+}
+
+# Draws the sides of each polygon of `m`, the last of them back to its first corner, and its middle as a point.
+#must_use
+fn raasta_debug_draw_draw_navmesh(d: *RaastaDebugDraw, m: *RaastaNavMesh, color: *HVec4f): i64 {
+    var sides = 0;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var one: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        sides = sides + one.vertices.len;
+    }
+    var e = _raasta_debug_room(d, sides, m.polys.len);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var poly: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        var p = poly.vertices.ptr;
+        var n = poly.vertices.len;
+        for (var i = 0; i < n; i += 1) {
+            var from: *HVec2f = _raasta_vec2_at(p + i * sizeof(HVec2f));
+            _raasta_debug_line(d, from, _raasta_vec2_at(p + (i + 1) % n * sizeof(HVec2f)), color);
+        }
+        var middle: HVec2f;
+        _raasta_nav_poly_middle(poly, &middle);
+        _raasta_debug_point(d, &middle, color);
+    }
+    return e;
+}
+
+# Draws the path through the `n` HVec2f records at `waypoints`: a line for each step, and a point for each of them.
+#must_use
+fn raasta_debug_draw_draw_path(d: *RaastaDebugDraw, waypoints, n, color: *HVec4f): i64 {
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var e = _raasta_debug_room(d, n, n);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var k = 0; k < n; k += 1) {
+        var at: *HVec2f = _raasta_vec2_at(waypoints + k * sizeof(HVec2f));
+        if (k > 0) { _raasta_debug_line(d, _raasta_vec2_at(waypoints + (k - 1) * sizeof(HVec2f)), at, color); }
+        _raasta_debug_point(d, at, color);
+    }
+    return e;
+}
+
+# raasta_debug_draw_draw_path through the middles of the `n` RaastaGridPos at `path`, which are cells of `g`.
+#must_use
+fn raasta_debug_draw_draw_grid_path(d: *RaastaDebugDraw, g: *RaastaNavGrid, path, n, color: *HVec4f): i64 {
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var e = _raasta_debug_room(d, n, n);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var last: HVec2f;
+    for (var k = 0; k < n; k += 1) {
+        var at: HVec2f;
+        raasta_nav_grid_grid_to_world(g, _raasta_grid_pos_at(path + k * sizeof(RaastaGridPos)), &at);
+        if (k > 0) { _raasta_debug_line(d, &last, &at, color); }
+        _raasta_debug_point(d, &at, color);
+        last = at;
+    }
+    return e;
+}
+
+# Draws a flow field over `g`, which is the `n` RaastaGridPos at `field`, a step for each cell row by row, as
+# raasta_nav_grid_flow_field makes it: from the middle of each cell that has a step an arrow along it, 2/5 of a cell
+# long. A field with too few steps ends where it ends, and what it has too many are left out.
+#must_use
+fn raasta_debug_draw_draw_flow_field(d: *RaastaDebugDraw, g: *RaastaNavGrid, field, n, color: *HVec4f): i64 {
+    if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    if (n > g.width * g.height) { n = g.width * g.height; }
+    var arrows = 0;
+    for (var k = 0; k < n; k += 1) {
+        var one: *RaastaGridPos = _raasta_grid_pos_at(field + k * sizeof(RaastaGridPos));
+        if (one.x != 0 || one.y != 0) { arrows = arrows + 1; }
+    }
+    var e = _raasta_debug_room(d, arrows, 0);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var size: f64 = g.cell_size;
+    var reach: f64 = size * 0.4;
+    for (var k = 0; k < n; k += 1) {
+        var step: *RaastaGridPos = _raasta_grid_pos_at(field + k * sizeof(RaastaGridPos));
+        if (step.x == 0 && step.y == 0) { continue; }
+        var ux, uy = _raasta_step_unit(step);
+        var x: f64 = _raasta_cell_centre(k % g.width, size);
+        var y: f64 = _raasta_cell_centre(k / g.width, size);
+        var from: HVec2f;
+        var tip: HVec2f;
+        from.x = x;
+        from.y = y;
+        tip.x = x + ux * reach;
+        tip.y = y + uy * reach;
+        _raasta_debug_line(d, &from, &tip, color);
+    }
+    return e;
+}
+
+# The direction of a step, (0, 0) for none.
+#must_use
+fn _raasta_step_unit(step: *RaastaGridPos): (f64, f64) {
+    var x: f64 = f64_from(step.x);
+    var y: f64 = f64_from(step.y);
+    var n: f64 = f64_sqrt(x * x + y * y);
+    if (n == 0.0) { return (0.0, 0.0); }       # lit: glam's normalize_or_zero
+    var ux: f64 = x / n;
+    var uy: f64 = y / n;
+    return (ux, uy);
+}
+
+# Draws a square in each cell of `g`, row by row, whose sides are 4/5 of the cell's: with the colour `walkable` where
+# the cell is open, and `blocked` where it is closed.
+#must_use
+fn raasta_debug_draw_draw_grid_walkability(d: *RaastaDebugDraw, g: *RaastaNavGrid, walkable: *HVec4f,
+  blocked: *HVec4f): i64 {
+    var e = _raasta_debug_room(d, 4 * g.width * g.height, 0);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var size: f64 = g.cell_size;
+    var half: f64 = size * 0.4;
+    for (var y = 0; y < g.height; y += 1) {
+        for (var x = 0; x < g.width; x += 1) {
+            var cx: f64 = _raasta_cell_centre(x, size);
+            var cy: f64 = _raasta_cell_centre(y, size);
+            var color: *HVec4f = blocked;
+            if (raasta_nav_grid_is_walkable(g, x, y) == 1) { color = walkable; }
+            var at: f32[8];                    # the corners, counter-clockwise from the lowest, x and y in turn
+            at[0] = cx - half;
+            at[1] = cy - half;
+            at[2] = cx + half;
+            at[3] = cy - half;
+            at[4] = cx + half;
+            at[5] = cy + half;
+            at[6] = cx - half;
+            at[7] = cy + half;
+            for (var k = 0; k < 4; k += 1) {
+                var from: *HVec2f = _raasta_vec2_at(&at + k * sizeof(HVec2f));
+                _raasta_debug_line(d, from, _raasta_vec2_at(&at + (k + 1) % 4 * sizeof(HVec2f)), color);
+            }
+        }
+    }
+    return e;
+}
+
+# ── serde ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the line as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_debug_line_to_json(line: *RaastaDebugLine, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = line;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "start") | _raasta_json_put_f32s(out, p, 2);
+    e = e | _raasta_json_put_key(out, "end") | _raasta_json_put_f32s(out, p + offsetof(RaastaDebugLine, end), 2);
+    e = e | _raasta_json_put_key(out, "color") | _raasta_json_put_f32s(out, p + offsetof(RaastaDebugLine, color), 4);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Puts the line that the node `v` is at `out`.
+fn _raasta_json_debug_line(r: *RaastaJson, v, out: *RaastaDebugLine): i64 {
+    v = _raasta_json_struct(r, v, 3);
+    _raasta_json_f32s(r, _raasta_json_field(r, v, 0, "start"), out, 2);
+    var p = out;
+    _raasta_json_f32s(r, _raasta_json_field(r, v, 1, "end"), p + offsetof(RaastaDebugLine, end), 2);
+    return _raasta_json_f32s(r, _raasta_json_field(r, v, 2, "color"), p + offsetof(RaastaDebugLine, color), 4);
+}
+
+# Reads the `n` bytes at `p` as serde reads a `DebugLine`, into the record at `out`.
+#must_use
+fn raasta_debug_line_from_json(out: *RaastaDebugLine, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaDebugLine;
+    _raasta_json_debug_line(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Appends the point as serde writes it. A number that is not finite is `null`, which does not read back.
+#must_use
+fn raasta_debug_point_to_json(point: *RaastaDebugPoint, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var p = point;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "position") | _raasta_json_put_f32s(out, p, 2);
+    e = e | _raasta_json_put_key(out, "color") | _raasta_json_put_f32s(out, p + offsetof(RaastaDebugPoint, color), 4);
+    e = e | _raasta_buf_cstr(out, "}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Puts the point that the node `v` is at `out`.
+fn _raasta_json_debug_point(r: *RaastaJson, v, out: *RaastaDebugPoint): i64 {
+    v = _raasta_json_struct(r, v, 2);
+    _raasta_json_f32s(r, _raasta_json_field(r, v, 0, "position"), out, 2);
+    var p = out;
+    return _raasta_json_f32s(r, _raasta_json_field(r, v, 1, "color"), p + offsetof(RaastaDebugPoint, color), 4);
+}
+
+# Reads the `n` bytes at `p` as serde reads a `DebugPoint`, into the record at `out`.
+#must_use
+fn raasta_debug_point_from_json(out: *RaastaDebugPoint, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaDebugPoint;
+    _raasta_json_debug_point(&r, _raasta_json_open(&r, p, n, err), &read);
+    var e = _raasta_json_close(&r);
+    if (e == RAASTA_ERR_NONE) { *out = read; }
+    return e;
+}
+
+# Appends what is drawn as serde writes it, each line and point as above.
+#must_use
+fn raasta_debug_draw_to_json(d: *RaastaDebugDraw, out: *RaastaBuf): i64 {
+    var before = out.len;
+    var e = _raasta_buf_cstr(out, "{") | _raasta_json_put_key(out, "lines") | _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < d.lines.len && e == RAASTA_ERR_NONE; k += 1) {
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | raasta_debug_line_to_json(_raasta_debug_line_at(d.lines.ptr + k * sizeof(RaastaDebugLine)), out);
+    }
+    e = e | _raasta_buf_cstr(out, "]") | _raasta_json_put_key(out, "points") | _raasta_buf_cstr(out, "[");
+    for (var k = 0; k < d.points.len && e == RAASTA_ERR_NONE; k += 1) {
+        if (k > 0) { e = _raasta_buf_cstr(out, ","); }
+        e = e | raasta_debug_point_to_json(_raasta_debug_point_at(d.points.ptr + k * sizeof(RaastaDebugPoint)), out);
+    }
+    e = e | _raasta_buf_cstr(out, "]}");
+    if (e != RAASTA_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Reads the lines of the array node `v` into `d`, or its points.
+fn _raasta_json_drawn(r: *RaastaJson, v, d: *RaastaDebugDraw, points): i64 {
+    if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
+    var n = bayan_json_v_arr_len(v);
+    var e = RAASTA_ERR_NONE;
+    if (points == 0) { e = _raasta_debug_room(d, n, 0); } else { e = _raasta_debug_room(d, 0, n); }
+    if (e != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }
+    for (var k = 0; k < n && r.code == RAASTA_ERR_NONE; k += 1) {
+        var one = bayan_json_v_arr_get(v, k);
+        if (points == 0) {
+            _raasta_json_debug_line(r, one, _raasta_debug_line_at(d.lines.ptr + k * sizeof(RaastaDebugLine)));
+            d.lines.len = k + 1;
+        } else {
+            _raasta_json_debug_point(r, one, _raasta_debug_point_at(d.points.ptr + k * sizeof(RaastaDebugPoint)));
+            d.points.len = k + 1;
+        }
+    }
+    return 0;
+}
+
+# Reads the `n` bytes at `p` as serde reads a `DebugDraw`, into `out`, in place of what it held and with its owner.
+#must_use
+fn raasta_debug_draw_from_json(out: *RaastaDebugDraw, p, n, err: *RaastaError): i64 {
+    var r: RaastaJson;
+    var read: RaastaDebugDraw;
+    raasta_debug_draw_init(&read, out.lines.owner);
+    var v = _raasta_json_struct(&r, _raasta_json_open(&r, p, n, err), 2);
+    _raasta_json_drawn(&r, _raasta_json_field(&r, v, 0, "lines"), &read, 0);
+    _raasta_json_drawn(&r, _raasta_json_field(&r, v, 1, "points"), &read, 1);
+    var e = _raasta_json_close(&r);
+    if (e != RAASTA_ERR_NONE) {
+        raasta_debug_draw_drop(&read);
+        return e;
+    }
+    raasta_debug_draw_drop(out);
+    *out = read;
+    return e;
+}

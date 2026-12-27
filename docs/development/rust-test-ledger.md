@@ -5,7 +5,7 @@
 > gets a twin named the same way, and every example a counterpart in `docs/examples/`. Each is due when the modules it
 > needs have landed. The bridge's tests are held until 2.1.0 (D19).
 
-**686 of 744 tests, 55 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
+**718 of 744 tests, 55 of 55 benches, 0 of 4 examples ported**; 14 tests are held.
 
 | Milestone | Tests | Benches | Examples |
 |---|---:|---:|---:|
@@ -16,7 +16,7 @@
 | M5 | 62 of 62 | 2 of 2 |  |
 | M6 | 72 of 72 | 3 of 3 |  |
 | M7 | 145 of 145 | 9 of 9 |  |
-| M8 | 0 of 32 |  |  |
+| M8 | 32 of 32 |  |  |
 | M9 | 0 of 12 |  | 0 of 4 |
 | held | 0 of 14 |  |  |
 
@@ -121,15 +121,15 @@
 | `src/crowd.rs` | `crowd_extreme_density` | M7 | `tests/crowd.tcyr:89` |
 | `src/crowd.rs` | `crowd_zero_max_density` | M7 | `tests/crowd.tcyr:89` |
 | `src/crowd.rs` | `density_damping_does_not_compound` | M7 | `tests/crowd.tcyr:105` |
-| `src/debug_draw.rs` | `draw_navmesh_produces_lines` | M8 | — |
-| `src/debug_draw.rs` | `draw_path_produces_segments` | M8 | — |
-| `src/debug_draw.rs` | `draw_grid_path` | M8 | — |
-| `src/debug_draw.rs` | `draw_flow_field_produces_arrows` | M8 | — |
-| `src/debug_draw.rs` | `draw_grid_walkability` | M8 | — |
-| `src/debug_draw.rs` | `clear_resets` | M8 | — |
-| `src/debug_draw.rs` | `empty_mesh_no_output` | M8 | — |
-| `src/debug_draw.rs` | `debug_draw_serde_roundtrip` | M8 | — |
-| `src/debug_draw.rs` | `draw_flow_field_short_field_does_not_panic` | M8 | — |
+| `src/debug_draw.rs` | `draw_navmesh_produces_lines` | M8 | `tests/debug_draw.tcyr:92` |
+| `src/debug_draw.rs` | `draw_path_produces_segments` | M8 | `tests/debug_draw.tcyr:105` |
+| `src/debug_draw.rs` | `draw_grid_path` | M8 | `tests/debug_draw.tcyr:105` |
+| `src/debug_draw.rs` | `draw_flow_field_produces_arrows` | M8 | `tests/debug_draw.tcyr:125` |
+| `src/debug_draw.rs` | `draw_grid_walkability` | M8 | `tests/debug_draw.tcyr:125` |
+| `src/debug_draw.rs` | `clear_resets` | M8 | `tests/debug_draw.tcyr:144` |
+| `src/debug_draw.rs` | `empty_mesh_no_output` | M8 | `tests/debug_draw.tcyr:92` |
+| `src/debug_draw.rs` | `debug_draw_serde_roundtrip` | M8 | `tests/debug_draw.tcyr:149` |
+| `src/debug_draw.rs` | `draw_flow_field_short_field_does_not_panic` | M8 | `tests/debug_draw.tcyr:161` |
 | `src/dstar.rs` | `dstar_basic_path` | M3 | `tests/dstar.tcyr:117` |
 | `src/dstar.rs` | `dstar_blocked_no_path` | M3 | `tests/dstar.tcyr:182` |
 | `src/dstar.rs` | `dstar_replan_after_block` | M3 | `tests/dstar.tcyr:117` |
@@ -397,20 +397,20 @@
 | `src/influence.rs` | `new_sanitizes_cell_size_and_roundtrips` | M2 | `tests/influence.tcyr:184` |
 | `src/influence.rs` | `decay_ignores_invalid_factor` | M2 | `tests/influence.tcyr:96` |
 | `src/influence.rs` | `max_min_on_empty_map_are_zero` | M2 | `tests/influence.tcyr:129` |
-| `src/integration/soorat.rs` | `navmesh_wireframe_from_mesh` | M8 | — |
-| `src/integration/soorat.rs` | `navmesh_wireframe_serializes` | M8 | — |
-| `src/integration/soorat.rs` | `path_viz_from_result` | M8 | — |
-| `src/integration/soorat.rs` | `path_viz_empty` | M8 | — |
-| `src/integration/soorat.rs` | `path_viz_serde_roundtrip` | M8 | — |
-| `src/integration/soorat.rs` | `flow_field_from_grid` | M8 | — |
-| `src/integration/soorat.rs` | `flow_field_serde_roundtrip` | M8 | — |
-| `src/integration/soorat.rs` | `crowd_viz_serde_roundtrip` | M8 | — |
-| `src/integration/soorat.rs` | `crowd_viz_from_simulation` | M8 | — |
-| `src/integration/soorat.rs` | `hpa_overlay_from_clusters` | M8 | — |
-| `src/integration/soorat.rs` | `hpa_overlay_serde_roundtrip` | M8 | — |
-| `src/integration/soorat.rs` | `path_viz_empty_has_no_costs` | M8 | — |
-| `src/integration/soorat.rs` | `flow_field_viz_extreme_directions_do_not_overflow` | M8 | — |
-| `src/integration/soorat.rs` | `hpa_overlay_degenerate_clusters` | M8 | — |
+| `src/integration/soorat.rs` | `navmesh_wireframe_from_mesh` | M8 | `tests/soorat.tcyr:184` |
+| `src/integration/soorat.rs` | `navmesh_wireframe_serializes` | M8 | `tests/soorat.tcyr:261` |
+| `src/integration/soorat.rs` | `path_viz_from_result` | M8 | `tests/soorat.tcyr:194` |
+| `src/integration/soorat.rs` | `path_viz_empty` | M8 | `tests/soorat.tcyr:202` |
+| `src/integration/soorat.rs` | `path_viz_serde_roundtrip` | M8 | `tests/soorat.tcyr:261` |
+| `src/integration/soorat.rs` | `flow_field_from_grid` | M8 | `tests/soorat.tcyr:214` |
+| `src/integration/soorat.rs` | `flow_field_serde_roundtrip` | M8 | `tests/soorat.tcyr:261` |
+| `src/integration/soorat.rs` | `crowd_viz_serde_roundtrip` | M8 | `tests/soorat.tcyr:262` |
+| `src/integration/soorat.rs` | `crowd_viz_from_simulation` | M8 | `tests/soorat.tcyr:236` |
+| `src/integration/soorat.rs` | `hpa_overlay_from_clusters` | M8 | `tests/soorat.tcyr:244` |
+| `src/integration/soorat.rs` | `hpa_overlay_serde_roundtrip` | M8 | `tests/soorat.tcyr:262` |
+| `src/integration/soorat.rs` | `path_viz_empty_has_no_costs` | M8 | `tests/soorat.tcyr:202` |
+| `src/integration/soorat.rs` | `flow_field_viz_extreme_directions_do_not_overflow` | M8 | `tests/soorat.tcyr:228` |
+| `src/integration/soorat.rs` | `hpa_overlay_degenerate_clusters` | M8 | `tests/soorat.tcyr:255` |
 | `src/mesh.rs` | `centroid` | M4 | `tests/mesh.tcyr:164` |
 | `src/mesh.rs` | `contains_point_inside` | M4 | `tests/mesh.tcyr:167` |
 | `src/mesh.rs` | `contains_point_outside` | M4 | `tests/mesh.tcyr:170` |
@@ -555,15 +555,15 @@
 | `src/offmesh.rs` | `link_serde_roundtrip` | M4 | `tests/offmesh.tcyr:86` |
 | `src/offmesh.rs` | `remove_nonexistent_link` | M4 | `tests/offmesh.tcyr:95` |
 | `src/offmesh.rs` | `cost_clamped_to_zero` | M4 | `tests/offmesh.tcyr:98` |
-| `src/parallel.rs` | `parallel_grid_paths` | M8 | — |
-| `src/parallel.rs` | `parallel_grid_paths_mixed` | M8 | — |
-| `src/parallel.rs` | `parallel_path_results` | M8 | — |
-| `src/parallel.rs` | `parallel_mesh_paths` | M8 | — |
-| `src/parallel.rs` | `parallel_jps` | M8 | — |
-| `src/parallel.rs` | `parallel_flow_fields` | M8 | — |
-| `src/parallel.rs` | `parallel_empty_requests` | M8 | — |
-| `src/parallel.rs` | `parallel_custom_algorithm` | M8 | — |
-| `src/parallel.rs` | `parallel_many_requests` | M8 | — |
+| `src/parallel.rs` | `parallel_grid_paths` | M8 | `tests/parallel.tcyr:199` |
+| `src/parallel.rs` | `parallel_grid_paths_mixed` | M8 | `tests/parallel.tcyr:211` |
+| `src/parallel.rs` | `parallel_path_results` | M8 | `tests/parallel.tcyr:226` |
+| `src/parallel.rs` | `parallel_mesh_paths` | M8 | `tests/parallel.tcyr:232` |
+| `src/parallel.rs` | `parallel_jps` | M8 | `tests/parallel.tcyr:199` |
+| `src/parallel.rs` | `parallel_flow_fields` | M8 | `tests/parallel.tcyr:220` |
+| `src/parallel.rs` | `parallel_empty_requests` | M8 | `tests/parallel.tcyr:217` |
+| `src/parallel.rs` | `parallel_custom_algorithm` | M8 | `tests/parallel.tcyr:208` |
+| `src/parallel.rs` | `parallel_many_requests` | M8 | `tests/parallel.tcyr:239` |
 | `src/path.rs` | `path_result_found` | M1 | `tests/path.tcyr:36` |
 | `src/path.rs` | `path_result_partial` | M1 | `tests/path.tcyr:41` |
 | `src/path.rs` | `path_result_not_found` | M1 | `tests/path.tcyr:46` |

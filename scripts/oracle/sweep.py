@@ -27,7 +27,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from model.rules import PORT, RUST, without  # noqa: E402
-from sweeps import BETTER, SWEEPS, UNDONE, Tally, baking, families, grid, mesh, motion, radius  # noqa: E402,F401
+from sweeps import BETTER, SWEEPS, UNDONE, Tally, baking, drawing, families, grid, mesh, motion, radius  # noqa: E402,F401
 
 
 def run(job):

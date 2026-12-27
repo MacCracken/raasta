@@ -91,11 +91,6 @@ fn _raasta_layered_layer(m: *RaastaMultiLayerNavMesh, k): *RaastaLayer {
     return _raasta_layer_at(m.layers.ptr + k * sizeof(RaastaLayer));
 }
 
-# The address p as a mesh.
-#must_use
-#inline
-fn _raasta_nav_mesh_at(p): *RaastaNavMesh { return p; }
-
 # The mesh of the layer at place k.
 #must_use
 #inline
