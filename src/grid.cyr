@@ -300,16 +300,24 @@ fn _raasta_cell_cost(cost: f32): f32 {
 }
 
 # Sets what a step into the cell (x, y) costs, for each unit of its length. A NaN is ignored; what is below 2⁻²³, 0 and
-# less among it, counts as that; infinity makes the cell one that no search enters. Costs below 1 are allowed: the paths
-# are still the cheapest, but a search looks at more cells.
+# less among it, counts as that; infinity makes the cell one that no search enters, but no wall: a diagonal step may
+# pass between two of them, and they hide nothing. Costs below 1 are allowed: the paths are still the cheapest, but a
+# search looks at more cells.
+#
+# A call takes as long on a large grid as on a small one but for one case: when the least cost is below 1, and the last
+# cell that has it gets a higher one, every cell is read to find the next least. A loop over many cells of different
+# costs below 1 can do that at each of them; raasta_nav_grid_set_cost_rect, which gives them all one cost, does it once.
 fn raasta_nav_grid_set_cost(g: *RaastaNavGrid, x, y, cost: f32): i64 {
     var i = _raasta_nav_grid_index(g, x, y);
     var c: f64 = cost;
     if (i < 0 || c != c) { return 0; }
-    return _raasta_nav_grid_write_cost(g, i, _raasta_cell_cost(cost));
+    _raasta_nav_grid_write_cost(g, i, _raasta_cell_cost(cost));
+    if (g.min_cost_cells == 0) { _raasta_nav_grid_weigh(g); }
+    return 0;
 }
 
-# Stores a cost that _raasta_cell_cost gave, and keeps in step what follows from the costs.
+# Stores a cost that _raasta_cell_cost gave, and keeps in step what follows from the costs. When the last cell that has
+# the least cost rises, `min_cost_cells` is 0, and the caller has to weigh the grid before anyone reads the least cost.
 fn _raasta_nav_grid_write_cost(g: *RaastaNavGrid, i, cost: f32): i64 {
     var at = g.costs.ptr + 4 * i;
     var held: f32 = load32(at);
@@ -328,10 +336,7 @@ fn _raasta_nav_grid_write_cost(g: *RaastaNavGrid, i, cost: f32): i64 {
         return 0;
     }
     if (new == least) { g.min_cost_cells = g.min_cost_cells + 1; }
-    if (old == least) {
-        g.min_cost_cells = g.min_cost_cells - 1;
-        if (g.min_cost_cells == 0) { _raasta_nav_grid_weigh(g); }           # the last cell that held it has risen
-    }
+    if (old == least) { g.min_cost_cells = g.min_cost_cells - 1; }
     return 0;
 }
 
@@ -474,7 +479,8 @@ fn raasta_nav_grid_unblock_circle(g: *RaastaNavGrid, center: *HVec2f, radius: f3
     return _raasta_nav_grid_fill_circle(g, center, radius, 1);
 }
 
-# raasta_nav_grid_set_cost for the cells from (min_x, min_y) to (max_x, max_y), both among them.
+# raasta_nav_grid_set_cost for the cells from (min_x, min_y) to (max_x, max_y), both among them. Every cell of the grid
+# is read once at the most, to find the next least cost.
 fn raasta_nav_grid_set_cost_rect(g: *RaastaNavGrid, min_x, min_y, max_x, max_y, cost: f32): i64 {
     var c = RaastaCells { min_x, min_y, max_x, max_y };
     var asked: f64 = cost;
@@ -483,6 +489,8 @@ fn raasta_nav_grid_set_cost_rect(g: *RaastaNavGrid, min_x, min_y, max_x, max_y, 
     for (var y = c.y0; y <= c.y1; y += 1) {
         for (var x = c.x0; x <= c.x1; x += 1) { _raasta_nav_grid_write_cost(g, y * g.width + x, stored); }
     }
+    # Here and not at each cell: they all get one cost, so once no cell has the least, none of them gets it.
+    if (g.min_cost_cells == 0) { _raasta_nav_grid_weigh(g); }
     return 0;
 }
 

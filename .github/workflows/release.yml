@@ -39,16 +39,19 @@ jobs:
       - name: Install Cyrius toolchain
         # Canonical installer — see ci.yml for rationale.
         run: |
-          set -e
+          set -eo pipefail
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies
         # --locked: the release builds from the committed lib/ and cyrius.lock, as CI does, and writes nothing.
-        run: cyrius deps --locked
+        # Three tries, since it needs the network.
+        run: |
+          for try in 1 2 3; do cyrius deps --locked && exit 0; sleep $((10 * try)); done
+          exit 1
 
       - name: Bundles current
         # dist/ is what a consumer's `cyrius deps` vendors from this tag: the library, and the same with batches on several threads.

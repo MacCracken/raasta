@@ -58,11 +58,11 @@ fn expect(kept, what: cstring): i64 {
     return 0;
 }
 
-# Makes `g` a new grid with walls, and sometimes with dear and cheap ground.
+# Makes `g` a new grid with walls, and sometimes with dear and cheap ground. Its `allow_diagonal` is 0, 1, 2 or -1.
 fn ground(): i64 {
     raasta_nav_grid_drop(g);
     expect(raasta_nav_grid_try_new(g, 1 + below(24), 1 + below(24), 1.0, 0) == RAASTA_ERR_NONE, "a new grid");
-    g.allow_diagonal = below(4) > 0;
+    g.allow_diagonal = below(4) - 1;
     var walls = below(5);
     for (var k = 0; k < g.width * g.height; k += 1) {
         if (below(10) < walls) { raasta_nav_grid_set_walkable(g, k % g.width, k / g.width, 0); }

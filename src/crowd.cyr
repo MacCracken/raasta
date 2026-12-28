@@ -75,8 +75,15 @@ fn raasta_crowd_simulation_clone(dst: *RaastaCrowdSimulation, src: *RaastaCrowdS
 
 # Makes `s` a crowd of nobody that looks `time_horizon` seconds ahead, counted in cells of `density_cell_size`, in place
 # of what it was. With more than `max_density` agents in a cell those in it want to go slower; with 0 they want to stand
-# still. RAASTA_ERR_INVALID_PARAMETER for a horizon that is not above 0, a cell size that is not finite and above 0, and
-# a density that is a NaN or below 0, leaves `s` as it was.
+# still.
+#
+# An agent sees the others as far as 20 times the horizon, as raasta_rvo_simulation_new has it, and the more that are,
+# the longer a step takes. The field `rvo.neighbor_dist` may be set to less: raasta_rvo_simulation_with_neighbor_dist
+# says what is far enough. With 5,000 agents, one to a square metre, a horizon of 2 s and a greatest speed of 1.5 m/s, a
+# step took 3.6 s, and 0.18 s with the 6.6 m that are far enough.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a horizon that is not above 0, a cell size that is not finite and above 0, and a
+# density that is a NaN or below 0, leaves `s` as it was.
 #must_use
 fn raasta_crowd_simulation_new(s: *RaastaCrowdSimulation, time_horizon: f32, density_cell_size: f32,
   max_density: f32): i64 {

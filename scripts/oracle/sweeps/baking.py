@@ -13,6 +13,7 @@ from .grid import beside as next_to, last_before, past_half
 from .mesh import comb, spiral, staircase, star
 
 SNAP = F(1001, 10 ** 7)                                         # a little more than the model's
+STEEPER = F(501, 10 ** 7)                                       # radians: a little more than the model's
 SURE = F(1, 2000)                                               # of a voxel: what is nearer to a limit than this is not asked
 SIZES = ("0.1", "0.15", "0.2", "0.25", "0.3", "0.5", "0.7", "1", "1.5")
 
@@ -64,12 +65,15 @@ def some_triangle(rng, hf, tall=6):
 @sweep(4)
 def whole_triangles(rng, rules, t):
     """Triangles with their corners on whole cells and voxels, whose sizes are decimals: what only touches a cell along a side is not in
-    it, a wall between two cells is in both, and a top on a voxel's edge ends there. Few of the f32s are whole numbers of cells apart."""
+    it, a wall between two cells is in both, and a top on a voxel's edge ends there. Few of the f32s are whole numbers of cells apart. The
+    heightfield is a piece of a world, with as many cells as it is long, and its lowest corner may be an f32 off, as a sum of f32s is."""
     for _ in range(330):
         (size, size32), (high, high32) = tenths(rng.choice(SIZES)), tenths(rng.choice(("0.1", "0.2", "0.25", "0.3")))
-        first = [rng.randint(-20, 20) for _ in range(3)]
-        o = tuple(f(k * s) for k, s in zip(first, (size, high, size)))
-        hf = model.Heightfield(o, (0.0, 0.0, 0.0), size32, high32, rules)
+        first, wide, deep = [rng.randint(-20, 20) for _ in range(3)], rng.randint(1, 90), rng.randint(1, 90)
+        o, end = (tuple(f((k + n) * s) for k, n, s in zip(first, more, (size, high, size))) for more in ((0, 0, 0), (wide, 1, deep)))
+        hf = model.Heightfield((o[0], next_to(o[1], rng.randint(-1, 1)), o[2]), end, size32, high32, rules)
+        t.add("a piece of a world", wrong="" if (hf.width, hf.depth) == (wide, deep) else f"{hf.width} by {hf.depth} cells, not {wide} by {deep}",
+              says=f"{o} to {end} in cells of {size32}")
         hf.width = hf.depth = 5
         a, b = ([rng.randint(0, 5), rng.randint(0, 6), rng.randint(0, 5)] for _ in range(2))
         c = [rng.choice((x, y)) for x, y in zip(a, b)]
@@ -170,6 +174,18 @@ def block(x0, z0, x1, z1, lo, hi, bottom=False):
         (level(x0, z0, x1, z1, lo, up=False) if bottom else [])
 
 
+def ramp(x, y, u, v, z=6.0):
+    """A slope from the height y at x to v at u, that faces up."""
+    return [[(x, y, 0.0), (x, y, z), (u, v, z)], [(x, y, 0.0), (u, v, z), (u, v, 0.0)]]
+
+
+def deck(high, beneath=True, sheet=None):
+    """A floor from x = 0 to 24, and right across it a deck from 10 to 14 with a ramp up to it and one down. The floor goes on beneath all of it
+    or is cut out there, and a sheet that faces down can hang under the deck."""
+    floor = level(0.0, 0.0, 24.0, 6.0, 0.0) if beneath else level(0.0, 0.0, 5.0, 6.0, 0.0) + level(19.0, 0.0, 24.0, 6.0, 0.0)
+    return floor + ramp(5.0, 0.0, 10.0, high) + level(10.0, 0.0, 14.0, 6.0, high) + ramp(14.0, high, 19.0, 0.0) + (level(10.0, 0.0, 14.0, 6.0, sheet, up=False) if sheet else [])
+
+
 @sweep(12)
 def columns(rng, rules, t):
     """Several triangles in the same columns: what is solid, which tops can be stood on, and how much air is above them."""
@@ -204,7 +220,9 @@ def columns(rng, rules, t):
 
 
 def stands_sure(tris, cell, hf, slope, climb):
-    """What the solver says, when nothing within SNAP or SURE of what it is asked would change that."""
+    """What the solver says, when nothing within SNAP, SURE or STEEPER of what it is asked would change that."""
+    if slope >= 0 and any(truth.walkable_slope(tri, slope) != truth.walkable_slope(tri, q(slope) + STEEPER) for tri in tris):
+        return None
     kinds = [("down" if way < 0 else "walk" if truth.walkable_slope(tri, slope) else "steep") if slope == slope else "steep" if way >= 0 else "down"
              for tri in tris for way in [truth.facing(tri)]]
     said = set()
@@ -216,18 +234,40 @@ def stands_sure(tris, cell, hf, slope, climb):
 
 
 def room(rng, hf, t, says):
-    """The empty voxels above a span against the height of an agent, both as decimals: 5 voxels of 0.12 are 0.6."""
+    """The air above a span, from its exact top to the voxel that the next one begins in, against the height of an agent, as decimals: 5 voxels
+    of 0.12 are 0.6. A top that is a hair from a voxel's edge is on it, and one that is as near to a limit as rounding goes is not asked."""
     size, hf.cell_height = tenths(rng.choice(("0.1", "0.12", "0.15", "0.2", "0.3")))
     high = size * rng.randint(0, 12) if rng.random() < .8 else F(rng.randint(0, 200), 100)
-    before = [[(s.min, s.max, s.walkable) for s in column] for column in hf.spans]
+    before = [[(s.min, s.top, s.walkable) for s in column] for column in hf.spans]
     hf.filter_clearance(f(high))
     for old, new in zip(before, hf.spans):
         old.sort()
         ends = [lo for lo, *_ in old[1:]] + [None]
-        for (lo, hi, walk), above, s in zip(old, ends, new):
-            want = walk and truth.has_room(hi * size, None if above is None else above * size, high)
-            t.add("room above a floor", wrong="" if s.walkable == want else f"{s.walkable} below {above} for {float(high)}, voxels of {float(size)}",
-                  says=f"[{lo}, {hi}) in {says}")
+        for (lo, top, walk), above, s in zip(old, ends, new):
+            tops = {q(round(top))} if abs(top - round(top)) < 1e-5 else {q(top) - SNAP, q(top) + SNAP}
+            wants = {walk and truth.has_room(y * size, None if above is None else above * size, high) for y in tops}
+            if len(wants) == 1:
+                t.add("room above a floor", wrong="" if s.walkable in wants else f"{s.walkable} below {above} for {float(high)}, voxels of {float(size)}",
+                      says=f"from voxel {lo} to {top} in {says}")
+
+
+@sweep(4)
+def headroom(rng, rules, t):
+    """A floor under a ceiling, and a lower floor beside them, all decimals: it is ground just when the agent has room in the air up to the edge
+    of the voxel that the ceiling is in. So one with just enough is, wherever it lies, when the ceiling is on such an edge, and none with less.
+    No ceiling here is nearer than two voxels, for it can be one solid with the floor then, which has no air to be counted: a floor no more
+    than a voxel under one stays ground for any agent, as `truth.stands` and `odd_bakes` have it."""
+    for _ in range(30):
+        (voxel, voxel32), size = tenths(rng.choice(("0.1", "0.12", "0.2", "0.25", "0.5", "1"))), M.from_decimal32(rng.choice(("0.3", "0.5")))
+        high, low = F(rng.randint(100, 250), 100) if rng.random() < .5 else F(2), F(rng.choice((0, 0, 13, -27, 1000)), 10)
+        lift = rng.choice((0, 0, voxel * rng.randint(1, 9), F(rng.randint(1, 200), 100)))
+        floor, air = low + lift, max(high + rng.choice((0, 0, 0, voxel, voxel / 2, F(-1, 100), F(1, 100), F(rng.randint(-50, 50), 100))), 2 * voxel)
+        tris = level(0.0, 0.0, 3.0, 3.0, f(low)) + level(6.0, 0.0, 9.0, 3.0, f(floor)) + level(6.0, 0.0, 9.0, 3.0, f(floor + air), up=False)
+        mesh = model.bake_navmesh_from_geometry(tris, size, voxel32, agent_height=f(high), agent_radius=0.0, min_region_area=1, max_climb=0.0, rules=rules)
+        got, edge = mesh.find_poly_at((7.5, 1.5)) is not None, low + (floor + air - low) // voxel * voxel
+        says = f"a floor at {float(floor)} over one at {float(low)}, {float(air)} of air, an agent of {float(high)}, voxels of {float(voxel)}"
+        t.add("a floor under a ceiling", wrong="" if got == truth.has_room(floor, edge, high) else f"it is {'' if got else 'no '}ground", says=says)
+        t.add("... with too little room", wrong="it is ground" if got and not truth.has_room(floor, floor + air, high) else "", says=says)
 
 
 # ── erosion, regions and the mesh of cells ──────────────────────────────────────────────────────────────────────────
@@ -382,7 +422,7 @@ def all_on(corners, boxes, size):
 
 @sweep(6)
 def slopes(rng, rules, t):
-    """Ramps: of just 45°, of any angle, seen from below; at any size."""
+    """Ramps: of just 45°, of any angle, seen from below; at any size. One over the limit by less than STEEPER may be taken or not."""
     for _ in range(60):
         run = M.f32(rng.uniform(1, 30)) if rng.random() < .6 else M.f32(rng.randint(1, 600) / 32)
         rise = run if rng.random() < .5 else M.f32(run * rng.uniform(.2, 3))
@@ -397,8 +437,31 @@ def slopes(rng, rules, t):
         limit = M.f32(rng.choice((math.pi / 4, math.pi / 4, math.pi / 4, 1.0, .5, math.pi / 2, 2.0, 6.0, 0.0, -.5, NAN, INF)))
         n = model.normal(tri, rules)
         got = n is not None and model.walkable(n, limit, rules)
-        want = limit == limit and (truth.facing(tri) > 0 if limit == INF else truth.walkable_slope(tri, limit))
-        t.add("a slope", wrong="" if got == want else f"{got}, not {want}", says=f"{tri} for {limit}")
+        wants = {limit == limit and (truth.facing(tri) > 0 if limit == INF else truth.walkable_slope(tri, q(limit) + more)) for more in (0, STEEPER * (limit >= 0))}
+        if len(wants) == 1:
+            t.add("a slope", wrong="" if got in wants else f"{got}, not {not got}", says=f"{tri} for {limit}")
+
+
+@sweep(6)
+def drawn_ramps(rng, rules, t):
+    """Ramps whose corners are decimals, within 1,000 of the middle of the world and at least 2 long: what is no steeper than the limit as it was
+    drawn is taken, though its f32s may be steeper by a hair; and what is steeper by more than that is not."""
+    for _ in range(60):
+        unit, far = rng.choice((10, 20, 100)), rng.choice((9, 90, 900))
+        run = rng.randint(2 * unit, 8 * unit)
+        rise = run if rng.random() < .5 else rng.randint(1, 3 * run)
+        x, y, z = (rng.randint(-far * unit, far * unit) for _ in range(3))
+        drawn = [(x, y, z), (x, y, z + 3 * unit), (x + run, y + rise, z)]
+        for _ in range(rng.randrange(4)):
+            drawn = [(c, b, -a) for a, b, c in drawn]
+        drawn = [tuple(F(c, unit) for c in v) for v in drawn]
+        tri, just = [tuple(map(f, v)) for v in drawn], f(math.atan(rise / run))
+        n, says = model.normal(tri, rules), f"{[tuple(map(float, v)) for v in drawn]}, a rise of {rise / unit} over {run / unit}"
+        t.add("a slope just as steep as the limit", wrong="" if model.walkable(n, just, rules) else "it is refused", says=says)
+        limit = f(rng.choice((math.pi / 4, .5, 1.0, just + 1e-3, just - 1e-3, just - 1.1e-4)))
+        wants = {truth.walkable_slope(drawn, q(limit) + more) for more in (-STEEPER, 2 * STEEPER)}
+        if len(wants) == 1:
+            t.add("a slope and another limit", wrong="" if model.walkable(n, limit, rules) in wants else f"not {wants.pop()}", says=f"{says}, for {limit}")
 
 
 # ── colliders ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -411,6 +474,8 @@ def some_collider(rng, wide, on=None):
     kind = rng.randrange(4)
     if kind == 0:
         return "circle", a, on * rng.randint(0, 2) if on else F(rng.randint(0, 150), 100)
+    if on and kind in (1, 2) and rng.random() < .5:             # along a line of the grid, without a width
+        b = (b[0], a[1]) if rng.random() < .5 else (a[0], b[1])
     if kind == 1:
         return "box", tuple(map(min, a, b)), tuple(map(max, a, b))
     if kind == 2:                                               # a thin wall
@@ -418,6 +483,21 @@ def some_collider(rng, wide, on=None):
     c = at()
     poly = [a, b, c] if plane.orient(a, b, c) > 0 else [a, c, b]
     return ("poly", poly) if plane.orient(*poly) else ("circle", a, F(1, 5))
+
+
+def hair_wall(rng, low, size, n):
+    """A wall across some cells, all but on a line of the grid: a segment, a box or a wedge that is as thin as what rounding may do, or not
+    quite; its ends as far as two hairs from the line, so that it may cross it aslant."""
+    def at(along, off):
+        p = low[k] + along * size, low[1 - k] + (line + off * 1e-4) * size
+        return p if k == 0 else p[::-1]
+    k, line, off = rng.randrange(2), rng.randint(1, n), lambda: rng.uniform(-2, 2)
+    a, b = (rng.choice((rng.uniform(-1, n + 1), float(rng.randint(0, n)))) for _ in range(2))
+    p, r = at(a, y := off()), at(b, rng.choice((y, off())))
+    kind = rng.randrange(3)
+    if kind == 1:
+        return "box", tuple(map(min, p, r)), tuple(map(max, p, r))
+    return "poly", [p, r] if kind == 0 else [p, r, at(b, off())]
 
 
 def given(shape):
@@ -466,7 +546,7 @@ def clear_ground(rng, rules, t):
             shapes = [some_collider(rng, wide, size) for _ in range(rng.choice((0, 1, 2)))]
             given_to = [tuple(map(f, v)) for v in outline]
             _, want = truth.clear_cells(outline, shapes, size, radius)
-            least = most = want
+            least = most = want - truth.walled(want, shapes, (0, 0), size, radius)
         else:
             make = rng.choice((star, staircase, comb, spiral))
             points = make(rng, rng.randint(5, 9), 1) if make is star else make(rng, 2)
@@ -483,15 +563,21 @@ def clear_ground(rng, rules, t):
                 move = F(far) - size * n / 2
                 shapes.append((kind, [tuple(c * unit + move for c in v) for v in of[0]]) if kind == "poly" else
                               (kind, tuple(c * unit + move for c in of[0]), of[1] * unit if kind == "circle" else tuple(c * unit + move for c in of[1])))
+            if rng.random() < .4:
+                shapes += [hair_wall(rng, low := [min(c) for c in zip(*given_to)], size32, round((max(v[0] for v in given_to) - low[0]) / size32)) for _ in range(rng.choice((1, 1, 2)))]
+                radius = rng.choice((0, 0, radius, size / 30000))
             as_given = [given(s) for s in shapes]
             _, least = truth.clear_cells(given_to, as_given, size32, f(radius))
             _, most = truth.clear_cells(given_to, as_given, size32, f(radius), -SNAP)
+            least -= truth.walled(most, as_given, [min(c) for c in zip(*given_to)], size32, f(radius), 2 * SNAP)
         colliders = [given(s) for s in shapes]
         found = model.clear_cells(given_to, colliders, size32, f(radius), rules)
         w = found[0] if found else 1
         got = {(i % w, i // w) for i, on in enumerate(found[2] if found else ()) if on}
         says = f"{given_to} {colliders} radius {f(radius)}, cells of {text}"
         t.add("clear cells", wrong="" if least <= got <= most else f"{sorted(got - most)[:4]} too many, {sorted(least - got)[:4]} missing", says=says)
+        through = truth.walked_through(got, colliders, [min(c) for c in zip(*given_to)], size32, f(radius))
+        t.add("no way through a wall", wrong=f"one from {through[0]} to {through[1]}" if through else "", says=says)
         few = rng.choice((1, 1, 3, 8))
         mesh = model.navmesh_from_colliders(given_to, colliders, size32, f(radius), few, rules)
         ground = set().union(*(g for g in truth.regions(got) if len(g) >= few))
@@ -596,10 +682,17 @@ def odd_bakes(rng, rules, t):
     attic = [[(0.0, 0.0, 0.0), (10.0, 10.0, 0.0), (0.0, 0.0, 10.0)], [(10.0, 10.0, 0.0), (10.0, 10.0, 10.0), (0.0, 0.0, 10.0)]]
     says("H1: where a sloping ceiling meets the floor", baked(floor + attic, (f(.45), 5.0), cell_size=.5), False)
     says("H1: further in", baked(floor + attic, (5.0, 5.0), cell_size=.5), True)
+    says("a sheet no more than a voxel above a floor", [baked(floor + level(0.0, 0.0, 10.0, 10.0, f(y), up=False), agent_height=2.0) for y in (.01, .1, .2, .21, .5)], [1, 1, 1, 0, 0])
     says("H5: no slope", [baked(floor, max_slope=s) for s in (NAN, -.1)], [0, 0])
     wall = floor + upright(5.0, 0.0, 5.0, 10.0, 0.0, 3.0)
     says("H5: a wall under π/2", [baked(wall, (5.5, 5.0), max_slope=s) for s in (f(math.pi / 2), 2.0)], [False, False])
     says("H5: a ceiling alone", [baked(level(0.0, 0.0, 9.0, 9.0, 3.0, up=False), max_slope=s) for s in (NAN, 2.0, .5)], [0, 0, 0])
+    def climbed(x, y, u, v, **given_):
+        x, y, u, v = map(f, (x, y, u, v))
+        ramp = [[(x, y, 0.0), (x, y, 3.0), (u, v, 3.0)], [(x, y, 0.0), (u, v, 3.0), (u, v, 0.0)]]
+        return baked(level(x - 3.0, 0.0, x, 3.0, y) + ramp + level(u, 0.0, u + 3.0, 3.0, v), (x - 1.5, 1.5), (u + 1.5, 1.5), cell_size=f(.3), **given_)
+    says("H4: ramps of 45° in tenths and hundredths", [climbed(*r) for r in ((1.0, 1.4, 3.0, 3.4), (1.0, 1.4, 3.1, 3.5), (1.0, 1.4, 3.3, 3.7), (-7.3, .7, -5.1, 2.9), (785.4, 9.4, 787.6, 11.6), (-560.97, 510.58, -558.96, 512.59))], [True] * 6)
+    says("H4: steeper ones, and a lower limit", [climbed(1.0, 1.4, 3.0, 3.41), climbed(1.0, 1.4, 3.0, 3.4, max_slope=f(.7853)), climbed(1.0, 1.4, 3.0, 3.4, max_slope=0.0)], [False] * 3)
     small = f(3.4e-4)
     says("H6: a floor of 3.4e-4", baked(level(0.0, 0.0, small, small, 0.0), cell_size=f(small / 10), cell_height=small, agent_height=0.0), 1)
     says("H6: a floor of 5e9", baked(level(0.0, 0.0, 5e9, 5e9, 0.0), cell_size=5e8, cell_height=1e8), 1)
@@ -625,6 +718,13 @@ def odd_bakes(rng, rules, t):
         hf.spans = [[model.Span(0, 1, 1.0, True), model.Span(n, 2 + n, 2.0 + n, True)]]
         hf.filter_clearance(M.from_decimal32(text))
         says(f"H9: {n - 1} voxels of 0.12 for {text}", hf.spans[0][0].walkable, False)
+    for tall, voxel in product((2.0, 1.8), (.1, .2, .5, 1.0)):
+        up = math.ceil(F(str(tall)) / F(str(voxel))) * voxel    # the first voxel's edge with enough air under it
+        scenes_ = [floor + level(0.0, 0.0, 10.0, 10.0, f(y), up=False) for y in (up, up - .01)]
+        says(f"H3: just enough air, and less, for {tall} in voxels of {voxel}", [baked(s, cell_height=f(voxel), agent_height=f(tall)) for s in scenes_], [1, 0])
+    for name, given_, want in (("a floor that goes on beneath", {}, [True, False, False]), ("no floor beneath", {"beneath": False}, [True] * 3), ("a sheet between the two", {"sheet": 1.0}, [True] * 3)):
+        ways = [baked(deck(f(y), **given_), (2.0, 3.0), (22.0, 3.0), agent_height=2.0) for y in (1.9, 2.0, 2.1)]
+        says(f"H3: the way over a deck of 1.9, 2.0 and 2.1, for an agent of 2.0: {name}", ways, want)
     hf.spans = [[model.Span(3, 4, 4.0), model.Span(0, 1, 1.0)]]
     hf.mark_walkable(0.0)
     says("H11: every span, whatever the slope", [(s.min, s.walkable) for s in hf.spans[0]], [(0, True), (3, True)])
@@ -632,6 +732,13 @@ def odd_bakes(rng, rules, t):
         made = model.Heightfield((0.0, 0.0, 0.0), (extent, 1.0, extent), size, 1.0, rules)
         says(f"H12: {extent} in cells of {size}", (made.width, made.depth), want)
     says("H12: a floor of too many cells", [baked(level(a, a, a + 1000.0, a + 1000.0, 0.0), cell_size=f(1e-6)) for a in (0.0, 1000.0, -2000.0)] if rules.grid_limited else [0] * 3, [0] * 3)
+    pieces = ((0.0, 7.0, .7, 10), (7.0, 14.0, .7, 10), (0.0, 9.0, .9, 10), (0.0, 45.0, .45, 100), (-240.0, -235.2, .3, 16), (0.0, 7.001, .7, 11), (0.0, 1e-9, 1.0, 1))
+    made = [model.Heightfield((f(lo), 0.0, f(lo)), (f(hi), 1.0, f(hi)), f(size), 1.0, rules) for lo, hi, size, _ in pieces]
+    says("H9: the cells of a piece of a world", [(m.width, m.depth) for m in made], [(n, n) for *_, n in pieces])
+    hf = model.Heightfield((0.0, 0.0, 0.0), (1.0, 9.0, 1.0), 1.0, f(.2), rules)
+    under = f(f(f(.7) - f(.4)) - f(.3))                         # nothing, as f32s reckon it, or 3·10⁻⁸ less
+    seen = [[(x, lo, hi) for x, _, lo, hi, _ in hf.cells_of(level(0.0, 0.0, 1.0, 1.0, y)[0])] for y in (0.0, under, f(-1e-5), f(-1e-4))]
+    says("H9: a floor at the lowest corner, but for a hair", seen, [[(0, 0, 1)]] * 3 + [[]])
     says("H12: one long row", [model.fits(n, 1, rules) for n in (2 ** 40, 2 ** 31, 2 ** 31 - 1)], [False, False, True])
     made = [model.Heightfield((0.0, 0.0, 0.0), (9.0, 9.0, 9.0), a, b, rules) for a, b in ((INF, 1.0), (.5, NAN), (.5, INF), (.5, 2.0))]
     says("no size of a cell or a voxel: 1", [(m.cell_size, m.cell_height, m.width) for m in made], [(1.0, 1.0, 1), (.5, 1.0, 1), (.5, 1.0, 1), (.5, 2.0, 18)])
@@ -658,6 +765,17 @@ def colliders(rules, says):
     mesh = model.navmesh_from_colliders(area, [wall], rules=rules)
     says("K1: the way through it", mesh.find_path((10.0, 1.0), (10.0, 19.0)), None)
     says("K1: a wall of 0.1 and a radius of 0.15", shut(("box", (-1.0, f(10.2)), (21.0, f(10.3))), pad=f(.15)), 40)
+    across = "poly", [(0.0, 10.0), (20.0, 10.0)]
+    for name, walls, want in (("two corners", [across], 80), ("a box without a width", [("box", (10.0, -INF), (10.0, INF))], 80), ("a box of 0.00009", [("box", (0.0, f(9.99996)), (20.0, f(10.00005)))], 80),
+                              ("aslant by a hair", [("poly", [(0.0, 10.0), (20.0, f(10.00005))])], 80), ("a wedge, which gets into a row in the end", [("poly", [(0.0, 10.0), (20.0, 10.0), (20.0, f(10.0009))])], 42),
+                              ("a wedge of a hair", [("poly", [(20.0, 10.0), (0.0, 10.0), (20.0, f(10.00004))])], 80), ("a wedge with its tip on it", [("poly", [(0.0, f(10.0009)), (20.0, 10.0), (0.0, f(9.9991))])], 80),
+                              ("such a wedge the other way round", [("poly", [(0.0, f(9.9991)), (20.0, 10.0), (0.0, f(10.0009))])], 80), ("one with ends", [("poly", [(5.0, 10.0), (15.0, 10.0)])], 40), ("two that cross", [across, ("box", (10.0, 0.0), (10.0, 20.0))], 156),
+                              ("along the boundary", [("poly", [(0.0, 0.0), (20.0, 0.0)]), ("box", (20.0, 0.0), (20.0, 20.0))], 0), ("along a box", [("box", (0.0, 10.0), (20.0, 12.0)), across], 160), ("beside another, on the next line", [across, ("poly", [(0.0, 10.5), (20.0, 10.5)])], 120),
+                              ("posts", [("poly", [(5.25, 10.0)] * 2), ("poly", [(10.0, 5.25)]), ("box", (5.0, 5.0), (5.0, 5.0)), ("circle", (5.25, 5.0), 0.0)], 0), ("less than a cell long", [("poly", [(f(5.2), 10.0), (f(5.3), 10.0)])], 2)):
+        says(f"a wall on a line of the grid: {name}", [shut(*some) for some in (walls, walls[::-1])], [want] * 2)
+        if want >= 80:
+            says(f"no way through it: {name}", model.navmesh_from_colliders(area, walls, rules=rules).find_path((5.0, 1.0), (15.0, 19.0)), None)
+    says("a wall on a line of the grid: for an agent of hardly a radius", shut(across, pad=f(1e-5)), 80)
     says("K2: a triangle", 280 - shut(outline=[(0.0, 0.0), (10.0, 0.0), (0.0, 7.0)]), 140 - 16)
     says("K2: 10.3 wide", (21 * 20) - shut(outline=[(0.0, 0.0), (f(10.3), 0.0), (f(10.3), 10.0), (0.0, 10.0)]), 400)
     square, same = ("box", (8.0, 8.0), (12.0, 12.0)), ("poly", [(8.0, 8.0), (12.0, 8.0), (12.0, 12.0), (8.0, 12.0)])
@@ -666,8 +784,9 @@ def colliders(rules, says):
     says("K4: and for a box", shut(square, pad=-3.0), 0)
     tiny, side = f(3e-4), f(1e-3)
     small, ground = ("poly", [(tiny, tiny), (2 * tiny, tiny), (2 * tiny, 2 * tiny), (tiny, 2 * tiny)]), [(0.0, 0.0), (side, 0.0), (side, side), (0.0, side)]
-    (w, h), want = truth.clear_cells(ground, [small], f(1e-4), f(1.3e-4), -SNAP)
-    says("K5: a polygon of 3e-4 with a radius of 1.3e-4", shut(small, size=f(1e-4), pad=f(1.3e-4), outline=ground), w * h - len(want))
+    _, want = truth.clear_cells(ground, [small], f(1e-4), f(1.3e-4), -SNAP)
+    found = model.clear_cells(ground, [small], f(1e-4), f(1.3e-4), rules)
+    says("K5: a polygon of 3e-4 with a radius of 1.3e-4", sum(found[2]), len(want))
     says("a grid line: 0.1 across 10", shut(size=f(.1), outline=[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), 0)
     says("no number: a radius, a boundary", [shut(square, pad=NAN), shut(square, outline=[(0.0, 0.0), (NAN, 0.0), (9.0, 9.0), (0.0, 9.0)]),
                                              shut(square, outline=[(0.0, 0.0), (INF, 0.0), (9.0, 9.0), (0.0, 9.0)])], [None] * 3)
@@ -706,12 +825,15 @@ def boxes(rules, says):
 
 needs("whole_squares", "clear_ground odd_bakes")
 needs("round_corners_kept", "reaches odd_bakes")
-needs("snapped", "clear_ground kept_clear")
+needs("snapped", "clear_ground kept_clear whole_triangles odd_bakes")
+needs("walls_between", "clear_ground odd_bakes")
 needs("grid_limited", "odd_bakes")
 needs("low_steps", "steps odd_bakes")
 needs("square_gaps", "kept_clear rooms")
 needs("exact_tops", "steps odd_bakes")
+needs("exact_room", "columns headroom odd_bakes")
 needs("slope_checked", "slopes odd_bakes")
+needs("slope_snapped", "drawn_ramps odd_bakes")
 needs("wide_integers", "odd_bakes voxel_places")
 needs("own_bounds", "odd_bakes")
 needs("touching_only", "columns odd_bakes")

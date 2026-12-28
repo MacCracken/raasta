@@ -69,6 +69,19 @@ fn wall(x0: f64, z0: f64, x1: f64, z1: f64, lo: f64, hi: f64): i64 {
     return 0;
 }
 
+# Adds a slope 6 wide from the height y at x to y1 at x1, that faces up.
+fn slope(x: f64, y: f64, x1: f64, y1: f64): i64 {
+    corner(0, x, y, 0.0);
+    corner(1, x, y, 6.0);
+    corner(2, x1, y1, 6.0);
+    facets = facets + 1;
+    corner(0, x, y, 0.0);
+    corner(1, x1, y1, 6.0);
+    corner(2, x1, y1, 0.0);
+    facets = facets + 1;
+    return 0;
+}
+
 # Adds a box from the ground up, without a bottom.
 fn box(x0: f64, z0: f64, x1: f64, z1: f64, high: f64): i64 {
     level(x0, z0, x1, z1, high, 1);
@@ -593,6 +606,64 @@ fn exact() {
         e = raasta_heightfield_mark_walkable_from_triangles(h, scene, facets, limit, 0);
         assert(e == RAASTA_ERR_NONE && stands(1, 1, 0) == (k % 2 == 0 && k != 2), "a slope of 45 degrees");
     }
+    # A ramp of 45 degrees in tenths: as f32s its rise is often a hair more than its run. The last two are far from the
+    # origin, and steeper by 1.1·10⁻⁵ and by 2.3·10⁻⁵ of a radian.
+    var steeper = 0;
+    var climbed = 0;
+    var too_steep = 0;
+    for (var k = 0; k < 92; k += 1) {
+        var x: f64 = f64_from(10 + k / 3) / 10.0;
+        var y: f64 = 0.7 * f64_from(k % 3);
+        var x1: f64 = f64_from(30 + k / 3 + k % 7) / 10.0;
+        var y1: f64 = f64_from(7 * (k % 3) + 20 + k % 7) / 10.0;
+        if (k == 90) {
+            x = 785.4;
+            y = 9.4;
+            x1 = 787.6;
+            y1 = 11.6;
+        }
+        if (k == 91) {
+            x = -560.97;
+            y = 510.58;
+            x1 = -558.96;
+            y1 = 512.59;
+        }
+        anew();
+        config.cell_size = 0.3;
+        level(x - 3.0, 0.0, x, 3.0, y, 1);
+        level(x1, 0.0, x1 + 3.0, 3.0, y1, 1);
+        corner(0, x, y, 0.0);
+        corner(1, x, y, 3.0);
+        corner(2, x1, y1, 3.0);
+        var foot: *HVec3f = _raasta_facet_corner(scene, facets, 0);
+        var head: *HVec3f = _raasta_facet_corner(scene, facets, 2);
+        var foot_x: f64 = foot.x;
+        var foot_y: f64 = foot.y;
+        var run: f64 = head.x;
+        var rise: f64 = head.y;
+        run = run - foot_x;
+        rise = rise - foot_y;
+        steeper = steeper + (rise > run);
+        facets = facets + 1;
+        corner(0, x, y, 0.0);
+        corner(1, x1, y1, 3.0);
+        corner(2, x1, y1, 0.0);
+        facets = facets + 1;
+        bake();
+        climbed = climbed + joined(x - 1.5, 1.5, x1 + 1.5, 1.5);
+        config.max_slope = 0.7853;
+        bake();
+        too_steep = too_steep + 1 - joined(x - 1.5, 1.5, x1 + 1.5, 1.5);
+    }
+    assert(steeper > 9 && climbed == 92, "a ramp of 45 degrees in tenths is taken");
+    assert_eq(too_steep, 92, "... and refused by a limit that is lower by more than a hair");
+    # What a slope may be over the limit is 5·10⁻⁵ of a radian: 100,009 to rise over 100,000 is less, 100,011 is more.
+    var least: f64 = _raasta_slope_least(_RAASTA_FRAC_PI_4);
+    for (var k = 9; k < 12; k += 2) {
+        var up: f64 = 100000.0 + f64_from(k);
+        var part: f64 = 100000.0 / f64_sqrt(up * up + 10000000000.0);
+        assert_eq(part >= least, k == 9, "a slope a hair over the limit");
+    }
     # A radius is a distance, on any side of what it keeps from, and one of nothing takes nothing.
     for (var k = 0; k < 4; k += 1) {
         field(0.0, 0.0, 9.0, 4.0, 9.0, 1.0, 0.5);
@@ -618,6 +689,59 @@ fn exact() {
     }
     e = raasta_heightfield_erode_walkable(h, F32_INFINITY, 0);
     assert(e == RAASTA_ERR_NONE && stands(1, 1, 0) == 0, "a radius without end");
+    return 0;
+}
+
+# Heightfields that are pieces of a world: as many cells as they are long, and a floor at their lowest corner.
+fn pieces() {
+    test_group("a piece of a world");
+    anew();
+    level(-300.0, -300.0, 300.0, 300.0, 0.5, 1);
+    for (var k = 0; k < 5; k += 1) {
+        var size: f64 = 0.7;
+        var from: f64 = 0.0;
+        var many = 10;
+        if (k == 1) { from = 7.0; }
+        if (k == 2) { size = 0.9; }
+        if (k == 3) { size = 0.45; }
+        if (k == 4) {
+            size = 0.3;
+            from = -240.0;
+        }
+        if (k > 2) { many = 16; }
+        var to: f64 = from + size * f64_from(many);
+        field(from, 0.0, to, 3.0, to, size, 0.2);
+        fill();
+        raasta_heightfield_mark_walkable(h, 0.0);
+        var e = raasta_bake_from_heightfield(mesh, h, config, 0);
+        assert(e == RAASTA_ERR_NONE && h.width == many && h.depth == many, "as many cells as it is long");
+        var far: *HVec2f = _raasta_vec2_at(mesh.points.ptr + 16);
+        var x: f64 = far.x;
+        var y: f64 = far.y;
+        assert(mesh.polys.len == 1 && f64_abs(x - to) < 0.0001 && f64_abs(y - to) < 0.0001, "... and it ends there");
+    }
+    var whole = 0;
+    for (var k = -60; k < 60; k += 1) {
+        var to: f64 = 4.8 * f64_from(k + 1);
+        field(4.8 * f64_from(k), 0.0, to, 1.0, to, 0.3, 0.2);
+        whole = whole + (h.width == 16 && h.depth == 16);
+    }
+    assert_eq(whole, 120, "of 120 side by side none has a column of its neighbour's");
+    # As f32s have it, 0.7 - 0.4 - 0.3 is 3·10⁻⁸ below nothing. A floor there is on the lowest corner, and one that is
+    # more than a 10⁻⁴th of a voxel below it is not.
+    for (var k = 0; k < 4; k += 1) {
+        var y: f64 = -0.00000003;
+        if (k == 1) { y = -0.000019; }
+        if (k == 2) { y = -0.000021; }
+        if (k == 3) { y = -0.0001; }
+        facets = 0;
+        level(0.0, 0.0, 2.0, 2.0, y, 1);
+        field(0.0, 0.0, 2.0, 1.0, 2.0, 1.0, 0.2);
+        fill();
+        var e = raasta_heightfield_mark_walkable_from_triangles(h, scene, facets, _RAASTA_FRAC_PI_4, 0);
+        assert(e == RAASTA_ERR_NONE && count(1, 1) == (k < 2), "a floor just under the lowest corner");
+        if (k < 2) { assert(is(1, 1, 0, 0, 1) == 1 && stands(1, 1, 0) == 1, "... is in the first voxel"); }
+    }
     return 0;
 }
 
@@ -724,6 +848,109 @@ fn columns() {
         raasta_heightfield_filter_clearance(h, 0.6);
         assert_eq(stands(0, 0, 0), k == 5, "five voxels, and four");
     }
+    # The air over a floor goes from its exact top, wherever that is in a voxel, to the voxel in which the next one is.
+    field(0.0, 0.0, 1.0, 9.0, 1.0, 1.0, 0.5);
+    solid(0, 0, 0, 1, 1);
+    solid(0, 0, 4, 5, 1);
+    var low: *RaastaHeightSpan = span(0, 0, 0);
+    low.top = 0.25;
+    raasta_heightfield_filter_clearance(h, 1.875);
+    assert_eq(stands(0, 0, 0), 1, "a quarter of a voxel up, with room for 3.75 of them");
+    raasta_heightfield_filter_clearance(h, 1.876);
+    assert_eq(stands(0, 0, 0), 0, "... and for no more");
+    for (var k = 0; k < 5; k += 1) {
+        for (var j = 0; j < 3; j += 1) {
+            var voxel: f64 = 0.2;
+            if (k == 1) { voxel = 0.1; }
+            if (k == 2) { voxel = 0.5; }
+            if (k == 3) { voxel = 1.0; }
+            if (k == 4) { voxel = 0.25; }
+            var air: f64 = 1.99 + 0.01 * f64_from(j);
+            anew();
+            level(0.0, 0.0, 4.0, 4.0, 0.1, 1);
+            level(0.0, 0.0, 4.0, 4.0, 0.1 + air, 0);
+            config.cell_height = voxel;
+            config.agent_height = 2.0;
+            assert_eq(bake(), j > 0, "a floor with just enough air is ground, and none with less");
+        }
+    }
+    # A deck lies across a floor, with a slope up to it and one down. Where the floor goes on beneath, it is the ground
+    # as soon as it has just enough air, and nobody gets over the deck. Where it is cut out, or a sheet hangs low enough
+    # between the two, one does.
+    for (var k = 0; k < 9; k += 1) {
+        var high: f64 = 1.9 + 0.1 * f64_from(k % 3);                        # 1.9, 2.0 and 2.1
+        anew();
+        config.agent_height = 2.0;
+        level(0.0, 0.0, 5.0, 6.0, 0.0, 1);
+        if (k / 3 != 1) { level(5.0, 0.0, 19.0, 6.0, 0.0, 1); }
+        level(19.0, 0.0, 24.0, 6.0, 0.0, 1);
+        slope(5.0, 0.0, 10.0, high);
+        level(10.0, 0.0, 14.0, 6.0, high, 1);
+        slope(14.0, high, 19.0, 0.0);
+        if (k / 3 == 2) { level(10.0, 0.0, 14.0, 6.0, 1.0, 0); }
+        bake();
+        assert_eq(joined(2.0, 3.0, 22.0, 3.0), k % 3 == 0 || k > 2, "the way over a deck, by the air beneath it");
+    }
+    # A sheet that hangs no more than a voxel above a floor is one span with it, which has no air to be counted.
+    for (var k = 1; k < 6; k += 1) {
+        anew();
+        level(0.0, 0.0, 4.0, 4.0, 0.0, 1);
+        level(0.0, 0.0, 4.0, 4.0, 0.05 * f64_from(k), 0);
+        config.cell_height = 0.2;
+        config.agent_height = 2.0;
+        assert_eq(bake(), k < 5, "a floor under a sheet that all but lies on it is ground");
+    }
+    # A cell that a floor covers in part is ground all over, so a gap is one only where a whole cell fits into it.
+    for (var k = 0; k < 4; k += 1) {
+        var from: f64 = 3.05;
+        var to: f64 = 4.95;
+        if (k % 2 == 1) { to = 5.05; }
+        anew();
+        level(0.0, 0.0, from, 6.0, 0.0, 1);
+        level(to, 0.0, 9.0, 6.0, 0.0, 1);
+        config.agent_radius = f64_from(k / 2);
+        bake();
+        assert_eq(joined(1.5, 3.0, 7.5, 3.0), k % 2 == 0, "a gap of 1.9 cells is closed, and one of 2 is not");
+    }
+    # At an edge that slants the mesh stands out by up to a cell's diagonal, and of a radius of 1 all can be lost.
+    for (var k = 0; k < 2; k += 1) {
+        anew();
+        corner(0, 0.0, 0.0, 0.0);
+        corner(1, 0.0, 0.0, 9.001);
+        corner(2, 9.001, 0.0, 0.0);
+        facets = 1;
+        config.agent_radius = f64_from(k);
+        assert(bake() > 0, "a floor with an edge that slants");
+        var far: f64 = -100.0;
+        for (var i = 0; i < mesh.points.len; i += 1) {
+            var p: *HVec2f = _raasta_vec2_at(mesh.points.ptr + 8 * i);
+            var x: f64 = p.x;
+            var y: f64 = p.y;
+            far = _raasta_max(far, (x + y - 9.001) / f64_sqrt(2.0));
+        }
+        var most: f64 = 0.0;
+        if (k == 0) { most = f64_sqrt(2.0); }
+        assert(far < most + 0.00001 && far > most - 0.001, "... so far does the mesh reach");
+    }
+    # As much is lost at the foot of a slope too steep to walk, and more where the floor goes on beneath it, up to where
+    # there is a voxel of air between the two.
+    for (var k = 0; k < 2; k += 1) {
+        anew();
+        config.cell_size = 0.25;
+        config.cell_height = 0.25;
+        level(0.0, 0.0, 2.01 + 2.0 * f64_from(k), 3.0, 0.0, 1);
+        corner(0, 2.01, 0.0, 0.0);
+        corner(1, 2.01, 0.0, 3.0);
+        corner(2, 4.01, 2.5, 3.0);
+        facets = facets + 1;
+        corner(0, 2.01, 0.0, 0.0);
+        corner(1, 4.01, 2.5, 3.0);
+        corner(2, 4.01, 2.5, 0.0);
+        facets = facets + 1;
+        bake();
+        assert(at(2.2, 1.5) >= 0 && at(2.6, 1.5) == -1, "the cell at the foot of a steep slope is ground");
+        assert_eq(at(2.4, 1.5) >= 0, k == 1, "... and the next one where the floor goes on beneath it");
+    }
     # Too many cells for a grid, near the origin and far from it.
     anew();
     level(1000.0, 1000.0, 2000.0, 2000.0, 0.0, 1);
@@ -731,6 +958,12 @@ fn columns() {
     assert_eq(bake(), 0, "a mesh of too many cells has none");
     field(0.0, 0.0, 1000.0, 9.0, 1000.0, 0.000001, 1.0);
     assert(h.width == 1 && h.depth == 1, "... and a heightfield one");
+    facets = 0;
+    level(0.0, 0.0, 1000.0, 1000.0, 1.0, 1);
+    fill();
+    raasta_heightfield_mark_walkable(h, 0.0);
+    var some = raasta_bake_from_heightfield(mesh, h, config, 0);
+    assert(some == RAASTA_ERR_NONE && mesh.polys.len == 1, "... which is ground like any other when it is filled");
     # One triangle that is not finite, or has no area, spoils nothing.
     anew();
     level(0.0, 0.0, 10.0, 10.0, 0.0, 1);
@@ -1123,6 +1356,7 @@ fn main(): i64 {
     ported_bakes();
     ported_rules();
     exact();
+    pieces();
     columns();
     refusals();
     documents();

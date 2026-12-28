@@ -90,6 +90,15 @@ class Graph:
         return float(over) / float(best) if over.terms and best.terms else (math.inf if over.terms else 0.0)
 
 
+def unit(polys, i, multiplier=None):
+    """What a unit of distance in polygon i costs an agent: ∞ when the polygon's own cost or the agent's factor closes it, whatever the
+    other is; else their product, in which each counts as 0 when it is less."""
+    own = [polys[i].cost, multiplier(i) if multiplier else 1]
+    if any(c == math.inf or c != c for c in own):
+        return math.inf
+    return math.prod(q(c) if c > 0 else 0 for c in own)
+
+
 def mesh_graph(polys, multiplier=None, allowed=None, links=(), middle=centroid):
     """The graph of one navmesh. `polys[i]` has the id i. `multiplier(i)` is the agent's own factor, `allowed(i)` the filter, the
     carver or the layers. A link costs its own cost and the walk to its start and from its end (choice E6), each at the cost of
@@ -100,7 +109,7 @@ def mesh_graph(polys, multiplier=None, allowed=None, links=(), middle=centroid):
         if allowed is None or allowed(i):
             at[i] = middle(p.verts)
             g.node(i)
-    factor = {i: max(q(polys[i].cost), 0) * (max(q(multiplier(i)), 0) if multiplier else 1) for i in at if polys[i].cost != math.inf}
+    factor = {i: c for i in at if (c := unit(polys, i, multiplier)) != math.inf}
     for i in at:
         for j in polys[i].neighbors:
             if j in factor:
@@ -115,16 +124,16 @@ def mesh_graph(polys, multiplier=None, allowed=None, links=(), middle=centroid):
     return g
 
 
-def holding(polys, p, allowed=None):
+def holding(polys, p, allowed=None, multiplier=None):
     """The polygons a path may begin or end in, for a point p: those that hold it, up to the first that holds it inside, where all
-    lie side by side; of these the ones of finite cost, if there are any."""
+    lie side by side; of these the ones of finite cost to the agent, if there are any."""
     out = []
     for i, r in enumerate(polys):
         if (allowed is None or allowed(i)) and contains(r.verts, p):
             out.append(i)
             if place(r.verts, p) > 0:
                 break
-    return [i for i in out if polys[i].cost != math.inf] or out
+    return [i for i in out if unit(polys, i, multiplier) != math.inf] or out
 
 
 def between(polys, start, goal, multiplier=None, allowed=None, links=()):
@@ -132,13 +141,12 @@ def between(polys, start, goal, multiplier=None, allowed=None, links=()):
     middle of a polygon that holds it costs what that polygon costs. It is the same for every path when only one does, and decides
     where a path begins when the point lies on a border."""
     g = mesh_graph(polys, multiplier, allowed, links)
-    ends = [holding(polys, p, allowed) for p in (start, goal)]
+    ends = [holding(polys, p, allowed, multiplier) for p in (start, goal)]
     for name, p, own in (("start", start, ends[0]), ("goal", goal, ends[1])):
         g.node(name)
         for i in own:
-            c = polys[i].cost
-            walk = ZERO if c == math.inf else distance(p, centroid(polys[i].verts)) * (
-                max(q(c), 0) * (max(q(multiplier(i)), 0) if multiplier else 1))
+            c = unit(polys, i, multiplier)
+            walk = ZERO if c == math.inf else distance(p, centroid(polys[i].verts)) * c
             g.edge(*((name, i) if name == "start" else (i, name)), walk)
     return g, *ends
 
@@ -368,7 +376,7 @@ def passes(u, v, portals):
 
 def shortest_string(start, portals, goal):
     """(length, corners) of the shortest path from start to goal through the portals in order. A corner is (portal, side), side
-    1 for the left end and −1 for the right."""
+    1 for the left end and −1 for the right. The path bends at ends of portals only, as the shortest does when none turns it back."""
     nodes = [(0, 0, start)]
     for k, (a, b) in enumerate(portals, 1):
         nodes += [(k, 1, a), (k, -1, b)]
@@ -407,6 +415,52 @@ def judge_string(path, start, portals, goal):
                 break
             leg, at = leg + 1, Fraction(0)
     return sum((distance(u, v) for u, v in zip(path, path[1:])), ZERO)
+
+
+def comes_within(path, portals, off):
+    """Whether a path comes to the portals in order, to within `off` of each: a walk along it that never goes back can stop so near the first
+    one, then the next, and so on. It takes the earliest stop each time, in f64: for an `off` far above what that rounds away."""
+    leg, at = 0, 0.0
+    for a, b in portals:
+        while leg < max(len(path) - 1, 1) and (stop := _first_within(path[leg], path[min(leg + 1, len(path) - 1)], a, b, at, off)) is None:
+            leg, at = leg + 1, 0.0
+        if leg >= max(len(path) - 1, 1):
+            return False
+        at = stop
+    return True
+
+
+def _first_within(u, v, a, b, least, off):
+    """The least t from `least` to 1 at which u + t(v − u) is within `off` of the segment a, b; None when there is none. Those places are
+    two discs and the band between them."""
+    wx, wy, found = v[0] - u[0], v[1] - u[1], []
+    for c in (a, b):
+        x, y = u[0] - c[0], u[1] - c[1]
+        p, q2, r = wx * wx + wy * wy, x * wx + y * wy, x * x + y * y - off * off
+        if p == 0.0 and r <= 0.0:
+            found.append((0.0, 1.0))
+        elif p > 0.0 and q2 * q2 >= p * r:
+            found.append(tuple((-q2 + s * math.sqrt(q2 * q2 - p * r)) / p for s in (-1, 1)))
+    size = math.dist(a, b)
+    if size:
+        dx, dy, lo, hi = (b[0] - a[0]) / size, (b[1] - a[1]) / size, 0.0, 1.0
+        for x, y, low, high in ((dx, dy, 0.0, size), (-dy, dx, -off, off)):
+            s, d = (u[0] - a[0]) * x + (u[1] - a[1]) * y, wx * x + wy * y
+            ends = sorted(((low - s) / d, (high - s) / d)) if d else (0.0, 1.0) if low <= s <= high else (1.0, 0.0)
+            lo, hi = max(lo, ends[0]), min(hi, ends[1])
+        found.append((lo, hi))
+    return min((max(lo, least) for lo, hi in found if max(lo, least) <= min(hi, 1.0)), default=None)
+
+
+def taut(points):
+    """The length, in f64, of the shortest way from the first of some points to the last that keeps all others on its left, or on it: they are
+    the corners, in order, of a wall that turns by less than once round. Each one that does not stick out is left out; no portal is looked at."""
+    kept = []
+    for x, y in points:
+        while len(kept) > 1 and (kept[-1][0] - kept[-2][0]) * (y - kept[-2][1]) <= (kept[-1][1] - kept[-2][1]) * (x - kept[-2][0]):
+            kept.pop()
+        kept.append((x, y))
+    return sum(map(math.dist, kept, kept[1:]))
 
 
 def clearance2(path, corners):

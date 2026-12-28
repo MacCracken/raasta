@@ -6,6 +6,7 @@ from itertools import product
 import mpfr_ref as M
 from model import agent as agents, rvo, steer
 from model.paths import lengths_along
+from model.plane import finite
 from model.rules import EPSILON, F32_MAX
 from truth import motion as truth, orca, real as R
 from truth.exact import Wrong, distance, point, q
@@ -215,37 +216,51 @@ def drawn_paths(rng, rules, t):
 
 @sweep(8)
 def ticks(rng, rules, t):
-    """An agent along its path between obstacles, each tick from the state the last one left."""
-    for _ in range(25):
-        at = rng.choice(((0.0, 0.0), (1e4, -1e4), (1e5, 1e5)))
-        size = rng.choice((10, 10, 1))
+    """An agent along its path between obstacles, each tick from the state the last one left: on maps in small units, where every speed is
+    small, and with limits that are not finite, too."""
+    for _ in range(80):
+        unit = rng.choice((1, 1, 1e-4))
+        at = tuple(M.f32(c * unit) for c in rng.choice(((0.0, 0.0), (1e4, -1e4), (1e5, 1e5))))
+        size = rng.choice((10, 10, 1)) * unit
         route = [near(rng, at, size) for _ in range(rng.randint(0, 4))]
-        most, force = M.f32(rng.uniform(.5, 9)), M.f32(rng.choice((20, rng.uniform(.5, 9))))
+        most, force = M.f32(rng.uniform(.5, 9) * unit), M.f32(rng.choice((20, rng.uniform(.5, 9))) * unit)
+        if rng.random() < .25:                                  # the greatest force is not finite, or the speed, or both
+            odd, other = rng.choices((NAN, INF, -INF), k=2)
+            most, force = rng.choice(((most, odd), (most, odd), (odd, force), (odd, other)))
         a = agents.Agent(near(rng, at, size), most, force, rules)
         threshold, slow = M.f32(rng.choice((.1, .5, 2)) * size / 10), M.f32(rng.choice((0, .2, 1)) * size)
         if rng.random() < .95:
             a.follower = agents.PathFollower(route, threshold, slow, rules)
-        rocks = [(near(rng, at, size), M.f32(rng.uniform(.05, .2) * size)) for _ in range(rng.choice((0, 0, 1, 4)))]
+        rocks = [(near(rng, at, size), M.f32(rng.uniform(.05, .2) * size)) for _ in range(rng.choice((0, 1, 1, 4)))]
+        if rng.random() < .5:                                   # it is on its way already, and up to two seconds before a rock
+            a.velocity, k = near(rng, STILL, 5 * unit), rng.uniform(0, 2)
+            rocks[:1] = [(near(rng, tuple(c + k * d for c, d in zip(a.position, a.velocity)), size / 10), r) for _, r in rocks[:1]]
         dt = rng.choice((TICK, TICK, .1, .5, 0.0))
         dt = M.f32(dt)
         for _ in range(30):
             p, v, current = a.position, a.velocity, a.follower.current if a.follower else 0
             path = route if a.follower else []
             gaps = [abs(dist(w, p) - threshold) for w in path]
-            room, unsure = ray_room(p, v, rocks, 2 * most) if any(v) else (0.0, False)
+            room, unsure = ray_room(p, v, rocks, 2 * most) if any(v) and math.isfinite(most) else (0.0, False)
             force_out = a.update(dt, rocks)
             if unsure or min(gaps, default=1) < 1e-9 * size:
                 continue
             aimed, wants = truth.agent_tick(p, v, most, force, path, current, threshold, slow, rocks, dt)
-            says, room = f"{p} {v} {path} from {current} {rocks} {most} {force} {threshold} {slow} {dt}", (most + force) * (room + HAIR)
+            whole = sum(x for x in (most, force) if math.isfinite(x))
+            says, room = f"{p} {v} {path} from {current} {rocks} {most} {force} {threshold} {slow} {dt}", whole * (room + HAIR)
+            strong = room if force != INF or room == 0 else room / whole * F32_MAX             # without a limit a push is as great as can be
             t.add("the next waypoint", wrong="" if not a.follower or a.follower.current == aimed else f"{a.follower.current}, not {aimed}", says=says)
-            close(t, "an agent's force", force_out, [f for f, _ in wants], room, says=says, stored=True)
+            close(t, "an agent's force", force_out, [f for f, _ in wants], strong, says=says, stored=True)
             close(t, "an agent's velocity", a.velocity, [w for _, w in wants], room, says=says, stored=True)
             t.add("an agent's step", wrong=step_of(p, a.velocity, dt, a.position), says=says)
+            if not finite(a.position):
+                break
 
 
 def step_of(p, v, dt, now):
     """The new position is the old one and the velocity times the time, to the last place of an f64."""
+    if not finite(now):
+        return f"nowhere, at {v}"
     off = max(abs(q(b) - q(a) - q(c) * q(dt)) for a, b, c in zip(p, now, v))
     return "" if off <= max(map(abs, (*p, *now))) * 2.0 ** -52 else f"{float(off):.3g} off"
 
@@ -384,6 +399,110 @@ def some_planes(rng):
     return out
 
 
+def some_walls(rng, kind):
+    """Half-planes of which two say the same, or all but. "again": three on whole numbers that leave nothing, and two of them given again. "back":
+    two back to back, which leave one line, or nothing. There one normal of a pair is 3 to 13 times as long, and f64 gets other last bits when
+    it brings the two to length 1. "close": two through one point whose directions are 2⁻³⁵ to 2⁻⁴⁷ apart, or as near to back to back, and no
+    rounding is as much. "tied": three as f64 has them, and one 2⁻²⁴ to 2⁻⁵³ from the first that is broken by as much where they are broken
+    least; that may be at rest, and by much more than any speed there. "often": one line from both sides, or three that leave nothing, given up to
+    40 times in all, by points up to 1,000 steps along them, or 2⁴⁰ where they go through rest. "across": two back to back that overlap by a hair
+    near rest, and one across them that lets rest be. "corner": some through one point that leave a narrow wedge, and one that cuts the point off."""
+    def some(most):
+        return rng.randint(-most, most), rng.randint(-most, most)
+
+    def longer(n):
+        return [m for k in range(3, 14, 2) if rvo.lines_of([(STILL, m := (k * n[0], k * n[1]))]) != rvo.lines_of([(STILL, n)])]
+
+    def turns_left(a, b):
+        return a[0] * b[1] > a[1] * b[0]
+    if kind == "often":
+        a = b = c = STILL
+        while not (turns_left(a, b) and turns_left(b, c) and turns_left(c, a)):
+            a, b, c = some(9), some(9), some(9)
+        at, whole, far = rng.choice((STILL, some(5))), [], 10 ** rng.uniform(0, 3)
+        if rng.random() < .5:                                   # one line, from both sides
+            whole = [(at, a), (at, (-a[0], -a[1]))]
+        else:
+            for n in (a, b, c):
+                while not n[0] * at[0] + n[1] * at[1] > 0:
+                    at = some(8)
+                whole.append((at, n))
+        out = list(whole)
+        for _ in range(rng.randint(1, 40 - len(whole))):
+            (x, y), n = rng.choice(whole)
+            along, k = rng.randint(1, 9) * 2 ** rng.randint(0, 40) if not (x or y) else int(rng.uniform(-far, far)), rng.randint(1, 23)
+            out.append(((x - along * n[1], y + along * n[0]), (k * n[0], k * n[1])))
+    elif kind == "across":
+        a = b = at = STILL
+        while not (longer(a) and a[0] * b[1] != a[1] * b[0] and b[0] * at[0] + b[1] * at[1] < 0):
+            a, b, at = some(9), some(9), some(2)
+        gap = 2 ** rng.uniform(-60, -24)
+        out = [(STILL, tuple(-c for c in rng.choice(longer(a)))), (tuple(M.f32(gap * c) for c in a), a), (at, b)]
+    elif kind == "corner":
+        d, hub, most = (0, 0), some(5), 2 ** rng.randint(8, 16)
+        while math.gcd(*d) != 1:
+            d = some(5)
+
+        def leaves(side, out):                                  # a normal that leaves the way along d
+            return out * d[0] - side * d[1], out * d[1] + side * d[0]
+        sides = [rng.randint(1, most), -rng.randint(1, most), *(rng.randint(-9, 9) for _ in range(rng.randint(1, 2)))]
+        out = [(hub, leaves(k, rng.randint(1, 3 if abs(k) > 9 else 9))) for k in sides]
+        cut = rng.randint(1, 4) / 64
+        out.append(((hub[0] + cut * d[0], hub[1] + cut * d[1]), leaves(rng.choice((1, -1)) * rng.randint(1, most), rng.randint(1, 3))))
+    elif kind == "close":
+        a, b, size = 0, 0, 2 ** rng.randint(18, 23)
+        while math.gcd(a, b) != 1:
+            a, b = rng.randint(size // 2, size), rng.randint(-size, size)
+        c, at, flip = pow(-b, -1, a), some(3), rng.choice((1, 1, -1))
+        out = [(at, (a, b)), (at, (flip * c, flip * (1 + b * c) // a))]                    # a·d − b·c is 1, and that is the least there is
+        if rng.random() < .5:
+            out = [(at, (-x, -y)) for _, (x, y) in out]
+    elif kind == "back":
+        n, (x, y) = STILL, some(4)
+        while not longer(n):
+            n = some(5)
+        along, gap = rng.randint(-2, 2), rng.choice((0, 0, 1))
+        out = [((x, y), n), ((x - along * n[1] - gap * n[0], y + along * n[0] - gap * n[1]), tuple(-c for c in rng.choice(longer(n))))]
+    elif kind == "tied":
+        a, w = rng.uniform(0, math.tau), rng.choice((rng.uniform(.1, 2), 2 ** rng.uniform(0, 8)))
+        ns = [(math.cos(b), math.sin(b)) for b in (a, a + rng.uniform(1.7, 2.4), a - rng.uniform(1.7, 2.4))]
+        x, y = rng.choice((near(rng, STILL, 2), STILL, tuple(-w * c for c in ns[0])))      # at rest, or where the first goes through rest
+        turn = rng.choice((1, -1)) * 2 ** rng.uniform(-53, -24)
+        ns.append((ns[0][0] - turn * ns[0][1], ns[0][1] + turn * ns[0][0]))
+        out = [((x + w * n[0], y + w * n[1]), n) for n in ns]
+    else:
+        a = b = c = STILL
+        while not (turns_left(a, b) and turns_left(b, c) and turns_left(c, a) and longer(a) and longer(b)):
+            a, b, c = some(9), some(9), some(9)
+        out = []
+        for n in (a, b, c):
+            at = STILL
+            while not n[0] * at[0] + n[1] * at[1] > 0:
+                at = some(8)
+            out.append((at, n))
+        more = [(at, rng.choice(longer(n))) for at, n in out[:2]]
+        rng.shuffle(out)
+        return [tuple(tuple(map(float, c)) for c in plane) for plane in out + more]
+    if kind not in ("across", "corner") or rng.random() < .5:   # in these rounding does most when the last one comes last
+        rng.shuffle(out)
+    return [tuple(tuple(map(float, c)) for c in plane) for plane in out]
+
+
+def once(planes):
+    """The planes but for those that say just what another one says: the same side of the same line."""
+    out = []
+    for p, n in planes:
+        (x, y), (a, b) = point(p), point(n)
+        if not any(a * d == b * c and a * c + b * d > 0 and a * (x - z) + b * (y - w) == 0 for (z, w), (c, d) in (map(point, plane) for plane in out)):
+            out.append((p, n))
+    return out
+
+
+def away(planes):
+    """How far from rest the farthest of their lines is. A point may lie much farther, along its line."""
+    return max((abs(float(sum(a * b for a, b in zip(point(p), point(n))))) / math.hypot(*n) for p, n in planes if any(n)), default=0.0)
+
+
 def judged(v, planes, want, limit, room):
     """How much worse than the best for the planes, whose offsets are known to within `room`; that takes a second look only when needed."""
     worse = orca.judge_velocity(v, planes, want, limit)
@@ -404,34 +523,65 @@ def speed_judge(v, planes, want, limit, room):
 
 @sweep(12)
 def speeds(rng, rules, t):
-    """The best velocity for half-planes that no crowd would give, and for those that a crowd gives when it is squeezed."""
+    """The best velocity for half-planes that no crowd would give, for those that a crowd gives when it is squeezed, for walls that are given
+    again, back to back or almost alike, and for lines that are off by a little more than rounding."""
+    def ask(planes, want, limit, of=""):
+        noise, says, all_of = (away(planes) + limit) * HAIR + 1e-40, f"{planes} {want} {limit}", once(planes)
+        t.judge(f"solve_velocity{of}", says, speed_judge, rvo.solve_velocity(planes, want, limit, rules), all_of, want, limit, limit * 2.0 ** -23 + noise)
+        if rules.plane_offsets and rules.unit_normals:          # before it is rounded
+            t.judge(f"the best velocity, in f64{of}", says, speed_judge, rvo.best_velocity(rvo.lines_of(planes), want, limit, rules), all_of, want, limit,
+                    limit * 1.01 * rvo.SLACK + noise)
     for _ in range(170):
         planes = some_planes(rng)
         limit = M.f32(rng.choice((2, 2, 1, rng.uniform(.1, 9), 0)))
-        want = rng.choice((near(rng, STILL, 3), near(rng, STILL, 3), STILL, (M.f32(1e20), 1.0), (limit, 0.0)))
-        reach = max(math.hypot(*p) for p, _ in planes)
-        noise, says = (reach + limit) * HAIR + 1e-40, f"{planes} {want} {limit}"
-        t.judge("solve_velocity", says, speed_judge, rvo.solve_velocity(planes, want, limit, rules), planes, want, limit, limit * 2.0 ** -23 + noise)
-        if rules.plane_offsets and rules.unit_normals:          # before it is rounded
-            t.judge("the best velocity, in f64", says, speed_judge, rvo.best_velocity(rvo.lines_of(planes), want, limit, rules), planes, want, limit,
-                    limit * 1.01 * rvo.SLACK + noise)
+        ask(planes, rng.choice((near(rng, STILL, 3), near(rng, STILL, 3), STILL, (M.f32(1e20), 1.0), (limit, 0.0))), limit)
+    for kind in ("again", "often", "back", "across", "close", "corner", "tied"):
+        for _ in range(40):
+            ask(some_walls(rng, kind), (float(rng.randint(-4, 4)), float(rng.randint(-4, 4))), rng.choice((10.0, 50.0)), f", walls {kind}")
+    for _ in range(120 if rules.plane_offsets and rules.unit_normals else 0):
+        turn, hub, noise = rng.uniform(0, math.tau), near(rng, STILL, 2), 2 ** rng.uniform(-48, -46)
+        lines, some = [], [(a, rng.uniform(.1, 1)) for a in (turn, turn + rng.uniform(1.7, 2.5), turn - rng.uniform(1.7, 2.5))]
+        for a, over in some:
+            for _ in range(rng.randint(1, 8)):
+                x, y = (f(a + rng.uniform(-noise, noise)) for f in (math.cos, math.sin))
+                lines.append((x, y, x * hub[0] + y * hub[1] + over + rng.uniform(-noise, noise)))
+        rng.shuffle(lines)
+        want, limit, planes = near(rng, STILL, 4), rng.choice((5.0, 10.0)), []
+        for a, over in some:
+            x, y = math.cos(a), math.sin(a)
+            planes.append(((hub[0] + over * x, hub[1] + over * y), (x, y)))
+        t.judge("the best velocity, in f64, neighbours on one spot", f"{lines} {want} {limit}", speed_judge, rvo.best_velocity(lines, want, limit, rules), planes, want, limit,
+                limit * 1.01 * rvo.SLACK + (away(planes) + limit) * HAIR)
 
 
 @sweep(6)
 def without_limit(rng, rules, t):
     """The same with a speed limit far above any speed that counts, and with none. A best velocity that a limit of 10¹⁸ does not hold is the
-    best under any greater one."""
+    best under any greater one. What rounding may do to it goes by its own size and by how much it has to break the planes, and not by a
+    plane that is far from it."""
+    def ask(planes, want, limit, of="", noise=0.0):
+        all_of = once(planes)
+        best, over = orca.best_velocity(all_of, want, min(limit, 1e18))
+        size = math.hypot(*map(float, best))
+        if limit > 1e18 and size > 1e15:
+            return False
+        t.judge(f"solve_velocity without a limit{of}", f"{planes} {want} {limit}", speed_judge, rvo.solve_velocity(planes, want, limit, rules), all_of, want,
+                min(limit, 1e18), size * 2.0 ** -23 + (size + float(over)) * 1.01 * rvo.SLACK + noise)
+        return True
     done = 0
     while done < 60:
         planes, limit = some_planes(rng), M.f32(rng.choice((1e3, 1e6, 1e9, 1e14, 1e18, F32_MAX, INF)))
         want = rng.choice((near(rng, STILL, 3), near(rng, STILL, 3), STILL, near(rng, STILL, 1e4)))
-        best, _ = orca.best_velocity(planes, want, min(limit, 1e18))
-        size, reach = math.hypot(*map(float, best)), max(math.hypot(*p) for p, _ in planes)
-        if limit > 1e18 and size > 1e15:
-            continue
-        done += 1
-        t.judge("solve_velocity without a limit", f"{planes} {want} {limit}", speed_judge, rvo.solve_velocity(planes, want, limit, rules), planes, want,
-                min(limit, 1e18), size * 2.0 ** -23 + (size + reach) * 1.01 * rvo.SLACK)
+        if rng.random() < .6:                                   # it allows all but what is faster than `far` one way
+            a, far = rng.uniform(0, math.tau), 10 ** rng.uniform(3, 12)
+            n = M.f32(math.cos(a)), M.f32(math.sin(a))
+            planes.insert(rng.randint(0, len(planes)), (tuple(M.f32(-far * c) for c in n), n))
+        done += ask(planes, want, limit)
+    for kind in ("again", "often", "back", "corner"):          # on whole numbers, so that the best may be to stand, whose size allows nothing
+        for _ in range(40):
+            planes, want = some_walls(rng, kind), (float(rng.randint(-4, 4)), float(rng.randint(-4, 4)))
+            most = max(math.hypot(*p) for p in [want, *(p for p, _ in once(planes))])
+            ask(planes, want, M.f32(rng.choice((1e6, 1e14, 1e18, F32_MAX, INF))), f", walls {kind}", most * HAIR)
 
 
 # ── crowds ──────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -585,6 +735,9 @@ def odd_motion(rng, rules, t):
     just = agents.PathFollower([(3.0, 4.0), (9.0, 0.0)], 5.0, 1.0, rules)
     says("a waypoint as far as the threshold", (steer.stored(just.steer(STILL, 5.0)), just.current), ((3.0, 4.0), 0))
     says("a path of no points", agents.PathFollower([], .5, 1.0, rules).steer(STILL, 1.0), STILL)
+    for current in (1, 2, 3, 2 ** 63 - 1):                      # what a document may hold
+        just.current = current
+        says(f"the index of a follower at {current} of 2", (just.current_index(), just.is_finished(), just.current), (min(current, 2), current > 1, current))
     chain = agents.Agent(STILL, 10.0, 10.0, rules)
     chain.follower = agents.PathFollower([(f(k / 10), 0.0) for k in range(1, 21)], f(.05), 0.0, rules)
     count = 0
@@ -602,6 +755,27 @@ def odd_motion(rng, rules, t):
         two.step(dt)
         says(f"a tick of {dt}", [(a.position, a.velocity) for a in (one, two.agents[0])], [(STILL, (1.0, 0.0))] * 2)
     says("without a path it stops", (idle.update(1.0), idle.velocity, idle.position), (STILL, STILL, STILL))
+
+    def tick(most, force, v, route=None, rocks=()):
+        one = agents.Agent(STILL, most, force, rules)
+        one.velocity = v
+        if route:
+            one.follower = agents.PathFollower(route, .5, 0.0, rules)
+        return one.update(.5, rocks), one.velocity, one.position
+    ahead = [((5.0, 0.0), 0.0)]                                 # half way along the ray of an agent that can do 5 m/s
+    for odd in (NAN, INF, -INF):
+        for force, route, rocks in product((10.0, NAN, INF, -INF), (None, [(9.0, 0.0)]), ((), ahead)):
+            says(f"a greatest speed of {odd}, a force of {force}, {route} {rocks}", tick(odd, force, (3.0, 0.0), route, rocks), (STILL,) * 3)
+        says(f"a force of {odd}, and nothing to do", tick(5.0, odd, STILL), (STILL,) * 3)
+        goes = (STILL,) * 3 if odd == -INF else ((5.0, 0.0), (5.0, 0.0), (2.5, 0.0))
+        says(f"a force of {odd}, on its way", tick(5.0, odd, STILL, [(9.0, 0.0)]), goes)
+        if odd != INF:
+            says(f"a force of {odd}, and a rock ahead", [tick(5.0, odd, (3.0, 0.0), route, ahead) for route in (None, [(9.0, 0.0)])], [(STILL,) * 3] * 2)
+    says("a force without a limit, and a rock ahead", tick(5.0, INF, (3.0, 0.0), None, ahead), ((0.0, -F32_MAX / 2), (0.0, -5.0), (0.0, -2.5)))
+    says("the same on its way: the rock comes first", [v[1] for v in tick(5.0, INF, (3.0, 0.0), [(9.0, 0.0)], ahead)], [-F32_MAX / 2, -5.0, -2.5])
+    for v in (3.0, f(3e-4), EPSILON):
+        says(f"a rock ahead, at {v} m/s", tick(5.0, 4.0, (v, 0.0), None, ahead), ((0.0, -2.0), (0.0, -2.0), (0.0, -1.0)))
+    says("a rock ahead of one that all but stands", tick(5.0, 4.0, (f(EPSILON * .99), 0.0), None, ahead), (STILL,) * 3)
     ring = agents.Formation(("circle", 1000.0), rules)
     says("S21: straight behind", abs(ring.slot_position(2)[0]) < 1e-9, True)
 
@@ -651,6 +825,9 @@ def odd_motion(rng, rules, t):
     says("head on, both keep to their right", [a.velocity[1] < 0 for a in meet.agents], [True, False])
     says("a limit of NaN", [rvo.solve_velocity([((0.0, 0.0), (0.0, 1.0))], goes, s, rules) for s in (NAN, -1.0)], [STILL, STILL])
     says("S4: a plane without a direction", rvo.solve_velocity([(STILL, STILL), ((0.0, 6.0), (0.0, 1.0))], STILL, 5.0, rules), (0.0, 5.0))
+    for far in (1e3, 1e8, 1e10, f(1e30)):
+        got = rvo.solve_velocity([((1.0, 0.0), goes), ((0.0, -far), (0.0, 1.0)), ((-1.0, 0.0), (-1.0, 0.0))], (5.0, 0.0), INF, rules)
+        says(f"squeezed, and a plane {far:g} away", (abs(got[0]) < 1e-8, got[1]), (True, 0.0))
     says("a plane that is nowhere", [rvo.solve_velocity([(p, goes)], goes, 2.0, rules) for p in ((INF, 0.0), (0.0, NAN))], [goes] * 2)
     says("nor does it hide another", rvo.solve_velocity([((INF, 0.0), goes), ((0.0, 1.0), (0.0, 1.0))], goes, 2.0, rules), (1.0, 1.0))
     says("S11: a wish of 1e20", rvo.solve_velocity([], (f(1e20), 0.0), 2.0, rules), (2.0, 0.0))
@@ -672,6 +849,10 @@ needs("near_pushes", "among_others odd_motion")
 needs("ray_cast", "past_obstacles odd_motion")
 needs("before_limit", "blends odd_motion")
 needs("wide_state", "ticks walks")
+needs("slow_pushed", "ticks odd_motion")
+needs("force_finite", "ticks odd_motion")
+needs("force_unlimited", "ticks odd_motion")
+needs("index_held", "odd_motion")
 needs("forward_unit", "slots")
 needs("plane_offsets", "speeds")
 needs("nearest_least", "speeds odd_motion")

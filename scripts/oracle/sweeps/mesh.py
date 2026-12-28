@@ -336,6 +336,138 @@ def spots(rng, rules, t):
             t.judge("raycast", f"{p} {d} {says}", judge, judge_ray, polys, p, d, mesh.raycast(p, d))
 
 
+def turned(rng, rules):
+    """A room that was turned in f32 by one, two or three right angles, so that a wall at zero is not quite level or upright. Half of them have
+    a larger room round them, whose walls a ray goes on to that has lost the first."""
+    w, h = (rng.choice((1.0, 5.0, 7.5, 10.0, 50.0, M.f32(rng.uniform(.1, 60)))) for _ in range(2))
+    angle, (x0, y0) = rng.randint(1, 3) * math.pi / 2, rng.choice(((0, 0), (w, 0), (w, h), (0, h), (w / 2, h / 2)))
+    c, s = M.f32(math.cos(angle)), M.f32(math.sin(angle))
+    mesh = model.NavMesh(rules)
+    for k, by in enumerate((0, 20)[:rng.randint(1, 2)]):
+        ring = ((-by, -by), (w + by, -by), (w + by, h + by), (-by, h + by))
+        mesh.add_poly(model.NavPoly(k, [(M.f32(c * (x - x0) - s * (y - y0)), M.f32(s * (x - x0) + c * (y - y0))) for x, y in ring]))
+    return mesh
+
+
+def slanted(rng, rules):
+    """A square room on a slope of 1 in a power of two, whose corner at zero is a hair off it. The f32 points of a line through zero that is as
+    steep lie so near to the two walls there that f64 puts the point where a ray meets such a wall right at its start."""
+    w, hair = M.f32(rng.choice((1.0, 8.0, rng.uniform(.1, 60))) * rng.choice((1, -1))), 2.0 ** -rng.randint(40, 70)
+    h = w * rng.choice((1, -1)) * 2.0 ** rng.randint(-2, 2)
+    mesh = model.NavMesh(rules)
+    mesh.add_poly(model.NavPoly(0, [(hair * rng.randint(-1, 1), hair * rng.randint(-1, 1)), (w, h), (M.f32(w - h), M.f32(h + w)), (-h, w)]))
+    if rng.random() < .5:
+        mesh.add_poly(model.NavPoly(1, [(-999.0, -999.0), (999.0, -999.0), (999.0, 999.0), (-999.0, 999.0)]))
+    return mesh
+
+
+def from_a_wall(rng, mesh):
+    """A ray that starts on a wall of the first room, or a hair before it or behind, for its start is an f32 point: the nearest one, or one that
+    the room holds. It leads anywhere, or to a corner across from that wall."""
+    v, k, part = mesh.polys[0].vertices, rng.randrange(4), rng.random()
+    p = tuple(a + part * (b - a) for a, b in zip(v[k], v[k - 1]))
+    p = flat.placed(p, v) if rng.random() < .5 else tuple(map(M.f32, p))
+    if rng.random() < .8:
+        return p, tuple(M.f32(rng.uniform(-1, 1)) for _ in range(2))
+    return p, tuple(M.f32(a - b) for a, b in zip(v[k - rng.randint(2, 3)], p))
+
+
+@sweep(4)
+def beside_walls(rng, rules, t):
+    """The first wall that a ray meets is the one that it starts a hair before."""
+    for case in range(330):
+        mesh = (turned, turned, slanted)[case % 3](rng, rules)
+        polys, says = [p.verts for p in exact_polys(mesh)], shown(mesh)
+        for _ in range(12):
+            p, d = from_a_wall(rng, mesh)
+            t.judge("raycast, from beside a wall", f"{p} {d} {says}", judge, judge_ray, polys, p, d, mesh.raycast(p, d))
+
+
+def on_a_board(rng, rules):
+    """Rooms of a board that was turned about one of their corners, which lies at zero or a hair off it; how large they are; and rays from
+    hit to hit, each along some wall."""
+    size, turn, hair = rng.choice((1.0, 10.0, 12.5, 100.0)), rng.choice((math.pi / 4, math.pi / 3, rng.uniform(0, math.tau))), rng.choice((0, 2.0 ** -rng.randint(20, 60)))
+    c, s, (x, y) = size * math.cos(turn), size * math.sin(turn), (hair * rng.uniform(-1, 1) for _ in range(2))
+    mesh, rays = model.NavMesh(rules), []
+    for i, j in rng.sample(list(product(range(-3, 3), range(-1, 1))), rng.randint(2, 12)):
+        ring = [(M.f32(c * u - s * v + x), M.f32(s * u + c * v + y)) for u, v in ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))]
+        mesh.add_poly(model.NavPoly(len(mesh.polys), ring))
+    p = None
+    while len(rays) < 12:
+        p, ring, k = p or rng.choice(rng.choice(mesh.polys).vertices), rng.choice(mesh.polys).vertices, rng.randrange(4)
+        rays.append((p, tuple(M.f32(b - a) for a, b in zip(ring[k - 1], ring[k]))))
+        p = mesh.raycast(*rays[-1])
+    return mesh, size, rays
+
+
+def past_zero(rng, rules):
+    """A room of whole numbers with a wall on a line through zero, before it, behind it or round it, and maybe a room on the other side of that
+    wall and one round them all; how large the first is; and rays along the wall, from f32 points of its line near zero or from a hair beside
+    it. f64 puts the ends of the wall now on one side of such a ray, now on the other."""
+    p, q, low, wide = rng.randint(1, 99), rng.randint(-99, 99), rng.randint(-99, 60), rng.randint(1, 60)
+    high, size = low + rng.randint(1, 60), max(abs(p), abs(q)) * wide
+    a, b, mesh = (low * p, low * q), (high * p, high * q), model.NavMesh(rules)
+    rooms = [(a, b, (b[0] - wide * q, b[1] + wide * p), (a[0] - wide * q, a[1] + wide * p)), (b, a, (a[0] + wide * q, a[1] - wide * p), (b[0] + wide * q, b[1] - wide * p)),
+             ((-20000, -20000), (20000, -20000), (20000, 20000), (-20000, 20000))]
+    for ring in rooms[:1] + [r for r in rooms[1:] if rng.random() < .5]:
+        mesh.add_poly(model.NavPoly(len(mesh.polys), [tuple(map(float, v)) for v in ring]))
+    rays = []
+    for _ in range(12):
+        many, part, hair = rng.choice((1, -1)) * rng.randint(1, 5), rng.uniform(-1, 1) * 2.0 ** -rng.randint(8, 40), rng.choice((0, 2.0 ** -rng.randint(36, 48)))
+        rays.append((tuple(M.f32(part * c + hair * rng.uniform(-1, 1)) for c in (p, q)), (float(many * p), float(many * q))))
+    return mesh, size, rays
+
+
+def cut_across(rng, rules):
+    """Squares that were turned by one, two or three right angles about a corner that lies at zero or a hair off it, each cut in two along a
+    diagonal; how large they are; and rays along the walls and the diagonals, both ways, from their middle or from anywhere on them. The turn
+    leaves the ends of a diagonal so little off its line that f64 has a ray along it cross it, now ahead of the start and now behind."""
+    size, turn, hair = rng.choice((1.0, 3.0, 10.0, 12.5, 100.0)), rng.randint(1, 3) * math.pi / 2, rng.choice((0, 0, 2.0 ** -rng.randint(20, 60)))
+    c, s, (x, y) = size * math.cos(turn), size * math.sin(turn), (hair * rng.uniform(-1, 1) for _ in range(2))
+    mesh, rays = model.NavMesh(rules), []
+    for i, j in rng.sample(list(product(range(-2, 2), repeat=2)), rng.randint(1, 6)):
+        ring = [(M.f32(c * u - s * v + x), M.f32(s * u + c * v + y)) for u, v in ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))]
+        k = rng.randrange(2)
+        for part in (ring[k:k + 3], ring[k + 2:] + ring[:k + 1]):
+            mesh.add_poly(model.NavPoly(len(mesh.polys), part))
+    while len(rays) < 12:
+        ring, k, part = rng.choice(mesh.polys).vertices, rng.randrange(3), rng.choice((.5, rng.randint(1, 63) / 64, rng.random()))
+        a, b = rng.sample((ring[k - 1], ring[k]), 2)
+        rays.append((tuple(M.f32(p + part * (r - p)) for p, r in zip(a, b)), tuple(M.f32(r - p) for p, r in zip(a, b))))
+    return mesh, size, rays
+
+
+def judge_along(polys, o, d, got):
+    """A ray that runs along a wall, or all but along it: which wall f64 has it meet, and where, may turn on rounding. But it ends nowhere behind
+    its start, but for the rounding of the point to f32, and one from inside a room meets something when f64 has corners of the room on both
+    sides of it."""
+    (x, y), (u, v) = point(o), point(d)
+    if got:
+        along, near = (q(got[0]) - x) * u + (q(got[1]) - y) * v, q(max(map(abs, got))) / 2 ** 23
+        if along < 0 and along ** 2 > near ** 2 * (u * u + v * v):
+            raise Wrong(f"{got} is behind the start")
+        return
+    for ring in polys:
+        sides = [d[0] * (float(b) - o[1]) - d[1] * (float(a) - o[0]) for a, b in ring]
+        if min(sides) < 0 < max(sides) and plane.place(ring, (x, y)) == 1:
+            raise Wrong("nothing is met from inside a room")
+
+
+@sweep(4)
+def along_walls(rng, rules, t):
+    """What a ray along a wall must hold however f64 rounds; and how many are not where they should be, without a limit."""
+    for make in (on_a_board, past_zero) * 165 + (cut_across,) * 165:
+        mesh, size, rays = make(rng, rules)
+        polys, says = [p.verts for p in exact_polys(mesh)], shown(mesh)
+        for p, d in rays:
+            got, along = mesh.raycast(p, d), plane.ray_hit(polys, point(p), point(d))
+            t.judge(f"raycast along a wall, {make.__name__}", f"{p} {d} {says}", judge, judge_along, polys, p, d, got)
+            off = (got is None) != (along is None) or got and any(abs(q(g) - a - along * b) > q(size) / 10000 for g, a, b in zip(got, point(p), point(d)))
+            t.add(f"... ends elsewhere, {make.__name__}", bool(off), None)
+            if any(plane.place(ring, point(p)) == 1 for ring in polys):
+                t.add("... from inside a room, meets nothing", got is None, None)
+
+
 @sweep(4)
 def far_beside(rng, rules, t):
     """A point level with a plan of rooms, however far away: the nearest point of the mesh is level with it, and a partial path ends
@@ -354,6 +486,91 @@ def far_beside(rng, rules, t):
         a = spot(rng, mesh, 0)
         t.judge("find_path_partial, level with it", f"{a} {p} {shown(mesh)}", truth.judge_partial, mesh.find_path_partial(a, p), exact_polys(mesh),
                 point(a), point(p))
+
+
+def judge_nearest(rng, mesh, p, t, label):
+    """The nearest point of a mesh to p, and where a partial path to p ends, from anywhere on the mesh."""
+    polys, says = exact_polys(mesh), f"{p} {shown(mesh)}"
+    t.judge(f"closest_point, {label}", says, judge, judge_closest, [v.verts for v in polys], p, mesh.closest_point(p))
+    a = spot(rng, mesh, 0)
+    t.judge(f"find_path_partial, {label}", f"{a} {says}", truth.judge_partial, mesh.find_path_partial(a, p), polys, point(a), point(p))
+
+
+def square_to_a_side(rng, rules, n):
+    """`n` times a mesh and a point square to a slanted side of it, from beside the mesh to as far away as an f32 can be. The corners are eighths, whose
+    products f64 mostly holds, or have all the digits of an f32. Some are of a triangle with a side that runs as two small whole numbers do: only to
+    such a one an f32 point can be square from any distance, and there f64 has no digit left for the place. A mesh whose nearest place has a coordinate
+    close to 0 is left out: from far away that is as good as 2⁻³⁰ of the side, and not as an f32 there."""
+    while n:
+        way, far = rng.randrange(4), rng.choice((1, -1)) * 2.0 ** rng.randint(0, 120)
+        if way == 0:
+            (u, v), a, turn = (rng.randint(1, 4) / 4 for _ in range(2)), tuple(-rng.randrange(1, 2 ** 24) / 2 ** 24 for _ in range(2)), rng.choice(TURNS)
+            wide, p = rng.uniform(.5, 2), turn(abs(far) * v, -abs(far) * u)
+            ring = [turn(*map(M.f32, c)) for c in (a, (a[0] + u, a[1] + v), (a[0] + u * rng.random() - wide * v, a[1] + v * rng.random() + wide * u))]
+        else:
+            ring = [tuple(M.f32(c) if way == 1 else round(c * 8) / 8 for c in v) for v in star(rng, rng.randint(3, 9), 5)]
+        if not plane.is_simple(exactly := [point(v) for v in ring]) or not plane.area2(exactly):
+            continue
+        mesh = priced(rng, model.NavMesh.bake(ring, rules), "unit")
+        if way:
+            verts = rng.choice(mesh.polys).vertices
+            k, w = rng.randrange(len(verts)), rng.random()
+            a, b = verts[k], verts[k - 1]
+            p = M.f32(a[0] + w * (b[0] - a[0]) + far * (b[1] - a[1])), M.f32(a[1] + w * (b[1] - a[1]) - far * (b[0] - a[0]))
+        if way < 2 and any(0 < abs(c) < 1 / 16 for at in plane.nearest_points([v.verts for v in exact_polys(mesh)], point(p))[1] for c in at):
+            continue
+        if mesh.find_poly_at(p) is None:
+            yield mesh, p
+            n -= 1
+
+
+TURNS = (lambda x, y: (x, y), lambda x, y: (-x, -y), lambda x, y: (-y, x), lambda x, y: (y, -x), lambda x, y: (y, x), lambda x, y: (-y, -x), lambda x, y: (-x, y),
+         lambda x, y: (x, -y))
+
+
+# Two squares on their tips. Seen from far away along the diagonal both begin on one line square to the way, and the second's upper corner is the nearest.
+TIPS = ([(100005, 14), (100006, 15), (100005, 16), (100004, 15)], [(100002, 17), (100003, 18), (100002, 19), (100001, 18)])
+
+
+def as_near_as_each_other(rng, rules, n):
+    """`n` times a mesh and a point that is as near to some of its polygons as to each other, exactly: they are one polygon, turned and mirrored about
+    the point, or mirrored about a line that leads to a point far away. A corner of some is moved by a step of f32. All are joined by way of
+    one that is farther off."""
+    while n:
+        base, far = [(rng.randint(-12, 12), rng.randint(-12, 12)) for _ in range(rng.choice((3, 3, 4)))], rng.random() < .2
+        unit, at = rng.choice((1.0, .25, 2.0 ** -20)), rng.choice(((0, 0), (0, 0), (1000, -77), (40000, 40000), (3, 1000000)))
+        turns, p = [TURNS[0], *rng.sample(TURNS[1:], rng.randint(1, 3))], tuple(M.f32(o * unit) for o in at)
+        if far:
+            at, turns, p = (0, 0), [TURNS[0], TURNS[4]], (rng.choice((1.0, -1.0)) * 2.0 ** rng.randint(6, 120),) * 2
+        rng.shuffle(turns)
+        rings = [[tuple((c + o) * unit for c, o in zip(turn(*v), at)) for v in base] for turn in turns]
+        rings.append([tuple((c + o) * unit for c, o in zip(v, at)) for v in ((90, 90), (95, 90), (95, 95), (90, 95))])
+        mesh, last = model.NavMesh(rules), len(turns)
+        for k, ring in enumerate(rings):
+            ring = [tuple(map(M.f32, v)) for v in ring]
+            if k < last and rng.random() < .15:
+                j, c = rng.randrange(len(ring)), rng.randrange(2)
+                ring[j] = tuple(flat.next32(x, rng.random() < .5) if i == c else x for i, x in enumerate(ring[j]))
+            mesh.add_poly(model.NavPoly(k, ring, [last] if k < last else list(range(last)), rng.choice((1.0, 1.0, .5, 3.0))))
+        if all(plane.is_convex(plane.ccw([point(v) for v in r.vertices])) for r in mesh.polys) and mesh.find_poly_at(p) is None:
+            yield mesh, p
+            n -= 1
+
+
+@sweep(4)
+def far_square(rng, rules, t):
+    """A point square to a slanted side, however far away: the side's nearest point lies between its ends. f64 has no digits left for the corners
+    there, so only an exact answer tells the place."""
+    for mesh, p in square_to_a_side(rng, rules, 220):
+        judge_nearest(rng, mesh, p, t, "square to a side")
+
+
+@sweep(4)
+def as_near(rng, rules, t):
+    """Of polygons that are as near as each other the first has the nearest point, and a partial path ends in the one that is cheapest to reach.
+    One that is nearer by a step of f32 is nearer."""
+    for mesh, p in as_near_as_each_other(rng, rules, 400):
+        judge_nearest(rng, mesh, p, t, "as near")
 
 
 @sweep(4)
@@ -407,6 +624,13 @@ def judge_closest(polys, p, got):
         raise Wrong(f"{got} is not on the mesh")
     if distance(point(p), point(got)) > root(least) + q(3 * max(map(ulp, got))):
         raise Wrong(f"{got} is {float(distance(point(p), point(got))):.9g} away, the nearest {float(root(least)):.9g}")
+    # From far away every point of a mesh is about as far as any other, so the place itself is asked for too. Of polygons that are as near as
+    # each other it is the first one's. What is given is the f32 point nearest to it, or one of the eight beside that.
+    first = next(v for v in polys if plane.point_gap2(point(p), v) == least)
+    _, (at,) = plane.nearest_points([first], point(p))
+    room = max(abs(c) for v in first for c in v) / 2 ** 46
+    if any(abs(q(c) - a) > 2 * max(q(ulp(c)), room) for c, a in zip(got, at)):
+        raise Wrong(f"{got}, where {tuple(map(float, at))} is nearest")
 
 
 def beside(p, polys):
@@ -462,6 +686,47 @@ def chances(rng, rules, t):
             t.add("random_point, evenly spread", wrong="" if abs(got - share) < .02 else f"{got:.3f} below {float(cut)}, not {share:.3f}", says=says)
 
 
+def folded_ring(rng):
+    """A ring that runs to its last corner and back the same way, or a thin polygon that f32 may have folded up, or a triangle as thin as f32 has
+    them, whose sum is as small as what rounding leaves; from any corner on."""
+    far, way = rng.choice((0, 0, 1e4, 1e6)), rng.random()
+    a, b, *more = ([s * far + rng.uniform(-9, 9) for s in (1, -1)] for _ in range(rng.randint(2, 6)))
+    if way < .1:
+        n = 2 ** 24 - rng.randint(1, 9)
+        ring = [(0, 0), (n, n - 1), (n - 1, n - 2)][::rng.choice((1, -1))]
+    elif way < .6:
+        ring = [a, *more, b, *more[::-1]]
+    else:
+        n, thin = rng.randint(3, 9), 2.0 ** -rng.randint(6, 40)
+        turns, off = [math.tau * k / n for k in range(n)], [rng.uniform(-9, 9) * thin for _ in range(2)]
+        ring = [[u + math.cos(t) * (v - u) + math.sin(t) * o for u, v, o in zip(a, b, off)] for t in turns]
+    k = rng.randrange(len(ring))
+    return [tuple(map(M.f32, p)) for p in ring[k:] + ring[:k]]
+
+
+@sweep(4)
+def folded_flat(rng, rules, t):
+    """A polygon without area gets no random point: there is none, or it is on the other ground there is. A convex one with an area gets some,
+    however thin it is."""
+    for _ in range(700):
+        ring = folded_ring(rng)
+        exact, r = [point(v) for v in ring], [M.f32(rng.random()) for _ in range(3)]
+        mesh = model.NavMesh(rules)
+        mesh.add_poly(model.NavPoly(0, ring))
+        got = mesh.random_point(*r)
+        if plane.is_convex(exact) or plane.is_convex(exact[::-1]):
+            t.add("random_point on a thin polygon", wrong="" if got else "none", says=f"{ring}")
+        if plane.area2(exact):
+            continue
+        t.add("random_point on no area", wrong=f"{got} for {r}" if got else "", says=f"{ring}")
+        x, y = ring[0]
+        mesh.add_poly(model.NavPoly(1, [(x, y), (M.f32(x + 8), y), (M.f32(x + 8), M.f32(y + 8)), (x, M.f32(y + 8))]))
+        for _ in range(4):
+            got = mesh.random_point(*(M.f32(rng.random()) for _ in range(3)))
+            t.add("random_point beside no area", wrong="" if got and plane.contains([point(v) for v in mesh.polys[1].vertices], point(got)) else f"{got}",
+                  says=f"{mesh.polys[1].vertices} {ring}")
+
+
 def at_zero(rng):
     """A rectangle with a side or two on the axes, from any corner on."""
     w, h = (M.f32(rng.uniform(.1, 9)) for _ in range(2))
@@ -513,6 +778,8 @@ def mesh_paths(rng, rules, t):
             rng.shuffle(p.neighbors)
         if rng.random() < .15:
             rng.choice(mesh.polys).neighbors.clear()
+        if rng.random() < .2:                                   # as only a file and add_poly can bring it in
+            rng.choice(mesh.polys).cost = mesh.min_cost = -1.0
         polys = exact_polys(mesh)
         least = min(p.cost for p in mesh.polys)
         t.add("the least cost of a mesh", wrong="" if mesh.min_cost == least else f"{mesh.min_cost}, not {least}", says=shown(mesh))
@@ -523,7 +790,7 @@ def mesh_paths(rng, rules, t):
             def ask(name, path, **how):
                 t.judge(name, says, lambda: truth.judge_between(path, polys, ea, eb, **how))
             ask("find_path", mesh.find_path(a, b))
-            factor = {k: M.f32(rng.choice((.05, .5, 1.0, 4.0, 0.0))) for k in range(n) if rng.random() < .5}
+            factor = {k: M.f32(rng.choice((.05, .5, 1.0, 4.0, 0.0, -1.0, -9.0, INF))) for k in range(n) if rng.random() < .5}
             ask("find_path_with_costs", mesh.find_path_with_costs(a, b, factor), multiplier=lambda i: factor.get(i, 1.0))
             shut = {k for k in range(n) if rng.random() < .15}
             only = {k for k in range(n) if rng.random() < .8} if rng.random() < .5 else set()
@@ -627,6 +894,12 @@ def odd_inputs(rng, rules, t):
         says(f"to and from {bad}", [mesh.find_path(here, bad), mesh.find_path_partial(here, bad), mesh.find_path(bad, here), mesh.find_path_partial(bad, here)], [None, [0], None, None])
     says("a factor of NaN closes", mesh.find_path_with_costs(here, far, {1: NAN}), None)
     says("a factor below 0 is 0", mesh.find_path_with_costs(here, far, {1: -2.0}), [0, 1, 2])
+    says("a closed polygon stays closed", [row(1.0, INF, 1.0).find_path_with_costs(here, far, {1: f}) for f in (-2.0, 0.0, INF)], [None] * 3)
+    says("a factor closes a polygon that is free", [row(1.0, c, 1.0).find_path_with_costs(here, far, {1: f}) for c in (-5.0, 0.0) for f in (INF, NAN)], [None] * 4)
+    ring = model.NavMesh(rules)                                 # by way of 1, which is free, or of 2
+    for k, (x, y, beside, c) in enumerate(((0, 0, [1, 2], 1.0), (1, 0, [0, 3], -1.0), (0, 1, [0, 3], 1.0), (1, 1, [1, 2], 1.0))):
+        ring.add_poly(model.NavPoly(k, [(float(x + a), float(y + b)) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))], beside, c))
+    says("a cost and a factor below 0 are 0 each", ring.find_path_with_costs(here, (1.5, 1.5), {1: -9.0}), [0, 1, 3])
     says("an empty list allows all", mesh.find_path_filtered(here, far, set(), set()), [0, 1, 2])
     says("no layer", mesh.find_path_on_layers(here, far, []), None)
     says("no portals", (smooth.funnel([], rules), smooth.extract_portals(mesh, [], here, far)), ([], []))
@@ -733,6 +1006,9 @@ def obstacles(rng, rules, t):
         shape = ("rect", c, at()) if rng.random() < .7 else ("circle", c, M.f32(grid * rng.choice((.5, 1.0, 1.5, 2.5))))
         want = line_meets([point(v) for v in ring], *map(point, shape[1:])) if shape[0] == "rect" else plane.disc_blocks([point(v) for v in ring], point(c), q(shape[2]))
         says(f"{shape} over {ring}", blocked([ring], shape)[1].blocked, [0] if want else [])
+    for ring, shape in touching_discs(rng, 3000):
+        want = plane.disc_blocks([point(p) for p in ring], point(shape[1]), q(shape[2]))
+        says(f"{shape} beside {ring}", blocked([ring], shape)[1].blocked, [0] if want else [])
     square = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
     torn = [[(bad, 0.0) if j == k else v for j, v in enumerate(square)] for k in range(4) for bad in (NAN, INF, -INF)]
     big, all_ = ("circle", (.5, .5), 1e6), ("rect", (-INF, -INF), (INF, INF))
@@ -750,6 +1026,18 @@ def obstacles(rng, rules, t):
     carver.add(mesh, big)
     carver.clear()
     says("cleared", (carver.obstacles, carver.blocked, carver.next_id), ([], [], 2))
+
+
+def touching_discs(rng, n):
+    """`n` triangles, each with a disc that touches a slanted side of it from outside, or misses that by a step of f32."""
+    for _ in range(n):
+        (u, v, size), off = rng.choice(((3, 4, 5), (5, 12, 13), (8, 15, 17), (7, 24, 25), (20, 21, 29))), rng.randint(1, 40)
+        u, v = rng.choice(((u, v), (v, u), (-u, v), (v, -u), (-u, -v)))
+        x, y, long, unit = rng.randint(-300, 300), rng.randint(-300, 300), rng.randint(2, 60), rng.choice((1.0, 1.0, .125, 2.0 ** -30, 2.0 ** 90))
+        a, b, c, along = (x, y), (x + u * long, y + v * long), (x - v * rng.randint(1, 5), y + u * rng.randint(1, 5)), rng.randint(1, long - 1)
+        ring = [tuple(M.f32(w * unit) for w in p) for p in rng.choice(((a, b, c), (c, b, a)))]
+        r = size * off * unit
+        yield ring, ("circle", ((x + u * along + v * off) * unit, (y + v * along - u * off) * unit), rng.choice((r, r, flat.next32(r, False), flat.next32(r, True))))
 
 
 def line_meets(points, lo, hi):
@@ -803,9 +1091,261 @@ def judge_line(t, label, says, line, a, portals, b, limit=F(1, 2 ** 42)):
     def excess():
         got, best = truth.judge_string([point(p) for p in line], point(a), portals, point(b)), truth.shortest_string(point(a), portals, point(b))[0]
         over = got - best
-        return float(over) / float(best) if over.terms and best.terms else 0.0
+        return 0.0 if not over.terms else float(over) / float(best) if best.terms else INF
     t.judge(label, says, excess, limit=limit)
     t.add(f"{label}, no waypoint twice", wrong=f"{line}" if any(p == r for p, r in zip(line, line[1:])) else "", says=says)
+
+
+@sweep(8)
+def aligned(rng, rules, t):
+    """The string along walls: rooms of whole numbers, whose doors lie on one line as often as not, and outlines of right angles. An end
+    is anywhere in its polygon, on whole numbers, on a side, a door's line among them, or on a corner. The ways are cheapest ones and any
+    that go through no polygon twice; then the same portals bare, some of them there twice, and some with a point of one between two."""
+    for _ in range(9):
+        mesh = board(rng, rules) if rng.random() < .8 else model.NavMesh.bake([tuple(map(float, p)) for p in rng.choice((staircase, comb))(rng, 4)], rules)
+        polys = exact_polys(mesh)
+        for k in range(12):
+            path = roaming(rng, mesh)
+            a, b = (beside_a_wall(rng, mesh.polys[i].vertices) for i in (path[0], path[-1]))
+            path = path if k % 3 else mesh.find_path(a, b)
+            portals, says = truth.corridor(polys, path), f"{a} {path} {b}"
+            judge_line(t, "smooth_path along walls", says, smooth.PathCorridor(path, a, b).smooth_path(mesh), a, portals, b)
+            gates = along(rng, [(a, a), *(tuple(tuple(map(float, p)) for p in ends) for ends in portals), (b, b)])
+            judge_line(t, "funnel_portals along walls", f"{gates}", smooth.funnel(gates, rules), a, [(point(p), point(r)) for p, r in gates[1:-1]], b)
+            to_an_end(t, gates[:-1], rules)
+
+
+@sweep(8)
+def at_an_angle(rng, rules, t):
+    """The string along the walls of a floor that is turned by an angle, so that doors in one wall lie on one line only as far as f32 can
+    tell. Turning a floor changes no length, so the truth is the exact shortest string of the floor as it was. Half a hair is allowed for
+    each portal, and to come within a hair of each: what f32 and the gaps can move their ends by."""
+    for _ in range(12):
+        was, mesh, put, (far, size, gap) = angled(rng, rules)
+        polys = exact_polys(was)
+        for _ in range(12):
+            path = roaming(rng, was)
+            a, b = (beside_a_wall(rng, was.polys[i].vertices) for i in (path[0], path[-1]))
+            ends, portals, says = (put(a), put(b)), truth.corridor(polys, path), f"{far, size, gap}"
+            hair = 2 * EPSILON * max(abs(c) for i in path for p in [*mesh.polys[i].vertices, *ends] for c in p) + 4 * gap
+            judge_angled(t, "smooth_path at an angle", f"{says} {path} {[p.vertices for p in mesh.polys]} {ends}", smooth.PathCorridor(path, *ends).smooth_path(mesh),
+                         [(put(p), put(r)) for p, r in portals], (a, portals, b), size, hair)
+            straight = along(rng, [(point(a),) * 2, *portals, (point(b),) * 2])
+            gates = [moved(put, gap, ends) for ends in straight]
+            judge_angled(t, "funnel_portals at an angle", f"{says} {gates}", smooth.funnel(gates, rules), gates[1:-1], (a, straight[1:-1], b), size, hair)
+            if len(gates) > 2:                                  # to the left end of a last portal with a width
+                judge_angled(t, "funnel_portals to a portal's end", f"{says} {gates[:-1]}", smooth.funnel(gates[:-1], rules), gates[1:-2],
+                             (a, straight[1:-2], straight[-2][0]), size, hair)
+
+
+# Where a floor of `at_an_angle` lies, how large a whole number is there, and how far the corners are moved.
+ANGLED = ((0, 1, 0.0), (0, 1, 0.0), (100, 1, 0.0), (1e4, 1, 0.0), (1e6, 1, 0.0), (0, 1e4, 0.0), (0, 1e-2, 0.0), (0, 1e-3, 0.0), (0, 1, 3e-5), (100, 1, 2e-5))
+
+
+def angled(rng, rules, floor=None):
+    """(was, mesh, put, frame): a floor of whole numbers; the same turned by an angle, somewhere of `ANGLED`; and what puts a point of the first
+    one there. The corners of some are moved a little, and in each polygon on their own, so that there are gaps between neighbours: any way,
+    or only along one axis of the floor as it was."""
+    was, (far, size, gap) = (floor or (board if rng.random() < .4 else rooms_in_a_row))(rng, rules), rng.choice(ANGLED)
+    angle, x, y = rng.choice((rng.random(), rng.random(), rng.randrange(4) / 4)) * math.tau, far * rng.uniform(-1, 1), far * rng.uniform(-1, 1)
+    c, s, (wide, deep), mesh = size * math.cos(angle), size * math.sin(angle), rng.choice(((1, 1), (1, 0), (0, 1))), model.NavMesh(rules)
+
+    def put(p, gap=0.0):
+        u, v = (float(k) + rng.uniform(-gap, gap) * of / size for k, of in zip(p, (wide, deep)))
+        return M.f32(u * c - v * s + x), M.f32(u * s + v * c + y)
+    for p in was.polys:
+        mesh.add_poly(model.NavPoly(p.id, [put(v, gap) for v in p.vertices], p.neighbors))
+    return was, mesh, put, (far, size, gap)
+
+
+def moved(put, gap, ends):
+    """A portal put on a turned floor, each end moved on its own, but for one without a width."""
+    return (put(ends[0]),) * 2 if ends[0] == ends[1] else (put(ends[0], gap), put(ends[1], gap))
+
+
+def judge_angled(t, label, says, line, portals, straight, size, hair):
+    """`straight` has the start, the portals and the goal before the floor was turned and scaled by `size`."""
+    a, before, b = straight
+    best = size * float(truth.shortest_string(point(a), before, point(b))[0])
+    t.close(label, sum(map(math.dist, line, line[1:])) - best, hair / 2 * (len(before) + 2), "too long", says)
+    t.add(f"{label}: to each portal", wrong="" if truth.comes_within(line, portals, hair) else f"{line} passes one by", says=says)
+
+
+def rooms_in_a_row(rng, rules):
+    """A hall that is one polygon, with rooms of whole numbers side by side along two of its sides: most are open to it over their whole width,
+    and some to the next room."""
+    wide = rng.randint(3, 40)
+    mesh = model.NavMesh(rules)
+
+    def room(x0, y0, x1, y1, beside):
+        k = len(mesh.polys)
+        mesh.add_poly(model.NavPoly(k, [tuple(map(float, p)) for p in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))], beside))
+        for i in beside:
+            mesh.polys[i].neighbors.append(k)
+    room(0, 0, wide, 2, [])
+    for low, high in ((2, 6), (-4, 0)):
+        x, last = rng.randint(0, 2), None
+        while x < wide:
+            end = min(wide, x + rng.randint(1, rng.choice((4, 4, 20))))
+            room(x, low, end, high, [0] * (rng.random() < .75) + [last] * (last is not None and rng.random() < .6))
+            x, last = (end, len(mesh.polys) - 1) if rng.random() < .8 else (end + 1, None)
+    return mesh
+
+
+@sweep(4)
+def in_a_door(rng, rules, t):
+    """The same for an agent that stands in the door of a room beside a hall, or a hair in front of it, and goes to another room there, or comes
+    from one: the door is half a turn wide for it, or almost. What it is off by counts like a gap, so as much as borders may be apart is allowed."""
+    for _ in range(40):
+        was, mesh, put, (far, size, gap) = angled(rng, rules, rooms_in_a_row)
+        polys = exact_polys(was)
+        for _ in range(8 if len(was.polys[0].neighbors) > 1 else 0):
+            path, a, b = from_a_door(rng, was, mesh, size)
+            ends, portals, says = (put(a), put(b)), truth.corridor(polys, path), f"{far, size, gap}"
+            room = flat.border_slack([*ends, *(v for i in path for v in mesh.polys[i].vertices)]) + 4 * gap
+            judge_angled(t, "smooth_path in a door", f"{says} {path} {[p.vertices for p in mesh.polys]} {ends}", smooth.PathCorridor(path, *ends).smooth_path(mesh),
+                         [(put(p), put(r)) for p, r in portals], (a, portals, b), size, room)
+            straight = along(rng, [(point(a),) * 2, *portals, (point(b),) * 2])
+            gates = [moved(put, gap, ends) for ends in straight]
+            judge_angled(t, "funnel_portals in a door", f"{says} {gates}", smooth.funnel(gates, rules), gates[1:-1], (a, straight[1:-1], b), size, room)
+
+
+def from_a_door(rng, was, mesh, size):
+    """(path, a, b): a way over `rooms_in_a_row` from a place in the door of one room, or in front of it by up to twice what borders may be apart
+    on the floor `mesh` that it becomes, to another room, or the other way round."""
+    doors = was.polys[0].neighbors
+    path = rng.sample(doors, 1)
+    path += [0, rng.choice([j for j in doors if j != path[0]])]
+    while (more := [j for j in was.polys[path[-1]].neighbors if j not in path]) and rng.random() < .85:
+        path.append(rng.choice(more))
+    slack = flat.border_slack([v for i in path for v in mesh.polys[i].vertices]) / size
+    (x0, low), _, (x1, high), _ = was.polys[path[0]].vertices
+    off = slack * rng.choice((0, .2, .4, .6, .8, 1, 1.5, 2, 10.0 ** rng.uniform(-3, 0)))
+    a = (x0 + (x1 - x0) * rng.choice((.25, .5, .75, rng.random())), low + off if low > 0 else high - off)
+    b = beside_a_wall(rng, was.polys[path[-1]].vertices)
+    return (path, a, b) if rng.random() < .5 else (path[::-1], b, a)
+
+
+@sweep(4)
+def long_bends(rng, rules, t):
+    """The string along a road of hundreds of portals round a wide bend, there and back, of which one turns back by a hair: a door behind the road's end
+    in the same line, or a portal that is there twice. The truth is the shortest way along the corners of the inner wall. A hair that adds up from
+    portal to portal would show here. Then straight across halls that are cut into strips narrower than a hair."""
+    for _ in range(7):
+        sight = rng.choice((5, 40, 200, 500))
+        way, walls, says = bend(rng, 10.0 ** rng.uniform(1.5, 5), sight, int(min(rng.choice((300, 1000, 4000)), 20000 / sight + 1.2 * sight)))
+        best, room = truth.taut(walls), flat.border_slack([p for ends in way for p in ends])
+        for label, some in (("round a long bend", way), ("round a long bend, and back", [(r, p) for p, r in way[::-1]])):
+            line = smooth.funnel(some, rules)
+            t.close(label, sum(map(math.dist, line, line[1:])) - best, room, "too long", says)
+            t.add(f"{label}: to each portal", wrong="" if truth.comes_within(line, some, room) else "passes one by", says=says)
+    for case in range(60):
+        way, says = narrow_strips(rng, rng.randint(200, 1000) if case < 10 else rng.randint(4, 60))
+        line, room = smooth.funnel(way, rules), 2 * flat.border_slack([p for ends in way for p in ends])
+        t.close("across narrow strips", sum(map(math.dist, line, line[1:])) - math.dist(way[0][0], way[-1][0]), room, "too long", says)
+        t.add("across narrow strips: to each portal", wrong="" if truth.comes_within(line, way, room) else "passes one by", says=says)
+
+
+def bend(rng, radius, sight, many):
+    """(portals, corners, says): a road that is 4 wide round a bend, with up to `many` portals, of which one sees `sight` ahead; and the start, the
+    corners of its inner wall and the goal, in a frame in which that wall is on the left. Either the last portal is a door beside the road's end,
+    in one line with that, from a hall behind it into a room; or one is there twice, the second time back by a part of what borders may be apart."""
+    wide, turned, far, turn = 4.0, rng.choice((1, -1)), rng.choice((0, radius, 1e5)), rng.random() * math.tau
+    x, y, step = far * rng.uniform(-1, 1), far * rng.uniform(-1, 1), math.sqrt(8 * radius * wide) / sight
+    slack = flat.border_slack([(max(abs(x), abs(y), radius if radius > 1e3 else 0),)])
+    gap = slack * rng.choice((0, 0, .1))
+
+    def put(r, a, on=0.0):                                      # at the radius r and the angle a, and `on` further along the road there
+        return r * math.cos(a) - on * math.sin(a), r * math.sin(a) + on * math.cos(a)
+
+    def seen(p):
+        u, v = p[0] + rng.uniform(-gap, gap), turned * (p[1] + rng.uniform(-gap, gap))
+        return M.f32(u * math.cos(turn) - v * math.sin(turn) + x), M.f32(u * math.sin(turn) + v * math.cos(turn) + y)
+    angles = [k * step / radius for k in range(int(min(many, 1.5 * radius / step)) + 1)]
+    a, walls = put(radius + rng.uniform(0, wide), 0.0, -step), [put(radius, k) for k in angles]
+    gates = [(p, put(radius + wide, k)) for p, k in zip(walls, angles)]
+    if rng.random() < .5:
+        gates.append((put(radius - wide, angles[-1]), put(radius - 3 * wide, angles[-1])))
+        walls.append(gates[-1][0])
+        b = put(radius - 2 * wide, angles[-1], -rng.uniform(0, wide))
+    else:
+        k = rng.randrange(len(angles))
+        gates.insert(k + 1, (put(radius, angles[k], -rng.uniform(.01, .4) * slack), gates[k][1]))
+        b = put(radius + rng.uniform(0, wide), angles[-1], step)
+    way = [(seen(a),) * 2, *(tuple(map(seen, ends[::turned])) for ends in gates), (seen(b),) * 2]
+    return way, [a, *walls, b], f"{radius, step, len(angles), far, gap}"
+
+
+def narrow_strips(rng, n):
+    """(portals, says): straight through a hall that is cut into `n` strips, about as wide each as borders may be apart; one begins too early by a
+    part of that, and in some halls each corner is off by a part of it. The start and the goal are anywhere on its ends; some goals are near a
+    wall, so that the way there goes along the ends of the strips, but for a hair."""
+    far = rng.choice((0, 1e4, 1e5, 1e6))
+    slack = flat.border_slack([(far,)])
+    step = slack * rng.choice((.1, .2, .5, .8, .95, 1.1, 2))
+    wide = max(n * step * rng.choice((.2, 1, 3, 30)), 20 * slack)
+    gates = [((far + k * step, wide), (far + k * step, 0.0)) for k in range(1, n)]
+    k = rng.randrange(n - 1)
+    gates.insert(k + 1, ((gates[k][0][0] - rng.uniform(.1, .5) * slack, wide), gates[k][1]))
+    a, b = ((x, wide * rng.choice((0, 1, rng.random()))) for x in (far, far + n * step))
+    if rng.random() < .3:
+        a, b = (a[0], wide * rng.uniform(.2, .45)), (b[0], wide * rng.uniform(0, .05))
+    gap = slack * rng.choice((0, .1, .3))
+    gates = [tuple(tuple(c + rng.uniform(-gap, gap) for c in p) for p in ends) for ends in gates]
+    return [tuple(tuple(map(M.f32, p)) for p in ends) for ends in ((a, a), *gates, (b, b))], f"{far, step, wide, n, gap, a, b}"
+
+
+def to_an_end(t, gates, rules):
+    """The string that stops at the left end of a last portal with a width, from a point and from the left end of the portal behind that."""
+    for some in (gates, gates[1:]):
+        if len(some) > 1:
+            judge_line(t, "funnel_portals to a portal's end", f"{some}", smooth.funnel(some, rules), some[0][0], [(point(p), point(r)) for p, r in some[1:-1]], some[-1][0])
+
+
+def roaming(rng, mesh):
+    """A way from any polygon on, through none twice."""
+    path = [rng.randrange(len(mesh.polys))]
+    while (more := [j for j in mesh.polys[path[-1]].neighbors if j not in path]) and rng.random() < .85:
+        path.append(rng.choice(more))
+    return path
+
+
+def along(rng, gates):
+    """Portals with some of them there twice, and with a point of one between two."""
+    return [gates[0], *(q for p in gates[1:-1] for q in rng.choice([[p]] * 8 + [[p, p], [p, (p[0],) * 2], [(p[1],) * 2, p]])), gates[-1]]
+
+
+def board(rng, rules):
+    """Rooms of whole numbers beside each other, some of them cut into two triangles, with some of the doors between them shut."""
+    w, h, most, cut, shut = rng.randint(2, 6), rng.randint(1, 5), rng.randint(1, 4), rng.choice((0, .3, 1)), rng.choice((0, .3))
+    mesh, taken = model.NavMesh(rules), set()
+    for x, y in product(range(w), range(h)):
+        u, v = min(w, x + rng.randint(1, most)), min(h, y + rng.randint(1, most))
+        if (x, y) in taken or rng.random() < .07 and mesh.polys:
+            continue
+        if taken & {*product(range(x, u), range(y, v))}:
+            u, v = x + 1, y + 1
+        taken |= {*product(range(x, u), range(y, v))}
+        ring, k = [(4.0 * p, 4.0 * r) for p, r in ((x, y), (u, y), (u, v), (x, v))], rng.randrange(2)
+        ring = ring[k:] + ring[:k]
+        for part in (ring[:3], [ring[2], ring[3], ring[0]]) if rng.random() < cut else (ring,):
+            mesh.add_poly(model.NavPoly(len(mesh.polys), part))
+    polys = exact_polys(mesh)
+    for i, j in product(range(len(polys)), repeat=2):
+        if i < j and plane.border(polys[i].verts, polys[j].verts) and rng.random() >= shut:
+            mesh.polys[i].neighbors.append(j)
+            mesh.polys[j].neighbors.append(i)
+    return mesh
+
+
+def beside_a_wall(rng, verts):
+    """A point of a polygon of whole numbers: a corner, on a side, or a whole number inside or on the border."""
+    k = rng.randrange(len(verts))
+    if rng.random() < .5:
+        w = rng.choice((0, .25, .5, .75))
+        return tuple(a + w * (b - a) for a, b in zip(verts[k - 1], verts[k]))
+    spots = product(*(range(int(min(c)), int(max(c)) + 1) for c in zip(*verts)))
+    return rng.choice([tuple(map(float, p)) for p in spots if plane.contains([point(v) for v in verts], point(p))])
 
 
 @sweep(6)
@@ -829,6 +1369,7 @@ def sleeves(rng, rules, t):
         a, b, portals = put(a), put(b), [(put(p), put(r)) for p, r in portals]
         line = smooth.funnel([(a, a), *portals, (b, b)], rules)
         judge_line(t, "funnel_portals", f"{a} {portals} {b}", line, a, [(point(p), point(r)) for p, r in portals], b)
+        to_an_end(t, [(a, a), *portals], rules)
 
 
 def sleeve(rng, n, reach):
@@ -913,8 +1454,8 @@ def corridors(rng, rules, t):
             ends = plane.contains(polys[rest[-1]].verts, point(way.goal))
             t.add("a chain that ends at the goal", wrong="" if chain and ends else f"after {act}: {way.polys}, goal {way.goal}", says=says)
             if mended:
-                twice = len(set(rest)) < len(rest)
-                t.add("replan_local, no polygon twice", wrong=f"{rest}" if twice else "", says=says)
+                twice = len(set(way.polys)) < len(way.polys)
+                t.add("replan_local, no polygon twice", wrong=f"{way.polys}" if twice else "", says=says)
             if chain and ends and plane.contains(polys[rest[0]].verts, point(way.position)):
                 portals = truth.corridor(polys, rest)
                 line = way.smooth_path(mesh)
@@ -959,7 +1500,7 @@ def pushed_off(rng, rules, t):
         way.move_position(mesh, tuple(map(M.f32, flat.centroid(mesh.polys[rng.choice(beside)].vertices))))
         way.replan_local(mesh, way.current + 1)
         rest, says = way.polys[way.current:], f"{old} {way.polys} {shown(mesh, way.position, way.goal)}"
-        t.add("pushed off, no polygon twice", wrong=f"{rest}" if len(set(rest)) < len(rest) else "", says=says)
+        t.add("pushed off, no polygon twice", wrong=f"{way.polys}" if len(set(way.polys)) < len(way.polys) else "", says=says)
         judge_line(t, "pushed off, smooth_path", says, way.smooth_path(mesh), way.position, truth.corridor(polys, rest), way.goal)
 
 
@@ -980,6 +1521,25 @@ def pushed_back(rng, rules, t):
         rest = way.polys[way.current:]
         gaps = [(i, j) for i, j in zip(rest, rest[1:]) if j not in mesh.polys[i].neighbors]
         t.add("pushed back", wrong=f"{old} became {way.polys}, from {way.current} on with {gaps}" if gaps else "", says=shown(mesh, way.position))
+
+
+@sweep(3)
+def turned_round(rng, rules, t):
+    """An agent on its way finds the polygon ahead shut, and is to rejoin its way behind that: the new one often leads back first."""
+    for _ in range(150):
+        mesh = priced(rng, plan(rng, rules, FRAMES[0]), "unit")
+        for _ in range(6):
+            way = smooth.PathCorridor.find(mesh, spot(rng, mesh, 0), spot(rng, mesh, 0))
+            if not way or len(way.polys) < 4:
+                continue
+            old, k = list(way.polys), rng.randrange(1, len(way.polys) - 2)
+            way.move_position(mesh, tuple(map(M.f32, flat.centroid(mesh.polys[old[k]].vertices))))
+            mesh.set_poly_cost(old[k + 1], INF)
+            if way.replan_local(mesh, k + 2):
+                gaps = [(i, j) for i, j in zip(way.polys, way.polys[1:]) if j not in mesh.polys[i].neighbors]
+                says = f"{old} at {k} became {way.polys} at {way.current} {shown(mesh, way.position, way.goal)}"
+                t.add("turned round, no polygon twice", wrong=f"{way.polys}" if gaps or len(set(way.polys)) < len(way.polys) else "", says=says)
+            mesh.set_poly_cost(old[k + 1], 1.0)
 
 
 @sweep(4)
@@ -1031,10 +1591,11 @@ for rule, names in {
     "f64": "spots mesh_paths", "exact_signs": "outlines spots scales", "own_origin": "middles near_ties", "area_centroid": "mesh_paths",
     "zero_tests": "outlines spots chances sleeves simplified", "whole_outline": "odd_inputs tangled", "no_spikes": "patches heaps",
     "once_round": "tangled heaps",
-    "every_border": "mesh_paths carved", "cost_checked": "mesh_paths odd_inputs", "walk_to_links": "mesh_paths",
-    "nearest_end": "mesh_paths far_beside", "partial_charged": "mesh_paths", "overlap_blocks": "carved", "finite_only": "spots odd_inputs",
+    "every_border": "mesh_paths carved", "cost_checked": "mesh_paths odd_inputs", "costs_apart": "mesh_paths odd_inputs", "walk_to_links": "mesh_paths",
+    "nearest_end": "mesh_paths far_beside", "exact_places": "far_square as_near obstacles", "partial_charged": "mesh_paths", "overlap_blocks": "carved", "finite_only": "spots odd_inputs",
     "chances_held": "odd_inputs",
-    "on_the_mesh": "spots chances", "noise_room": "chances", "whole_border": "strung", "exact_border": "strung", "far_border": "crossings",
+    "on_the_mesh": "spots chances", "noise_room": "chances", "near_walls": "beside_walls along_walls", "folds_empty": "folded_flat", "whole_border": "strung", "exact_border": "strung", "far_border": "eroded",
     "once": "strung sleeves corridors", "loops_cut": "corridors pushed_off", "goal_kept": "corridors", "tail_met": "floors", "behind_led": "pushed_back",
+    "ends_in_line": "aligned", "line_by_hair": "at_an_angle in_a_door", "last_leg": "aligned sleeves", "behind_once": "turned_round",
 }.items():
     needs(rule, names)

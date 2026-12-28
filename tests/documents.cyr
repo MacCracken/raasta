@@ -1,0 +1,628 @@
+# documents.cyr — every type that has a JSON document, and what its reader promises: for the suite documents.tcyr and
+# the fuzzer json.fcyr.
+#
+# A row of the table has a type's functions and one document, as the type's writer writes it. A type of several forms
+# has a row for each, and one that reads a `null`, for an infinite cost or for no follower, has a document with one. The
+# values are others than a new record's, so one that is not read shows.
+# scripts/hygiene.sh requires a row for every `raasta_*_from_json` in src/, so a new type joins here with its reader.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/influence.cyr"
+include "src/incremental.cyr"
+include "src/batch.cyr"
+include "src/hpa.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh_carve.cyr"
+include "src/mesh_erode.cyr"
+include "src/smooth.cyr"
+include "src/smooth_round.cyr"
+include "src/corridor.cyr"
+include "src/mesh3d.cyr"
+include "src/tiled.cyr"
+include "src/multilayer.cyr"
+include "src/region_mesh.cyr"
+include "src/collider_nav.cyr"
+include "src/heightfield.cyr"
+include "src/voxel.cyr"
+include "src/steer.cyr"
+include "src/steer3d.cyr"
+include "src/blend.cyr"
+include "src/follow.cyr"
+include "src/agent.cyr"
+include "src/formation.cyr"
+include "src/rvo.cyr"
+include "src/crowd.cyr"
+include "src/debug_draw.cyr"
+include "src/soorat.cyr"
+
+# A row: the type's name; its record's bytes, or 0 for a value that is one word, which its writer takes as it is; its
+# reader and writer; its init and drop, or 0 for a record that owns nothing; the document and its length.
+struct DocRow { name: cstring; size; read; write; init; drop; text; len; }
+
+const DOC_ROWS = 96;               # that the table has room for
+const DOC_ROOM = 512;              # bytes, more than a record of any type has
+const DOC_TOKENS = 1024;           # that a document may be cut into
+const DOC_STRANGE = 24;            # tokens that doc_strange has
+
+var doc_table: i64[768];           # DOC_ROWS rows of 8 words
+var doc_rows = 0;
+var doc_code = 0;                  # what the reader answered in the last doc_judge, or the writer in the last doc_tight
+var doc_null = 0;                  # 1 when a document was read there that is written with a `null` and not read again
+
+var doc_once = 0;                  # 1 when doc_judge refuses a record one block, 0 when it refuses all that follow too
+var doc_granted = -1;              # in the first case, the blocks before the refused one, or -1 for no refusal
+var doc_owner = 0;                 # the Allocator of all records, over doc_alloc
+
+var doc_at: i64[DOC_TOKENS];       # where each token of the document in hand begins
+var doc_len: i64[DOC_TOKENS];      # and its bytes
+var doc_tokens = 0;
+
+# ── the table ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The address `p` as a row.
+#inline
+fn doc_row_at(p): *DocRow { return p; }
+
+# Row k.
+fn doc_row(k): *DocRow { return doc_row_at(&doc_table + k * sizeof(DocRow)); }
+
+# Adds a row. Its `text` has ' in the place of ", since no document holds one.
+fn doc_add(name: cstring, size, read, write, init, drop, text: cstring): i64 {
+    if (doc_rows == DOC_ROWS || size > DOC_ROOM) { return panic("tests/documents.cyr has no room for a row"); }
+    var d: *DocRow = doc_row(doc_rows);
+    d.name = name;
+    d.size = size;
+    d.read = read;
+    d.write = write;
+    d.init = init;
+    d.drop = drop;
+    d.len = strlen(text);
+    d.text = alloc(d.len + 1);
+    for (var k = 0; k <= d.len; k += 1) {
+        var c = load8(text + k);
+        if (c == 39) { c = 34; }
+        store8(d.text + k, c);
+    }
+    doc_rows = doc_rows + 1;
+    return 0;
+}
+
+# A type whose record owns nothing.
+fn doc_plain(name: cstring, size, read, write, text: cstring): i64 {
+    return doc_add(name, size, read, write, 0, 0, text);
+}
+
+# Another document of the last type.
+fn doc_also(text: cstring): i64 {
+    var d: *DocRow = doc_row(doc_rows - 1);
+    return doc_add(d.name, d.size, d.read, d.write, d.init, d.drop, text);
+}
+
+# A block of the freelist for a record; or 0, once, when doc_granted has run out. Where a large block is refused, a
+# smaller one after it may be given.
+fn doc_alloc(state, size): i64 {
+    if (doc_granted >= 0) {
+        doc_granted = doc_granted - 1;
+        if (doc_granted < 0) { return 0; }
+    }
+    return fl_alloc(size);
+}
+
+# Gives a block of doc_alloc back.
+fn doc_free(state, p): i64 { return fl_free(p); }
+
+# Paths, grids, the searches over them, and influence maps.
+fn doc_of_grids(): i64 {
+    doc_add("NavError", sizeof(RaastaError), &raasta_error_from_json, &raasta_error_to_json, &raasta_error_init,
+        &raasta_error_drop, "{'GridOverflow':{'width':5,'height':9223372036854775807}}");
+    doc_also("{'InvalidCellSize':{'value':-1.5}}");
+    doc_also("'EmptyMesh'");
+    doc_plain("PathStatus", 0, &raasta_path_status_from_json, &raasta_path_status_to_json, "'Partial'");
+    doc_plain("PathRequest", sizeof(RaastaPathRequest), &raasta_path_request_from_json, &raasta_path_request_to_json,
+        "{'start':[0.5,-1.0],'goal':[2.0,3.5]}");
+    doc_add("PathResult", sizeof(RaastaPathResult), &raasta_path_result_from_json, &raasta_path_result_to_json,
+        &raasta_path_result_init, &raasta_path_result_drop,
+        "{'status':'Found','waypoints':[[0.5,0.5],[3.5,4.5]],'length':5.0}");
+    doc_plain("GridPos", sizeof(RaastaGridPos), &raasta_grid_pos_from_json, &raasta_grid_pos_to_json,
+        "{'x':-2147483648,'y':7}");
+    doc_add("NavGrid", sizeof(RaastaNavGrid), &raasta_nav_grid_from_json, &raasta_nav_grid_to_json,
+        &raasta_nav_grid_init, &raasta_nav_grid_drop, "{'width':3,'height':2,'cell_size':0.5," +
+        "'walkable':[18446744073709551615],'costs':[1.0,null,2.5,0.5,1.0,1.0],'allow_diagonal':false}");
+    doc_plain("QueuedRequest", sizeof(RaastaQueuedRequest), &raasta_queued_request_from_json,
+        &raasta_queued_request_to_json,
+        "{'id':7,'start':{'x':1,'y':-2},'goal':{'x':3,'y':4},'priority':4294967295}");
+    doc_plain("IncrementalStatus", 0, &raasta_incremental_status_from_json, &raasta_incremental_status_to_json,
+        "'InProgress'");
+    doc_add("InfluenceMap", sizeof(RaastaInfluenceMap), &raasta_influence_map_from_json, &raasta_influence_map_to_json,
+        &raasta_influence_map_init, &raasta_influence_map_drop,
+        "{'width':2,'height':2,'cell_size':0.25,'values':[1.5,-0.0,-7.0,1e-45]}");
+    doc_plain("ClusterId", sizeof(RaastaClusterId), &raasta_cluster_id_from_json, &raasta_cluster_id_to_json,
+        "{'cx':1,'cy':4294967295}");
+    doc_add("Entrance", sizeof(RaastaEntrance), &raasta_entrance_from_json, &raasta_entrance_to_json,
+        &raasta_entrance_init, &raasta_entrance_drop,
+        "{'cells':[[{'x':1,'y':2},{'x':2,'y':2}]],'cluster_a':{'cx':0,'cy':3},'cluster_b':{'cx':1,'cy':3}}");
+    return 0;
+}
+
+# Meshes, flat and in space, their links and obstacles, corridors, tiles and layers.
+fn doc_of_meshes(): i64 {
+    doc_add("NavPoly", sizeof(RaastaNavPoly), &raasta_nav_poly_from_json, &raasta_nav_poly_to_json,
+        &raasta_nav_poly_init, &raasta_nav_poly_drop,
+        "{'id':4,'vertices':[[0.0,0.0],[1.0,0.0],[1.0,2.5]],'neighbors':[1,2],'cost':null,'layer':3}");
+    doc_add("AreaCostMultiplier", sizeof(RaastaAreaCostMultiplier), &raasta_area_cost_multiplier_from_json,
+        &raasta_area_cost_multiplier_to_json, &raasta_area_cost_multiplier_init, &raasta_area_cost_multiplier_drop,
+        "{'multipliers':[[1,2.5],[2,null]]}");
+    doc_add("NavQueryFilter", sizeof(RaastaNavQueryFilter), &raasta_nav_query_filter_from_json,
+        &raasta_nav_query_filter_to_json, &raasta_nav_query_filter_init, &raasta_nav_query_filter_drop,
+        "{'exclude':[1,4294967295],'include_only':[3]}");
+    doc_add("NavMesh", sizeof(RaastaNavMesh), &raasta_nav_mesh_from_json, &raasta_nav_mesh_to_json,
+        &raasta_nav_mesh_init, &raasta_nav_mesh_drop, "{'polys':[" +
+        "{'id':0,'vertices':[[0.0,0.0],[1.0,0.0],[1.0,1.0]],'neighbors':[1],'cost':1.0,'layer':0}," +
+        "{'id':1,'vertices':[[0.0,0.0],[1.0,1.0],[0.0,1.0]],'neighbors':[0],'cost':null,'layer':1}]}");
+    doc_plain("LinkType", 0, &raasta_link_type_from_json, &raasta_link_type_to_json, "'Ladder'");
+    doc_plain("OffMeshLink", sizeof(RaastaOffMeshLink), &raasta_off_mesh_link_from_json, &raasta_off_mesh_link_to_json,
+        "{'id':5,'start':[0.0,1.0],'end':[2.0,3.0],'start_poly':0,'end_poly':1,'cost':null,'bidirectional':true," +
+        "'link_type':'Jump','enabled':false}");
+    doc_plain("OffMeshLinkDesc", sizeof(RaastaOffMeshLinkDesc), &raasta_off_mesh_link_desc_from_json,
+        &raasta_off_mesh_link_desc_to_json, "{'start':[0.0,1.0],'end':[2.0,3.0],'start_poly':0,'end_poly':1," +
+        "'cost':null,'bidirectional':false,'link_type':'Door'}");
+    doc_add("OffMeshLinkRegistry", sizeof(RaastaOffMeshLinkRegistry), &raasta_off_mesh_link_registry_from_json,
+        &raasta_off_mesh_link_registry_to_json, &raasta_off_mesh_link_registry_init,
+        &raasta_off_mesh_link_registry_drop, "{'links':[{'id':0,'start':[0.0,1.0],'end':[2.0,3.0]," +
+        "'start_poly':0,'end_poly':1,'cost':null,'bidirectional':true,'link_type':'Teleport','enabled':true}]," +
+        "'next_id':1}");
+    doc_plain("CarveShape", sizeof(RaastaCarveShape), &raasta_carve_shape_from_json, &raasta_carve_shape_to_json,
+        "{'Rect':{'min':[0.0,-1.0],'max':[1.0,1.0]}}");
+    doc_also("{'Circle':{'center':[0.5,1.0],'radius':1.5}}");
+    doc_plain("CarvedObstacle", sizeof(RaastaCarvedObstacle), &raasta_carved_obstacle_from_json,
+        &raasta_carved_obstacle_to_json, "{'id':1,'shape':{'Circle':{'center':[0.0,0.5],'radius':1.0}}}");
+    doc_add("ObstacleCarver", sizeof(RaastaObstacleCarver), &raasta_obstacle_carver_from_json,
+        &raasta_obstacle_carver_to_json, &raasta_obstacle_carver_init, &raasta_obstacle_carver_drop,
+        "{'blocked':[0,7],'obstacles':[{'id':1,'shape':{'Rect':{'min':[0.0,0.0],'max':[1.0,2.0]}}}],'next_id':2}");
+    doc_plain("Portal", sizeof(RaastaPortal), &raasta_portal_from_json, &raasta_portal_to_json,
+        "{'left':[0.5,1.0],'right':[2.0,-3.0]}");
+    doc_add("PathCorridor", sizeof(RaastaPathCorridor), &raasta_path_corridor_from_json, &raasta_path_corridor_to_json,
+        &raasta_path_corridor_init, &raasta_path_corridor_drop,
+        "{'polys':[4,0,9],'position':[0.5,0.5],'goal':[2.5,1.0],'current_idx':1}");
+    doc_add("NavPoly3D", sizeof(RaastaNavPoly3D), &raasta_nav_poly_3d_from_json, &raasta_nav_poly_3d_to_json,
+        &raasta_nav_poly_3d_init, &raasta_nav_poly_3d_drop,
+        "{'id':0,'vertices':[[0.0,0.5,0.0],[1.0,0.0,0.0],[1.0,0.0,1.0]],'neighbors':[1],'cost':null}");
+    doc_add("NavMesh3D", sizeof(RaastaNavMesh3D), &raasta_nav_mesh_3d_from_json, &raasta_nav_mesh_3d_to_json,
+        &raasta_nav_mesh_3d_init, &raasta_nav_mesh_3d_drop,
+        "{'polys':[{'id':0,'vertices':[[0.0,0.5,0.0],[1.0,0.0,0.0],[1.0,0.0,1.0]],'neighbors':[2],'cost':null}]}");
+    doc_plain("TileCoord", sizeof(RaastaTileCoord), &raasta_tile_coord_from_json, &raasta_tile_coord_to_json,
+        "{'x':2147483647,'y':-2}");
+    doc_plain("GlobalPolyId", sizeof(RaastaGlobalPolyId), &raasta_global_poly_id_from_json,
+        &raasta_global_poly_id_to_json, "{'tile':{'x':1,'y':-2},'local':3}");
+    doc_add("NavTile", sizeof(RaastaNavTile), &raasta_nav_tile_from_json, &raasta_nav_tile_to_json,
+        &raasta_nav_tile_init, &raasta_nav_tile_drop, "{'mesh':{'polys':[{'id':0," +
+        "'vertices':[[0.0,0.0],[1.0,0.0],[1.0,1.0]],'neighbors':[],'cost':null,'layer':0}]},'origin':[10.0,-10.0]}");
+    doc_add("TiledNavMesh", sizeof(RaastaTiledNavMesh), &raasta_tiled_nav_mesh_from_json,
+        &raasta_tiled_nav_mesh_to_json, &raasta_tiled_nav_mesh_init, &raasta_tiled_nav_mesh_drop,
+        "{'tile_size':1.5,'tiles':[[{'x':0,'y':0},{'mesh':{'polys':[]},'origin':[0.0,0.0]}],[{'x':1,'y':0}," +
+        "{'mesh':{'polys':[{'id':0,'vertices':[[1.0,0.0],[2.0,0.0],[2.0,1.0]],'neighbors':[],'cost':null," +
+        "'layer':0}]},'origin':[1.0,0.0]}]],'connections':[{'from':{'tile':{'x':0,'y':0},'local':0}," +
+        "'to':{'tile':{'x':1,'y':0},'local':0},'cost':1.5}]}");
+    doc_plain("LayeredPolyId", sizeof(RaastaLayeredPolyId), &raasta_layered_poly_id_from_json,
+        &raasta_layered_poly_id_to_json, "{'layer':1,'poly':2}");
+    doc_plain("LayerConnection", sizeof(RaastaLayerConnection), &raasta_layer_connection_from_json,
+        &raasta_layer_connection_to_json,
+        "{'from':{'layer':1,'poly':2},'to':{'layer':2,'poly':0},'cost':null,'bidirectional':true}");
+    doc_add("MultiLayerNavMesh", sizeof(RaastaMultiLayerNavMesh), &raasta_multi_layer_nav_mesh_from_json,
+        &raasta_multi_layer_nav_mesh_to_json, &raasta_multi_layer_nav_mesh_init, &raasta_multi_layer_nav_mesh_drop,
+        "{'layers':{'0':{'polys':[]},'3':{'polys':[{'id':0,'vertices':[[0.0,0.0],[1.0,0.0],[1.0,1.0]]," +
+        "'neighbors':[],'cost':1.0,'layer':0}]}},'connections':[{'from':{'layer':0,'poly':0}," +
+        "'to':{'layer':3,'poly':0},'cost':null,'bidirectional':false}]}");
+    return 0;
+}
+
+# Baking and volumes; steering, agents and crowds.
+fn doc_of_motion(): i64 {
+    doc_add("ColliderShape", sizeof(RaastaColliderShape), &raasta_collider_shape_from_json,
+        &raasta_collider_shape_to_json, &raasta_collider_shape_init, &raasta_collider_shape_drop,
+        "{'ConvexPoly':{'vertices':[[0.0,0.0],[1.0,0.0],[0.0,1.5]]}}");
+    doc_also("{'Circle':{'center':[0.5,1.0],'radius':1.5}}");
+    doc_also("{'Aabb':{'min':[0.0,-1.0],'max':[1.0,1.0]}}");
+    doc_plain("ColliderNavConfig", sizeof(RaastaColliderNavConfig), &raasta_collider_nav_config_from_json,
+        &raasta_collider_nav_config_to_json, "{'cell_size':0.5,'agent_radius':0.4,'min_region_area':4}");
+    doc_plain("HeightSpan", sizeof(RaastaHeightSpan), &raasta_height_span_from_json, &raasta_height_span_to_json,
+        "{'min_y':0,'max_y':3,'walkable':true,'top':2.5}");
+    doc_plain("HeightfieldConfig", sizeof(RaastaHeightfieldConfig), &raasta_heightfield_config_from_json,
+        &raasta_heightfield_config_to_json, "{'cell_size':0.3,'cell_height':0.2,'max_slope':0.7,'agent_height':2.0," +
+        "'agent_radius':0.6,'min_region_area':8,'max_climb':0.5}");
+    doc_add("Heightfield", sizeof(RaastaHeightfield), &raasta_heightfield_from_json, &raasta_heightfield_to_json,
+        &raasta_heightfield_init, &raasta_heightfield_drop,
+        "{'width':2,'depth':1,'origin':[0.0,-1.0,0.5],'cell_size':1.0,'cell_height':0.5,'spans':[" +
+        "[{'min_y':0,'max_y':2,'walkable':true,'top':1.5},{'min_y':5,'max_y':6,'walkable':false}],[]]}");
+    doc_plain("VoxelPos", sizeof(RaastaVoxelPos), &raasta_voxel_pos_from_json, &raasta_voxel_pos_to_json,
+        "{'x':1,'y':-2,'z':3}");
+    doc_add("NavVolume", sizeof(RaastaNavVolume), &raasta_nav_volume_from_json, &raasta_nav_volume_to_json,
+        &raasta_nav_volume_init, &raasta_nav_volume_drop,
+        "{'width':2,'height':1,'depth':2,'cell_size':0.5,'navigable':[15],'costs':[1.0,0.5,null,1.0]}");
+    doc_plain("Obstacle", sizeof(RaastaObstacle), &raasta_obstacle_from_json, &raasta_obstacle_to_json,
+        "{'center':[1.5,2.0],'radius':3.0}");
+    doc_plain("SteerBehavior", sizeof(RaastaSteerBehavior), &raasta_steer_behavior_from_json,
+        &raasta_steer_behavior_to_json, "{'Seek':{'target':[1.5,2.0]}}");
+    doc_also("{'Flee':{'target':[1.5,2.0]}}");
+    doc_also("{'Arrive':{'target':[1.5,2.0],'slow_radius':5.0}}");
+    doc_plain("SteerOutput", sizeof(RaastaSteerOutput), &raasta_steer_output_from_json, &raasta_steer_output_to_json,
+        "{'velocity':[1.5,-2.0]}");
+    doc_plain("SteerBehavior3D", sizeof(RaastaSteerBehavior3D), &raasta_steer_behavior_3d_from_json,
+        &raasta_steer_behavior_3d_to_json, "{'Seek':{'target':[1.5,2.0,3.0]}}");
+    doc_also("{'Flee':{'target':[1.5,2.0,3.0]}}");
+    doc_also("{'Arrive':{'target':[1.5,2.0,3.0],'slow_radius':5.0}}");
+    doc_plain("SteerOutput3D", sizeof(RaastaSteerOutput3D), &raasta_steer_output_3d_from_json,
+        &raasta_steer_output_3d_to_json, "{'velocity':[1.5,-2.0,3.0]}");
+    doc_plain("WeightedSteer", sizeof(RaastaWeightedSteer), &raasta_weighted_steer_from_json,
+        &raasta_weighted_steer_to_json, "{'output':{'velocity':[1.5,2.0]},'weight':0.5}");
+    doc_plain("PrioritizedSteer", sizeof(RaastaPrioritizedSteer), &raasta_prioritized_steer_from_json,
+        &raasta_prioritized_steer_to_json, "{'output':{'velocity':[1.5,2.0]},'priority':3,'weight':0.5}");
+    doc_add("PathFollower", sizeof(RaastaPathFollower), &raasta_path_follower_from_json, &raasta_path_follower_to_json,
+        &raasta_path_follower_init, &raasta_path_follower_drop,
+        "{'waypoints':[[1.5,2.0],[3.0,4.0]],'current':1,'arrival_threshold':0.5,'slow_radius':1.0}");
+    doc_add("Agent", sizeof(RaastaAgent), &raasta_agent_from_json, &raasta_agent_to_json, &raasta_agent_init,
+        &raasta_agent_drop, "{'position':[0.1,2.0],'velocity':[1.0,0.0],'max_speed':5.0,'max_force':10.0," +
+        "'follower':{'waypoints':[[1.5,2.0],[3.0,4.0]],'current':1,'arrival_threshold':0.5,'slow_radius':1.0}}");
+    doc_also("{'position':[0.1,2.0],'velocity':[1.0,0.0],'max_speed':5.0,'max_force':10.0,'follower':null}");
+    doc_add("FormationShape", sizeof(RaastaFormationShape), &raasta_formation_shape_from_json,
+        &raasta_formation_shape_to_json, &raasta_formation_shape_init, &raasta_formation_shape_drop,
+        "{'Custom':{'offsets':[[1.0,2.0],[-3.0,4.0]]}}");
+    doc_also("{'Line':{'spacing':1.5}}");
+    doc_also("{'Wedge':{'spacing':2.0,'angle':0.5}}");
+    doc_also("{'Circle':{'radius':3.0}}");
+    doc_also("{'Grid':{'spacing':2.0,'columns':3}}");
+    doc_add("Formation", sizeof(RaastaFormation), &raasta_formation_from_json, &raasta_formation_to_json,
+        &raasta_formation_init, &raasta_formation_drop,
+        "{'shape':{'Custom':{'offsets':[[1.0,2.0]]}},'leader_position':[1.0,2.0],'leader_forward':[0.0,1.0]}");
+    doc_plain("HalfPlane", sizeof(RaastaHalfPlane), &raasta_half_plane_from_json, &raasta_half_plane_to_json,
+        "{'point':[0.0,1.0],'normal':[2.0,3.0]}");
+    doc_plain("RvoAgent", sizeof(RaastaRvoAgent), &raasta_rvo_agent_from_json, &raasta_rvo_agent_to_json,
+        "{'position':[0.1,2.0],'velocity':[1.0,0.0],'preferred_velocity':[1.0,-1.0],'radius':0.5,'max_speed':2.0}");
+    return 0;
+}
+
+# What is drawn.
+fn doc_of_drawings(): i64 {
+    doc_plain("DebugLine", sizeof(RaastaDebugLine), &raasta_debug_line_from_json, &raasta_debug_line_to_json,
+        "{'start':[0.0,1.0],'end':[2.0,3.0],'color':[1.0,0.0,0.5,1.0]}");
+    doc_plain("DebugPoint", sizeof(RaastaDebugPoint), &raasta_debug_point_from_json, &raasta_debug_point_to_json,
+        "{'position':[0.0,1.0],'color':[1.0,0.0,0.5,1.0]}");
+    doc_add("DebugDraw", sizeof(RaastaDebugDraw), &raasta_debug_draw_from_json, &raasta_debug_draw_to_json,
+        &raasta_debug_draw_init, &raasta_debug_draw_drop,
+        "{'lines':[{'start':[0.0,1.0],'end':[2.0,3.0],'color':[1.0,0.0,0.5,1.0]}]," +
+        "'points':[{'position':[0.0,1.0],'color':[1.0,0.0,0.5,1.0]}]}");
+    doc_add("NavMeshWireframe", sizeof(RaastaNavMeshWireframe), &raasta_nav_mesh_wireframe_from_json,
+        &raasta_nav_mesh_wireframe_to_json, &raasta_nav_mesh_wireframe_init, &raasta_nav_mesh_wireframe_drop,
+        "{'edges':[[[0.0,0.0,0.5],[1.0,0.0,0.5]]],'poly_count':1}");
+    doc_add("PathVisualization", sizeof(RaastaPathVisualization), &raasta_path_visualization_from_json,
+        &raasta_path_visualization_to_json, &raasta_path_visualization_init, &raasta_path_visualization_drop,
+        "{'waypoints':[[0.0,0.0,0.5],[1.0,0.0,0.5]],'costs':[0.0,1.0],'total_cost':1.0}");
+    doc_add("FlowFieldVisualization", sizeof(RaastaFlowFieldVisualization), &raasta_flow_field_visualization_from_json,
+        &raasta_flow_field_visualization_to_json, &raasta_flow_field_visualization_init,
+        &raasta_flow_field_visualization_drop,
+        "{'directions':[[0.0,1.0]],'dimensions':[1,1],'cell_size':0.5,'origin':[0.0,-1.0]}");
+    doc_add("CrowdVisualization", sizeof(RaastaCrowdVisualization), &raasta_crowd_visualization_from_json,
+        &raasta_crowd_visualization_to_json, &raasta_crowd_visualization_init, &raasta_crowd_visualization_drop,
+        "{'positions':[[0.0,0.0,0.5]],'velocities':[[1.0,0.0]],'radii':[0.5]}");
+    doc_add("HpaOverlay", sizeof(RaastaHpaOverlay), &raasta_hpa_overlay_from_json, &raasta_hpa_overlay_to_json,
+        &raasta_hpa_overlay_init, &raasta_hpa_overlay_drop,
+        "{'clusters':[[0.0,0.0,1.0,1.5]],'connections':[[0,1]]}");
+    return 0;
+}
+
+# Fills the table. Returns the number of rows, which the suite states and scripts/hygiene.sh counts.
+fn doc_fill(): i64 {
+    doc_owner = allocator_new(&doc_alloc, 0, &doc_free, 0, 0);
+    doc_of_grids();
+    doc_of_meshes();
+    doc_of_motion();
+    doc_of_drawings();
+    return doc_rows;
+}
+
+# ── what a reader and a writer promise ──────────────────────────────────────────────────────────────────────────────
+
+# Appends the value at `rec` as row `d`'s writer writes it.
+fn doc_write(d: *DocRow, rec, out: *RaastaBuf): i64 {
+    if (d.size == 0) { return fncall2(d.write, load64(rec), out); }
+    return fncall2(d.write, rec, out);
+}
+
+# Makes the DOC_ROOM bytes at `rec` a new record of row `d`'s type, over the same byte everywhere.
+fn doc_blank(d: *DocRow, rec): i64 {
+    memset(rec, 0x5A, DOC_ROOM);
+    if (d.init != 0) { fncall2(d.init, rec, doc_owner); }
+    return 0;
+}
+
+# 1 when both hold the same bytes.
+fn doc_same(a: *RaastaBuf, b: *RaastaBuf): i64 {
+    if (a.len != b.len) { return 0; }
+    return a.len == 0 || memeq(a.ptr, b.ptr, a.len) == 1;
+}
+
+# 1 when `b` ends with `s`.
+fn doc_ends(b: *RaastaBuf, s: cstring): i64 {
+    var n = strlen(s);
+    if (b.len < n) { return 0; }
+    return memeq(b.ptr + b.len - n, s, n) == 1;
+}
+
+# 1 when `null` stands among the `n` bytes at `p`.
+fn doc_has_null(p, n): i64 {
+    for (var k = 0; k + 4 <= n; k += 1) {
+        if (load8(p + k) == 110 && memeq(p + k, "null", 4) == 1) { return 1; }
+    }
+    return 0;
+}
+
+# 1 when a document of row `d`'s type has a `null`.
+fn doc_takes_null(d: *DocRow): i64 {
+    for (var k = 0; k < doc_rows; k += 1) {
+        var other: *DocRow = doc_row(k);
+        if (other.read == d.read && doc_has_null(other.text, other.len) == 1) { return 1; }
+    }
+    return 0;
+}
+
+# `said`, or `what` when nothing was said yet and it does not hold.
+fn doc_first(said: cstring, held, what: cstring): cstring {
+    if (held == 1 || load8(said) != 0) { return said; }
+    return what;
+}
+
+# The address `p` as a grid.
+#inline
+fn doc_grid_at(p): *RaastaNavGrid { return p; }
+
+# The address `p` as an influence map.
+#inline
+fn doc_map_at(p): *RaastaInfluenceMap { return p; }
+
+# The address `p` as a volume.
+#inline
+fn doc_volume_at(p): *RaastaNavVolume { return p; }
+
+# 1 when the grid, map or volume that was read into `rec` has all that its cells need: a number and a bit for each, and
+# for a map a size that is finite, since its reader makes one of an infinity. 1 for every other type.
+fn doc_whole(d: *DocRow, rec): i64 {
+    if (d.read == &raasta_nav_grid_from_json) {
+        var g: *RaastaNavGrid = doc_grid_at(rec);
+        var cells = g.width * g.height;
+        return g.costs.len == cells && g.walkable.len == (cells + 63) >> 6;
+    }
+    if (d.read == &raasta_influence_map_from_json) {
+        var m: *RaastaInfluenceMap = doc_map_at(rec);
+        var size: f64 = m.cell_size;
+        return m.values.len == m.width * m.height && f64_is_finite(size) != 0;
+    }
+    if (d.read == &raasta_nav_volume_from_json) {
+        var v: *RaastaNavVolume = doc_volume_at(rec);
+        var voxels = v.width * v.height * v.depth;
+        return v.costs.len == voxels && v.navigable.len == (voxels + 63) >> 6;
+    }
+    return 1;
+}
+
+# Writes the value at `rec` as row `d`'s writer does, behind a text, where there are `room` bytes for it and `spare`
+# blocks of memory. Returns "" when that adds the bytes of `whole`, which is the value written with memory enough, or
+# is refused for want of memory and adds nothing; or what is wrong. Puts the writer's answer into doc_code.
+fn doc_tight(d: *DocRow, rec, whole: *RaastaBuf, room, spare): cstring {
+    var out: RaastaBuf;
+    raasta_buf_init(&out, 0);
+    var ready = _raasta_buf_reserve(&out, 4 + room, 1) | _raasta_buf_cstr(&out, "kept");
+    var said: cstring = doc_first("", ready == RAASTA_ERR_NONE, "there is memory for a text");
+    out.cap = 4 + room;                        # the block may have more
+    fl_fail_after(spare);
+    doc_code = doc_write(d, rec, &out);
+    fl_fail_after(-1);
+    if (doc_code == RAASTA_ERR_NONE) {
+        var same = out.len == 4 + whole.len && memeq(out.ptr + 4, whole.ptr, whole.len) == 1;
+        said = doc_first(said, same, "what is written with little memory is whole");
+    } else {
+        said = doc_first(said, doc_code == RAASTA_ERR_OUT_OF_MEMORY, "a value is refused for want of memory alone");
+        said = doc_first(said, out.len == 4, "a refused text is not begun");
+    }
+    said = doc_first(said, memeq(out.ptr, "kept", 4) == 1, "the text before stays");
+    raasta_buf_drop(&out);
+    return said;
+}
+
+# Writes the value at `rec`, which row `d`'s reader has just read from `n` bytes, also with room for a part of it, reads
+# that again and writes it again. Returns "" when it is the same, or what is wrong. A number past the f32s is written as
+# `null`, and only a cost is read from that: every other is refused as no number, and for no other reason.
+fn doc_again(d: *DocRow, rec, n): cstring {
+    var other[DOC_ROOM];
+    var err: RaastaError;
+    var a: RaastaBuf;
+    var b: RaastaBuf;
+    raasta_error_init(&err, 0);
+    raasta_buf_init(&a, 0);
+    raasta_buf_init(&b, 0);
+    var said: cstring = doc_first("", doc_whole(d, rec), "what its cells need");
+    said = doc_first(said, doc_write(d, rec, &a) == RAASTA_ERR_NONE, "what was read is written");
+    var tight: cstring = doc_tight(d, rec, &a, n % (a.len + 1), 0);
+    said = doc_first(said, load8(tight) == 0, tight);
+    doc_blank(d, &other);
+    var e = fncall4(d.read, &other, a.ptr, a.len, &err);
+    var null = doc_has_null(a.ptr, a.len);
+    if (e == RAASTA_ERR_NONE) {
+        said = doc_first(said, null == 0 || doc_takes_null(d) == 1, "no number is read from a null");
+        said = doc_first(said, doc_write(d, &other, &b) == RAASTA_ERR_NONE && doc_same(&a, &b) == 1,
+            "what is written is read as the same");
+        if (d.drop != 0) { fncall1(d.drop, &other); }
+    } else {
+        var endless = null == 1 && doc_ends(_raasta_error_msg(&err), "expected a number") == 1;
+        said = doc_first(said, endless && e == RAASTA_ERR_DESERIALIZE, "what is written is read");
+        doc_null = 1;
+    }
+    raasta_error_drop(&err);
+    raasta_buf_drop(&a);
+    raasta_buf_drop(&b);
+    return said;
+}
+
+# Reads the `n` bytes at `p` with memory enough, after row `d`'s reader answered `e` with little and left `rec`. Returns
+# "" when the answer and what was read are the same, or what is wrong.
+fn doc_plenty(d: *DocRow, p, n, e, rec): cstring {
+    var other[DOC_ROOM];
+    var a: RaastaBuf;
+    var b: RaastaBuf;
+    raasta_buf_init(&a, 0);
+    raasta_buf_init(&b, 0);
+    doc_blank(d, &other);
+    var said: cstring = doc_first("", fncall4(d.read, &other, p, n, 0) == e, "no other answer depends on memory");
+    if (e == RAASTA_ERR_NONE && load8(said) == 0) {
+        var ready = doc_write(d, rec, &a) | doc_write(d, &other, &b);
+        said = doc_first(said, ready == RAASTA_ERR_NONE && doc_same(&a, &b) == 1,
+            "what is read with little memory is whole");
+    }
+    if (d.drop != 0) { fncall1(d.drop, &other); }
+    raasta_buf_drop(&a);
+    raasta_buf_drop(&b);
+    return said;
+}
+
+# Has row `d`'s reader read the `n` bytes at `p` over a record that holds the row's own document, or over any bytes
+# where a record owns nothing. After `spare` blocks memory is refused; with doc_once only the record's blocks count, and
+# only one is refused; for -1 none is. Returns "", or the first promise that is broken, and puts the reader's answer
+# into doc_code.
+#
+# After a refusal the record, what it owns and the number of blocks are as they were. The caller's error has the code
+# and a reason, which may be missing only where there is no memory for it either. A document that is read is no error,
+# nothing is written behind the record, and what the record held before is freed. With little memory a reader either
+# refuses for want of it, or does what it does with enough. The program calls fl_poison_enable first, or no block is
+# counted.
+fn doc_judge(d: *DocRow, p, n, spare): cstring {
+    var rec[DOC_ROOM];
+    var was[DOC_ROOM];
+    var err: RaastaError;
+    var before: RaastaBuf;
+    var after: RaastaBuf;
+    var said: cstring = "";
+    var blocks = fl_live_count();
+    raasta_error_init(&err, 0);
+    raasta_buf_init(&before, 0);
+    raasta_buf_init(&after, 0);
+    doc_null = 0;
+    doc_blank(d, &rec);
+    if (d.init != 0) {
+        var ready = fncall4(d.read, &rec, d.text, d.len, 0) | doc_write(d, &rec, &before);
+        said = doc_first(said, ready == RAASTA_ERR_NONE, "the row's own document is read");
+    }
+    memcpy(&was, &rec, DOC_ROOM);
+    var held = fl_live_count();
+    if (doc_once == 1) { doc_granted = spare; } else { fl_fail_after(spare); }
+    var e = fncall4(d.read, &rec, p, n, &err);
+    fl_fail_after(-1);
+    doc_granted = -1;
+    if (e == RAASTA_ERR_NONE) {
+        var size = d.size;
+        if (size == 0) { size = 8; }
+        said = doc_first(said, err.code == RAASTA_ERR_NONE && err.msg.ptr == 0, "a document that is read is no error");
+        said = doc_first(said, memeq(&rec + size, &was + size, DOC_ROOM - size) == 1, "only the record is written");
+        if (load8(said) == 0) { said = doc_again(d, &rec, n); }
+    } else {
+        var why = e == RAASTA_ERR_DESERIALIZE || (e == RAASTA_ERR_OUT_OF_MEMORY && spare >= 0);
+        said = doc_first(said, why, "a refusal is for the document, or for want of memory");
+        said = doc_first(said, err.code == e, "a refusal's code is in the error");
+        said = doc_first(said, err.msg.len > 0 || (spare >= 0 && doc_once == 0), "a refusal has a reason");
+        said = doc_first(said, memeq(&rec, &was, DOC_ROOM) == 1, "a refused document leaves the record");
+        said = doc_first(said, fl_live_count() == held + (err.msg.ptr != 0), "a refused document leaves no block");
+        if (d.init != 0) {
+            var kept = doc_write(d, &rec, &after) == RAASTA_ERR_NONE && doc_same(&before, &after) == 1;
+            said = doc_first(said, kept, "a refused document leaves what the record owns");
+        }
+    }
+    if (load8(said) == 0 && spare >= 0 && e != RAASTA_ERR_OUT_OF_MEMORY) { said = doc_plenty(d, p, n, e, &rec); }
+    if (d.drop != 0) { fncall1(d.drop, &rec); }
+    raasta_error_drop(&err);
+    raasta_buf_drop(&before);
+    raasta_buf_drop(&after);
+    doc_code = e;
+    return doc_first(said, fl_live_count() == blocks, "every block is given back");
+}
+
+# ── a document in tokens ────────────────────────────────────────────────────────────────────────────────────────────
+
+# 1 for one of JSON's six marks, which are tokens by themselves.
+fn doc_mark(c): i64 { return c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 58; }
+
+# Cuts the document of row `d` into its tokens.
+fn doc_cut(d: *DocRow): i64 {
+    var k = 0;
+    doc_tokens = 0;
+    while (k < d.len) {
+        var from = k;
+        k = k + 1;
+        if (doc_mark(load8(d.text + from)) == 0) {
+            while (k < d.len && doc_mark(load8(d.text + k)) == 0) { k = k + 1; }
+        }
+        doc_at[doc_tokens] = d.text + from;
+        doc_len[doc_tokens] = k - from;
+        doc_tokens = doc_tokens + 1;
+    }
+    return doc_tokens;
+}
+
+# Makes token k the text `s`.
+fn doc_put(k, s: cstring): i64 {
+    doc_at[k] = s;
+    doc_len[k] = strlen(s);
+    return 0;
+}
+
+# One of DOC_STRANGE tokens that belong in few places, the first six of different kinds.
+fn doc_strange(k): cstring {
+    match k {
+        0 => { return "null"; }
+        1 => { return "-1"; }
+        2 => { return "1.5"; }
+        3 => { return "1e39"; }
+        4 => { return "\"x\""; }
+        5 => { return "[]"; }
+        6 => { return "{}"; }
+        7 => { return "true"; }
+        8 => { return "0"; }
+        9 => { return "-0.0"; }
+        10 => { return "1e999"; }
+        11 => { return "1e-46"; }
+        12 => { return "2147483648"; }
+        13 => { return "-2147483649"; }
+        14 => { return "4294967296"; }
+        15 => { return "9223372036854775808"; }
+        16 => { return "18446744073709551616"; }
+        17 => { return "[1,2]"; }
+        18 => { return "[1,2,3]"; }
+        19 => { return "[[]]"; }
+        20 => { return "\"Circle\""; }
+        21 => { return "\"\\ud800\""; }
+        22 => { return "{\"a\":1,\"a\":[]}"; }
+        _ => { return " \t\r\n"; }
+    }
+    return "";
+}
+
+# Writes the tokens to `buf`, of `cap` bytes, one after another as far as they fit. Returns their bytes.
+fn doc_join(buf, cap): i64 {
+    var n = 0;
+    for (var k = 0; k < doc_tokens; k += 1) {
+        if (n + doc_len[k] > cap) { return n; }
+        memcpy(buf + n, doc_at[k], doc_len[k]);
+        n = n + doc_len[k];
+    }
+    return n;
+}

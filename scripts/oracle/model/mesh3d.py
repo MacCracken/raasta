@@ -44,6 +44,8 @@ def newell(verts, rules=PORT):
         for a, b in zip(verts[1:], verts[2:]):
             n, s = cross(minus(a, verts[0], e), minus(b, verts[0], e), e)
             total, sizes = tuple(e(x + y) for x, y in zip(total, n)), tuple(x + y for x, y in zip(sizes, s))
+        if rules.folds_empty and sum(sizes) < inf and all(abs(x) <= NOISE * s for x, s in zip(total, sizes)):
+            total = (0.0, 0.0, 0.0)                             # what rounding left of a ring that runs there and back
     return total, sizes
 
 
@@ -263,7 +265,10 @@ class NavMesh3D(NavMesh):
             for s in sizes:
                 total = e(total + s)
             return total
-        areas = [added(fan(p.vertices)) if p in whole else 0.0 for p in self.polys]
+
+        def area(verts):
+            return e(size_of(newell(verts, rules)[0], e) * 0.5) if rules.folds_empty else added(fan(verts))
+        areas = [area(p.vertices) if p in whole else 0.0 for p in self.polys]
         total = added(areas)
         if not total > least:
             return None
@@ -273,7 +278,7 @@ class NavMesh3D(NavMesh):
             sizes = fan(verts)
             if not areas[k] > least:
                 return verts[0]
-            target = e(u * areas[k])
+            target = e(u * added(sizes))
             m, before = _pick(sizes, target, e)
             u = min(max(e(e(target - before) / sizes[m]), 0.0), 1.0) if sizes[m] else 1.0
         if e(u + v) > 1.0:

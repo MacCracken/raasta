@@ -1,8 +1,8 @@
 """The golden module `mesh_search`: the paths over a mesh (mesh.rs), plain, partial, with an agent's factors, with a filter, over off-mesh links
 and on some layers.
 
-The answers are the model's (model/mesh.py), which `sweep.py --only mesh/` holds to the truth: `mesh_paths`, `near_ties`, `far_beside` and
-`odd_inputs`. A mesh is its bytes, as in `mesh`. The row asks for several paths over it, and their starts and goals are a text of points in pairs;
+The answers are the model's (model/mesh.py), which `sweep.py --only mesh/` holds to the truth: `mesh_paths`, `near_ties`, `far_beside`,
+`far_square`, `as_near` and `odd_inputs`. A mesh is its bytes, as in `mesh`. The row asks for several paths over it, and their starts and goals are a text of points in pairs;
 the paths are one text, the ids with commas and the paths with semicolons between them, in which `-` stands for no path.
 
 Many of the meshes are lattices, on which many paths cost the same, or would but for how each sum is rounded: which of them is the answer shows the
@@ -203,11 +203,34 @@ def close(m, rng):
         O.add(reg, (a, b), (4.0 + c, 2.0 + d), 0, 1, cost, False)
         O.add(reg, (c, d), (4.0 + a, -2.0 + b), 0, 2, cost, False)
         asked(m, rng, mesh, [((0.0, 0.0), (8.0, 0.0))], "two links", ("with_links",), links=reg)
+    for _ in range(24):                                         # so many links that a polygon has several, some of them of one cost, to itself, or there twice
+        mesh, reg = lattice(rng, 5, 4, gone=.1), model.LinkRegistry()
+        n = len(mesh.polys)
+        for p in mesh.polys:
+            p.neighbors = [j for j in p.neighbors if rng.random() < .3]
+        for _ in range(rng.choice((20, 60))):
+            i, j = rng.randrange(n), rng.randrange(n)
+            O.add(reg, *(tuple(M.f32(sum(c) / 4) for c in zip(*mesh.polys[k].vertices)) for k in (i, j)), i, rng.choice((j, j, j, j, j, i, n)), rng.choice((0.0, 1.0, 1.0, 2.0)), rng.random() < .5)
+            reg.links[-1].enabled = rng.random() < .85
+        asked(m, rng, mesh, middles(rng, mesh, 8), "many links", ("with_links",), links=reg)
     # An end that waits, because another may be cheaper, and one that costs as much: found while it waits too, or in its turn.
     beside = made((square(1, 0, 2, 1), [1, 2]), (square(1, 1, 1, 1), [0], 4.0), (square(2, 1, 1, 1), [0], 4.0), (square(2, 2, 1, 1), []))
     asked(m, rng, beside, [((2.0, .5), (2.0, 2.0)), ((2.0, 2.0), (2.0, .5))], "two ends that wait", ("",))
     row = made((square(0, 0, 1, 1), [1, 3]), (square(1, 0, 1, 1), [], 8.0), (square(2, 0, 1, 1), []), (square(-4.75, 0, 1, 1), [2]))
     asked(m, rng, row, [((.5, .5), (2.0, .5))], "an end that waits, and one in its turn", ("",))
+
+
+def nearest(m, rng):
+    """Partial paths to a point far off, square to a side, and to one that is as near to several polygons as to each other."""
+    from sweeps.mesh import TIPS, as_near_as_each_other, spot, square_to_a_side
+    for some, note in ((square_to_a_side(rng, model.PORT, 120), "square to a side"), (as_near_as_each_other(rng, model.PORT, 220), "as near as each other")):
+        for mesh, p in some:
+            asked(m, rng, mesh, [(spot(rng, mesh, 0), p) for _ in range(3)], note, ("partial",))
+    tips = made((TIPS[0], [1]), (TIPS[1], [0]))
+    for k in range(52, 60):
+        asked(m, rng, tips, [((100005.0, 15.0), (2.0 ** k,) * 2), ((100002.0, 18.0), (2.0 ** k,) * 2)], "two corners as far to f64", ("partial",))
+    wall = made(([(6, -2), (13, 19), (10, 20), (3, -1)], [2]), ([(-3, 1), (4, 22), (1, 23), (-6, 2)], [2]), ([(13, 19), (14, 22), (2, 26), (1, 23)], [0, 1]))
+    asked(m, rng, wall, [((-1.0, 12.0), (2.25, 6.75)), ((8.0, 9.0), (2.25, 6.75))], "in the middle between two walls", ("partial",))
 
 
 def emit():
@@ -216,4 +239,5 @@ def emit():
     many(m, random.Random(2402))
     ties(m, random.Random(2403))
     close(m, random.Random(2404))
+    nearest(m, random.Random(2405))
     return m

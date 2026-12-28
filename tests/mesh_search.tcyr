@@ -435,6 +435,63 @@ fn closed() {
     return 0;
 }
 
+# A polygon's cost and the agent's factor: each is 0 when it is less, and closes the polygon when it is infinite.
+fn factors() {
+    test_group("factors that are below 0 or infinite");
+    row(0);
+    var shut: f32 = F64_INFINITY;
+    var less: f32 = -9.0;
+    raasta_nav_mesh_set_poly_cost(mesh, 1, shut);
+    raasta_area_cost_multiplier_new(costs);
+    assert_eq(raasta_area_cost_multiplier_set(costs, 1, less), RAASTA_ERR_NONE, "a factor below 0");
+    assert(goes(COSTS, 5.0, 5.0, 25.0, 5.0, ""), "... opens no closed polygon");
+    four(-1.0, 1.0);
+    assert(goes(PLAIN, 5.0, 5.0, 15.0, 15.0, "0 1 3"), "a polygon that costs less than nothing");
+    assert(goes(COSTS, 5.0, 5.0, 15.0, 15.0, "0 1 3"), "... with such a factor too");
+    assert_eq(raasta_area_cost_multiplier_set(costs, 1, shut), RAASTA_ERR_NONE, "a factor without end");
+    assert(goes(COSTS, 5.0, 5.0, 15.0, 15.0, "0 2 3"), "... closes a polygon that is free");
+    return 0;
+}
+
+# Where a partial path ends, when f64 cannot tell which polygon is nearest: of two that are as near as each other, and
+# from far away.
+fn nearest() {
+    test_group("the polygon nearest to a goal");
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(6.0, -2.0);
+    at(13.0, 19.0);
+    at(10.0, 20.0);
+    at(3.0, -1.0);
+    add(0, "2", 1.0, 0);
+    corners = 0;
+    at(-3.0, 1.0);
+    at(4.0, 22.0);
+    at(1.0, 23.0);
+    at(-6.0, 2.0);
+    add(1, "2", 1.0, 0);
+    corners = 0;
+    at(13.0, 19.0);
+    at(14.0, 22.0);
+    at(2.0, 26.0);
+    at(1.0, 23.0);
+    add(2, "01", 1.0, 0);
+    assert(goes(PARTIAL, -1.0, 12.0, 2.25, 6.75, "1"), "in the middle between two rooms, it stays in the one");
+    assert(goes(PARTIAL, 8.0, 9.0, 2.25, 6.75, "0"), "... or in the other");
+    assert(goes(PARTIAL, 8.0, 22.0, 2.25, 6.75, "2 0"), "... and takes the shorter way from behind them");
+    raasta_nav_mesh_new(mesh);
+    box(2.0, 0.0, 4.0, 1.0);
+    add(0, "1", 1.0, 0);
+    box(1.0, 1.0, 2.5, 2.5);
+    add(1, "0", 1.0, 0);
+    var far: f64 = 1024.0;
+    for (var k = 1; k < 13; k += 1) {                          # both corners are on the line that is square to the way
+        assert(goes(PARTIAL, 3.0, 0.5, far, far, "0 1"), "the nearer one of two corners, however far away");
+        far = far * 1024.0;
+    }
+    return 0;
+}
+
 # What the agent brings along that names no polygon, or several times the same.
 fn odd() {
     test_group("odd agents and odd points");
@@ -649,6 +706,8 @@ fn main(): i64 {
     ported_cheapest();
     borders();
     closed();
+    factors();
+    nearest();
     odd();
     refusals();
     memory();

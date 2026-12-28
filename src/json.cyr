@@ -354,6 +354,46 @@ fn _raasta_json_unit(r: *RaastaJson, payload): i64 {
     return _raasta_json_refuse(r, "the variant has no fields");
 }
 
+# Puts the `n` records of `esize` bytes at `p`, which are the entries of a map in the order of their document, in the
+# order that `before(a, b)` says of two of their addresses. No two may be equal by it. `spare` is the address of one
+# more record. The time grows as n·log n whatever order they come in; entries that are in order stay where they are.
+fn _raasta_json_entries_sort(p, n, esize, before, spare): i64 {
+    var k = 1;
+    while (k < n && fncall2(before, p + k * esize, p + (k - 1) * esize) == 0) { k = k + 1; }
+    if (k >= n) { return 0; }
+    for (var i = n / 2 - 1; i >= 0; i -= 1) {                  # a heap, whose top is the last of them
+        memcpy(spare, p + i * esize, esize);
+        _raasta_json_entries_sink(p, n, esize, before, spare, i);
+    }
+    for (var last = n - 1; last > 0; last -= 1) {
+        memcpy(spare, p + last * esize, esize);
+        memcpy(p + last * esize, p, esize);
+        _raasta_json_entries_sink(p, last, esize, before, spare, 0);
+    }
+    return 0;
+}
+
+# Puts the record at `spare` into the heap of `n` at `p`, whose place `k` is free: there, or below it, where those that
+# come after it move up.
+fn _raasta_json_entries_sink(p, n, esize, before, spare, k): i64 {
+    var below = 2 * k + 1;
+    while (below < n) {
+        var at = p + below * esize;
+        if (below + 1 < n) {
+            if (fncall2(before, at, at + esize) == 1) {
+                below = below + 1;
+                at = at + esize;
+            }
+        }
+        if (fncall2(before, spare, at) == 0) { break; }
+        memcpy(p + k * esize, at, esize);
+        k = below;
+        below = 2 * k + 1;
+    }
+    memcpy(p + k * esize, spare, esize);
+    return 0;
+}
+
 # ── enums without fields ────────────────────────────────────────────────────────────────────────────────────────────
 
 # Appends the variant `k` of an enum of `count`, named by the function `name`. RAASTA_ERR_INVALID_PARAMETER, with

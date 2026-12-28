@@ -471,11 +471,45 @@ fn any(m: *RaastaMultiLayerNavMesh): i64 {
     return expect(e == RAASTA_ERR_NONE, "a search of what is left");
 }
 
+# Appends the mesh of the layer at place `of` to `file`, with the number of the one at place `at` for a key.
+fn entry(file: *RaastaBuf, at, of): i64 {
+    var l: *RaastaLayer = _raasta_layered_layer(house, at);
+    var e = _raasta_buf_cstr(file, "\"") | _raasta_buf_int(file, l.id) | _raasta_buf_cstr(file, "\":");
+    return e | raasta_nav_mesh_to_json(_raasta_layered_mesh(house, of), file);
+}
+
+# Writes the document as another may: its layers in any order, and some before with the mesh of another, too.
+fn scramble(file: *RaastaBuf): i64 {
+    var left: i64[LAYERS];
+    var n = house.layers.len;
+    for (var k = 0; k < n; k += 1) { left[k] = k; }
+    file.len = 0;
+    var e = _raasta_buf_cstr(file, "[{");
+    while (n > 0) {
+        var k = below(n);
+        if (below(4) == 0) {
+            e = e | entry(file, left[k], below(house.layers.len));
+        } else {
+            e = e | entry(file, left[k], left[k]);
+            n = n - 1;
+            left[k] = left[n];
+        }
+        if (n > 0) { e = e | _raasta_buf_cstr(file, ","); }
+    }
+    e = e | _raasta_buf_cstr(file, "},[");
+    for (var k = 0; k < house.connections.len; k += 1) {
+        if (k > 0) { e = e | _raasta_buf_cstr(file, ","); }
+        e = e | raasta_layer_connection_to_json(_raasta_layered_connection(house, k), file);
+    }
+    return expect((e | _raasta_buf_cstr(file, "]]")) == RAASTA_ERR_NONE, "a document in any order");
+}
+
 # Writes the mesh, reads it, and reads it once more with bytes that were changed.
 fn documents(): i64 {
     var file: RaastaBuf;
     raasta_buf_init(&file, 0);
     expect(raasta_multi_layer_nav_mesh_to_json(house, &file) == RAASTA_ERR_NONE, "a document");
+    if (below(2) == 0) { scramble(&file); }
     raasta_multi_layer_nav_mesh_drop(other);
     if (below(3) == 0) { fl_fail_after(below(12)); }
     var e = raasta_multi_layer_nav_mesh_from_json(other, file.ptr, file.len, 0);

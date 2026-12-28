@@ -1,9 +1,11 @@
 """The golden module `mesh_erode`: a mesh without what an agent's radius takes from it (mesh.rs).
 
-The answers are the model's (model/erode.py), which `sweep.py --only radius` holds to the truth: `eroded` and `odd_radii`. A row is a mesh as its
-bytes, a radius, and the bytes of the mesh that is left. The meshes are those of the sweeps: halls with pillars, streets with doors half shut,
-plans of rooms and what is baked from an outline, some of them moved to where f32 is coarse, turned so that no corner is quite on its line, or
-with a hair between the corners that belong together; then lattices, and polygons that are none.
+The answers are the model's (model/erode.py), which `sweep.py --only radius` holds to the truth: `eroded`, `slivers`, `smallest` and
+`own_corners` and `odd_radii`. A row is a mesh as its bytes, a radius, and the bytes of the mesh that is left. The meshes are those of the sweeps: halls with
+pillars, streets with doors half shut, plans of rooms and what is baked from an outline, some of them moved to where f32 is coarse, turned so
+that no corner is quite on its line, or with a hair between the corners that belong together; then lattices, and polygons that are none; and
+floors whose parts have ground between them that is too thin to keep, with corners that are there twice but for a hair or a few steps of f32,
+or hardly larger than a hair; and floors whose polygons have each their own corners, a few steps of f32 from where they belong.
 """
 import math
 import random
@@ -57,8 +59,18 @@ def twisted():
            ("a door aslant in two", made(([(0., 0.), (1., 1.), (0., 1.)], [1, 2]), ([(0., 0.), (.5, 0.), (.5, .5)], [0]), ([(.5, .5 + h), (1., .5), (1., 1.)], [0]))),
            ("sides of one length, each off the other's line", made(([(0., -1.), (4., -1.), (4., t), (0., 0.)], [1]), ([(2., 1.5 * t), (6., .5 * t), (6., 1.), (2., 1.)], [0]))),
            ("a door as long as two may be apart", rooms((far - 1, 0., far, 1., [1]), (far + 2.0 ** -11, .5, far + 1, .5 + 2.0 ** -10, [0]))),
-           ("a small room beside a large one, and far", rooms((999., 0., 1000., 1., [1]), (1000., 1.25 * s, 2000., 1., [0])))]
-    for low in (-h / 2, 0.0):                                   # a sliver that turns over, or lies flat, once its corner is that of another
+           ("a small room beside a large one, and far", rooms((999., 0., 1000., 1., [1]), (1000., 1.25 * s, 2000., 1., [0]))),
+           ("a sliver whose point is near a corner", made(([(8., 0.), (10., 0.), (10., 2.), (10., 4.), (8., 4.)], [1]), ([(10., 0.), (10. + h / 4, 2.), (10., 4.)], [0, 2, 3]),
+                                                          ([(10., 0.), (12., 0.), (12., 2.), (10. + h / 4, 2.)], [1, 3]), ([(10. + h / 4, 2.), (12., 2.), (12., 4.), (10., 4.)], [1, 2])))]
+    for swap, turned, first in ((1, 1, 0), *product((0,), (1, -1), range(4))):     # rooms that list each other over two slivers, which would cross themselves
+        some = [square(0, -4, 4, 4), square(0, 0, 4, h / 16), square(0, h / 16, 4, h / 16)[::turned], square(0, h / 8, 4, 4)]
+        some[2] = some[2][first:] + some[2][:first]
+        out.append(("two slivers between two that list each other", made(*(([(y, x) for x, y in p][::-1] if swap else p, beside) for p, beside in zip(some, ([1, 3], [0, 2], [1, 3], [0, 2]))))))
+    for mid in ([], [(10. + h / 2, 2.)]):                       # a sliver with a corner in a side, which would lose the side that it has on top
+        tip = 10. + h, 4.
+        out.append(("a sliver that would lose a side", made(([(8., -2.), (10., -2.), (10., 0.), (10., 4.), (8., 4.)], [1, 2]), ([(10., -2.), (12., -2.), (12., 4.), tip, *mid, (10., 0.)], [0, 2]),
+                                                            ([(10., 0.), *mid, tip, (10., 4.)], [0, 1]))))
+    for low in (-h / 2, 0.0):                                   # a sliver that would turn over, or lie flat, if its corner were that of another
         out.append(("a sliver under a room", made(([(.5, low), (0., -1.), (1., -1.)], [1]), ([(0., 0.), (1., 0.), (.5, h / 2)], [0, 2]), (square(0, 0, 1, 1), [1]))))
     for hair in (0.0, h):                                       # corners at zeros of either sign
         out.append(("zeros of either sign", made(([(-2., -2.), (0., -2.), (-0., 0.), (-2., -0.)], [1, 2]), ([(-0., -2.), (2., -2.), (2., 0.), (hair, -0.)], [0]), ([(-2., 0.), (-0., -0.), (-0., 2.), (-2., 2.)], [0]))))
@@ -78,7 +90,7 @@ def twisted():
 
 def found():
     """Meshes that random ones were made smaller to, each until one fault in the port no longer showed: its name, its radius, the mesh."""
-    x, y, far = -524288.0, 131072.0, 2.0 ** 24
+    x, y, far, hair = -524288.0, 131072.0, 2.0 ** 24, 2.0 ** -17
     return [
         ("a border as long as two sides may be apart", .25, made(
             ([(x + 8.0625, y), (x + 8.0625, y + 1), (x + 3.8125, y + 1)], [1, 3]), ([(x + 9.21875, y), (x + 9.21875, y + 1), (x + 8.0625, y + 1)], [0, 3]),
@@ -90,6 +102,9 @@ def found():
         ("corners that are one by way of a third", .6354717, made(
             ([(2.777837, 1.7781934), (2.7778647, 2.8696504), (2.2621305, 2.8696394)], [2]), ([(2.7778366, 2.8696558), (2.7778451, 4.245971), (2.2621546, 4.2459574)], [3]),
             ([(4.138742, 1.7781838), (4.138742, 2.869639), (2.777855, 2.869639)], [3, 0]), ([(2.777855, 2.869639), (4.138742, 2.869639), (4.138742, 4.2459707), (2.777855, 4.2459707)], [1, 2]))),
+        ("a sliver that is spoiled by a corner that is one with another by then", .25, made(
+            ([(100., 0.), (100., 2.), (96., 2.)], []), ([(100. + 5 * hair, 0.), (100. + 5 * hair, 5.), (100., 5.)], []),
+            ([(100. + 5 * hair, -8.95559e-09), (100., 5.), (100. + hair, 3.8642578)], [1]), ([(100., 5.), (100., 0.), (100. + hair, 4.)], [0, 2]))),
         ("a border between two that are wound otherwise", .2, made(([(1., 1.), (1., 0.), (0., 0.)], [1]), ([(1., 2. - 2.0 ** -16), (1., 1. - 2.0 ** -16), (2., 1. - 2.0 ** -16)], [0]))),
         ("a dent that shows once another is gone", .05, made(([(2., 0.), (3., 3.), (3., 0.), (0., 1.), (2., 1.), (0., 2.)], []))),
         ("a piece that fits once two others are one", .1, made(([(3., 4.), (0., 1.), (1., 1.), (2., 0.), (1., 1.), (4., 0.)], []))),
@@ -209,10 +224,176 @@ def fans(m, rng):
             row(m, mesh, radius, "a shut door, its sides a hair apart")
 
 
+def slivers(m, rng):
+    """Floors of cells at an angle, as they are baked; strips of slivers between rooms, some of them closed, on a layer of their own or behind a
+    shut door; corners that are there twice, but for what f64 leaves of a sum; triangles as small as borders may be apart; and halls with more
+    doors on a side than an agent fits through, whose pieces are joined again and again."""
+    t, u = 2.0 ** -59, 2.0 ** -20
+    for radius in (.1, .3):
+        row(m, made(([(1., -1.), (1., 0.), (t, -t), (-1., -1.)], [1]), ([(-1., -1.), (t, -t), (0., 0.)], [0, 2]), ([(0., 0.), (0., 1.), (-1., 1.), (-1., -1.)], [1])), radius,
+            "a needle that a cut leaves nothing of")
+        row(m, made((square(0, 0, 1, 4), [2]), (square(1.25, 0, 8.75, 4), [2]), ([(0., 0.), (10., -10 * u), (10., 0.)], [0, 1, 3, 4]),
+                    ([(0., 0.), (0., -4.), (1., -4.), (1., -u)], [2]), ([(1.25, -1.25 * u), (1.25, -4.), (10., -4.), (10., -10 * u)], [2])), radius, "a wedge whose thin end is gone")
+    for turned, low in product((0, 1), (0., 2.)):               # where f32 is coarse
+        x = 2.0 ** 19
+        mesh = rooms((x, 0., x + 4, 5., [1]), (x + 4, 0., x + 4.1875, 5., [0, 2]), (x + 4.1875, 0., x + 4.5625, 5., [1, 3]), (x + 4.5625, low, x + 8, 5., [2]))
+        mesh.polys[2].vertices = mesh.polys[2].vertices[::-1 if turned else 1]
+        row(m, mesh, .4, "a sliver that is kept, or some of it, behind one that is not")
+    for radius in (.05, .3):                                    # its two sides meet nowhere else, and no wall is near it for the smaller one
+        row(m, made(([(-1., -1.), (1., -1.), (1., 1.), (.5, .5), (0., 0.)], [1, 2, 4]), ([(0., 0.), (.5, .5), (-t, t)], [0, 2, 3]), ([(-1., -1.), (0., 0.), (-t, t), (-1., 1.)], [0, 1, 3]),
+                    ([(-t, t), (.5, .5), (.5, 1.), (-1., 1.)], [1, 2, 4]), ([(.5, .5), (1., 1.), (.5, 1.)], [0, 3])), radius, "a needle in the middle of a floor")
+    count = 0
+    while count < 60:
+        mesh, size = R.turned_floor(rng, PORT)
+        if mesh.polys and len(mesh.polys) < 9 and any(R.thin(ring) <= 9 * R.spread(mesh) ** 2 for ring in R.rings(mesh)):
+            row(m, wound(rng, mesh, rng.choice((0.0, 0.0, .4))), size * rng.choice((.05, .1, .2, .3, .4)), "a floor of cells at an angle")
+            count += 1
+    for k in range(160):
+        mesh, _, size = R.strip(rng, PORT, k % 5 == 0)
+        small = k % 10 == 0                                     # for an agent hardly wider than f32 is coarse
+        radius = float(R.spread(mesh)) * rng.uniform(1.1, 6) if small else size * rng.choice((.1, .2, .3, .5))
+        row(m, wound(rng, mesh, rng.choice((0.0, 0.0, .4))), radius, "a strip of slivers")
+    for _ in range(30):
+        mesh, size = R.doubled(rng, PORT)
+        row(m, mesh, size * rng.choice((.1, .2, .3, .4)), "a corner twice, but for a hair")
+    for _ in range(40):
+        mesh, size = R.stepped(rng, PORT)
+        row(m, wound(rng, mesh, rng.choice((0.0, 0.0, .4))), size * rng.choice((.1, .2, .3, .4)), "a corner twice, a few steps apart")
+    for (radius, ring), turned in product(R.THIN, (0.0, 1.0)):
+        row(m, wound(rng, NavMesh.bake(ring, PORT), turned), radius, "a border that lost a strip on either side")
+    for _ in range(50):
+        mesh, size = R.wedges(rng, PORT)
+        row(m, mesh, size * rng.choice((.01, .02, .05, .1)), "triangles as small as a hair")
+    for n, wide, radius in ((6, .5, .3), (12, .5, .3), (9, .75, .4), (12, .5, .1), (10, 1.0, .2)):
+        doors = [(float(k), 10.0, k + wide, 11.0, [0]) for k in range(n)]
+        row(m, rooms((0.0, 0.0, float(n), 10.0, list(range(1, n + 1))), *doors), radius, f"a hall with {n} doors")
+
+
+def round_points(m, rng):
+    """Rooms round a point in the middle of a floor, one of which has that corner twice, a step apart: what lies between is no wall."""
+    for _ in range(24):
+        mesh, size = R.round_a_point(rng, PORT)
+        row(m, wound(rng, mesh, rng.choice((0.0, 0.0, .4))), size * rng.choice((.1, .2, .3, .4)), "rooms round a point that one has twice")
+    for _ in range(16):
+        mesh, size = R.four_tips(rng, PORT)
+        row(m, wound(rng, mesh, rng.choice((0.0, 0.0, .4))), size * rng.choice((.1, .2, .3, .4)), "tips that cross by a few steps")
+
+
+def own_corners(m, rng):
+    """Floors whose polygons have each their own copy of a corner, a few steps of f32 from where it belongs: needles at the inner corner of an L,
+    which the others cannot be moved to; slivers side by side whose common side is not on one line; and floors in random parts."""
+    for mesh in R.lost_corners(PORT):
+        for often in (0.0, 1.0):
+            row(m, wound(random.Random(3), mesh, often), .4, "a corner that is a step apart")
+    needle = made(([(2., -3.), (3.250628709793091, -3.0713858604431152), (2.221667528152466, -.2533658444881439)], [1]),
+                  ([(2.2216670513153076, -.25336581468582153), (2.907641887664795, -2.1320457458496094), (2.2216672897338867, -.25336578488349915)], [0, 2]),
+                  ([(2.221667528152466, -.25336578488349915), (2.9076414108276367, -2.1320462226867676), (4., -2.)], [1]))
+    for radius in (.05, .2):
+        row(m, needle, radius, "a needle that ends at a corner")
+    for name, radius, mesh in (                                 # found among random ones: each tells two rules apart that hardly ever differ
+            ("two walls from about one place, both straight on", .009882118, made(
+                ([(.031250477, .09374905), (-4.7683716e-07, 0.), (.01171875, -.0039057732), (.021485806, .04492283)], [2, 5]), ([(.109375, .015625), (.07421827, .027344227), (.06250048, .03125), (.062499046, .031249046), (.09375, -.031249046)], [3, 4]),
+                ([(.021485806, .0449214), (.0605464, .08398485), (.03125, .09375)], [0, 5]), ([(.01171875, -.0039072037), (.062499046, .031249046), (.062499046, .031249523)], [1, 4, 5]), ([(.06250095, .03125), (.011719704, -.0039057732), (.09375048, -.031250954)], [1, 3]),
+                ([(.021484852, .044923306), (.011717796, -.00390625), (.06250095, .031249523), (.07812452, .078125), (.06054735, .08398533)], [0, 2, 3]))),
+            ("a step straight back, and no wall beyond it", .0005524272, made(
+                ([(.0078125, .0078125), (.003906727, .011719704), (0., .0078110695), (9.536743e-07, -4.7683716e-07)], [6, 7]), ([(-2.3841858e-06, .0078125), (9.536743e-07, .0078115463), (-.0029292107, .010740757)], [2, 4]),
+                ([(-4.7683716e-07, .007812977), (-1.9073486e-06, .007812023), (-4.7683716e-07, -1.4305115e-06)], [1, 4, 7]), ([(-.007812023, .007812977), (4.7683716e-07, -1.4305115e-06), (-.003417015, .010253906)], [4, 5]),
+                ([(-.0029301643, .010743141), (-.003417492, .010251999), (-4.7683716e-07, 1.4305115e-06), (-2.3841858e-06, .0078110695)], [1, 2, 3, 5]), ([(-.003417492, .010252476), (-.0029306412, .010741234), (-.0039076805, .011719704), (-.007812977, .0078125)], [3, 4]),
+                ([(0., .0078110695), (.0039076805, .0117201805), (4.7683716e-07, .007813454)], [0, 7]), ([(4.7683716e-07, -4.7683716e-07), (0., .0078115463), (-4.7683716e-07, .0078115463)], [0, 2, 6]))),
+            ("a step that turns to another wall than the first", .009375, made(
+                ([(.031230927, .03127289), (7.6293945e-06, -3.8146973e-06), (.031238556, .03125763)], [3, 4, 6]), ([(0., 3.8146973e-06), (.06249237, -7.6293945e-06), (.062496185, .03125763)], [2]), ([(7.6293945e-06, 3.8146973e-06), (.062496185, .031246185), (.039066315, .03125), (.03125, .031246185)], [1, 3]),
+                ([(0., 0.), (.03124237, .03125), (.031234741, .03125763)], [0, 2, 5]), ([(-7.6293945e-06, 3.8146973e-06), (.031246185, .031261444), (.031246185, .062496185), (7.6293945e-06, .062496185)], [0, 6]), ([(.031253815, .062503815), (.031230927, .03126526), (.031246185, .031253815)], [3, 6]),
+                ([(.03125763, .06249237), (.031238556, .031269073), (.03124237, .03125)], [0, 4, 5])))):
+        row(m, mesh, radius, name)
+    s = 2.0 ** -22
+    for i, j, k, often in product(range(1, 4), range(-3, 4), range(4), (0.0, 1.0)):                             # a room and a needle over a hall, at the corner (2, 2)
+        mesh = made(([(0., 2.), (2. + j * s, 2. - k * s), (2., 4.), (0., 4.)], [1]), ([(0., 2.), (4., 2.), (2., 2. + i * s)], [0, 2]), (square(0, 0, 4, 2), [1]))
+        if (i + j + k) % 3 == 0:
+            row(m, wound(random.Random(3), mesh, often), .4, "a needle at a corner")
+    count = 0
+    while count < 90:
+        mesh, size = R.nudged_floor(rng, PORT)
+        if len(mesh.polys) < 10:
+            row(m, wound(rng, mesh, rng.choice((0.0, 0.0, .4))), size * rng.choice((.05, .1, .2, .3, .4)), "corners a few steps apart")
+            count += 1
+    for _ in range(50):
+        mesh, _, size = R.side_by_side(rng, PORT)
+        row(m, wound(rng, mesh, rng.choice((0.0, 0.0, .4))), size * rng.choice((.1, .2, .3, .5)), "slivers side by side")
+
+
+def door_of_needles():
+    """Two rooms and two needles in a door 0.02 wide between them, as they are baked, with each corner a step off at most: the third polygon, one of
+    the needles, crosses itself at its tip, where its lowest corner is."""
+    return made(([(265.57205, -277.6836), (267.49466, -277.13254), (267.22186, -276.18088), (265.29926, -276.73193)], [3]),
+                ([(265.04376, -275.87662), (263.1212, -276.4277), (263.3506, -277.228), (265.28418, -276.7154)], [2]),
+                ([(263.35056, -277.22806), (263.34955, -277.2283), (265.28964, -276.73462), (265.29932, -276.73193), (265.28415, -276.7154)], [1, 3]),
+                ([(265.2938, -276.71268), (265.28415, -276.71545), (265.29932, -276.73193), (267.22183, -276.18088), (267.22208, -276.1808)], [0, 2]))
+
+
+def not_quite(m, rng):
+    """Floors whose polygons do not quite meet: two rooms a gap apart, with a sliver between them or without; rooms in a row, doors and slivers, each
+    of which is moved a little; doors that are baked and have needles in them, whose corners are a step off; and strips side by side that one polygon
+    has lost."""
+    for gap, wide, turned in product((-9e-5, 1e-6, 2e-6, 2e-5, 9e-5, 1.1e-4, 2e-4), (0.0, 4.8e-7, 1e-5), (0.0, 1.0)):
+        x, some = 1.0 + gap, [(square(0, 0, 1, 1), [1])]
+        if wide:
+            some.append(([(x, .3), (x + wide, .3), (x + wide, .7), (x, .7)], [0, 2]))
+            x += wide + gap
+        some.append(([(x, .2), (2.0, .2), (2.0, .8), (x, .8)], [len(some) - 1]))
+        for radius in (.1, 5e-5):
+            row(m, wound(random.Random(3), made(*some), turned), radius, "two rooms a gap apart")
+    for radius, x in product((.1, .2), (0.0, 2.0)):
+        row(m, made(([(0., 0.), (4., 0.), (4., 1. - 8e-5), (0., 1.)], [1, 2]), (square(.25, 1, 1.25, 1), [0]), (square(x + .25, 1, 1.5, 1), [0])), radius, "a hall that leans away from two rooms")
+    for turned in (0.0, 1.0):
+        row(m, wound(random.Random(3), door_of_needles(), turned), .002, "a needle that crosses itself at its tip")
+    row(m, made(([(0.059172004, 2.3654919), (0.059168667, 4.285927), (-0.9405842, 4.2859263), (-1.231206, 2.3654919)], [3]),
+                ([(-2.8792043, 4.286028), (-0.9410785, 4.286024), (-0.9405799, 4.2860293), (0.022388976, 4.286022), (0.022387546, 6.733477), (-2.8792052, 6.7334766)], [4]),
+                ([(-1.9408284, 4.28593), (-1.9408346, 2.365491), (-1.2313504, 2.3654938), (-0.94107896, 4.2859297)], [3]),
+                ([(-1.2313528, 2.3654923), (-1.2313538, 2.3654835), (-1.2311999, 2.365491), (-0.9405799, 4.2859244), (-0.94058514, 4.2860293), (-0.9410823, 4.2859263)], [0, 2, 4]),
+                ([(-0.9405823, 4.286027), (-0.9410823, 4.286027), (-0.9410828, 4.2859287)], [1, 3])), .000225, "a door of five hairs")
+    for radius, *some in (
+            (1.5e-4, ([(1.0000029, 2.000001), (1.9964643, 2.084013), (1.9124498, 3.0804768), (.9159851, 2.9964647)], [1]), ([(1.9544773, 2.581997), (2.9929314, 2.168026), (2.9089155, 3.1644897), (1.9544368, 2.5824957)], [0])),
+            (2.25e-4, (square(0, 0, 1, 1), [1]), ([(1.0000019, .49975014), (1.0009995, .49975204), (1.0009985, .5002508), (1.000001, .50024796)], [0, 2]), ([(1.0010014, 0.), (2.0009995, 0.), (2.0009995, 1.), (1.0009995, .99999905)], [1]))):
+        for often in (0.0, 1.0):
+            row(m, wound(random.Random(3), made(*some), often), radius, "two strips side by side that are gone")
+    for _ in range(90):
+        mesh, _, size = R.ajar(rng, PORT)
+        row(m, wound(rng, mesh, rng.choice((0.0, 0.0, .4))), size * rng.choice((.05, .1, .2)), "rooms in a row, a gap apart")
+    count = 0
+    while count < 40:
+        mesh, _, wide = R.doorways(rng, PORT)
+        if len(mesh.polys) < 14:
+            row(m, wound(rng, mesh, rng.choice((0.0, 0.0, .4))), wide * rng.choice((.1, .25, .3, .4, .43)), "doors with needles in them")
+            count += 1
+
+
+def past_a_strip(m):
+    """Two pieces of one hall with a strip between them that is kept: thicker than a hair, and thinner than two. Each lists the strip, and not the
+    other piece. Far from the origin, below needles whose corners lie in the middle of the hall's side."""
+    y, x, u, v = 1e5, -14.21275806427002, -17.208568572998047, -61.93513488769531
+    some = [([(0., y - 64.), (0., y), (x, y), (v, y), (v, y - 64.)], [2, 3]), ([(0., y), (0., y + .03125), (u, y + .03125)], [2, 4]),
+            ([(0., y), (u, y + .03125), (u, y)], [0, 1]), ([(u, y), (u, y + .03125), (-80., y + .03125), (-80., y)], [0, 4]),
+            ([(-80., y + .03125), (0., y + .03125), (0., y + .046875)], [1, 3, 5]), ([(0., y + .046875), (-80., y + .046875), (-80., y + .03125)], [4, 7]),
+            ([(0., y + .078125), (-80., y + .078125), (-80., y + .046875)], [7, 8, 9]), ([(0., y + .046875), (0., y + .078125), (-80., y + .046875)], [5, 6]),
+            ([(x, y + .078125), (u, y + .1171875), (u, y + .078125)], [6, 9]), ([(-80., y + .078125), (u, y + .078125), (u, y + .1171875)], [6, 10]),
+            ([(u, y + .1171875), (-80., y + .1171875), (-80., y + .078125)], [9, 11]),
+            ([(0., y + .1171875), (0., y + 64.1171875), (-80., y + 64.1171875), (-80., y + .1171875), (v, y + .1171875)], [10])]
+    for radius, turned in product((3.2, 2.0, 0.5), (0.0, 1.0)):
+        mesh = wound(random.Random(3), made(*some), turned)
+        for k, layer, cost in ((1, 1, INF), (2, 1, 1.0), (5, 1, 1.0), (8, 1, 1.0), (10, 0, INF), (11, 1, 1.0)):
+            mesh.polys[k].layer, mesh.polys[k].cost = layer, cost
+        row(m, mesh, radius, "past a strip that is kept")
+
+
 def emit():
     m = G.Module("mesh_erode")
     small(m)
     halls(m, random.Random(2601))
     rows_of(m, random.Random(2602))
     fans(m, random.Random(2603))
+    slivers(m, random.Random(2604))
+    round_points(m, random.Random(2606))
+    own_corners(m, random.Random(2605))
+    not_quite(m, random.Random(2606))
+    past_a_strip(m)
     return m

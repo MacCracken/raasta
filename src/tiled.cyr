@@ -10,6 +10,11 @@
 # tile of it, and the two sides meet over some length along it. What is thinner than that along a border is passed over
 # by the polygon behind it, even where its cost is infinite. Ground may reach over its tile's border, but is not found
 # more than a tile away from there.
+#
+# The searches count the polygons through all tiles, and find what is joined to each by an index. Every change of one
+# tile, be it loaded, baked, joined or unloaded, makes both anew, and so takes time that grows with all tiles, polygons
+# and joins of the world, however small the tile is. To make a whole world, load all its tiles first and then join them
+# once, by raasta_tiled_nav_mesh_rebuild_connections; or read its document, which makes the index once.
 
 # ── tiles and their polygons ────────────────────────────────────────────────────────────────────────────────────────
 
@@ -328,8 +333,8 @@ fn raasta_tiled_nav_mesh_has_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileCoor
     return _raasta_tiled_find(t, coord.x, coord.y) >= 0;
 }
 
-# The tile `coord`, or 0 when it is not loaded. It is the world's own, to be read and not changed, and holds until a
-# tile is loaded, unloaded or baked again, or the world is dropped.
+# The tile `coord`, or 0 when it is not loaded. It is the world's own, to be read and not changed. The address holds
+# until a tile is unloaded or the world dropped, or until loading or baking one is tried, whether or not that succeeds.
 #must_use
 fn raasta_tiled_nav_mesh_get_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileCoord): *RaastaNavTile {
     var k = _raasta_tiled_find(t, coord.x, coord.y);
@@ -604,13 +609,13 @@ fn _raasta_tile_run(b: *RaastaBuf, i): i64 {
 }
 
 # Puts the pairs in `b` in order, and leaves equal ones in the order they have. It merges what is in order already, two
-# runs at a time.
+# runs at a time. What `b` has room for stays the same.
 #must_use
 fn _raasta_tile_joins_sort(b: *RaastaBuf): i64 {
     if (b.len == 0 || _raasta_tile_run(b, 0) == b.len) { return RAASTA_ERR_NONE; }
     var spare: RaastaBuf;
     raasta_buf_init(&spare, b.owner);
-    var e = _raasta_buf_reserve(&spare, b.len, sizeof(RaastaTileJoin));
+    var e = _raasta_buf_reserve(&spare, b.cap / sizeof(RaastaTileJoin), sizeof(RaastaTileJoin));
     if (e != RAASTA_ERR_NONE) { return e; }
     while (_raasta_tile_run(b, 0) < b.len) {
         var out = spare.ptr;
@@ -648,38 +653,17 @@ fn _raasta_tile_join_of(p: *RaastaTileJoin, x, y): i64 {
     return (p.from.tile.x == x && p.from.tile.y == y) || (p.to.tile.x == x && p.to.tile.y == y);
 }
 
-# Appends the joins that have no polygon of the tile (x, y) to `out`, which has room for all of them; it may be the
-# empty list of the same block.
-fn _raasta_tiled_without(t: *RaastaTiledNavMesh, x, y, out: *RaastaBuf): i64 {
-    var many = t.joins.len;
-    var from = t.joins.ptr;
-    out.len = 0;
-    for (var k = 0; k < many; k += 1) {
-        var p: *RaastaTileJoin = _raasta_tile_join_at(from + k * sizeof(RaastaTileJoin));
+# Takes the joins that have a polygon of the tile (x, y) out.
+fn _raasta_tiled_let_go(t: *RaastaTiledNavMesh, x, y): i64 {
+    var many = 0;
+    for (var k = 0; k < t.joins.len; k += 1) {
+        var p: *RaastaTileJoin = _raasta_tiled_join(t, k);
         if (_raasta_tile_join_of(p, x, y) == 1) { continue; }
-        *_raasta_tile_join_at(out.ptr + out.len * sizeof(RaastaTileJoin)) = *p;
-        out.len = out.len + 1;
+        if (many < k) { *_raasta_tiled_join(t, many) = *p; }
+        many = many + 1;
     }
+    t.joins.len = many;
     return 0;
-}
-
-# Makes `out`, an empty list, the joins of a world whose tile (x, y) is new: the others that there are, and with
-# `afresh` that tile's own, all in their order.
-#must_use
-fn _raasta_tiled_rejoined(t: *RaastaTiledNavMesh, x, y, afresh, out: *RaastaBuf): i64 {
-    var e = _raasta_buf_reserve(out, t.joins.len, sizeof(RaastaTileJoin));
-    if (e != RAASTA_ERR_NONE) { return e; }
-    _raasta_tiled_without(t, x, y, out);
-    if (afresh == 0) { return e; }
-    var s: RaastaTileSeam;
-    _raasta_tile_seam_init(&s);
-    e = _raasta_tiled_seam(t, x, y, 0, &s, out);
-    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_seam(t, x - 1, y, 0, &s, out); }
-    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_seam(t, x, y, 1, &s, out); }
-    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_seam(t, x, y - 1, 1, &s, out); }
-    _raasta_tile_seam_drop(&s);
-    if (e == RAASTA_ERR_NONE) { e = _raasta_tile_joins_sort(out); }
-    return e;
 }
 
 # Puts `joins` in the place of the world's, unless `e` says that making them has failed or there is no room for what
@@ -694,6 +678,53 @@ fn _raasta_tiled_take(t: *RaastaTiledNavMesh, e, joins: *RaastaBuf): i64 {
     raasta_buf_drop(_raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, joins)));
     t.joins = *joins;
     _raasta_tiled_index(t);
+    return e;
+}
+
+# Puts the pairs in `own` among the joins, for which there is room, and behind those that are equal. Both are in order.
+fn _raasta_tiled_take_in(t: *RaastaTiledNavMesh, own: *RaastaBuf): i64 {
+    var k = t.joins.len;
+    var i = own.len;
+    t.joins.len = k + i;
+    while (i > 0) {                            # the last one first: what comes before all of `own` stays where it is
+        var at: *RaastaTileJoin = _raasta_tiled_join(t, k + i - 1);
+        var p: *RaastaTileJoin = _raasta_tile_join_at(own.ptr + (i - 1) * sizeof(RaastaTileJoin));
+        var q: *RaastaTileJoin = _raasta_tiled_join(t, k - 1);
+        if (k > 0 && _raasta_tile_join_before(p, q) == 1) {
+            *at = *q;
+            k = k - 1;
+        } else {
+            *at = *p;
+            i = i - 1;
+        }
+    }
+    return 0;
+}
+
+# Joins the tile (x, y) afresh, whose own pairs are found in their order. RAASTA_ERR_OUT_OF_MEMORY leaves the joins as
+# they were.
+#must_use
+fn _raasta_tiled_rejoin(t: *RaastaTiledNavMesh, x, y): i64 {
+    var own: RaastaBuf;
+    var s: RaastaTileSeam;
+    raasta_buf_init(&own, 0);
+    _raasta_tile_seam_init(&s);
+    var e = _raasta_tiled_seam(t, x - 1, y, 0, &s, &own);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_seam(t, x, y - 1, 1, &s, &own); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_seam(t, x, y, 0, &s, &own); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_seam(t, x, y, 1, &s, &own); }
+    _raasta_tile_seam_drop(&s);
+    var joins: *RaastaBuf = _raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, joins));
+    var many = t.joins.len + own.len;
+    if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(joins, many, sizeof(RaastaTileJoin)); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tiled_index_room(t, t.count, many); }
+    if (e == RAASTA_ERR_NONE) { e = _raasta_tile_joins_sort(joins); }          # the last that can be refused
+    if (e == RAASTA_ERR_NONE) {
+        _raasta_tiled_let_go(t, x, y);
+        _raasta_tiled_take_in(t, &own);
+        _raasta_tiled_index(t);
+    }
+    raasta_buf_drop(&own);
     return e;
 }
 
@@ -723,7 +754,8 @@ fn raasta_tiled_nav_mesh_rebuild_connections(t: *RaastaTiledNavMesh, err: *Raast
 }
 
 # Joins the tile `coord` afresh to the four beside it. What is joined then, and in which order, is as if all had been
-# joined at once by raasta_tiled_nav_mesh_rebuild_connections. RAASTA_ERR_OUT_OF_MEMORY leaves the joins as they were.
+# joined at once by raasta_tiled_nav_mesh_rebuild_connections. This takes time that grows with the whole world, as the
+# head of this file says. RAASTA_ERR_OUT_OF_MEMORY leaves the joins as they were.
 #must_use
 fn raasta_tiled_nav_mesh_rebuild_tile_connections(t: *RaastaTiledNavMesh, coord: *RaastaTileCoord,
   err: *RaastaError): i64 {
@@ -731,10 +763,7 @@ fn raasta_tiled_nav_mesh_rebuild_tile_connections(t: *RaastaTiledNavMesh, coord:
     _raasta_span(SK_INFO, "raasta::tiled::rebuild_tile_connections");
     defer { sakshi_span_exit_at(SK_INFO); }
     #endif
-    var joins: RaastaBuf;
-    raasta_buf_init(&joins, t.joins.owner);
-    var e = _raasta_tiled_rejoined(t, coord.x, coord.y, 1, &joins);
-    e = _raasta_tiled_take(t, e, &joins);
+    var e = _raasta_tiled_rejoin(t, coord.x, coord.y);
     if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the joins of a tile"); }
     return e;
 }
@@ -766,18 +795,23 @@ fn _raasta_tiled_put(t: *RaastaTiledNavMesh, x, y, m: *RaastaNavMesh, afresh): i
         p.at.x = x;
         p.at.y = y;
         raasta_nav_tile_init(_raasta_tiled_tile(t, k), t.tiles.owner);
-        var size: f64 = t.tile_size;
-        p.tile.origin.x = _raasta_tile_origin(x, size);
-        p.tile.origin.y = _raasta_tile_origin(y, size);
     }
     var held: RaastaNavMesh = p.tile.mesh;
     p.tile.mesh = *m;
     _raasta_tiled_number(t);
-    var joins: RaastaBuf;
-    raasta_buf_init(&joins, t.joins.owner);
-    e = _raasta_tiled_rejoined(t, x, y, afresh, &joins);
-    e = _raasta_tiled_take(t, e, &joins);
+    if (afresh == 1) {
+        e = _raasta_tiled_rejoin(t, x, y);
+    } else {
+        e = _raasta_tiled_index_room(t, t.count, t.joins.len);
+        if (e == RAASTA_ERR_NONE) {
+            _raasta_tiled_let_go(t, x, y);
+            _raasta_tiled_index(t);
+        }
+    }
     if (e == RAASTA_ERR_NONE) {
+        var size: f64 = t.tile_size;           # a document may have put the tile that was there elsewhere
+        p.tile.origin.x = _raasta_tile_origin(x, size);
+        p.tile.origin.y = _raasta_tile_origin(y, size);
         *m = held;
         return e;
     }
@@ -789,7 +823,8 @@ fn _raasta_tiled_put(t: *RaastaTiledNavMesh, x, y, m: *RaastaNavMesh, afresh): i
 # Makes a copy of `mesh`, which stays the caller's, the tile `coord`; it may be the mesh of one of the world's own
 # tiles. Its coordinates are the tile's own, from 0 to the tile's size. What was joined to the tile that was there
 # before is let go, and nothing is joined to the new one until raasta_tiled_nav_mesh_rebuild_connections, or
-# raasta_tiled_nav_mesh_rebuild_tile_connections for it. RAASTA_ERR_OUT_OF_MEMORY leaves the world as it was.
+# raasta_tiled_nav_mesh_rebuild_tile_connections for it. This takes time that grows with the whole world, as the head of
+# this file says. RAASTA_ERR_OUT_OF_MEMORY leaves the world as it was.
 #must_use
 fn raasta_tiled_nav_mesh_load_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileCoord, mesh: *RaastaNavMesh,
   err: *RaastaError): i64 {
@@ -806,8 +841,9 @@ fn raasta_tiled_nav_mesh_load_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileCoo
 }
 
 # Bakes the outline of the `n` HVec2f corners at `boundary`, in the tile's own coordinates, as raasta_nav_mesh_bake
-# does, makes it the tile `coord`, and joins that to the four beside it. RAASTA_ERR_INVALID_PARAMETER for an outline
-# that raasta_nav_mesh_bake refuses, and RAASTA_ERR_OUT_OF_MEMORY, leave the world as it was.
+# does, makes it the tile `coord`, and joins that to the four beside it. This takes time that grows with the whole
+# world, as the head of this file says. RAASTA_ERR_INVALID_PARAMETER for an outline that raasta_nav_mesh_bake refuses,
+# and RAASTA_ERR_OUT_OF_MEMORY, leave the world as it was.
 #must_use
 fn raasta_tiled_nav_mesh_rebake_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileCoord, boundary, n,
   err: *RaastaError): i64 {
@@ -825,7 +861,8 @@ fn raasta_tiled_nav_mesh_rebake_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileC
     return e;
 }
 
-# Takes the tile `coord` out of the world, with what was joined to it. Returns 1, or 0 when it is not loaded.
+# Takes the tile `coord` out of the world, with what was joined to it. Returns 1, or 0 when it is not loaded. This takes
+# time that grows with the whole world, as the head of this file says.
 fn raasta_tiled_nav_mesh_unload_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileCoord): i64 {
     var x = coord.x;
     var y = coord.y;
@@ -833,7 +870,7 @@ fn raasta_tiled_nav_mesh_unload_tile(t: *RaastaTiledNavMesh, coord: *RaastaTileC
     if (k < 0) { return 0; }
     raasta_nav_mesh_drop(_raasta_tiled_mesh(t, k));
     _raasta_tiled_cut(t, k);
-    _raasta_tiled_without(t, x, y, _raasta_tiled_buf(t, offsetof(RaastaTiledNavMesh, joins)));
+    _raasta_tiled_let_go(t, x, y);
     _raasta_tiled_index(t);                    # for which there is room, as there is less of all of it
     return 1;
 }
@@ -1227,8 +1264,35 @@ fn raasta_tiled_nav_mesh_to_json(t: *RaastaTiledNavMesh, out: *RaastaBuf): i64 {
     return e;
 }
 
-# Gives `t`, which is new, the tiles of the array node `v`: pairs of coordinates and a tile, of which the last counts
-# where there are several for one.
+# Whether the tile `a` comes before `b`: by its coordinates, and in one place the one with the lower `first`.
+#must_use
+fn _raasta_tile_place_before(a: *RaastaTilePlace, b: *RaastaTilePlace): i64 {
+    if (a.at.x != b.at.x) { return a.at.x < b.at.x; }
+    if (a.at.y != b.at.y) { return a.at.y < b.at.y; }
+    return a.first < b.first;
+}
+
+# Puts the tiles of `t`, whose `first` tell the order in which they came, in their order, and keeps the last of those in
+# one place. The others, which are held until all are read, are dropped. It asks for no memory.
+fn _raasta_tiled_settle(t: *RaastaTiledNavMesh): i64 {
+    var spare: RaastaTilePlace;
+    _raasta_json_entries_sort(t.tiles.ptr, t.tiles.len, sizeof(RaastaTilePlace), &_raasta_tile_place_before, &spare);
+    var many = 0;
+    for (var k = 0; k < t.tiles.len; k += 1) {
+        var p: *RaastaTilePlace = _raasta_tiled_place(t, k);
+        if (many > 0 && _raasta_tiled_is(t, many - 1, p.at.x, p.at.y) == 1) {
+            many = many - 1;
+            raasta_nav_mesh_drop(_raasta_tiled_mesh(t, many));
+        }
+        if (many < k) { *_raasta_tiled_place(t, many) = *p; }
+        many = many + 1;
+    }
+    t.tiles.len = many;
+    return 0;
+}
+
+# Gives `t`, which is new, the tiles of the array node `v`: pairs of coordinates and a tile, in any order, of which the
+# last counts where there are several for one.
 fn _raasta_json_tiles(r: *RaastaJson, v, t: *RaastaTiledNavMesh): i64 {
     if (bayan_json_v_is_arr(v) == 0) { return _raasta_json_not(r, v, "expected an array"); }
     var n = bayan_json_v_arr_len(v);
@@ -1240,22 +1304,15 @@ fn _raasta_json_tiles(r: *RaastaJson, v, t: *RaastaTiledNavMesh): i64 {
         if (bayan_json_v_is_arr(pair) == 0 || bayan_json_v_arr_len(pair) != 2) {
             return _raasta_json_not(r, pair, "expected an array of a tile's coordinates and a tile");
         }
-        var c: RaastaTileCoord;
-        _raasta_json_tile_coord(r, bayan_json_v_arr_get(pair, 0), &c);
-        var k = _raasta_tiled_slot(t, c.x, c.y);
-        if (_raasta_tiled_is(t, k, c.x, c.y) == 1) {
-            raasta_nav_mesh_drop(_raasta_tiled_mesh(t, k));
-        } else {
-            var from = t.tiles.ptr + k * sizeof(RaastaTilePlace);
-            memmove(from + sizeof(RaastaTilePlace), from, (t.tiles.len - k) * sizeof(RaastaTilePlace));
-            t.tiles.len = t.tiles.len + 1;
-        }
-        var p: *RaastaTilePlace = _raasta_tiled_place(t, k);
-        p.at = c;
-        raasta_nav_tile_init(_raasta_tiled_tile(t, k), t.tiles.owner);
-        _raasta_json_nav_tile(r, bayan_json_v_arr_get(pair, 1), _raasta_tiled_tile(t, k));
+        var p: *RaastaTilePlace = _raasta_tiled_place(t, i);
+        _raasta_json_tile_coord(r, bayan_json_v_arr_get(pair, 0), t.tiles.ptr + i * sizeof(RaastaTilePlace));
+        p.first = i;
+        raasta_nav_tile_init(_raasta_tiled_tile(t, i), t.tiles.owner);
+        t.tiles.len = i + 1;
+        _raasta_json_nav_tile(r, bayan_json_v_arr_get(pair, 1), _raasta_tiled_tile(t, i));
     }
-    return 0;
+    if (r.code != RAASTA_ERR_NONE) { return 0; }
+    return _raasta_tiled_settle(t);
 }
 
 # Gives `t`, which is new, the joins of the array node `v`.

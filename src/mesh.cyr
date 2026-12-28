@@ -93,7 +93,8 @@ fn raasta_nav_poly_set(p: *RaastaNavPoly, vertices, n, neighbors, m): i64 {
 }
 
 # Writes the middle of the polygon to `out`: the centroid of its area, or the mean of its corners when it has none, and
-# (0, 0) without corners. Returns RAASTA_ERR_NONE.
+# (0, 0) without corners. `out` may be one of the corners. Returns RAASTA_ERR_NONE. A crooked ring that runs there and
+# back is no convex polygon: what rounding leaves of its area can put its middle anywhere.
 fn raasta_nav_poly_centroid(p: *RaastaNavPoly, out: *HVec2f): i64 {
     #ifdef RAASTA_LOGGING
     _raasta_span(SK_INFO, "raasta::mesh::centroid");
@@ -104,9 +105,11 @@ fn raasta_nav_poly_centroid(p: *RaastaNavPoly, out: *HVec2f): i64 {
 
 # raasta_nav_poly_centroid, for the library itself.
 fn _raasta_nav_poly_middle(p: *RaastaNavPoly, out: *HVec2f): i64 {
-    out.x = 0.0;
-    out.y = 0.0;
-    if (p.vertices.len < 1) { return RAASTA_ERR_NONE; }
+    if (p.vertices.len < 1) {
+        out.x = 0.0;
+        out.y = 0.0;
+        return RAASTA_ERR_NONE;
+    }
     var dx, dy = _raasta_poly_middle(p.vertices.ptr, p.vertices.len);
     var first: *HVec2f = _raasta_vec2_at(p.vertices.ptr);
     var x: f64 = first.x;
@@ -210,6 +213,9 @@ fn _raasta_area_cost_of(c: *RaastaAreaCostMultiplier, id): *RaastaAreaCost {
 # Gives the polygon `id` the factor `multiplier`: infinity closes it to this agent, and less than 0 counts as 0.
 # RAASTA_ERR_INVALID_PARAMETER for an id that is no u32 and for a NaN, and RAASTA_ERR_OUT_OF_MEMORY, leave `c` as it
 # was.
+#
+# Each call looks through the factors that were given before, so to give n polygons one takes a time that grows with the
+# square of n. A search goes through them once, however many polygons it meets.
 #must_use
 fn raasta_area_cost_multiplier_set(c: *RaastaAreaCostMultiplier, id, multiplier: f32): i64 {
     var factor: f64 = multiplier;
@@ -225,7 +231,7 @@ fn raasta_area_cost_multiplier_set(c: *RaastaAreaCostMultiplier, id, multiplier:
     return RAASTA_ERR_NONE;
 }
 
-# The factor of the polygon `id`, 1 when none was given.
+# The factor of the polygon `id`, 1 when none was given. It looks through all that were.
 #must_use
 fn raasta_area_cost_multiplier_get(c: *RaastaAreaCostMultiplier, id): f32 {
     var held: *RaastaAreaCost = _raasta_area_cost_of(c, id);
@@ -294,6 +300,10 @@ fn _raasta_ids_have(b: *RaastaBuf, id): i64 {
 
 # Excludes the polygon `id`. RAASTA_ERR_INVALID_PARAMETER for an id that is no u32, and RAASTA_ERR_OUT_OF_MEMORY, leave
 # `f` as it was.
+#
+# Each call looks through those that are excluded, so to exclude n polygons takes a time that grows with the square of
+# n. Where most of a large mesh is closed to an agent, raasta_nav_query_filter_set_include_only takes the rest in one
+# call. A search goes through both lists a few times only, however many polygons it meets.
 #must_use
 fn raasta_nav_query_filter_exclude(f: *RaastaNavQueryFilter, id): i64 {
     if (_raasta_is_u32(id) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
@@ -337,7 +347,7 @@ fn raasta_nav_query_filter_clear_include_only(f: *RaastaNavQueryFilter): i64 {
     return RAASTA_ERR_NONE;
 }
 
-# 1 when the filter allows the polygon `id`.
+# 1 when the filter allows the polygon `id`. It looks through both lists.
 #must_use
 fn raasta_nav_query_filter_allows(f: *RaastaNavQueryFilter, id): i64 {
     if (f.include_only.len > 0) {
@@ -367,10 +377,17 @@ struct RaastaPolyShape { lo: HVec2f; hi: HVec2f; upto: f64; from: HVec2f; dx: f6
 #
 # `polys` has a RaastaNavPoly for each, whose lists lie in `points`, an HVec2f for each corner, and `links`, a word for
 # each neighbour, one polygon's behind the other's. `shapes` has a RaastaPolyShape for each. `min_cost` is the least of
-# their costs, infinity when there is none.
+# their costs, infinity when there is none, and `min_cost_polys` counts the polygons that have it.
 #
 # Call raasta_nav_mesh_init on a new record before anything else, and raasta_nav_mesh_drop when done with it.
-struct RaastaNavMesh { polys: RaastaBuf; shapes: RaastaBuf; points: RaastaBuf; links: RaastaBuf; min_cost: f32; }
+struct RaastaNavMesh {
+    polys: RaastaBuf;
+    shapes: RaastaBuf;
+    points: RaastaBuf;
+    links: RaastaBuf;
+    min_cost: f32;
+    min_cost_polys;
+}
 
 # The most polygons, corners or neighbours a mesh has: its bytes count them in 32 bits.
 const _RAASTA_MESH_MAX = 4294967295;
@@ -411,6 +428,7 @@ fn _raasta_nav_mesh_at(p): *RaastaNavMesh { return p; }
 # Returns RAASTA_ERR_NONE.
 fn raasta_nav_mesh_init(m: *RaastaNavMesh, owner): i64 {
     m.min_cost = F32_INFINITY;
+    m.min_cost_polys = 0;
     raasta_buf_init(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, polys)), owner);
     raasta_buf_init(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, shapes)), owner);
     raasta_buf_init(_raasta_mesh_buf(m, offsetof(RaastaNavMesh, points)), owner);
@@ -451,6 +469,7 @@ fn _raasta_mesh_clone_to(dst: *RaastaNavMesh, src: *RaastaNavMesh, owner): i64 {
         return e;
     }
     dst.min_cost = src.min_cost;
+    dst.min_cost_polys = src.min_cost_polys;
     _raasta_mesh_views(dst);
     for (var k = 0; k < dst.polys.len; k += 1) {
         var p: *RaastaNavPoly = _raasta_mesh_poly(dst, k);
@@ -516,12 +535,18 @@ fn _raasta_mesh_join(m: *RaastaNavMesh, corner, link, id, cost: f32, layer): i64
     m.shapes.len = k + 1;
     var new: f64 = cost;
     var least: f64 = m.min_cost;
-    if (new < least) { m.min_cost = cost; }                    # which a NaN is not
+    if (new < least) {                         # which a NaN is not
+        m.min_cost = cost;
+        m.min_cost_polys = 1;
+        return 0;
+    }
+    m.min_cost_polys = m.min_cost_polys + (new == least);
     return 0;
 }
 
 # Makes `s` the shape of the `n` corners at `points`, behind polygons whose areas add up to `upto`. The area is that of
-# a fan of triangles from the first corner, and the middle the centroid of the fan, as _raasta_poly_middle has it.
+# a fan of triangles from the first corner, and the middle the centroid of the fan, as _raasta_poly_middle has it. Of a
+# ring that runs there and back rounding may leave a rest of the area. So a sum near 0 is one only for a proper fan.
 fn _raasta_poly_shape(s: *RaastaPolyShape, points, n, upto: f64): i64 {
     s.upto = upto;
     if (n < 1 || _raasta_all_finite(points, n) == 0) {
@@ -573,8 +598,27 @@ fn _raasta_poly_shape(s: *RaastaPolyShape, points, n, upto: f64): i64 {
     s.lo.y = lo_y;
     s.hi.x = hi_x;
     s.hi.y = hi_y;
-    s.upto = upto + f64_abs(total) * 0.5;      # lit: the sum is of twice the areas
+    total = f64_abs(total);
+    if (total > 0.0 && total <= _RAASTA_ROOM * f64_from(n) * (hi_x - lo_x) * (hi_y - lo_y)) {
+        if (_raasta_fan_proper(points, n) == 0) { total = 0.0; }
+    }
+    s.upto = upto + total * 0.5;               # lit: the sum is of twice the areas
     return 0;
+}
+
+# Whether the fan of triangles from the first of the `n` corners at `points` has an area and none of them turns against
+# another, by exact signs: then its area is more than 0, however thin the polygon is.
+#must_use
+fn _raasta_fan_proper(points, n): i64 {
+    var left = 0;
+    var right = 0;
+    for (var k = 1; k < n - 1; k += 1) {
+        var a: *HVec2f = _raasta_vec2_at(points + k * sizeof(HVec2f));
+        var s = _raasta_turn(_raasta_vec2_at(points), a, _raasta_vec2_at(points + (k + 1) * sizeof(HVec2f)));
+        if (s > 0) { left = 1; }
+        if (s < 0) { right = 1; }
+    }
+    return left != right;
 }
 
 # Makes `m` a mesh without polygons, in place of what it was. Returns RAASTA_ERR_NONE.
@@ -641,7 +685,9 @@ fn _raasta_mesh_add(m: *RaastaNavMesh, poly: *RaastaNavPoly): i64 {
 }
 
 # The address of the polygons, a RaastaNavPoly each, and how many there are; (0, 0) when there is none. They are the
-# mesh's own, to be read and not changed, and hold until one is added or the mesh is dropped.
+# mesh's own, to be read and not changed. The address holds, and so do those of their corners and neighbours, until an
+# add is tried, whether or not it succeeds: one that is refused memory leaves the polygons as they were, but may have
+# moved them. Baking or reading into the mesh and dropping it end it too.
 #must_use
 fn raasta_nav_mesh_polys(m: *RaastaNavMesh): (i64, i64) {
     #ifdef RAASTA_LOGGING
@@ -684,6 +730,8 @@ fn raasta_nav_mesh_poly_count(m: *RaastaNavMesh): i64 {
 
 # Sets what a unit of distance in the polygon `id` costs: at least 2⁻²³, so 0 and less count as that; infinity closes
 # it. A NaN is ignored, and so is an id that raasta_nav_mesh_get_poly does not find. Returns RAASTA_ERR_NONE.
+#
+# When the last polygon that has the least cost of the mesh becomes dearer, all are looked through for the next.
 fn raasta_nav_mesh_set_poly_cost(m: *RaastaNavMesh, id, cost: f32): i64 {
     #ifdef RAASTA_LOGGING
     _raasta_span(SK_INFO, "raasta::mesh::set_poly_cost");
@@ -698,16 +746,30 @@ fn raasta_nav_mesh_set_poly_cost(m: *RaastaNavMesh, id, cost: f32): i64 {
     var least: f64 = m.min_cost;
     if (new < least) {
         m.min_cost = p.cost;
-    } elif ((old > least) == 0) {              # it may have been the least, or a NaN
-        least = F64_INFINITY;
-        for (var k = 0; k < m.polys.len; k += 1) {
-            var q: *RaastaNavPoly = _raasta_mesh_poly(m, k);
-            var c: f64 = q.cost;
-            if (c < least) { least = c; }
-        }
-        m.min_cost = least;
+        m.min_cost_polys = 1;
+        return RAASTA_ERR_NONE;
     }
+    m.min_cost_polys = m.min_cost_polys + (new == least) - (old == least);
+    if (m.min_cost_polys == 0) { _raasta_mesh_weigh(m); }
     return RAASTA_ERR_NONE;
+}
+
+# Finds the least cost anew, and how many polygons have it, from every polygon. A NaN is no cost.
+fn _raasta_mesh_weigh(m: *RaastaNavMesh): i64 {
+    var least: f64 = F64_INFINITY;
+    var many = 0;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        var c: f64 = p.cost;
+        if (c < least) {
+            least = c;
+            many = 0;
+        }
+        many = many + (c == least);
+    }
+    m.min_cost = least;
+    m.min_cost_polys = many;
+    return 0;
 }
 
 # ── baking ──────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -930,29 +992,44 @@ fn raasta_nav_mesh_closest_point(m: *RaastaNavMesh, point: *HVec2f, out: *HVec2f
         return 1;
     }
     var found = -1;
-    var best_x: f64 = 0.0;
-    var best_y: f64 = 0.0;
+    var near: RaastaPlace;
+    var best: RaastaPlace;
+    var reach: f64 = F64_INFINITY;
     for (var k = 0; k < m.polys.len; k += 1) {
-        if (_raasta_mesh_whole(m, k) == 0) { continue; }
+        if (_raasta_mesh_whole(m, k) == 0 || _raasta_mesh_beyond(m, k, x, y, reach) == 1) { continue; }
         var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
-        var near_x, near_y = _raasta_nearest_on_border(p.vertices.ptr, p.vertices.len, x, y);
-        if (found < 0 || _raasta_nearer(x, y, near_x, near_y, best_x, best_y) == 1) {
+        _raasta_nearest_on_border(p.vertices.ptr, p.vertices.len, x, y, &near);
+        if (found < 0 || _raasta_nearer(x, y, &near, &best) == 1) {
             found = k;
-            best_x = near_x;
-            best_y = near_y;
+            best = near;
+            reach = _raasta_place_reach(x, y, &best);
         }
     }
     if (found < 0) { return 0; }
-    _raasta_mesh_place(m, found, best_x, best_y, out);
+    _raasta_mesh_place(m, found, best.x, best.y, out);
     return 1;
 }
 
-# The point nearest to (x, y) on the sides of the polygon of the `n` corners at `points`, of which there is one: of
-# equals that of the first side.
+# Whether all of the polygon at place k is farther from (x, y) than the root of `reach`, as its bounds tell.
 #must_use
-fn _raasta_nearest_on_border(points, n, x: f64, y: f64): (f64, f64) {
-    var best_x: f64 = 0.0;
-    var best_y: f64 = 0.0;
+fn _raasta_mesh_beyond(m: *RaastaNavMesh, k, x: f64, y: f64, reach: f64): i64 {
+    var s: *RaastaPolyShape = _raasta_mesh_shape(m, k);
+    var lo_x: f64 = s.lo.x;
+    var lo_y: f64 = s.lo.y;
+    var hi_x: f64 = s.hi.x;
+    var hi_y: f64 = s.hi.y;
+    var dx: f64 = 0.0;
+    var dy: f64 = 0.0;
+    if (x < lo_x) { dx = lo_x - x; } elif (x > hi_x) { dx = x - hi_x; }
+    if (y < lo_y) { dy = lo_y - y; } elif (y > hi_y) { dy = y - hi_y; }
+    return dx * dx + dy * dy > reach;
+}
+
+# Makes `out` the place nearest to (x, y) on the sides of the polygon of the `n` corners at `points`, of which there is
+# one: of equals that of the first side.
+fn _raasta_nearest_on_border(points, n, x: f64, y: f64, out: *RaastaPlace): i64 {
+    var near: RaastaPlace;
+    var found = 0;
     for (var k = 0; k < n; k += 1) {
         var a: *HVec2f = _raasta_vec2_at(points + k * sizeof(HVec2f));
         var b: *HVec2f = _raasta_vec2_at(points + (k + 1) % n * sizeof(HVec2f));
@@ -960,13 +1037,11 @@ fn _raasta_nearest_on_border(points, n, x: f64, y: f64): (f64, f64) {
         var ay: f64 = a.y;
         var bx: f64 = b.x;
         var by: f64 = b.y;
-        var near_x, near_y = _raasta_nearest_on_side(x, y, ax, ay, bx, by);
-        if (k == 0 || _raasta_nearer(x, y, near_x, near_y, best_x, best_y) == 1) {
-            best_x = near_x;
-            best_y = near_y;
-        }
+        if (_raasta_place_on_side(x, y, ax, ay, bx, by, &near) == 1) { continue; }
+        if (found == 0 || _raasta_nearer(x, y, &near, out) == 1) { *out = near; }
+        found = 1;
     }
-    return (best_x, best_y);
+    return 0;
 }
 
 # A ray: where it starts and leads to, the first point it has met, and how far along it that is, in units of the square
@@ -974,9 +1049,18 @@ fn _raasta_nearest_on_border(points, n, x: f64, y: f64): (f64, f64) {
 struct RaastaRay { x: f64; y: f64; dx: f64; dy: f64; hit_x: f64; hit_y: f64; best: f64; }
 
 # Writes the first point where the ray from `origin` in the direction `direction`, of any length but 0, meets a side of
-# a polygon to `out`. That can be a side between two polygons, and never `origin` itself. A side along the ray is met at
-# its ends. Returns 1, or 0 with `out` as it was when no side is met. A coordinate that is not finite meets none, for
-# nothing is then a finite way ahead.
+# a polygon to `out`. That can be a side between two polygons. A side along the ray is met at its ends. Returns 1, or 0
+# with `out` as it was when no side is met. A coordinate that is not finite meets none, for nothing is then a finite way
+# ahead.
+#
+# A side that `origin` lies on is not met there, and one that lies ahead is, however near. So `out` can equal `origin`,
+# when the side is nearer than the next f32 point: who goes on from a hit has to step past it first.
+#
+# The point is worked out in f64. It is off by some 2⁻⁵² of the side's length or of the largest coordinate, divided by
+# the sine of the angle between ray and side, and of two sides that are nearer to each other than that either may be
+# met. For a length of 10¹² that is a few ten-thousandths, for 10¹⁶ some units. When f64 puts the point behind `origin`,
+# `out` is `origin`, which is nearer to the side. A ray that passes a corner by less than f64 can tell may meet the
+# sides there or not.
 #must_use
 fn raasta_nav_mesh_raycast(m: *RaastaNavMesh, origin: *HVec2f, direction: *HVec2f, out: *HVec2f): i64 {
     #ifdef RAASTA_LOGGING
@@ -1014,13 +1098,23 @@ fn _raasta_ray_sides(r: *RaastaRay, points, n): i64 {
         var by: f64 = b.y;
         var t: f64 = r.dx * (by - r.y) - r.dy * (bx - r.x);
         if (s == 0.0) {
-            _raasta_ray_meet(r, ax, ay);
+            _raasta_ray_meet(r, ax, ay, 0.0);
         } elif ((s < 0.0 && t > 0.0) || (s > 0.0 && t < 0.0)) {
-            # The side is met ahead when the ray's start lies on that side of it.
+            # On which hand of the side the start lies is told exactly, so a side that is crossed is known to be ahead.
+            # It may be so near that f64 puts the point at the start or behind it, and that counts as just ahead. But
+            # that the ray crosses the side is no exact sign: along a side, s and t are what rounding leaves. So a point
+            # behind the start counts only when the ray leads towards the side. When it leads away from it, the ray runs
+            # along the side, and meets it at its ends.
             var way = _raasta_side(ax, ay, bx, by, r.x, r.y);
             if ((way > 0 && t > s) || (way < 0 && t < s)) {
                 var w: f64 = s / (s - t);
-                _raasta_ray_meet(r, ax + w * (bx - ax), ay + w * (by - ay));
+                var over: f64 = r.dx * (by - ay) - r.dy * (bx - ax);
+                var least: f64 = 0.0;
+                if ((way > 0 && over > 0.0) || (way < 0 && over < 0.0)) { least = F64_TINY; }
+                if (_raasta_ray_meet(r, ax + w * (bx - ax), ay + w * (by - ay), least) == 0) {
+                    _raasta_ray_meet(r, ax, ay, 0.0);
+                    _raasta_ray_meet(r, bx, by, 0.0);
+                }
             }
         }
         ax = bx;
@@ -1030,15 +1124,22 @@ fn _raasta_ray_sides(r: *RaastaRay, points, n): i64 {
     return 0;
 }
 
-# Keeps (x, y), a point on the ray or behind it, when it is ahead and before all that were met.
-fn _raasta_ray_meet(r: *RaastaRay, x: f64, y: f64): i64 {
+# Keeps (x, y), a point on the ray or behind it, when it is ahead and before all that were met. One that is not ahead
+# counts as `least` ahead, and the start takes its place: that is nearer to a side ahead than a point behind the start
+# is. Returns 1 when it is ahead or counts as that, or else 0.
+fn _raasta_ray_meet(r: *RaastaRay, x: f64, y: f64, least: f64): i64 {
     var along: f64 = (x - r.x) * r.dx + (y - r.y) * r.dy;
+    if (along <= 0.0) {
+        along = least;
+        x = r.x;
+        y = r.y;
+    }
     if (along > 0.0 && along < r.best) {
         r.best = along;
         r.hit_x = x;
         r.hit_y = y;
     }
-    return 0;
+    return along > 0.0;
 }
 
 # Writes a point of the mesh for three random numbers from 0 to 1 to `out`: spread evenly over the area of its polygons

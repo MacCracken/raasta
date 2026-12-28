@@ -81,6 +81,69 @@ def least_paths(rng, rules, t):
 
 
 @sweep(6)
+def far_goals(rng, rules, t):
+    """The partial path to a goal off the grid, by one cell or by 2³¹, over ground whose costs differ by some millionths: such a
+    difference is lost where a cost is added to an estimate of that size, and the dearer of two ways closes a cell for good."""
+    for _ in range(420):
+        g = ground(rng, rules, 9, ("unit",), (0, 0, .2), .5)
+        most = 1 + rng.choice((1e-6, 4e-6, 2e-5))
+        for i in range(len(g.costs)):
+            g.set_cost(*g.cell(i), M.f32(rng.uniform(1, most)))
+        off, sides = rng.choice((1, 30, 10 ** 8, 10 ** 9, *[2 ** 31 - 9] * 4)), (g.width, g.height)
+        a, far = some_cell(rng, g, 0), [rng.choice((-off, n - 1 + off)) for n in sides]
+        k = rng.randrange(4)
+        if k < 2:                                               # beside the grid, and not past a corner of it
+            far[k] = rng.randrange(sides[k])
+        far = tuple(far)
+        t.judge("find_path_partial", drawn(g, a, far), exactly(g).judge_partial, g.find_path_partial(a, far), a, far)
+        t.judge("the goal near the grid", drawn(g, a, far), as_near, g, far, g._drawn_in(far))
+
+
+@sweep(6)
+def far_ties(rng, rules, t):
+    """Where a partial path to a goal past the middle of one side ends. The cell below the goal is closed, so the two beside it are as near,
+    and of those the path has to lead to the one that A* closes first: over costs that differ by a few times 2⁻²³ or not at all, and mostly
+    from the middle too, so that nothing but these costs tells the two apart."""
+    for _ in range(150):
+        g = ground(rng, rules, 7, ("unit",), (0, .15), .7)
+        few = rng.choice((1, 2, 4, 9))
+        for i in range(len(g.costs)):
+            g.set_cost(*g.cell(i), M.f32(1 + rng.randrange(few) * 2.0 ** -23))
+        sides, k, last = (g.width, g.height), rng.randrange(2), rng.random() < .5
+        off, at = rng.choice((1, 30, 10 ** 8, *[2 ** 31 - 9] * 4)), [0, 0]
+        at[k], at[1 - k] = rng.randrange(sides[k]), (sides[1 - k] - 1) * last
+        g.set_walkable(*at, False)
+        a, far = list(some_cell(rng, g, 0)), tuple(c if i == k else c + off if last else -off for i, c in enumerate(at))
+        if rng.random() < .8:
+            a[k] = at[k]
+        a = tuple(a)
+        exact, path = exactly(g), g.find_path_partial(a, far)
+        t.judge("find_path_partial", drawn(g, a, far), exact.judge_partial, path, a, far)
+        if path:
+            t.judge("the first of the nearest cells", drawn(g, a, far), closed_first, exact, path, a, far)
+
+
+def closed_first(exact, path, start, goal):
+    """How much dearer it is to reach the end of a partial path than another cell as near the goal: cells as near have the same estimate, so
+    A* closes the cheapest of them first."""
+    costs = exact.costs_from(start)
+    least = min(costs[exact.index(c)] for c in exact.closest_reachable(start, goal))
+    more = costs[exact.index(path[-1])] - least
+    return F(more, least) if least else INF if more else 0
+
+
+def as_near(g, far, near):
+    """The goal that a partial search takes in place of one off the grid: the ways to it, cut into steps along the longer axis and along the
+    shorter, are shorter by as many of either from one cell as from another. And it is as near as that allows, on any grid of these sides."""
+    ways = [[sorted(abs(a - b) for a, b in zip(g.cell(i), goal)) for goal in (far, near)] for i in range(g.width * g.height)]
+    if len({(a[0] - b[0], a[1] - b[1]) for a, b in ways}) > 1:
+        raise Wrong(f"{near} is nearer than {far} to one cell by more than to another")
+    if max(b[1] for _, b in ways) > g.width + g.height - 2:
+        raise Wrong(f"{near} is still far off")
+    return 0
+
+
+@sweep(6)
 def larger_maps(rng, rules, t):
     """Unit maps with rooms and scattered walls, where jump points and the two-ended search have room to go wrong."""
     for _ in range(9):
@@ -201,9 +264,13 @@ def any_angle(rng, rules, t):
     for _ in range(26):
         g = ground(rng, rules, 12, ("unit",), (.1, .2, .3), 1.0)
         exact, a, b = exactly(g), some_cell(rng, g), some_cell(rng, g)
-        best = exact.shortest_any_angle(a, b)
+        best, straight = exact.shortest_any_angle(a, b), a != b and exact.sees(a, b)
         for name in ANY_ANGLE:
-            t.judge(f"{name} on unit cost", drawn(g, a, b), legs, exact, getattr(g, name)(a, b), a, b, best, limit=None)
+            path = getattr(g, name)(a, b)
+            t.judge(f"{name} on unit cost", drawn(g, a, b), legs, exact, path, a, b, best, limit=None)
+            if straight:                                        # it is no promise either that the way there is the one leg
+                more = sum(map(math.dist, path, path[1:])) / math.dist(a, b) - 1 if len(path) > 2 else 0
+                t.add(f"{name}, the goal in sight", max(more, 0), None, says=drawn(g, a, b))
     for _ in range(60):
         g = ground(rng, rules, 9)
         exact, a, b = exactly(g), some_cell(rng, g), some_cell(rng, g)
@@ -232,6 +299,56 @@ def weighted_legs(rng, rules, t):
                 want = entered(exact, p, s)
                 got = g._line_cost(p, s)
                 t.add(f"{name}, a leg's own cost", abs(got / want - 1), says=f"{p}→{s} costs {want:.6g}, charged {got:.6g}: {drawn(g)}")
+            t.add(f"{name}, cells where nothing turns", needless(exact, path), None, says=drawn(g, a, b))
+
+
+def needless(exact, path):
+    """How many cells of an any-angle path lie on the straight line between those beside them, though the one leg costs no more than
+    the two. It is no promise that there are none: a search tries only the cell before as the start of a leg."""
+    return sum((s[0] - p[0]) * (m[1] - p[1]) == (s[1] - p[1]) * (m[0] - p[0])
+               and entered(exact, p, s) <= (entered(exact, p, m) + entered(exact, m, s)) * (1 + HAIR)
+               for p, m, s in zip(path, path[1:], path[2:]))
+
+
+@sweep(6)
+def straight_ways(rng, rules, t):
+    """The goal is in sight, and the straight leg to it the best way there is: over ground of the map's least cost, with walls and dearer
+    ground outside the rectangle between the ends; or along a map of one row, whatever its cells cost. Then the ends are the path. The
+    steps along a row or a diagonal cost what the leg does, so here it shows how the two are compared."""
+    for k in range(60):
+        n, kind = rng.randint(2, 40), rng.choice(("quarters", "roads", "any", "doors", "tiny"))
+        if k % 3:
+            g = model.NavGrid(rng.randint(1, 40), n, 1.0, rules)
+            a, b = some_cell(rng, g, 0), some_cell(rng, g, 0)
+            if k % 3 == 1:                                      # a diagonal, as far as it goes
+                far = min(g.width - 1 - a[0], n - 1 - a[1])
+                b = a[0] + far, a[1] + far
+            (x0, x1), (y0, y1) = sorted((a[0], b[0])), sorted((a[1], b[1]))
+            least, few = M.f32(rng.choice((1, 1, .1, .25, 3, rng.uniform(.1, 10)))), rng.choice((.02, .2, .5))
+            for x, y in map(g.cell, range(g.width * n)):
+                beyond = not (x0 <= x <= x1 and y0 <= y <= y1) and rng.random() < few
+                g.set_cost(x, y, M.f32(least * rng.uniform(1, 9)) if beyond else least)
+                g.set_walkable(x, y, not beyond or rng.random() < .5)
+        else:
+            g = model.NavGrid(*rng.choice(((n, 1), (1, n))), 1.0, rules)
+            for i in range(n):
+                g.set_cost(*g.cell(i), M.f32(rng.uniform(.1, 10)) if COSTS[kind] is None else M.f32(rng.choice(COSTS[kind])))
+            a, b = some_cell(rng, g, 0), some_cell(rng, g, 0)
+        if a == b:
+            continue
+        exact = exactly(g)
+        for name in ANY_ANGLE:
+            t.judge(f"{name}{' along a row' if k % 3 == 0 else ''}", drawn(g, a, b), one_leg, exact, getattr(g, name)(a, b), a, b)
+
+
+def one_leg(exact, path, a, b):
+    """The path is the leg between its ends, than which no other can be cheaper."""
+    legs(exact, path, a, b, None)
+    if exact.weight_of(path) < exact.weight_of((a, b)):
+        raise AssertionError("cheaper than the straight leg: the case is wrong")
+    if len(path) > 2:
+        raise Wrong(f"{len(path) - 2} cells on the way, where the goal is in sight")
+    return 0
 
 
 def entered(exact, a, b):
@@ -311,12 +428,14 @@ def fine_costs(rng, rules, t):
 @sweep(12)
 def lazy_replans(rng, rules, t):
     """The early stop of D* Lite on unit ground, where ties of its keys are the rule. An agent walks some steps, and then a cell on its
-    way closes, or a road appears somewhere that is cheaper than any ground before it: each time over what the stops before left undone."""
+    way closes, or a road appears somewhere that is cheaper than any ground before it: each time over what the stops before left undone.
+    One goal in three costs so much that a step is no more than some units of the last place of the sum, and rounding can turn any order."""
     for _ in range(420):
         g = ground(rng, rules, 10, ("unit",), (.1, .25), 1.0)
         a, b = some_cell(rng, g, 0), some_cell(rng, g, 0)
         g.set_walkable(*a, True)
         g.set_walkable(*b, True)
+        g.set_cost(*b, M.f32(rng.choice((1.0, 1.0, 9e14))))
         search = dstar.DStarLite(g, a, b)
         search.compute_path(True)
         for _ in range(3):
@@ -395,6 +514,142 @@ def arrivals(rng, rules, t):
                 break
             walk.append(to)
         t.judge("next_step, until the goal", says, exact.judge, walk if walk[-1] == b else None, a, b)
+
+
+def settled(search):
+    """What is wrong with how often a search settled its cells. Its authors prove that it is twice at the most, once dearer and once cheaper,
+    for an estimate that is never too long and numbers that are exact; so a search that comes to its cap has gone wrong on the way."""
+    most = max(search.times.values(), default=0)
+    if most > 2 or search.capped or search.absorbed:
+        return f"settles a cell {most} times{', and gives up' if search.capped or search.absorbed else ''}"
+    return ""
+
+
+@sweep(8)
+def doors(rng, rules, t):
+    """D* Lite over 32 to 128 cells a side, where doors in a wall shut and open again: whole and lazy, on ground of one cost, and where a tenth
+    of the cells, all beyond the wall, or the goal costs far more. Much of the map loses its way to the goal at once then. A way costs up to
+    2·10¹² times the cheapest step, which is as far as the order of the keys holds; .949827 is ground whose sums round down the most there."""
+    for side in (32, 40, rng.choice((48, 64, 64, 128))):
+        g = model.NavGrid(side, rng.randint(side // 2, side), 1.0, rules)
+        low, times, clutter = M.f32(rng.choice((1.0, 1.0, .1, .949827))), rng.choice((1.0, 1.0, 1e3, 1e7, 1e9, 1e10, 1e11)), rng.choice((0, 0, .15))
+        where, wall = rng.choice(("a tenth", "a tenth", "all beyond the wall", "the goal")), rng.randint(side // 4, 3 * side // 4)
+        times = {"a tenth": times, "all beyond the wall": min(times, 1e12 / side), "the goal": 2e12}[where]
+        g.allow_diagonal, dear = rng.random() < .8, M.f32(low * times)
+        for i in range(len(g.open)):
+            g.set_walkable(*g.cell(i), rng.random() >= clutter)
+            g.set_cost(*g.cell(i), dear if (rng.random() < .1 if where == "a tenth" else where != "the goal" and i % side > wall) else low)
+        g.fill_rect(wall, 0, wall, g.height - 1, False)
+        ways = [(wall, rng.randrange(g.height)) for _ in range(rng.choice((1, 1, 2)))]
+        for c in ways:
+            g.set_walkable(*c, True)
+            g.set_cost(*c, low if where == "the goal" else rng.choice((low, dear)))
+        a, b = (rng.randrange(wall), rng.randrange(g.height)), (rng.randrange(wall + 1, side), rng.randrange(g.height))
+        for c in (a, b):
+            g.set_walkable(*c, True)
+        if where == "the goal":
+            g.set_cost(*b, dear)
+        lazy, search = rng.random() < .4, dstar.DStarLite(g, a, b)
+        kind = "lazy" if lazy else "whole"
+        for turn in range(4):
+            search.compute_path(lazy)
+            says = f"{kind}, turn {turn}, {side}×{g.height} of {low:.9g}, {where} of {dear:.9g}, doors {ways}, {a}→{b}{'' if g.allow_diagonal else ' no diagonals'}"
+            t.add(f"cells settled, {kind}", wrong=settled(search), says=says)
+            t.judge(f"next_step, {kind}", says, step_from, exactly(g), a, b, search.next_step())
+            for _ in range(rng.choice((0, 0, 3))):
+                a = search.next_step() or a
+                search.set_start(a)
+            c = rng.choice(ways)
+            g.set_walkable(*c, not g.walkable(*c))
+            search.update_cell(c)
+
+
+@sweep(4)
+def far_changes(rng, rules, t):
+    """An agent that asks D* Lite for a step at a time, while cells that it does not come to open and close many hundreds of times. The early
+    stop leaves those undone. What waits in the queue is what the map calls for, however much has happened: a few entries a cell."""
+    for _ in range(5):
+        g = ground(rng, rules, 20, ("unit", "quarters"), (0, .1))
+        n, b = len(g.open), some_cell(rng, g, 0)
+        near = [c for c in map(g.cell, range(n)) if max(abs(c[0] - b[0]), abs(c[1] - b[1])) < 3]
+        far = [c for c in map(g.cell, range(n)) if c not in near] or [b]
+        a, most, says = rng.choice(near), 0, drawn(g, "near the goal", b)
+        search = dstar.DStarLite(g, a, b)
+        search.compute_path()
+        those = rng.sample(far, min(len(far), rng.choice((1, 3, 12, 50))))
+        for k in range(700):
+            c = rng.choice(those)
+            g.set_walkable(*c, not g.walkable(*c))
+            search.update_cell(c)
+            search.compute_path(True)
+            most = max(most, len(search.heap))
+            if k % 70 == 69:
+                t.judge("next_step", drawn(g, a, b), step_from, exactly(g), a, b, search.next_step())
+                a = rng.choice(near)
+                search.set_start(a)
+        t.add("entries in the queue", wrong="" if most <= 3 * n + 64 else f"{most} entries for {n} cells after 700 changes", says=says)
+        search.compute_path()
+        t.judge("path, whole at the end", drawn(g, a, b), exactly(g).judge, search.path(), a, b)
+
+
+def out_of_the_way(search, before, exact, b):
+    """A cell that the last computation settled though it lies too far from the start to matter: the least that is left to walk to it on this
+    map, and what the way from it costs or did `before`, come to more than the best way from the start. "" when there is none, or no way."""
+    to = {i: float(exact.steps.ratio(c)) for i, c in exact.costs_to(b).items()}
+    most, least = to.get(search.start), min(1.0, *search.grid.costs)
+    if most is None:
+        return ""
+    room = 1e-8 * (most + search.km)                            # the margin of the early stop, and rounding
+    for i in search.times:
+        far = sorted(abs(p - q) for p, q in zip(exact.cell(search.start), exact.cell(i)))
+        there = .999 * least * (far[1] + (math.sqrt(2) - 1) * far[0]) + min(before[i], to.get(i, INF))
+        if there > most + room:
+            return f"settles {exact.cell(i)}, by way of which {there:.6g} are left at the least, and {most:.6g} are the best"
+    return ""
+
+
+@sweep(4)
+def cheap_spells(rng, rules, t):
+    """The early stop of D* Lite, where a cell or a road is cheaper than all other ground for a while and then costs again what it did, as cells
+    open and close and the start moves. The steps and paths are best ones, and a spell of cheap ground makes later searches go no further
+    than the map as it is then calls for."""
+    for _ in range(25):
+        g = ground(rng, rules, 24, ("unit", "quarters", "roads", "any"), (0, .1, .25))
+        a, b, held = some_cell(rng, g, 0), some_cell(rng, g, 0), {}
+        g.set_walkable(*b, True)
+        search = dstar.DStarLite(g, a, b)
+        search.compute_path(rng.random() < .8)
+        for _ in range(9):
+            r = rng.random()
+            if held and r < .45:
+                for c, cost in held.items():
+                    g.set_cost(*c, cost)
+                    search.update_cell(c)
+                held = {}
+            elif not held and r < .8:
+                y, price = rng.randrange(g.height), M.f32(g.min_cost * rng.choice((.9, .5, .1, 1e-3, 0)))
+                held = {c: g.cost(*c) for c in ([(x, y) for x in range(g.width)] if rng.random() < .4 else [some_cell(rng, g, 0)])}
+                for c in held:
+                    g.set_cost(*c, price)
+                    search.update_cell(c)
+            for _ in range(rng.choice((0, 1, 1, 3))):
+                c = some_cell(rng, g, 0)
+                if c != b and c not in held:
+                    g.set_walkable(*c, not g.walkable(*c))
+                    search.update_cell(c)
+            for _ in range(rng.choice((0, 1, 2))):
+                a = search.next_step() or a if rng.random() < .6 else some_cell(rng, g, 0)
+                search.set_start(a)
+            if rng.random() < .15:                              # it is left for the next turn
+                continue
+            lazy, before = rng.random() < .85, list(search.g)
+            search.compute_path(lazy)
+            exact, says = exactly(g, search.diagonal), f"{'lazy' if lazy else 'full'}: {drawn(g, a, b)}"
+            t.judge("next_step", says, step_from, exact, a, b, search.next_step())
+            t.judge("path", says, exact.judge, search.path(), a, b)
+            t.add("cells settled", wrong=settled(search), says=says)
+            if lazy:
+                t.add("cells out of the way", wrong=out_of_the_way(search, before, exact, b), says=says)
 
 
 # ── rectangles ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -961,7 +1216,8 @@ def published(rng, rules, t):
 for rule, names in {
     "f64": "least_paths long_walks arrivals places distances areas lengths published", "whole_cells": "places", "nan_refused": "places",
     "nearest": "areas", "own_ids": "least_paths", "dstar_absorbed": "arrivals replans", "hpa_none_checked": "clusters stale_clusters",
-    "path_checked": "shared_frames", "leg_by_cells": "any_angle weighted_legs", "dstar_margin": "lazy_replans", "dstar_exact": "fine_costs",
+    "path_checked": "shared_frames", "leg_margin": "straight_ways", "goal_drawn_in": "far_goals far_ties", "leg_by_cells": "any_angle weighted_legs", "dstar_margin": "lazy_replans", "dstar_exact": "fine_costs",
+    "dstar_short": "doors", "dstar_tidy": "far_changes", "dstar_rise": "cheap_spells",
     "hpa_scaled": "clusters", "hpa_walls": "stale_clusters", "hpa_both_ways": "clusters", "radius_checked": "areas published", "in_turn": "requests",
 }.items():
     needs(rule, names)

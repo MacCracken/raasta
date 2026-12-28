@@ -1,7 +1,8 @@
 # collider_nav.fcyr — random boundaries and colliders, under `cyrius fuzz --poison=ab --bounds`.
 #
 # Everything lies on whole numbers of half cells, so whole numbers know which cells are clear, whatever the size of a
-# cell is as an f32: what touches a cell is not in it. The mesh has to cover these cells once each and no others, and
+# cell is as an f32: what touches a cell is not in it, but a wall without a thickness that lies between two clear ones
+# closes both. The mesh has to cover these cells once each and no others, and
 # polygons are neighbours just where their cells are. Documents that were damaged are refused or read, and memory that
 # runs out changes nothing. Values are parity.tcyr's.
 
@@ -26,6 +27,7 @@ const ROUNDS = 2500;
 const SIDE = 14;                   # cells along a side, and a column to spare
 const MOST = 196;                  # SIDE times SIDE
 const SHAPES = 6;
+const CORNERS = 56;                # of a boundary: two for each half cell of a side, and two more
 
 var state = 0x2545F4914F6CDD1D;
 var bad = 0;
@@ -33,6 +35,7 @@ var refusals = 0;                  # calls that memory was refused to
 var parted = 0;                    # meshes of more than one polygon
 var empty = 0;                     # meshes without any
 var islands = 0;                   # cells left out with their small regions
+var many_sided = 0;                # boundaries of more than a dozen corners
 var read = 0;                      # damaged documents that could be read
 var broken = 0;                    # and those that could not
 
@@ -41,6 +44,9 @@ var low_x = 0;                     # the boundary's least corner, in half cells 
 var low_y = 0;
 var pad = 0;                       # the agent's radius in half cells
 var clear: i64[MOST];              # whether a cell is
+var lines = 0;                     # how many colliders have no thickness, and from where to where they go
+var line: i64[24];
+var thin = 0;                      # pairs of cells that they part
 var owner: i64[MOST];              # the polygon over it, or -1
 var todo: i64[MOST];
 
@@ -80,8 +86,43 @@ fn put(p: *HVec2f, x, y): i64 {
     return 0;
 }
 
-# Closes the cells that the box from (x0, y0) to (x1, y1) reaches into, grown by `reach`, all in half cells.
+# Closes the clear cells between which a collider without a thickness lies, once all others are closed.
+fn part_cells(): i64 {
+    for (var i = 0; i < MOST; i += 1) { owner[i] = 0; }                     # 1 when it is one of them
+    for (var k = 0; k < lines; k += 1) {
+        for (var i = 0; i < MOST; i += 1) {
+            var x = 2 * (i % SIDE);
+            var y = 2 * (i / SIDE);
+            var x1 = line[4 * k + 2];
+            var y1 = line[4 * k + 3];
+            if (y1 == line[4 * k + 1] && y1 == y + 2 && line[4 * k] < x + 2 && x1 > x) { part_pair(i, i + SIDE); }
+            if (x1 == line[4 * k] && x1 == x + 2 && line[4 * k + 1] < y + 2 && y1 > y) { part_pair(i, i + 1); }
+        }
+    }
+    for (var i = 0; i < MOST; i += 1) { clear[i] = clear[i] && owner[i] == 0; }
+    return 0;
+}
+
+# Notes that a line lies between the cells i and j.
+fn part_pair(i, j): i64 {
+    if (j >= MOST) { return 0; }
+    if (clear[i] == 0 || clear[j] == 0) { return 0; }
+    owner[i] = 1;
+    owner[j] = 1;
+    thin = thin + 1;
+    return 0;
+}
+
+# Closes the cells that the box from (x0, y0) to (x1, y1) reaches into, grown by `reach`, all in half cells; or keeps it
+# for part_cells, when it has no thickness and reaches no farther.
 fn close(x0, y0, x1, y1, reach): i64 {
+    if (reach == 0 && (x0 == x1 || y0 == y1)) {
+        line[4 * lines] = x0;
+        line[4 * lines + 1] = y0;
+        line[4 * lines + 2] = x1;
+        line[4 * lines + 3] = y1;
+        lines = lines + (x0 != x1 || y0 != y1);
+    }
     for (var i = 0; i < MOST; i += 1) {
         var x = 2 * (i % SIDE);
         var y = 2 * (i / SIDE);
@@ -161,7 +202,14 @@ fn collide(): i64 {
     var y0 = below(30) - 2;
     var x1 = x0 + below(9) * below(2);
     var y1 = y0 + below(9) * below(2);
-    var way = below(5);
+    var way = below(7);
+    if (way > 4) {                             # a long wall
+        way = 3;
+        x0 = below(14);
+        y0 = below(14);
+        x1 = x0 + 1 + below(20);
+        y1 = y0 + 1 + below(20);
+    }
     if (way == 4) {
         if (pad == 0) { return wedge(); }
         way = 0;
@@ -201,8 +249,53 @@ fn collide(): i64 {
     return close(x0, y0, x1, y1, most(pad, 0));
 }
 
+# Puts the `n` corners at `corners` at `ring`, from any of them on and either way round. Returns how many they are.
+fn turned(corners, n, ring): i64 {
+    var from = below(n);
+    var back = below(2);
+    for (var k = 0; k < n; k += 1) {
+        var i = (from + k) % n;
+        if (back == 1) { i = n - 1 - i; }
+        store64(ring + 8 * k, load64(corners + 8 * i));
+    }
+    return n;
+}
+
+# Makes a boundary of columns of any height side by side at `ring`, which a row can cross many times, and opens the
+# cells inside. Returns how many corners it has.
+fn skyline(ring): i64 {
+    var corners: i64[CORNERS];
+    var high: i64[28];                         # that of each half cell along x
+    var n = 1;
+    var x = 0;
+    var wide = 2 + below(25);
+    put(&corners, 0, 0);
+    while (x < wide) {
+        var h = 1 + below(27);
+        put(&corners + 8 * n, x, h);
+        var end = x + 1 + below(4);
+        if (end > wide || n + 5 > CORNERS) { end = wide; }
+        put(&corners + 8 * n + 8, end, h);
+        n = n + 2;
+        while (x < end) {
+            high[x] = h;
+            x = x + 1;
+        }
+    }
+    put(&corners + 8 * n, wide, 0);
+    many_sided = many_sided + (n > 12);
+    for (var i = 0; i < MOST; i += 1) {
+        var left = 2 * (i % SIDE);
+        var top = 2 * (i / SIDE) + 2;
+        clear[i] = left + 2 <= wide;
+        if (clear[i] == 1) { clear[i] = high[left] >= top && high[left + 1] >= top; }
+    }
+    return turned(&corners, n + 1, ring);
+}
+
 # Makes a boundary, an L or a rectangle, at `ring`, and opens the cells inside. Returns how many corners it has.
 fn enclose(ring): i64 {
+    if (below(3) == 0) { return skyline(ring); }
     var x = 2 + below(25);
     var y = 2 + below(25);
     var u = 1 + below(x);
@@ -218,19 +311,12 @@ fn enclose(ring): i64 {
     put(&corners + 24, u, v);
     put(&corners + 32, u, y);
     put(&corners + 40, 0, y);
-    var from = below(6);
-    var back = below(2);
-    for (var k = 0; k < 6; k += 1) {
-        var i = (from + k) % 6;
-        if (back == 1) { i = 5 - i; }
-        store64(ring + 8 * k, corners[i]);
-    }
     for (var i = 0; i < MOST; i += 1) {
         var right = 2 * (i % SIDE) + 2;
         var top = 2 * (i / SIDE) + 2;
         clear[i] = (right <= x && top <= v) || (right <= u && top <= y);
     }
-    return 6;
+    return turned(&corners, 6, ring);
 }
 
 # Closes the regions of fewer than `least` cells.
@@ -353,7 +439,7 @@ fn decimal(k): f64 {
 
 # One boundary with its colliders.
 fn round(): i64 {
-    var ring: i64[6];
+    var ring: i64[CORNERS];
     var config: RaastaColliderNavConfig;
     half = decimal(below(7)) / 2.0;
     low_x = 2 * (below(41) - 20);
@@ -361,8 +447,10 @@ fn round(): i64 {
     pad = below(5) * below(2);
     if (below(8) == 0) { pad = -1 - below(3); }
     many = 0;
+    lines = 0;
     var n = enclose(&ring);
     for (var k = below(SHAPES); k > 0; k -= 1) { collide(); }
+    part_cells();
     config.cell_size = 2.0 * half;
     config.agent_radius = f64_from(pad) * half;
     config.min_region_area = below(5);
@@ -448,6 +536,7 @@ fn main(): i64 {
     expect(fl_live_count() == live, "every block is given back");
     expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
     expect(parted > ROUNDS / 3 && empty > ROUNDS / 60 && islands > ROUNDS / 30, "every kind of mesh");
+    expect(many_sided > ROUNDS / 10 && thin > ROUNDS / 5, "... of boundary, and of wall");
     expect(refusals > ROUNDS / 10 && read > ROUNDS / 30 && broken > ROUNDS / 4, "... and of document");
     if (bad > 0) {
         var counts: i64[6];

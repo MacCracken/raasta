@@ -5,6 +5,10 @@
 # where every cell costs 1 a leg costs its length; elsewhere each cell that it runs through charges its cost for the
 # length inside it. The paths are short, but not the shortest: neither search looks for a proof.
 
+# A leg along a row or a diagonal costs exactly what the steps there do, but either sum may be the one that is rounded
+# up. So a leg counts as no dearer than the steps up to this many times their cost, which is room for 32 roundings.
+const _RAASTA_LEG_ROOM = 1.000000000000003552713678800500929355621337890625;              # lit: 1 + 2⁻⁴⁸
+
 # The length of a straight line over dx columns and dy rows.
 #must_use
 #inline
@@ -113,7 +117,8 @@ fn _raasta_nav_grid_leg(g: *RaastaNavGrid, x, y, to_x, to_y): f64 {
 
 # Goes on from the cell with index i to those one step from it, as _raasta_search_expand does, but each may be reached
 # from the cell before i on the way instead, by one leg: when that sees it, which with `lazy` is assumed, and the leg
-# costs no more than the step from i. The estimate is a straight line. The search is over the whole grid.
+# costs no more than the step from i, but for rounding. The estimate is a straight line. The search is over the whole
+# grid.
 #must_use
 fn _raasta_search_angle(q: *RaastaSearch, g: *RaastaNavGrid, i, lazy): i64 {
     var w = g.width;
@@ -145,9 +150,13 @@ fn _raasta_search_angle(q: *RaastaSearch, g: *RaastaNavGrid, i, lazy): i64 {
         var old: f64 = _raasta_search_cost(q, j);
         var by = i;
         if (up >= 0) {
-            var leg: f64 = _raasta_nav_grid_leg(g, up_x, up_y, tx, ty);
-            var straight: f64 = before + leg;
-            if (g.non_unit_costs == 0 || straight <= there) {
+            var straight: f64 = old;
+            # A way that is known to come from that cell is the leg, or a single step, which costs as much.
+            if (old == F64_INFINITY || load64(q.from.ptr + 8 * j) != up + 1) {
+                var leg: f64 = _raasta_nav_grid_leg(g, up_x, up_y, tx, ty);
+                straight = before + leg;
+            }
+            if (g.non_unit_costs == 0 || straight <= there * _RAASTA_LEG_ROOM) {
                 # Nobody has to look along a leg that would change nothing.
                 if (straight >= old && there >= old) { continue; }
                 if (lazy == 1 || _raasta_nav_grid_sees(g, up_x, up_y, tx, ty) == 1) {
@@ -222,8 +231,10 @@ fn _raasta_search_theta(q: *RaastaSearch, g: *RaastaNavGrid, start: *RaastaGridP
 
 # Makes `path`, a buffer of RaastaGridPos, a path from `start` to `goal` by Theta*: the cells where it turns, each of
 # which sees the next, and both ends. It is short, and mostly not the shortest. Where costs differ, a way that turns
-# less is taken only when it costs no more than the steps would. `path` has no cell when there is no path, or when an
-# end is closed or off the grid. RAASTA_ERR_OUT_OF_MEMORY leaves it as it was. The two ends may lie in `path`.
+# less is taken only when it costs no more than the steps would. Round a closed cell, or where costs differ on the way,
+# there is now and then a cell too at which nothing turns, since only the cell before is tried as the start of a leg.
+# `path` has no cell when there is no path, or when an end is closed or off the grid. RAASTA_ERR_OUT_OF_MEMORY leaves it
+# as it was. The two ends may lie in `path`.
 #must_use
 fn raasta_nav_grid_find_path_theta(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, path: *RaastaBuf,
   err: *RaastaError): i64 {

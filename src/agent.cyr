@@ -5,7 +5,10 @@
 # `velocity`, no faster than `max_speed`; and `max_force` is the most that following its path and passing obstacles may
 # ask for, which makes it a second limit of the speed (E7). With `follows` 1 it goes along the path of `follower`.
 #
-# A limit that is not finite is none that an agent can go at: with an infinite `max_speed` it stands still.
+# A `max_force` of +∞ is no limit: it counts as the greatest f32, so what has to be passed comes before the path. But
+# `max_speed` has to be finite. An agent whose `max_speed` is not stands still, and so does one with a `max_force` of
+# −∞. With a `max_force` that is a NaN it follows its path, but goes round nothing: a push of such a size is none, and
+# the agent only stops for that tick.
 #
 # Call raasta_agent_init on a new record before anything else, and raasta_agent_drop when done with it.
 struct RaastaAgent {
@@ -63,9 +66,10 @@ fn raasta_agent_new(a: *RaastaAgent, position: *HVec2f, max_speed: f32, max_forc
     _raasta_span(SK_INFO, "raasta::agent::new");
     defer { sakshi_span_exit_at(SK_INFO); }
     #endif
+    var at: HVec2f = *position;                # it may be a waypoint of the agent's own, or its velocity
     raasta_agent_drop(a);
-    a.position.x = position.x;
-    a.position.y = position.y;
+    a.position.x = at.x;
+    a.position.y = at.y;
     a.max_speed = max_speed;
     a.max_force = max_force;
     return RAASTA_ERR_NONE;
@@ -127,11 +131,17 @@ fn _raasta_span_of(dt: f32): f64 {
 # what among the `n` RaastaObstacle records at `obstacles` its velocity would take it into within two seconds at
 # `max_speed`, as raasta_avoid_obstacles has it. The two together are held to `max_force`: this force is written to
 # `out`, which may be 0. It becomes the velocity, held to `max_speed`, and to what takes the agent to its waypoint and
-# not past it. So it reaches one waypoint a tick at most (E7).
+# not past it. So it reaches one waypoint a tick at most (E7). A force of 2⁻²³ or less moves nobody.
+#
+# There is no force when `max_speed` is not finite, or when the force itself is not, as `max_force` may make it: such a
+# one would leave the agent nowhere for good. So the force and the velocity are always finite, and a position that is
+# finite stays so.
 #
 # The agent is a point: who needs room adds it to the obstacles' radii. Of 900 walks of 20 m past one to three rocks,
 # with a `max_speed` of 3 and a `max_force` of 10, 58 went into a rock, by 0.53 m at most, and 21 had not arrived after
-# 30 s.
+# 30 s. Most that are so late are not there after an hour either: between rocks that lie close together they go round on
+# the spot. With an infinite `max_force` some four times as many do. The push does not ask where the path ends, so a
+# rock close behind a goal may keep the agent from it.
 #
 # RAASTA_ERR_INVALID_PARAMETER for a count below 0 changes nothing.
 #must_use
@@ -140,6 +150,7 @@ fn raasta_agent_update(a: *RaastaAgent, dt: f32, obstacles, n, out: *RaastaSteer
     var span: f64 = _raasta_span_of(dt);
     var most: f64 = a.max_speed;
     var strongest: f64 = a.max_force;
+    if (strongest > _RAASTA_F32_MAX) { strongest = _RAASTA_F32_MAX; }          # without a limit there still is a size
     var f: *RaastaPathFollower = _raasta_agent_follower(a);
     var force: HVec2d;
     force.x = 0.0;                             # lit: glam's Vec2::ZERO, as the next
@@ -148,7 +159,7 @@ fn raasta_agent_update(a: *RaastaAgent, dt: f32, obstacles, n, out: *RaastaSteer
     if (a.follows == 1) { _raasta_follow(f, a.position.x, a.position.y, most, &force); }
     var vx: f64 = a.velocity.x;
     var vy: f64 = a.velocity.y;
-    if (n > 0 && vx * vx + vy * vy > _RAASTA_F32_EPSILON) {
+    if (n > 0 && (vx != 0.0 || vy != 0.0)) {   # lit: one that stands meets nothing, and need not ask
         var p = a;
         var way: *HVec2f = _raasta_vec2_at(p + offsetof(RaastaAgent, velocity));
         _raasta_avoid(a.position.x, a.position.y, way, obstacles, n, most * 2.0, strongest, &aside);
@@ -160,6 +171,12 @@ fn raasta_agent_update(a: *RaastaAgent, dt: f32, obstacles, n, out: *RaastaSteer
         force.x = force.x * (strongest / size);
         force.y = force.y * (strongest / size);
         size = f64_sqrt(force.x * force.x + force.y * force.y);
+    }
+    # No sum with +∞ or a NaN is below +∞. A greatest speed of −∞ makes the size one of them, or nothing pushes.
+    if ((size + most < F64_INFINITY) == 0) {
+        force.x = 0.0;                         # lit: glam's Vec2::ZERO, as the next
+        force.y = 0.0;                         # lit: as above
+        size = 0.0;                            # lit: as above
     }
     if (out != 0) { _raasta_steer_to(out, &force); }
     if (size > _RAASTA_F32_EPSILON) {

@@ -6,6 +6,11 @@
 # time, each a search that is spread over frames (incremental.cyr), and the others wait for one of them to end. Every
 # request that is not cancelled is answered once.
 #
+# The budget is for the searches. What the queue itself costs is not in it: a request that becomes active moves up all
+# that wait behind it, 40 bytes each, and a new one moves those that are less urgent. So to answer n requests that wait
+# together takes n² / 2 such moves. That is nothing beside the searches while some hundreds wait, but it took 0.2 s in
+# all for 5,000, and 11 s for 40,000.
+#
 # An id and a priority are bare numbers here, Rust's u32s in a type of their own.
 
 # A request that waits: its id, where it starts, where it leads, and how urgent it is.
@@ -252,7 +257,8 @@ fn _raasta_batch_out(list: *RaastaBuf, k, esize): i64 {
 # request to the word at `id`: a u32, which starts again at 0 after the last one.
 #
 # RAASTA_ERR_INVALID_PARAMETER when an end is closed or off the grid, where Rust has `None`, or for a priority that is
-# no u32, and RAASTA_ERR_OUT_OF_MEMORY, leave `b` and `id` as they were.
+# no u32, and RAASTA_ERR_OUT_OF_MEMORY, leave `b` and `id` as they were. The ends may be those of a request that waits
+# in `b`.
 #must_use
 fn raasta_path_batcher_enqueue(b: *RaastaPathBatcher, start: *RaastaGridPos, goal: *RaastaGridPos, priority,
   g: *RaastaNavGrid, id, err: *RaastaError): i64 {
@@ -266,15 +272,15 @@ fn raasta_path_batcher_enqueue(b: *RaastaPathBatcher, start: *RaastaGridPos, goa
     if ((raasta_nav_grid_is_walkable(g, start.x, start.y) & raasta_nav_grid_is_walkable(g, goal.x, goal.y)) == 0) {
         return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "an end that is closed or off the grid");
     }
-    var list: *RaastaBuf = _raasta_batch_queued(b);
-    var e = _raasta_buf_reserve(list, list.len + 1, sizeof(RaastaBatchWaiting));
-    if (e != RAASTA_ERR_NONE) { return _raasta_batch_end(e, err); }
-    var own: RaastaBatchWaiting;
+    var own: RaastaBatchWaiting;                                        # before the queue moves, and the ends with it
     own.came = b.came;
     own.request.id = b.next_id;
     own.request.start = *start;
     own.request.goal = *goal;
     own.request.priority = priority;
+    var list: *RaastaBuf = _raasta_batch_queued(b);
+    var e = _raasta_buf_reserve(list, list.len + 1, sizeof(RaastaBatchWaiting));
+    if (e != RAASTA_ERR_NONE) { return _raasta_batch_end(e, err); }
     var k = list.len;
     while (k > 0) {                                                     # behind all that are as urgent
         var before: *RaastaBatchWaiting = _raasta_batch_waiting_at(list.ptr + (k - 1) * sizeof(RaastaBatchWaiting));

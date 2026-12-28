@@ -220,7 +220,8 @@ fn raasta_path_corridor_remaining_polys(c: *RaastaPathCorridor): i64 { return c.
 fn raasta_path_corridor_is_at_end(c: *RaastaPathCorridor): i64 { return c.current_idx >= _raasta_corridor_last(c); }
 
 # Moves the agent to `position`. It is then in the first polygon that holds that, from the one that it was in on, or
-# else in the first one behind; or it stays in its polygon when none does. Returns RAASTA_ERR_NONE.
+# else in the first one behind; or it stays in its polygon when none does: then it is off its way, and needs a new one,
+# as raasta_path_corridor_replan finds it. Returns RAASTA_ERR_NONE.
 fn raasta_path_corridor_move_position(c: *RaastaPathCorridor, m: *RaastaNavMesh, position: *HVec2f): i64 {
     #ifdef RAASTA_LOGGING
     _raasta_span(SK_INFO, "raasta::corridor::move_position");
@@ -269,7 +270,7 @@ fn raasta_path_corridor_replan(c: *RaastaPathCorridor, m: *RaastaNavMesh, found,
 
 # Makes a cheapest path over `m` from where the agent is to the polygon at place `rejoin`, or to an earlier meeting with
 # the corridor from there on, the part of the corridor before that; so no polygon comes twice (ADR 005 row 55). What
-# lies behind the agent stays only when it leads to the new way (row 141). A
+# lies behind the agent stays only when it leads to the new way (row 141), and that does not go back through it. A
 # `rejoin` past the last polygon is the last. Where the agent has come to `rejoin` already, or there is no such path, or
 # it does not meet the rest of the corridor, it is raasta_path_corridor_replan.
 #
@@ -305,8 +306,8 @@ fn raasta_path_corridor_replan_local(c: *RaastaPathCorridor, m: *RaastaNavMesh, 
 
 # Puts `path`, polygons of a mesh that has `many`, in place of those of the corridor from the agent's on, up to where it
 # first meets those from `rejoin` on, and there to the last that is the same. Those behind the agent stay when the path
-# begins in the polygon where the agent was; else they do not lead there. Returns the code and 1, or 0 when they do
-# not meet. The corridor is as it was then, and when memory ran out.
+# begins in the polygon where the agent was, else they do not lead there, and goes through none of them. Returns the
+# code and 1, or 0 when path and corridor do not meet. The corridor is as it was then, and when memory ran out.
 #must_use
 fn _raasta_corridor_splice(c: *RaastaPathCorridor, many, rejoin, path: *RaastaBuf): (i64, i64) {
     var place: RaastaBuf;                      # for each polygon 1 more than its place in the path, or 0
@@ -325,10 +326,19 @@ fn _raasta_corridor_splice(c: *RaastaPathCorridor, many, rejoin, path: *RaastaBu
         met = at;
         from = i;
     }
+    var keep = 0;
+    if (met <= path.len) {
+        keep = c.current_idx;
+        if (load64(path.ptr) != load64(c.polys.ptr + 8 * keep)) { keep = 0; }
+    }
+    for (var k = 0; k < keep; k += 1) {
+        var old = load64(c.polys.ptr + 8 * k);
+        if (old >= many) { continue; }
+        var again = load64(place.ptr + 8 * old);
+        if (again > 0 && again < met) { keep = 0; }
+    }
     raasta_buf_drop(&place);
     if (met > path.len) { return (e, 0); }
-    var keep = c.current_idx;
-    if (load64(path.ptr) != load64(c.polys.ptr + 8 * keep)) { keep = 0; }
     var to = keep + met - 1;
     var left = c.polys.len - from;
     e = _raasta_buf_reserve(_raasta_corridor_polys(c), to + left, 8);
@@ -396,15 +406,36 @@ fn _raasta_corridor_string(c: *RaastaPathCorridor, m: *RaastaNavMesh, path: *Raa
 # the corridor, and runs through the middle where there is less room (ADR 005 rows 60, 62 and 65). For a radius that is
 # not above 0 the agent is a point.
 #
+# A polygon can begin a hair before the border that leads into it, where rounding, or a gap between two polygons, has
+# moved a corner, and a search finds such ways too. For a point that is allowed for: its string can pass a border by
+# about as much, which is at most 0.0001, or a few steps of f32 far from the origin. What follows is meant but for such
+# a hair.
+#
+# The agent is taken to be in its polygon, and each polygon to lie beyond the border that leads into it. Where the way
+# turns back through a border, which none that a search finds does, the string can be longer than the shortest, or not
+# come to that border at all. From an agent outside its polygon, or to a goal outside the last one, it goes straight
+# over whatever lies between: `clearance` is 0 where that is a wall, but for a point nothing tells it. Every wall of `m`
+# counts then, also one of a floor above the way or below it, for nothing tells on which of them such an agent is.
+#
 # Where two of the polygons that follow each other have no border, as at an off-mesh link, the way goes by the middles
 # of the polygons instead, whatever the radius. There is no string when the agent or the goal is not at a finite place,
 # and it is where the agent is alone when no polygon is left.
 #
-# `clearance` is the address of an f32, or 0: the distance from the walls that the string keeps, which is the radius
-# when there is room for it, and 0 for a point and for a way by the middles.
+# Pieces that raasta_erode_navmesh has joined over slivers can be farther apart than 0.0001. A point's string goes over
+# such a gap (raasta_extract_portals). For a radius there are walls on both sides of it, so the string of a point is
+# given then too: it keeps no distance, and `clearance` is 0.
 #
-# With a radius it looks at the whole of `m` each time. RAASTA_ERR_OUT_OF_MEMORY leaves `path` and `clearance` as they
-# were.
+# `clearance` is the address of an f32, or 0: the distance from the walls that the string keeps, which is the radius
+# when there is room for it, and 0 for a point and for a way by the middles. An agent or a goal that is nearer to a wall
+# than the radius narrows the room at the corners beside it too, so beside a rounded corner of an eroded mesh the string
+# can keep less than the radius for some radii of its way. In a way narrower than the agent, where the circles about
+# several corners lie over each other, now and then no string is taut for it. Then it is that of a narrower agent, and
+# `clearance` what that keeps, which can be a little less than there is. For an agent or a goal outside its polygon it
+# can come to that of a point, and then `clearance` is 0.
+#
+# With a radius it looks at the whole of `m` each time. Besides, its time grows with the number of polygons that are
+# left times that of the walls within the radius of them. For a point, a string that bends at each of `n` borders, as on
+# a long gentle curve, takes n * n / 2 steps. RAASTA_ERR_OUT_OF_MEMORY leaves `path` and `clearance` as they were.
 #must_use
 fn raasta_path_corridor_smooth_path(c: *RaastaPathCorridor, m: *RaastaNavMesh, radius: f32, path: *RaastaBuf, clearance,
   err: *RaastaError): i64 {

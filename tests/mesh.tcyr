@@ -825,6 +825,258 @@ fn places() {
     return 0;
 }
 
+# The nearest point of the mesh to (x, y), at `spot`: 1, or 0 when there is none.
+fn closest(x: f64, y: f64): i64 {
+    var p: HVec2f = *point(x, y);
+    return raasta_nav_mesh_closest_point(mesh, &p, spot);
+}
+
+# Which place of a mesh is nearest, where f64 cannot tell: from far away, and of two that are as near as each other.
+fn nearest() {
+    test_group("the nearest of several places");
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(0.0, 0.0);
+    at(4.0, 0.0);
+    at(0.0, 4.0);
+    add(0, 0);
+    var far: f64 = 4.0;
+    var good = 1;
+    for (var k = 2; k < 128; k += 1) {                         # square to the long side
+        good = good && closest(far, far) == 1 && there(2.0, 2.0) == 1;
+        far = 2.0 * far;
+    }
+    assert(good, "the middle of a slanted side, from 4 to 2^127 away along both axes");
+    assert(closest(far / 2.0, far / 4.0) == 1 && there(4.0, 0.0) == 1, "an end of it, from another direction");
+    assert(closest(far / 4.0, far / 2.0) == 1 && there(0.0, 4.0) == 1, "... and the other");
+    var hair: f64 = 1.0;
+    for (var k = 0; k < 60; k += 1) { hair = 0.5 * hair; }
+    assert(closest(hair, -5.0) == 1 && there(hair, 0.0) == 1, "2^-60 beside the end of a level side");
+    assert(closest(-hair, -5.0) == 1 && there(0.0, 0.0) == 1, "... and beyond it");
+
+    # Two corners on one line square to the way there: the one that is nearer to that line's foot is nearer.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 3.0, 1.0);
+    add(0, 0);
+    box(1.0, 1.0, 2.0, 2.0);
+    add(1, 0);
+    far = 1024.0 * 1024.0 * 1024.0;
+    assert(closest(far, far) == 1 && there(2.0, 2.0) == 1, "a corner, from 2^30 away");
+    far = far * far * far * far;
+    assert(closest(far, far) == 1 && there(2.0, 2.0) == 1, "... and from 2^120");
+    assert(closest(-far, -far) == 1 && there(0.0, 0.0) == 1, "... and from the other side");
+
+    # Two triangles, each the other turned about (1, 1), so that both are at sqrt(0.4) from there.
+    for (var first = 0; first < 2; first += 1) {
+        raasta_nav_mesh_new(mesh);
+        for (var id = 0; id < 2; id += 1) {
+            corners = 0;
+            if (id == first) {
+                at(3.0, 1.0);
+                at(2.0, 2.0);
+                at(0.0, 2.0);
+            } else {
+                at(-1.0, 1.0);
+                at(0.0, 0.0);
+                at(2.0, 0.0);
+            }
+            add(id, 0);
+        }
+        var found = closest(1.0, 1.0);
+        var x: f64 = spot.x;
+        assert(found == 1 && (x > 1.0) == (first == 0) && x != 1.0, "of two that are as near the first");
+    }
+    raasta_nav_mesh_new(mesh);
+    return 0;
+}
+
+# Adds a square of the size 1 on its tip, about (x, y).
+fn tipped(id, x: f64, y: f64): i64 {
+    corners = 0;
+    at(x, y - 1.0);
+    at(x + 1.0, y);
+    at(x, y + 1.0);
+    at(x - 1.0, y);
+    return add(id, 0);
+}
+
+# Adds the triangle of (big, small), (small, big) and (big, big).
+fn widest(id, big: f64, small: f64): i64 {
+    corners = 0;
+    at(big, small);
+    at(small, big);
+    at(big, big);
+    return add(id, 0);
+}
+
+# 1 when the last point lies in the middle between (big, 0) and (0, big), but for a hair.
+fn halfway(big: f64): i64 {
+    var x: f64 = spot.x;
+    var y: f64 = spot.y;
+    return f64_abs(x / big - 0.5) < 0.000001 && f64_abs(y / big - 0.5) < 0.000001;
+}
+
+# Where f64 has no digit left to tell the place, or which polygon may be passed over; and the largest numbers.
+fn farthest() {
+    test_group("the nearest place from very far away");
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(-0.21684104204177856, -0.3899846076965332);             # this side runs as 3 to 4, and the point is square to it
+    at(0.53315895795822144, 0.6100153923034668);
+    at(-1.21684104204177856, 0.6100153923034668);
+    add(0, 0);
+    var far: f64 = 1.0;
+    var good = 1;
+    for (var k = 1; k < 125; k += 1) {
+        far = 2.0 * far;
+        good = good && closest(4.0 * far, -3.0 * far) == 1;
+        var x: f64 = spot.x;
+        var y: f64 = spot.y;
+        good = good && f64_abs(x - 0.04841434478759766) < 0.00000001 && f64_abs(y + 0.03631075859069824) < 0.00000001;
+    }
+    assert(good, "between the ends of a side whose corners have many digits, from 10 to 2^126 away");
+
+    # Two corners on one line square to the way: the second square's is nearer to the foot of it, by less than f64 has
+    # digits for, so its bounds must not count as farther off.
+    good = 1;
+    for (var first = 0; first < 2; first += 1) {
+        raasta_nav_mesh_new(mesh);
+        if (first == 0) { tipped(0, 100005.0, 15.0); }
+        tipped(1 - first, 100002.0, 18.0);
+        if (first == 1) { tipped(1, 100005.0, 15.0); }
+        far = 1024.0 * 1024.0 * 1024.0;                        # 2^30
+        for (var k = 30; k < 128; k += 1) {
+            good = good && closest(far, far) == 1 && there(100002.0, 19.0) == 1;
+            far = 2.0 * far;
+        }
+    }
+    assert(good, "of two corners as far to f64 the nearer, whichever polygon comes first");
+
+    # The largest f32 and the least: as near on both sides, by the longest numbers that there can be.
+    var top = 0x47EFFFFFE0000000;
+    var low = 0x36A0000000000000;
+    var big: f64 = load64(&top);
+    var small: f64 = load64(&low);
+    raasta_nav_mesh_new(mesh);
+    widest(0, big, small);
+    widest(1, -big, -small);
+    assert(closest(0.0, 0.0) == 1 && halfway(big) == 1, "between two sides as long as can be, the first");
+    raasta_nav_mesh_new(mesh);
+    widest(0, -big, -small);
+    widest(1, big, small);
+    assert(closest(0.0, 0.0) == 1 && halfway(-big) == 1, "... which may be the other");
+    assert(closest(small, 0.0) == 1 && halfway(big) == 1, "... but not when the point is nearer to one");
+    raasta_nav_mesh_new(mesh);
+    return 0;
+}
+
+# 1 when the whole number at w is sign · (high · 2^32 + low).
+fn whole(w, sign, high, low): i64 {
+    if (load64(w) != sign || load64(w + 8) != (low > 0 || high > 0) + (high > 0)) { return 0; }
+    return _raasta_whole_digit(w, 0) == low && _raasta_whole_digit(w, 1) == high && _raasta_whole_digit(w, 2) == 0;
+}
+
+# How many of the `n` words at w something was written to: all were -1 before, and no digit is.
+fn taken(w, n): i64 {
+    while (n > 0 && load64(w + 8 * n - 8) == -1) { n = n - 1; }
+    return n;
+}
+
+# The largest numbers that there can be, each in more room than src/ gives it.
+fn whole_sizes() {
+    test_group("room for the largest whole numbers");
+    var one: i64[100];
+    var two: i64[100];
+    var four: i64[100];
+    var six: i64[100];
+    for (var k = 0; k < 100; k += 1) {
+        one[k] = -1;
+        two[k] = -1;
+        four[k] = -1;
+        six[k] = -1;
+    }
+    var top = 0x47EFFFFFE0000000;                              # the largest f32
+    var low = 0x36A0000000000000;                              # and the least
+    var big: f64 = load64(&top);
+    var small: f64 = load64(&low);
+    var least = _raasta_whole_least(small, 2047);
+    _raasta_whole_apart(&one, -big, big, least);
+    assert(load64(&one + 8) == 10 && taken(&one, 100) <= _RAASTA_WHOLE_1, "the difference of two coordinates");
+    _raasta_whole_pairs(&two, &one, &one, &one, &one, 1);
+    assert(load64(&two + 8) == 19 && taken(&two, 100) <= _RAASTA_WHOLE_2, "the sum of two products of these");
+    _raasta_whole_times(&four, &two, &two);
+    assert(load64(&four + 8) == 38 && taken(&four, 100) <= _RAASTA_WHOLE_4, "the square of that");
+    _raasta_whole_times(&six, &four, &two);
+    _raasta_whole_add(&six, &six, &six, 1);
+    assert(load64(&six + 8) == 57 && taken(&six, 100) <= _RAASTA_WHOLE_6, "both multiplied, and the sum of two such");
+    return 0;
+}
+
+# The arithmetic by which a nearest place is told where f64 cannot.
+fn whole_numbers() {
+    test_group("whole numbers of any length");
+    var a: i64[_RAASTA_WHOLE_1];
+    var b: i64[_RAASTA_WHOLE_1];
+    var c: i64[_RAASTA_WHOLE_6];
+    var one = _raasta_whole_least(1.0, 2047);
+    assert(one == 1023 && _raasta_whole_least(0.0, 9) == 9 && _raasta_whole_least(-4.0, 9) == 9, "the least exponent");
+    assert_eq(_raasta_whole_least(-0.25, one), 1021, "... is that of the least number");
+    _raasta_whole_set(&a, 1.0, one);
+    assert(whole(&a, 1, 0, 8388608), "1 is 2^23 of its last place");
+    _raasta_whole_set(&b, -1024.0, one);
+    assert(whole(&b, -1, 2, 0), "-1024 is 2^33 of them");
+    _raasta_whole_set(&b, 0.0, one);
+    assert(whole(&b, 0, 0, 0), "and 0 is none");
+    _raasta_whole_apart(&c, 1024.0, 1.0, one);
+    assert(whole(&c, -1, 1, 4286578688), "1 less 1024, over a digit that is borrowed");
+    _raasta_whole_apart(&c, 1.0, 1.0, one);
+    assert(whole(&c, 0, 0, 0), "1 less 1");
+    _raasta_whole_apart(&c, -1.0, 511.0, one);
+    assert(whole(&c, 1, 1, 0), "511 less -1, with a digit that is carried");
+
+    # (2^96 - 1)² = 2^192 - 2^97 + 1, whose digits are 1, 0, 0, 2^32 - 2, 2^32 - 1 and 2^32 - 1.
+    for (var k = 0; k < 3; k += 1) { store64(&a + 16 + 8 * k, _RAASTA_WHOLE_MASK); }
+    _raasta_whole_end(&a, -1, 3);
+    _raasta_whole_times(&c, &a, &a);
+    var good = load64(&c) == 1 && load64(&c + 8) == 6 && _raasta_whole_digit(&c, 0) == 1;
+    good = good && _raasta_whole_digit(&c, 1) == 0 && _raasta_whole_digit(&c, 2) == 0;
+    good = good && _raasta_whole_digit(&c, 3) == _RAASTA_WHOLE_MASK - 1;
+    good = good && _raasta_whole_digit(&c, 4) == _RAASTA_WHOLE_MASK;
+    good = good && _raasta_whole_digit(&c, 5) == _RAASTA_WHOLE_MASK;
+    assert(good, "the square of 2^96 - 1");
+    _raasta_whole_add(&c, &c, &c, -1);
+    assert(whole(&c, 0, 0, 0), "a number less itself");
+
+    # Round to f64: 2^64 + 2^11 lies in the middle between two, and one more does not. The step is 1 for 1046.
+    _raasta_whole_end(&c, 1, 0);
+    store64(&c + 16, 2048);
+    store64(&c + 24, 0);
+    store64(&c + 32, 1);
+    _raasta_whole_end(&c, 1, 3);
+    var x: f64 = _raasta_whole_f64(&c, 1046);
+    assert(x == 18446744073709551616.0, "the middle of two goes to the even one");
+    store64(&c + 16, 2049);
+    x = _raasta_whole_f64(&c, 1046);
+    assert(x == 18446744073709555712.0, "... and what is beyond it does not");
+    store64(&c + 16, 6144);
+    x = _raasta_whole_f64(&c, 1046);
+    assert(x == 18446744073709559808.0, "... nor the middle of the next two");
+    x = _raasta_whole_f64(&c, 1045);
+    assert(x == 4611686018427389952.0, "in steps of a half, squared");
+    store64(&c + 16, 0);                                       # 2^128 + 2^75, a middle again
+    store64(&c + 24, 0);
+    store64(&c + 32, 2048);
+    store64(&c + 40, 0);
+    store64(&c + 48, 1);
+    _raasta_whole_end(&c, 1, 5);
+    x = _raasta_whole_f64(&c, 1046);
+    assert(x == 340282366920938463463374607431768211456.0, "two digits of zeros behind a middle");
+    store64(&c + 24, 1);
+    x = _raasta_whole_f64(&c, 1046);
+    assert(x == 340282366920938539021238333346091630592.0, "... and one that is not");
+    return 0;
+}
+
 # The f32 beside x, of which the bits are asked.
 fn beside(x: f64, step): i64 {
     var once: f32 = x;
@@ -915,6 +1167,389 @@ fn twice_beside() {
         var p: *RaastaNavPoly = poly(k);
         assert(p.vertices.len == 4 && p.neighbors.len == 1 && load64(p.neighbors.ptr) == 1 - k, "each once");
     }
+    return 0;
+}
+
+# 1 when `m` knows the least of its costs, infinity without any, and how many polygons have it. A NaN is no cost.
+fn in_step(m: *RaastaNavMesh): i64 {
+    var low: f64 = F64_INFINITY;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        var c: f64 = p.cost;
+        if (c < low) { low = c; }
+    }
+    var many = 0;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        var c: f64 = p.cost;
+        many = many + (c == low);
+    }
+    var told: f64 = m.min_cost;
+    return told == low && m.min_cost_polys == many;
+}
+
+# How many polygons have the least cost, which is how a mesh knows it without looking through all of them.
+fn least_many() {
+    test_group("how many have the least cost");
+    raasta_nav_mesh_new(mesh);
+    assert(in_step(mesh) == 1 && mesh.min_cost_polys == 0, "none in an empty mesh");
+    box(0.0, 0.0, 1.0, 1.0);
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < 12; k += 1) { e = e | add(k, 0); }
+    assert(e == RAASTA_ERR_NONE && in_step(mesh) == 1 && mesh.min_cost_polys == 12, "all of twelve");
+    price(3, 1.0);
+    assert_eq(mesh.min_cost_polys, 12, "one that gets the cost it has");
+    # Costs that come and go, equal ones among them, and with every seventh change one that is none.
+    var good = 1;
+    var at_most = 12;
+    for (var k = 0; k < 600; k += 1) {
+        var c: f64 = f64_from((k * k + 7 * (k / 40)) % 5) * 0.5;
+        if (k % 7 == 6) { c = F64_NAN; }
+        if (k % 11 == 10) { c = F64_INFINITY; }
+        price(k * 5 % 12, c);
+        good = good && in_step(mesh) == 1;
+        if (mesh.min_cost_polys < at_most) { at_most = mesh.min_cost_polys; }
+    }
+    assert(good == 1 && at_most == 1, "through six hundred changes");
+    for (var k = 0; k < 12; k += 1) {
+        price(k, F64_INFINITY);
+        good = good && in_step(mesh) == 1;
+    }
+    assert(good == 1 && mesh.min_cost_polys == 12, "until every polygon is closed");
+    price(5, 2.0);
+    price(6, 2.0);
+    var twin: RaastaNavMesh;
+    e = raasta_nav_mesh_clone(&twin, mesh);
+    assert(e == RAASTA_ERR_NONE && in_step(&twin) == 1 && twin.min_cost_polys == 2, "a copy has as many");
+    raasta_nav_mesh_drop(&twin);
+    assert(in_step(&twin) == 1 && twin.min_cost_polys == 0, "... and none when it is dropped");
+    # From bytes any cost can come: NaNs, zeros of both signs, and what is below 0.
+    for (var way = 0; way < 4; way += 1) {
+        for (var k = 0; k < 12; k += 1) {
+            var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, k);
+            p.cost = F32_NAN;
+            if (way == 1 && k > 3) { p.cost = 0.0; }
+            if (way == 1 && k > 8) { p.cost = -0.0; }
+            if (way == 2 && k > 3) { p.cost = -1.0 * f64_from(k % 3); }
+            if (way == 3 && k == 7) { p.cost = 5.0; }
+        }
+        out.len = 0;
+        e = raasta_nav_mesh_to_bytes(mesh, &out) | raasta_nav_mesh_from_bytes(mesh, out.ptr, out.len, 0);
+        good = good && e == RAASTA_ERR_NONE && in_step(mesh) == 1;
+        for (var k = 0; k < 12; k += 1) {
+            price(11 - k, 3.0);
+            good = good && in_step(mesh) == 1;
+        }
+    }
+    assert_eq(good, 1, "whatever costs a file has");
+    return 0;
+}
+
+# The middle of the square from (2, 2) to (6, 6), written over each of its corners.
+fn in_a_corner() {
+    test_group("a middle that is written over a corner");
+    var good = 1;
+    for (var k = 0; k < 4; k += 1) {
+        box(2.0, 2.0, 6.0, 6.0);
+        var p: RaastaNavPoly;
+        raasta_nav_poly_init(&p, 0);
+        var e = raasta_nav_poly_set(&p, &outline, corners, &words, 0);
+        var into: *HVec2f = _raasta_vec2_at(p.vertices.ptr + k * sizeof(HVec2f));
+        raasta_nav_poly_centroid(&p, into);
+        var x: f64 = into.x;
+        var y: f64 = into.y;
+        good = good && e == RAASTA_ERR_NONE && x == 4.0 && y == 4.0;
+        raasta_nav_poly_drop(&p);
+    }
+    assert_eq(good, 1, "it is that of the polygon as it was");
+    return 0;
+}
+
+# Casts a ray from (x, y) in the direction (u, v). Returns 1 when it meets a side, which is put at `spot`.
+fn cast(x: f64, y: f64, u: f64, v: f64): i64 {
+    var o: HVec2f;
+    var d: HVec2f;
+    o.x = x;
+    o.y = y;
+    d.x = u;
+    d.y = v;
+    return raasta_nav_mesh_raycast(mesh, &o, &d, spot);
+}
+
+# A room of 50 by 50 that was turned by a right angle in f32, so that its upper wall runs from (0, 0) to (50, 6e-7), and
+# a room beyond it. f64 puts the point where many of these rays meet the wall at their start, or behind it.
+fn hair() {
+    test_group("rays that start a hair before a wall");
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(0.0, 0.0);
+    at(0.0000005962440354778664, -50.0);
+    at(50.0, -50.0);
+    at(50.0, 0.0000005962440354778664);
+    var e = add(0, 0);
+    box(-200.0, 20.0, 200.0, 30.0);
+    e = e | add(1, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "two rooms");
+    var room: *RaastaNavPoly = poly(0);
+    var starts = 0;
+    var lost = 0;
+    var early = 0;
+    for (var k = 1; k < 1000; k += 1) {
+        var x: f64 = f64_from(k) * 0.05;
+        var once: f32 = x;
+        x = once;
+        once = x * 0.000000011924880709557328;
+        var y: f64 = once;
+        if (_raasta_poly_where(room.vertices.ptr, 4, x, y) != 2) { continue; }
+        starts = starts + 1;
+        for (var j = 0; j < 9; j += 1) {
+            if (cast(x, y, f64_from(j - 4) * 0.25, 1.0) == 0) { lost = lost + 1; }
+            var high: f64 = spot.y;
+            if (high > 0.001) { lost = lost + 1; }
+            var over: f64 = spot.x;
+            if (over == x && high == y) { early = early + 1; }
+        }
+    }
+    assert(starts > 400 && lost == 0, "each ends at that wall, and not in the room beyond");
+    assert(early > starts, "... most of them where they start, for no f32 point lies between");
+    # A wall on a slope, from (2^-60, 0) to (1, 1). f64 puts the points met right at these starts, neither before nor
+    # behind them.
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(0.0000000000000000008673617379884035472059622406959533691, 0.0);
+    at(1.0, 1.0);
+    at(0.0, 1.0);
+    assert_eq(add(0, 0), RAASTA_ERR_NONE, "a triangle");
+    room = poly(0);
+    starts = 0;
+    lost = 0;
+    for (var k = 1; k < 1024; k += 1) {
+        var x: f64 = f64_from(k) / 1024.0;
+        if (_raasta_poly_where(room.vertices.ptr, 3, x, x) != 2) { continue; }
+        starts = starts + 1;
+        for (var j = 0; j < 4; j += 1) {
+            if (cast(x, x, 1.0, -0.25 * f64_from(j)) == 0 || there(x, x) == 0) { lost = lost + 1; }
+        }
+    }
+    assert(starts > 1000 && lost == 0, "from before a wall on a slope each ends where it starts");
+    # A start on the side itself is not before it.
+    box(0.0, 0.0, 4.0, 4.0);
+    raasta_nav_mesh_new(mesh);
+    assert_eq(add(0, 0), RAASTA_ERR_NONE, "a square");
+    assert(cast(4.0, 1.0, 1.0, 0.0) == 0 && cast(4.0, 1.0, -1.0, 0.0) == 1 && there(0.0, 1.0) == 1, "from a side");
+    assert(cast(4.0, 4.0, 1.0, 1.0) == 0 && cast(4.0, 4.0, -1.0, -1.0) == 1 && there(0.0, 0.0) == 1, "from a corner");
+    return 0;
+}
+
+# Makes the outline run the other way round.
+fn turn_back(): i64 {
+    for (var k = 0; k < corners / 2; k += 1) {
+        var a = &outline + 8 * k;
+        var b = &outline + 8 * (corners - 1 - k);
+        var kept = load64(a);
+        store64(a, load64(b));
+        store64(b, kept);
+    }
+    return 0;
+}
+
+# Rays along walls. Beside a wall that lies on the ray's line f64 has the two ends of the wall now on one side of the
+# ray, now on both, and the point between them can be any point of the wall.
+fn along_a_wall() {
+    test_group("rays along walls");
+    var c: f64 = 0.5;
+    var s: f64 = 0.866025403784438646763723170752936183;
+    var good = 1;
+    for (var way = 0; way < 2; way += 1) {
+        # Six rooms of 100 by 100, turned by 60 degrees about (0, 0), and three rays, each from where the last ended.
+        raasta_nav_mesh_new(mesh);
+        for (var k = 0; k < 6; k += 1) {
+            corners = 0;
+            for (var j = 0; j < 4; j += 1) {
+                var u: f64 = f64_from(k / 2 * 3 - 3 + (j == 1 || j == 2)) * 100.0;
+                var v: f64 = f64_from(k % 2 - 1 + (j > 1)) * 100.0;
+                at(c * u - s * v, s * u + c * v);
+            }
+            if (way == 1) { turn_back(); }
+            good = good && add(k, 0) == RAASTA_ERR_NONE;
+        }
+        var x: f64 = -108.92678833007812;
+        var y: f64 = -165.27952575683594;
+        good = good && cast(x, y, 158.92678833007812, 251.88206481933594) == 1;
+        x = spot.x;
+        y = spot.y;
+        good = good && cast(x, y, 86.6025390625, -50.0) == 1;
+        x = spot.x;
+        y = spot.y;
+        good = good && f64_abs(x) + f64_abs(y) < 0.0000001;
+        good = good && cast(x, y, 50.0, 86.6025390625) == 1 && there(50.0, 86.6025390625) == 1;
+        # A wall behind the start, on the ray's line, and a room ahead.
+        raasta_nav_mesh_new(mesh);
+        corners = 0;
+        at(-12045.0, -10395.0);
+        at(-26280.0, -22680.0);
+        at(-26940.0, -22020.0);
+        at(-12705.0, -9735.0);
+        if (way == 1) { turn_back(); }
+        good = good && add(0, 0) == RAASTA_ERR_NONE;
+        x = 0.000000000009755285121371138;
+        y = 0.000000000008362218036073177;
+        good = good && cast(x, y, 146.0, 126.0) == 0;
+        corners = 0;
+        at(35840.0, 32160.0);
+        at(37160.0, 30840.0);
+        at(37820.0, 32820.0);
+        if (way == 1) { turn_back(); }
+        good = good && add(1, 0) == RAASTA_ERR_NONE && cast(x, y, 146.0, 126.0) == 1 && there(36500.0, 31500.0) == 1;
+    }
+    assert_eq(good, 1, "none ends at a wall behind its start");
+    good = 1;
+    for (var way = 0; way < 2; way += 1) {
+        # A room that the start lies in, nearer to the wall that the ray runs along than f64 can tell.
+        raasta_nav_mesh_new(mesh);
+        corners = 0;
+        at(-154.0, -70.0);
+        at(286.0, 130.0);
+        at(166.0, 250.0);
+        at(-274.0, 50.0);
+        if (way == 1) { turn_back(); }
+        good = good && add(0, 0) == RAASTA_ERR_NONE;
+        var x: f64 = -0.0000000000014452345570292735;
+        var y: f64 = -0.0000000000006563191830288861;
+        good = good && holder(x, y) == 0 && cast(x, y, 66.0, 30.0) == 1 && there(286.0, 130.0) == 1;
+        # A wall on a slope, which a ray that leads towards it still meets right where it starts.
+        raasta_nav_mesh_new(mesh);
+        corners = 0;
+        at(0.0000000000000000008673617379884035472059622406959533691, 0.0);
+        at(1.0, 1.0);
+        at(0.0, 1.0);
+        if (way == 1) { turn_back(); }
+        good = good && add(0, 0) == RAASTA_ERR_NONE && cast(0.5, 0.5, 1.0, 0.0) == 1 && there(0.5, 0.5) == 1;
+    }
+    assert_eq(good, 1, "... and one from inside a room ends at that wall's end, whichever way the room runs");
+    return 0;
+}
+
+# A square of 1 by 1 that was turned by one, two or three right angles about (0, 0) and is cut in two along a diagonal,
+# and rays along that diagonal, both ways, from points of it. The turn leaves the diagonal's ends a hair off the line
+# that such a ray runs on, so f64 has it cross the diagonal, at any point of it.
+fn along_a_cut() {
+    test_group("rays along a cut through a room");
+    var hair: f64 = 0.00000000000000006123233995736766;
+    var e = RAASTA_ERR_NONE;
+    var good = 1;
+    var lost = 0;
+    var behind = 0;
+    for (var turn = 1; turn <= 3; turn += 1) {
+        var c: f64 = hair;
+        var s: f64 = 1.0;
+        if (turn == 2) {
+            c = -1.0;
+            s = 2.0 * hair;
+        }
+        if (turn == 3) {
+            c = -3.0 * hair;
+            s = -1.0;
+        }
+        raasta_nav_mesh_new(mesh);
+        corners = 0;
+        at(0.0, 0.0);
+        at(c, s);
+        at(-s, c);
+        e = e | add(0, 0);
+        corners = 0;
+        at(c, s);
+        at(c - s, s + c);
+        at(-s, c);
+        e = e | add(1, 0);
+        # From the middle the diagonal is some 10^-16 ahead one way. The other way the ray goes on to a corner.
+        var middle_x: f32 = (c - s) * 0.5;
+        var middle_y: f32 = (s + c) * 0.5;
+        var x: f64 = middle_x;
+        var y: f64 = middle_y;
+        good = good && cast(x, y, s + c, s - c) == 1 && there(x, y) == 1;
+        good = good && cast(x, y, -s - c, c - s) == 1;
+        x = spot.x;
+        y = spot.y;
+        good = good && f64_abs(x + s) + f64_abs(y - c) < 0.000001;
+        for (var k = 1; k < 64; k += 1) {
+            for (var way = 0; way < 2; way += 1) {
+                var u: f64 = s + c;
+                var v: f64 = s - c;
+                if (way == 1) {
+                    u = -u;
+                    v = -v;
+                }
+                x = c - f64_from(k) / 64.0 * (s + c);
+                y = s - f64_from(k) / 64.0 * (s - c);
+                if (cast(x, y, u, v) == 0) { lost = lost + 1; }
+                var far_x: f64 = spot.x;
+                var far_y: f64 = spot.y;
+                if ((far_x - x) * u + (far_y - y) * v < -0.000001) { behind = behind + 1; }
+            }
+        }
+    }
+    assert(e == RAASTA_ERR_NONE && good == 1, "from its middle one ends right there or at the cut's end");
+    assert(lost == 0 && behind == 0, "... and from no point of it does one end behind its start");
+    return 0;
+}
+
+# The ray from (-4, -4) in the direction (1, -2) meets the side from s·(3, 5) to s·(-3, -5) at (-36/11, -60/11), for s
+# from 2 to 2^100. The side is 11.7·s long and the sine of the angle 0.84, so f64 may be off by 14·s·2^-52.
+fn long_side() {
+    test_group("rays that meet a very long side");
+    var good = 1;
+    var s: f64 = 1.0;
+    for (var k = 1; k <= 100; k += 1) {
+        s = s * 2.0;
+        raasta_nav_mesh_new(mesh);
+        corners = 0;
+        at(3.0 * s, 5.0 * s);
+        at(-3.0 * s, -5.0 * s);
+        at(3.0 * s, -5.0 * s);
+        good = good && add(0, 0) == RAASTA_ERR_NONE && cast(-4.0, -4.0, 1.0, -2.0) == 1;
+        var x: f64 = spot.x;
+        var y: f64 = spot.y;
+        var off: f64 = f64_abs(x + 36.0 / 11.0) + f64_abs(y + 60.0 / 11.0);
+        good = good && off < 0.000001 + 14.0 * s / 4503599627370496.0;
+    }
+    assert_eq(good, 1, "each meets it, as near to the right place as f64 can tell");
+    return 0;
+}
+
+# Polygons that are folded up: what rounding leaves of the sum of their triangles is no area. And one that is very thin.
+fn folded() {
+    test_group("polygons that are folded up");
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(8.5, 0.7);
+    at(-1.3, 0.7);
+    at(-8.1, 4.2);
+    at(-4.2, -7.5);
+    at(-8.1, 4.2);
+    at(-1.3, 0.7);
+    assert_eq(add(0, 0), RAASTA_ERR_NONE, "a way there and back");
+    point(7.0, 8.0);
+    assert(chance(0.5, 0.25, 0.5) == 0 && there(7.0, 8.0) == 1, "... has no random point");
+    box(20.0, 20.0, 21.0, 21.0);
+    assert_eq(add(1, 0), RAASTA_ERR_NONE, "a square beside it");
+    var good = 1;
+    for (var k = 0; k <= 16; k += 1) {
+        good = good && chance(f64_from(k) / 16.0, 0.375, 0.5) == 1 && holder(spot.x, spot.y) == 1;
+    }
+    assert_eq(good, 1, "... gets every one");
+    # As long as f32 counts in ones, and half a unit large: a sum as small as rounding may leave, but by exact signs an
+    # area.
+    for (var way = 0; way < 2; way += 1) {
+        raasta_nav_mesh_new(mesh);
+        corners = 0;
+        at(0.0, 0.0);
+        if (way == 0) { at(16777215.0, 16777214.0); }
+        at(16777214.0, 16777213.0);
+        if (way == 1) { at(16777215.0, 16777214.0); }
+        good = good && add(0, 0) == RAASTA_ERR_NONE && chance(0.5, 1.0, 0.0) == 1 && holder(spot.x, spot.y) == 0;
+    }
+    assert_eq(good, 1, "a triangle that is as thin as can be has a random point, whichever way it runs");
     return 0;
 }
 
@@ -1219,8 +1854,19 @@ fn main(): i64 {
     places();
     steps();
     no_side();
+    nearest();
+    farthest();
+    whole_numbers();
+    whole_sizes();
     twice_beside();
     least();
+    least_many();
+    in_a_corner();
+    hair();
+    along_a_wall();
+    along_a_cut();
+    long_side();
+    folded();
     most();
     memory();
     raasta_nav_mesh_drop(mesh);

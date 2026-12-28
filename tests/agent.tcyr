@@ -1,6 +1,6 @@
 # agent.tcyr — agents and the paths that they follow: 1.1.0's tests of follow.rs and agent.rs, and what the port adds,
-# which is refusals, small steps far from the origin, and memory that is owned, can run out, and is given back. Values
-# are parity.tcyr's.
+# which is refusals, small steps far from the origin, limits that are not finite, and memory that is owned, can run out,
+# and is given back. Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -107,6 +107,12 @@ fn stand(x: f64, y: f64, speed: f64, force: f64): i64 {
     p.x = x;
     p.y = y;
     return raasta_agent_new(who, &p, speed, force);
+}
+
+# Where its velocity lies.
+fn going(): *HVec2f {
+    var p = who;
+    return _raasta_vec2_at(p + offsetof(RaastaAgent, velocity));
 }
 
 # Gives it the path that is followed.
@@ -232,20 +238,102 @@ fn port_only() {
     rock.center.x = 2.0;
     rock.center.y = 3.0;
     rock.radius = 1.0;
-    var slow: f64 = 0.000244140625;                        # 2⁻¹²
-    who.velocity.x = slow;
-    who.velocity.y = slow;
-    assert_eq(raasta_agent_update(who, 0.1, &rock, 1, out()), RAASTA_ERR_NONE, "one that all but stands");
-    assert(out().velocity.x == 0.0 && out().velocity.y == 0.0, "... avoids nothing");
-    who.velocity.x = 1.01 * slow;
-    who.velocity.y = slow;
-    assert_eq(raasta_agent_update(who, 0.1, &rock, 1, out()), RAASTA_ERR_NONE, "a little faster");
-    assert(out().velocity.x != 0.0, "... it does");
+    var slow: f64 = 1.0;
+    for (var k = 0; k < 25; k += 1) {
+        stand(1.0, 2.0, 5.0, 5.0);
+        who.velocity.x = slow;
+        who.velocity.y = slow;
+        var here: HVec2f;
+        here.x = 1.0;
+        here.y = 2.0;
+        var push: RaastaSteerOutput;
+        var e = raasta_avoid_obstacles(&here, going(), &rock, 1, 10.0, 5.0, &push);
+        assert_eq(e | raasta_agent_update(who, 0.1, &rock, 1, out()), RAASTA_ERR_NONE, "a tick towards a rock");
+        assert(out().velocity.x == push.velocity.x && out().velocity.y == push.velocity.y,
+            "a slow agent is pushed as raasta_avoid_obstacles has it");
+        assert_eq(push.velocity.x > 1.0, k < 24, "... which is hard, from a speed of 2⁻²³ on");
+        slow = slow / 2.0;
+    }
+    rock.center.x = 1.5;
+    rock.radius = 2.0;
+    for (var k = 0; k < 4; k += 1) {
+        stand(1.0, 2.0, 5.0, 5.0);
+        who.velocity.x = f64_from(k & 1);
+        who.velocity.y = f64_from(k >> 1);
+        var here: HVec2f;
+        here.x = 1.0;
+        here.y = 2.0;
+        var push: RaastaSteerOutput;
+        var e = raasta_avoid_obstacles(&here, going(), &rock, 1, 10.0, 5.0, &push);
+        assert_eq(e | raasta_agent_update(who, 0.1, &rock, 1, out()), RAASTA_ERR_NONE, "a tick inside a rock");
+        assert(out().velocity.x == push.velocity.x && out().velocity.y == push.velocity.y,
+            "it is pushed whatever way it goes");
+        assert_eq(push.velocity.x != 0.0 || push.velocity.y != 0.0, k > 0, "... but not when it stands");
+    }
     stand(who.position.x, 0.0, 5.0, 2.0);
     before = who.position.x;
     raasta_steer_output_new(out(), 7.0, 7.0);
     assert_eq(raasta_agent_update(who, 0.1, 0, -1, out()), RAASTA_ERR_INVALID_PARAMETER, "fewer than no obstacles");
     assert(who.position.x == before && out().velocity.x == 7.0, "... change nothing");
+    return 0;
+}
+
+# Whether the last tick left the agent standing at (0, 0), without a force.
+fn still(): i64 {
+    var rests = who.velocity.x == 0.0 && who.velocity.y == 0.0 && who.position.x == 0.0 && who.position.y == 0.0;
+    return rests == 1 && out().velocity.x == 0.0 && out().velocity.y == 0.0;
+}
+
+# Limits that are not finite, alone and together, with a path or without, and with a rock ahead or without.
+fn endless() {
+    test_group("limits without end");
+    var rock: RaastaObstacle;
+    rock.center.x = 5.0;
+    rock.center.y = 0.5;
+    rock.radius = 1.0;
+    var odd: f64[4];
+    odd[0] = 5.0;
+    odd[1] = F64_NAN;
+    odd[2] = F64_INFINITY;
+    odd[3] = -F64_INFINITY;
+    for (var k = 4; k < 64; k += 1) {
+        var speed = k >> 4;
+        var force = (k >> 2) & 3;
+        var path = (k >> 1) & 1;
+        var rocks = k & 1;
+        if (speed == 0 && force == 0) { continue; }
+        stand(0.0, 0.0, odd[speed], odd[force]);
+        who.velocity.x = 3.0;
+        if (path == 1) {
+            put(9.0, 0.0);
+            lay(0.5, 0.0);
+            send();
+        }
+        raasta_steer_output_new(out(), 7.0, 7.0);
+        assert_eq(raasta_agent_update(who, 0.5, &rock, rocks, out()), RAASTA_ERR_NONE, "a tick");
+        if (speed != 0) {
+            assert_eq(still(), 1, "without a greatest speed that is finite it stands still, and there is no force");
+        } elif (force == 2 && rocks == 1) {
+            assert(who.velocity.y == -5.0 && out().velocity.y < -1000000000000000000000000000000.0,
+                "without a greatest force a rock comes first");
+            assert(f64_is_finite(who.position.x) == 1 && who.position.y == -2.5, "... and it goes aside");
+        } elif (force == 3 || rocks == 1 || path == 0) {
+            assert_eq(still(), 1, "a push of no finite size is none");
+        } else {
+            assert(out().velocity.x == 5.0 && who.velocity.x == 5.0 && who.position.x == 2.5, "it follows its path");
+        }
+    }
+    stand(0.0, 0.0, 5.0, F64_INFINITY);
+    put(9.0, 1.0);
+    lay(0.5, 0.0);
+    send();
+    var lost = 0;
+    for (var k = 0; k < 40; k += 1) {
+        run(0.1, 1, &rock, 1);
+        lost = lost + (f64_is_finite(who.position.x) == 0) + (f64_is_finite(who.position.y) == 0);
+    }
+    assert_eq(lost, 0, "it is never nowhere");
+    assert_eq(raasta_agent_has_path(who), 0, "... and arrives");
     return 0;
 }
 
@@ -400,6 +488,18 @@ fn documents() {
         text.len = 0;
         assert(e == RAASTA_ERR_NONE && write(k) == RAASTA_ERR_NONE && wrote(k) == 1, "a copy stands by itself");
     }
+    var past = "{\"waypoints\":[[1.0,1.0],[2.0,2.0]],\"current\":9223372036854775807,\"arrival_threshold\":0.5,"
+        + "\"slow_radius\":2.0}";
+    text.len = 0;
+    var again = raasta_path_follower_from_json(line, past, strlen(past), 0) | raasta_path_follower_to_json(line, &text);
+    assert(again == RAASTA_ERR_NONE && text.len == strlen(past) && memeq(text.ptr, past, text.len) == 1,
+        "a place past the last waypoint is kept");
+    assert(raasta_path_follower_is_finished(line) == 1 && raasta_path_follower_current_index(line) == 2,
+        "... and is the end of the path");
+    line.current = 1;
+    assert_eq(raasta_path_follower_current_index(line), 1, "one before it is itself");
+    put(1.0, 2.0);
+    lay(0.5, 2.0);
     var bad = "{\"waypoints\":[[1.0,1e39]],\"current\":0,\"arrival_threshold\":0.5,\"slow_radius\":2.0}";
     var held = fl_live_count();
     assert_eq(raasta_path_follower_from_json(line, bad, strlen(bad), 0), RAASTA_ERR_DESERIALIZE,
@@ -458,6 +558,13 @@ fn owned() {
     ours.y = 5.0;
     raasta_agent_new(who, &ours, 1.0, 1.0);
     assert(who.follows == 0 && who.follower.waypoints.ptr == 0 && who.position.y == 5.0, "a new agent has no path");
+    send();
+    raasta_agent_new(who, _raasta_vec2_at(who.follower.waypoints.ptr + sizeof(HVec2f)), 1.0, 1.0);
+    assert(who.position.x == 2.0 && who.position.y == 0.0, "it may be put at a waypoint of its own");
+    who.velocity = ours;
+    raasta_agent_new(who, going(), 1.0, 1.0);
+    assert(who.position.x == 4.0 && who.position.y == 5.0, "... or at its velocity");
+    assert(who.velocity.x == 0.0 && who.velocity.y == 0.0, "... and stands still");
     return 0;
 }
 
@@ -474,6 +581,7 @@ fn main(): i64 {
     ported_paths();
     ported_agents();
     port_only();
+    endless();
     refusals();
     documents();
     owned();

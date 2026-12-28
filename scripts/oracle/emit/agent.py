@@ -40,7 +40,7 @@ def followed(m, route, near_, slow, s, places, note=""):
             f.current = 0
         v = steer.stored(f.steer(p, s))
         target = f.current_target()
-        out += [G.i(f.current), *hs(v), *(hs(target) if target else [G.NONE])]
+        out += [G.i(f.current_index()), *hs(v), *(hs(target) if target else [G.NONE])]
     m.row("PathFollower::steer", "S", told, out, note)
 
 
@@ -66,6 +66,11 @@ def follow():
             route.append(near(rng, route[-1], size))
         places = [near(rng, rng.choice(route), size * rng.choice((.01, .3, 1))) for _ in range(rng.randint(1, 6))]
         followed(m, route[1:], size * rng.choice((.01, .1, .5)), size * rng.choice((0, .5, 2)), rng.uniform(.1, 9), places)
+    for many in (0, 1, 3):                                      # what a document may hold
+        for current in (0, 1, 2, 3, 4, LAST):
+            f = A.PathFollower([(1.0, 2.0)] * many, .5, 1.0)
+            f.current = current
+            m.row("PathFollower::current_index", "A", [G.i(many), G.i(current)], [G.i(f.current_index()), G.i(int(f.is_finished()))], f"at {current} of {many}")
     points = lambda n: [[number(), number()] for _ in range(n)]  # noqa: E731
     structs(m, rng, "PathFollower", [[points(2), 0, number(), number()], [points(0), 0, 1.0, 0.0], [points(5), LAST, number(), number()]])
     for doc in ("[[[1,2]],9223372036854775808,1,2]", "[[[1,2]],7,1,2]", "[[[1e39,2]],0,1,2]", "[[[1,-1e39]],0,1,2]", "[[[1,2]],0,1e39,2]", "[[[1,2]],0,null,2]", "[[[1,2,3]],0,1,2]", "[[[1,2]],-1,1,2]", "[[[1,2]],1.0,1,2]"):
@@ -88,7 +93,7 @@ def ticked(m, at, v, most, force, route, near_, slow, rocks, dt, ticks, note="")
     for k in range(ticks):
         push = a.update(dt, rocks)
         if ticks <= 12 or k == ticks - 1:
-            out += [*hs(push, a.velocity), *map(G.f, a.position), G.i(a.follower.current if a.follower else -1)]
+            out += [*hs(push, a.velocity), *map(G.f, a.position), G.i(a.follower.current_index() if a.follower else -1)]
     m.row("Agent::update", "S", told, out, note)
 
 
@@ -121,6 +126,16 @@ def ticks():
         route = [near(rng, at, size) for _ in range(rng.randint(1, 5))] if rng.random() < .9 else None
         rocks = [(near(rng, at, size), size * rng.uniform(.01, .3)) for _ in range(rng.choice((0, 0, 1, 3, 7)))]
         ticked(m, near(rng, at, size), rng.choice((STILL, near(rng, STILL, most))), most, rng.choice((20, rng.uniform(.5, 9))), route, size * rng.choice((.01, .1)), size * rng.choice((0, .2, 1)), rocks, rng.choice((TICK, .1, size / most, 0, -.1)), rng.choice((1, 3, 12, 60)))
+    small = random.Random(70051)                                # the same in kilometres: every speed is small
+    for unit, note in ((1, "in metres"), (1e-3, "in kilometres"), (1e-4, "in units of 10 km")):
+        ticked(m, STILL, STILL, .3 * unit, unit, [(20 * unit, 0)], .5 * unit, 2 * unit, [((5 * unit, .1 * unit), unit)], .5, 200, f"past a rock at 0.3 m/s, {note}")
+    for _ in range(60):
+        at, size, unit = small.choice((STILL, (1, -1))), .01, small.choice((1e-3, 1e-4))
+        rocks = [(near(small, at, size), size * small.uniform(.05, .3)) for _ in range(small.choice((1, 3)))]
+        ticked(m, near(small, at, size), near(small, STILL, 2 * unit), small.uniform(.5, 3) * unit, small.uniform(.5, 9) * unit, [near(small, at, size) for _ in range(2)], size / 100, 0, rocks, .5, small.choice((1, 3, 12)))
+    for most, force in ((INF, INF), (INF, NAN), (-INF, INF), (NAN, INF), (NAN, NAN), (INF, 10), (5, INF), (5, NAN), (5, -INF), (F32_MAX, F32_MAX), (F32_MAX, INF), (-5, INF)):
+        for route, rocks, note in ((None, [((5, .5), 1)], "a rock"), ([(9, 1)], [], "a path"), ([(9, 0)], [], "a path along x"), ([(9, 1)], [((5, .5), 1)], "a path and a rock")):
+            ticked(m, STILL, (3, 0), most, force, route, .5, 2, rocks, .1, 3, f"a speed of {most}, a force of {force}, {note}")
     path = lambda n: [[[number(), number()] for _ in range(n)], n // 2, number(), number()]  # noqa: E731
     place = lambda: [rng.uniform(-9, 9), rng.choice((.1, 1e300, 5e-324, -0.0, 1e16))]  # noqa: E731
     some = [[place(), [number(), number()], number(), number(), p] for p in (path(3), None, path(0))]

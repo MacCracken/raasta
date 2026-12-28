@@ -109,6 +109,11 @@ def named(m):
         script(m, [first, ("T", floor), *after], name)
         script(m, [first, ("T", S.block(1.5, 1.5, 3.25, 3.0, .25, 2.75, bottom=True)), ("C", QUARTER, .9), ("F", 1.0), ("R", .5, .9), ("B", .9, 1)], name)
     script(m, [room, ("T", []), *after], "nothing")
+    wide = S.level(-300, -300, 300, 300, .3)                    # a world, of which a heightfield is a piece
+    for lo, hi, size, note in ((0, 7, .7, "ten cells"), (7, 14, .7, "the next ten"), (0, 9, .9, "ten cells"), (-240, -235.2, .3, "sixteen cells"), (0, 7.001, .7, "ten cells and a part of one"), (0, 1e-9, 1, "hardly any")):
+        script(m, [("N", (lo, 0, lo), (hi, 1, hi), size, .2), ("T", wide), ("M", QUARTER), ("B", 0, 1)], f"a piece of a world: {note}")
+    for y in (M.f32(M.f32(M.f32(.7) - M.f32(.4)) - M.f32(.3)), -1e-5, -1.9e-5, -2.1e-5, -1e-4):
+        script(m, [("N", (0, 0, 0), (2, 1, 2), 1, .2), ("T", S.level(0, 0, 2, 2, y)), ("M", QUARTER), ("B", 0, 1)], f"a floor {-y:.3g} under the lowest corner")
     low = ("N", (0, 0, 0), (6, 9, 6), 1, .5)
     for name, tris in (("a wall in a cell", S.upright(.5, 0, .5, 2, 0, 3)), ("a wall between two cells", S.upright(2, 0, 2, 4, 0, 3)), ("a wall aslant", S.upright(.3, .2, 5.7, 4.9, .2, 2.1)), ("a steep one", [[(0, 0, 0), (2, 0, 0), (0, 4, 2)]]),
                        ("steeper than is read from its plane", [[(0, 0, 0), (0, 0, 6), (6, 200, 0)]]), ("just as steep", [[(0, 0, 0), (0, 0, 6), (6, 192, 0)]]), ("a needle", [[(0, 1, 0), (6, 1, 6), (6, 1, 5.999)]]), ("under the ground", S.level(0, 0, 6, 6, -1)),
@@ -137,6 +142,12 @@ def named(m):
     for text, n in (("0.6", 5), ("0.36", 3), ("0.72", 6), ("1.2", 10)):
         for less in (0, 1):
             script(m, [("D", [1, 1, (0, 0, 0), 1, .12, twelve(n - less)]), ("F", M.from_decimal32(text)), ("B", .9, 1)], f"{n - less} voxels of 0.12 for {text}")
+    for name, tris in (("a floor", S.level(0, 0, 4, 4, 0)), ("a floor in a voxel", S.level(0, 0, 4, 4, .125)), ("a ramp", [[(0, 0, 0), (0, 0, 4), (4, .75, 0)], [(4, .75, 0), (0, 0, 4), (4, .75, 4)]])):
+        for over in (1.0, 1.125, 1.5, 1.51, 1.75, 2.0):
+            script(m, [("N", (-1, -.5, -1), (5, 4, 5), 1, .5), ("T", tris + S.level(0, 0, 4, 4, over, up=False)), ("C", QUARTER, .9), ("F", 1.5), ("B", .9, 1)], f"{name} under a ceiling at {over} for 1.5")
+    under = [[(0, 1, True, top), (4, 5, True, None)] for top in (None, 0.0, .5, .9999, 3.5)]
+    for high in (1.5, 1.6, 1.75, 2.0, 2.01):
+        script(m, [("D", [5, 1, (0, 0, 0), 1, .5, under]), ("F", high), ("B", 9, 1)], f"exact tops, an agent of {high}")
     for high in (0, -1, NAN, INF, HUGE, LEAST):
         script(m, [("D", [1, 1, (0, 0, 0), 1, .5, twelve(2)]), ("F", high)], f"an agent of {high}")
 
@@ -212,6 +223,12 @@ def scenes(m, rng):
     bake(m, S.level(0, 0, 5e9, 5e9, 0), "a floor of 5e9", **{**EXACT, "cell_size": 5e8, "cell_height": 1e8})
     bake(m, S.level(-3e38, -3e38, 3e38, 3e38, 0), "nearly all there is", **{**EXACT, "cell_size": 1e38})
     bake(m, S.level(0, 0, 5, 10, 700) + S.level(5, 0, 10, 10, 900) + S.upright(5, 0, 5, 10, 700, 900) + S.level(0, 0, 1, 1, 0), "floors at 700 and 900", **{**EXACT, "cell_height": .01})
+    for voxel in (.1, .2, .5, 1):                               # as in the sweep `headroom`
+        for air in (2, 1.99, 2 + voxel):
+            bake(m, floor + S.level(0, 0, 10, 10, air, up=False), f"{air} of air in voxels of {voxel}", agent_radius=0, cell_height=voxel)
+    for high in (1.9, 2, 2.1):                                  # as in the sweep `odd_bakes`
+        for name, given in (("over a floor", {}), ("with no floor beneath", {"beneath": False}), ("with a sheet beneath", {"sheet": 1})):
+            bake(m, S.deck(high, **given), f"a deck of {high} {name}", **{**EXACT, "agent_height": 2.0})
     bench = S.level(0, 0, 20, 14, 0)
     for x, z in ((3.3, 3.3), (8.7, 3.1), (3.2, 9.4), (9.1, 8.8)):
         bench += S.block(x, z, x + 2.1, z + 1.9, 0, 1.5)
@@ -219,6 +236,10 @@ def scenes(m, rng):
     for k in range(6):
         bench += S.level(0, 14 + k, 20, 15 + k, .2 * (k + 1)) + S.upright(0, 14 + k, 20, 14 + k, .2 * k, .2 * (k + 1))
     bake(m, bench, "1.1.0's bench", cell_size=.5, agent_radius=.5, min_region_area=4)
+    for x, y, u, v in ((1.0, 1.4, 3.0, 3.4), (1.0, 1.4, 3.1, 3.5), (1.0, 1.4, 3.0, 3.41), (-7.3, .7, -5.1, 2.9), (785.4, 9.4, 787.6, 11.6), (-560.97, 510.58, -558.96, 512.59)):  # as in the sweep `drawn_ramps`
+        ramp = S.level(x - 3, 0, x, 3, y) + [[(x, y, 0), (x, y, 3), (u, v, 3)], [(x, y, 0), (u, v, 3), (u, v, 0)]] + S.level(u, 0, u + 3, 3, v)
+        for slope in (math.pi / 4, .7853, 0):
+            bake(m, ramp, f"a ramp from ({x}, {y}) to ({u}, {v}) for a slope of {slope:.4f}", agent_radius=0, max_slope=slope)
     for _ in range(110):                                        # as in the sweep `rooms`
         size, wide, tris = rng.choice((.2, .25, .3, .5)), 4.0, S.level(0.0, 0.0, 4.0, 4.0, 0.0)
         far = rng.choice((0, 0, 0, 512, -3e4))

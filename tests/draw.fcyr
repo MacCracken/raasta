@@ -1,9 +1,9 @@
 # draw.fcyr — random drawings and overlays, under `cyrius fuzz --poison=ab --bounds`.
 #
 # What is drawn is measured: an arrow is two fifths of a cell long and runs along its step, and squares keep a tenth of
-# a cell from its edge. The rectangles of clusters are held against the cluster of each cell, and what joins them
-# against a walk over all cells. Damaged documents are refused or read, and what is read is written the same twice.
-# Values are parity.tcyr's.
+# a cell from its edge. A colour may be one that the drawing holds. The rectangles of clusters are held against the
+# cluster of each cell, and what joins them against a walk over all cells. Damaged documents are refused or read, and
+# what is read is written the same twice. Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -33,8 +33,9 @@ const ROUNDS = 700;
 
 var state = 0x2545F4914F6CDD1D;
 var bad = 0;
-var kinds: i64[4];                 # arrows, joined clusters, documents read and documents refused
+var kinds: i64[5];                 # arrows, joined clusters, documents read and refused, and blocks that moved
 var g: *RaastaNavGrid = 0;
+var m: *RaastaNavMesh = 0;         # one square
 var c: *RaastaGridClusters = 0;
 var d: *RaastaDebugDraw = 0;
 var h: *RaastaHpaOverlay = 0;
@@ -44,6 +45,12 @@ var room: i64[16];                 # for a record of any kind
 
 # The address p as a grid.
 fn grid_at(p): *RaastaNavGrid { return p; }
+
+# The address p as a mesh.
+fn mesh_at(p): *RaastaNavMesh { return p; }
+
+# The address p as a colour.
+fn ink_at(p): *HVec4f { return p; }
 
 # The address p as clusters.
 fn clusters_at(p): *RaastaGridClusters { return p; }
@@ -155,6 +162,64 @@ fn squares(open: *HVec4f, shut: *HVec4f): i64 {
         var want: f32 = shut.x;
         if (raasta_nav_grid_is_walkable(g, k / 4 % g.width, k / 4 / g.width) == 1) { want = open.x; }
         expect(line.color.x == want, "in the colour of its cell");
+    }
+    return raasta_debug_draw_clear(d);
+}
+
+# The address of the colour of line k.
+fn line_ink(k): i64 { return d.lines.ptr + k * sizeof(RaastaDebugLine) + offsetof(RaastaDebugLine, color); }
+
+# The address of the colour of point k.
+fn point_ink(k): i64 { return d.points.ptr + k * sizeof(RaastaDebugPoint) + offsetof(RaastaDebugPoint, color); }
+
+# The address of the colour of some line or point of the drawing.
+fn some_ink(): i64 {
+    var k = below(d.lines.len + d.points.len);
+    if (k < d.lines.len) { return line_ink(k); }
+    return point_ink(k - d.lines.len);
+}
+
+# A small drawing in several colours goes on in those that it holds itself, and what is added has them.
+fn own_inks(): i64 {
+    var way: f32[8];
+    var cells: i64[4];
+    var ink: HVec4f;
+    raasta_debug_draw_drop(d);                             # so that there is room for no more than there is
+    for (var k = 0; k < 8; k += 1) { way[k] = f64_from(below(9)); }
+    for (var k = 0; k < 4; k += 1) { cells[k] = below(3) | below(3) << 32; }
+    for (var k = 0; k < 3; k += 1) {
+        ink.x = f64_from(k);
+        ink.y = f64_from(below(100));
+        ink.z = f64_from(below(100));
+        ink.w = 1.0;
+        expect(raasta_debug_draw_draw_path(d, &way, 2, &ink) == RAASTA_ERR_NONE, "a line in a colour of its own");
+    }
+    for (var times = below(12); times > 0; times -= 1) {
+        var lines = d.lines.len;
+        var points = d.points.len;
+        var had = d.lines.ptr;
+        var from = some_ink();
+        var other = some_ink();
+        var open: HVec4f = *ink_at(from);
+        var shut: HVec4f = *ink_at(other);
+        var kind = below(5);
+        var e = RAASTA_ERR_NONE;
+        if (kind == 0) { e = raasta_debug_draw_draw_navmesh(d, m, ink_at(from)); }
+        if (kind == 1) { e = raasta_debug_draw_draw_path(d, &way, 1 + below(4), ink_at(from)); }
+        if (kind == 2) { e = raasta_debug_draw_draw_grid_path(d, g, &cells, 1 + below(4), ink_at(from)); }
+        if (kind == 3) { e = raasta_debug_draw_draw_flow_field(d, g, &cells, below(5), ink_at(from)); }
+        if (kind == 4) { e = raasta_debug_draw_draw_grid_walkability(d, g, ink_at(from), ink_at(other)); }
+        expect(e == RAASTA_ERR_NONE, "it goes on");
+        for (var k = lines; k < d.lines.len; k += 1) {
+            var want = &open;
+            var c = (k - lines) / 4;                       # a square's cell
+            if (kind == 4 && raasta_nav_grid_is_walkable(g, c % g.width, c / g.width) == 0) { want = &shut; }
+            expect(memeq(line_ink(k), want, sizeof(HVec4f)), "a line in the colour that it was asked in");
+        }
+        for (var k = points; k < d.points.len; k += 1) {
+            expect(memeq(point_ink(k), &open, sizeof(HVec4f)), "a point in the colour that it was asked in");
+        }
+        kinds[4] = kinds[4] + (d.lines.ptr != had);
     }
     return raasta_debug_draw_clear(d);
 }
@@ -302,10 +367,19 @@ fn main(): i64 {
     c = clusters_at(alloc(sizeof(RaastaGridClusters)));
     d = drawing_at(alloc(sizeof(RaastaDebugDraw)));
     h = overlay_at(alloc(sizeof(RaastaHpaOverlay)));
+    m = mesh_at(alloc(sizeof(RaastaNavMesh)));
     raasta_nav_grid_init(g, 0);
     raasta_grid_clusters_init(c, 0);
     raasta_debug_draw_init(d, 0);
     raasta_hpa_overlay_init(h, 0);
+    raasta_nav_mesh_init(m, 0);
+    var rim: f32[8];                                       # (0, 0), (2, 0), (2, 2) and (0, 2)
+    for (var k = 0; k < 8; k += 1) { rim[k] = 0.0; }
+    rim[2] = 2.0;
+    rim[4] = 2.0;
+    rim[5] = 2.0;
+    rim[7] = 2.0;
+    expect(raasta_nav_mesh_bake(m, &rim, 4, 0) == RAASTA_ERR_NONE && m.polys.len == 1, "a square");
     var one: HVec4f;
     var two: HVec4f;
     one.x = 1.0;
@@ -320,17 +394,19 @@ fn main(): i64 {
         squares(&one, &two);
         clusters();
         documents();
+        own_inks();
     }
     raasta_nav_grid_drop(g);
     raasta_grid_clusters_drop(c);
     raasta_debug_draw_drop(d);
     raasta_hpa_overlay_drop(h);
+    raasta_nav_mesh_drop(m);
     raasta_buf_drop(&text);
     raasta_buf_drop(&again);
     expect(fl_live_count() == live, "every block was given back");
     expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
-    print("arrows, joined clusters, documents read and refused:", 52);
-    for (var k = 0; k < 4; k += 1) {
+    print("arrows, joined clusters, documents read and refused, blocks moved:", 66);
+    for (var k = 0; k < 5; k += 1) {
         print(" ", 1);
         print_num(kinds[k]);
         expect(kinds[k] > 500, "every kind of answer came up");

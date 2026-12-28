@@ -292,9 +292,10 @@ fn walls() {
     assert(bake() == 2 && way(10.0, 1.0, 10.0, 19.0) == 0 && cells() == 1560, "a wall thinner than a cell");
     many = 0;
     box(-1.0, 10.0, 21.0, 10.0);
-    assert(bake() == 1 && cells() == 1600, "one between two cells, without a width");
+    assert(bake() == 2 && cells() == 1520, "one between two cells, without a width");
+    assert_eq(way(10.0, 1.0, 10.0, 19.0), 0, "... that a point does not pass");
     config.agent_radius = 0.1;
-    assert(bake() == 2 && cells() == 1520 && way(10.0, 1.0, 10.0, 19.0) == 0, "... that an agent does not pass");
+    assert(bake() == 2 && cells() == 1520 && way(10.0, 1.0, 10.0, 19.0) == 0, "... nor an agent");
     anew(0.1, 0.0);
     square(10.0);
     assert(bake() == 1 && cells() == 10000, "a hundred tenths are ten");
@@ -369,6 +370,190 @@ fn walls() {
     assert(bake() == 1 && cells() == 60 && at(1.0, 1.0) == -1, "the smaller one is left out");
     config.min_region_area = 61;
     assert_eq(bake(), 0, "... and then the other");
+    return 0;
+}
+
+# Adds the wall from (x0, y0) to (x1, y1).
+fn wall(x0: f64, y0: f64, x1: f64, y1: f64): i64 {
+    var two: i64[2];
+    put(&two, x0, y0);
+    put(&two + 8, x1, y1);
+    many = many + 1;
+    return raasta_collider_shape_convex_poly(shape(many - 1), &two, 2);
+}
+
+# Walls that are thinner than a hair, on a line of the grid: 40 by 40 cells of 0.5.
+fn lines() {
+    test_group("walls on a line of the grid");
+    anew(0.5, 0.0);
+    square(20.0);
+    for (var k = 0; k < 8; k += 1) {
+        many = 0;
+        config.agent_radius = 0.0;
+        if (k == 0) { wall(0.0, 10.0, 20.0, 10.0); }
+        if (k == 1) { wall(20.0, 10.0, 0.0, 10.0); }
+        if (k == 2) { box(F64_NEG_INFINITY, 10.0, F64_INFINITY, 10.0); }
+        if (k == 3) { box(0.0, 9.99996, 20.0, 10.00004); }
+        if (k == 4) { wall(0.0, 10.0, 20.0, 10.00004); }
+        if (k == 5) { block(0.0, 9.99999, 20.0, 10.00001); }
+        if (k == 6) {                          # in two pieces, whose ends meet in a cell
+            wall(0.0, 10.0, 7.3, 10.0);
+            wall(20.0, 10.0, 7.3, 10.0);
+        }
+        if (k == 7) {
+            wall(0.0, 10.0, 20.0, 10.0);
+            config.agent_radius = 0.00001;
+        }
+        assert(bake() == 2 && cells() == 1520 && sound() == 1, "both rows beside it are closed");
+        assert_eq(way(10.0, 1.0, 10.0, 19.0), 0, "... and nobody gets through");
+    }
+    many = 0;
+    config.agent_radius = 0.0;
+    box(9.99996, -1.0, 10.00004, 21.0);
+    assert(bake() == 2 && cells() == 1520 && way(1.0, 10.0, 19.0, 10.0) == 0, "an upright box as thin as a hair");
+    many = 0;
+    wall(10.0, 3.0, 10.0, 25.0);
+    assert(bake() > 1 && cells() == 1600 - 68, "one upward, that has an end");
+    assert(at(9.75, 3.25) == -1 && at(10.25, 3.25) == -1 && at(9.75, 2.75) >= 0, "... closes no cell beyond it");
+    assert(way(5.0, 19.0, 15.0, 19.0) > 1, "... and one gets round it");
+    # Aslant it is in the gap over a part of its length only, and over the rest in one row or the other.
+    many = 0;
+    wall(0.0, 9.99987, 20.0, 10.00012);
+    assert(bake() > 1 && way(10.0, 1.0, 10.0, 19.0) == 0 && cells() == 1600 - 40 - 15, "one that crosses the line");
+    many = 0;
+    wall(0.0, 10.0, 20.0, 10.0);
+    wall(10.0, 0.0, 10.0, 20.0);
+    assert(bake() == 4 && cells() == 1600 - 156, "two that cross");
+    # A wedge whose sides both fall to the line, or both rise to it: only its tip is between two cells.
+    for (var k = 0; k < 4; k += 1) {
+        var tip: i64[3];
+        var wide: f64 = 0.0009;
+        if (k % 2 == 1) { wide = -0.0009; }
+        if (k < 2) {
+            put(&tip, 0.0, 10.0 + wide);
+            put(&tip + 8, 20.0, 10.0);
+            put(&tip + 16, 0.0, 10.0 - wide);
+        } else {
+            put(&tip, 10.0 + wide, 0.0);
+            put(&tip + 8, 10.0, 20.0);
+            put(&tip + 16, 10.0 - wide, 0.0);
+        }
+        many = 1;
+        var e = raasta_collider_shape_convex_poly(shape(0), &tip, 3);
+        assert(e == RAASTA_ERR_NONE && bake() == 2 && cells() == 1520, "a wedge with its tip on the line");
+        assert_eq(way(1.0, 1.0, 19.0, 19.0), 0, "... round which nobody gets");
+    }
+    # A door of two cells is open, but not a passage as wide between two walls: each closes the cell on its inner side
+    # too, so it takes three.
+    for (var k = 1; k < 4; k += 1) {
+        var far: f64 = 8.0 + 0.5 * f64_from(k);
+        many = 0;
+        wall(0.0, 10.0, 8.0, 10.0);
+        wall(far, 10.0, 20.0, 10.0);
+        bake();
+        assert(way(9.0, 2.0, 9.0, 18.0) > 0, "a door between two ends of a wall");
+        wall(8.0, 10.0, 8.0, 15.0);
+        wall(far, 10.0, far, 15.0);
+        bake();
+        assert_eq(way(9.0, 2.0, 9.0, 18.0) > 0, k == 3, "a passage between two walls on lines of the grid");
+    }
+    # What a wall touches from without stays as it is, and so does what a post stands beside.
+    many = 0;
+    wall(0.0, 0.0, 20.0, 0.0);
+    wall(20.0, 0.0, 20.0, 20.0);
+    box(20.0, 20.0, 0.0, 20.0);
+    box(0.0, 20.0, 20.0, 20.0);
+    assert(bake() == 1 && cells() == 1600, "along the boundary it takes nothing");
+    many = 0;
+    box(8.0, 8.0, 12.0, 12.0);
+    wall(8.0, 12.0, 12.0, 12.0);
+    bake();
+    assert_eq(cells(), 1600 - 64, "nor along a box");
+    many = 0;
+    wall(5.25, 10.0, 5.25, 10.0);
+    box(7.25, 10.0, 7.25, 10.0);
+    disc(9.25, 10.0, 0.0);
+    wall(5.0, 5.0, 5.0, 5.0);
+    assert(bake() == 1 && cells() == 1600, "a post on a side is no wall");
+    many = 0;
+    wall(5.2, 10.0, 5.3, 10.0);
+    bake();
+    assert_eq(cells(), 1600 - 2, "a short wall is one");
+    anew(0.5, -0.25);                          # which leaves the box no height
+    square(20.0);
+    box(-1.0, 9.75, 21.0, 10.25);
+    assert(bake() == 2 && cells() == 1520, "a box that a radius below 0 makes a line");
+    return 0;
+}
+
+# Whether the `n` f64s at `list` are in order, once sorted, and add up to what they did before.
+fn sorted(list, n, spare): i64 {
+    var all: f64 = 0.0;
+    var after: f64 = 0.0;
+    for (var k = 0; k < n; k += 1) {
+        var x: f64 = load64(list + 8 * k);
+        all = all + x;
+    }
+    var held = _raasta_clear_sort(list, n, spare);
+    var good = held == list || held == spare;
+    for (var k = 0; k < n; k += 1) {
+        var x: f64 = load64(held + 8 * k);
+        after = after + x;
+        if (k == 0) { continue; }
+        var last: f64 = load64(held + 8 * k - 8);
+        good = good && last <= x;
+    }
+    return good && all == after;
+}
+
+# An outline with many teeth: the ground in it is the same whichever way its corners run and wherever they begin, and
+# where its sides cross a row is put in order from any other.
+fn outlines() {
+    test_group("the order of an outline's corners");
+    anew(0.25, 0.0);
+    var teeth: i64[82];                                    # a comb of 41 corners, twice, so that it can begin anywhere
+    for (var k = 0; k < 82; k += 1) {
+        var i = k % 41;
+        var y: f64 = 10.0;
+        if (i % 2 == 0) { y = 1.25; }
+        if (i == 0 || i == 40) { y = 0.0; }
+        put(&teeth + 8 * k, 0.5 * f64_from(i), y);
+    }
+    var had = 0;
+    var ground = 0;
+    for (var way = 0; way < 2; way += 1) {
+        for (var from = 0; from < 41; from += 5) {
+            var some: i64[41];
+            for (var k = 0; k < 41; k += 1) {
+                if (way == 0) { some[k] = teeth[from + k]; } else { some[k] = teeth[from + 40 - k]; }
+            }
+            var e = raasta_navmesh_from_colliders(mesh, &some, 41, 0, 0, config, 0);
+            assert(e == RAASTA_ERR_NONE && sound() == 1, "a comb");
+            if (had == 0) {
+                had = mesh.polys.len;
+                ground = cells();
+            }
+            assert(mesh.polys.len == had && cells() == ground, "... has the same ground every way");
+        }
+    }
+    assert(had > 20 && at(0.5, 5.0) >= 0 && at(1.0, 5.0) == -1 && at(1.5, 5.0) >= 0, "... in its teeth");
+    # Runs that rise and runs that fall, of every length, with numbers that are the same.
+    var list: i64[90];
+    var spare: i64[90];
+    var good = 1;
+    for (var n = 0; n < 90; n += 1) {
+        for (var long = 1; long < 12; long += 1) {
+            for (var k = 0; k < n; k += 1) {
+                var step = k % long;
+                if ((k / long) % 2 == 1) { step = long - step; }
+                var x: f64 = f64_from((7 * (k / long)) % 5 + step);
+                if (long == 11) { x = f64_from(n - k); }
+                list[k] = load64(&x);
+            }
+            good = good && sorted(&list, n, &spare) == 1;
+        }
+    }
+    assert_eq(good, 1, "any numbers are put in order");
     return 0;
 }
 
@@ -612,6 +797,8 @@ fn main(): i64 {
     ported();
     ported_shapes();
     walls();
+    lines();
+    outlines();
     refusals();
     documents();
     memory();

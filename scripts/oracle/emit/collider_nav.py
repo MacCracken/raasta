@@ -108,6 +108,9 @@ def colliders_named(m):
                            ("a bow", [(0, 0), (10, 10), (10, 0), (0, 10)]), ("a triangle", [(0, 0), (10, 0), (0, 7)]), ("one that is far", square(1e6, -1e6, 9, 9)), ("half a cell wider", square(0, 0, 10.25, 9.75)), ("a NaN", [(0, 0), (NAN, 0), (9, 9)]), ("an infinity", [(0, 0), (9, 0), (9, -INF)])):
         for size, least in ((1, 1), (.5, 4), (.3, 1)):
             baked(m, boundary, [], size, 0, least, name)
+    teeth = [(0, 0)] + [(k / 2, 10 if k % 2 else 1.25) for k in range(1, 40)] + [(20, 0)]
+    for name, boundary in (("from left to right", teeth), ("from right to left", teeth[::-1]), ("from its middle", teeth[23:] + teeth[:23]), ("from its middle back", teeth[17::-1] + teeth[:17:-1])):
+        baked(m, boundary, [], .25, 0, 1, f"a comb, {name}")
     for shape in (circle, box, poly):
         for size, radius in ((1, 0), (.5, .5), (.25, 1), (.5, 0), (.5, -1), (.5, -3), (.5, -2), (1, INF), (1, -INF), (1, NAN), (.5, LEAST)):
             baked(m, wide, [shape], size, radius, 1, f"{shape[0]}, radius {radius}")
@@ -123,6 +126,15 @@ def colliders_named(m):
                         ("the largest", ("box", (-HUGE, 3), (HUGE, HUGE))), ("a circle on a side", ("circle", (0, 5), 2))):
         for radius in (0, .3, 1.5, -.5):
             baked(m, area, [shape], .5, radius, 1, f"{name}, radius {radius}")
+    line, up = ("poly", [(0, 5), (10, 5)]), ("box", (4, 1), (4, 25))
+    for name, shapes in (("one without a height", [("box", (-INF, 5), (INF, 5))]), ("as thick as a hair", [("box", (0, 4.99996), (10, 5.00004))]), ("upright, as thick as a hair", [("box", (4.99996, 0), (5.00004, 10))]), ("as thick as two", [("box", (0, 4.9999), (10, 5.0001))]), ("aslant by a hair", [("poly", [(0, 5), (10, 5.00004)])]),
+                         ("across the line", [("poly", [(0, 4.99987), (10, 5.00012)])]), ("across it, and back", [("poly", [(10, 5.00012), (0, 4.99987), (0, 4.99987)])]), ("a wedge", [("poly", [(0, 5), (10, 5), (10, 5.0009)])]), ("a wedge the other way", [("poly", [(10, 5), (0, 5), (0, 5.0009)])]), ("a kite", [("poly", [(1, 5), (5, 4.99997), (9, 5), (5, 5.00003)])]),
+                         ("upward, with an end", [up]), ("upward and aslant", [("poly", [(4, 1), (4.00004, 10)])]), ("downward", [("poly", [(4, 10), (4.00012, 6), (3.99987, 1)])]), ("two that cross", [line, up]), ("two that cross, the other way", [up, line]), ("two side by side", [line, ("poly", [(10, 5.5), (0, 5.5)])]), ("in pieces", [("poly", [(0, 5), (3.3, 5)]), ("poly", [(3.3, 5), (3.4, 5)]), ("poly", [(10, 5), (3.4, 5)])]),
+                         ("beside a box", [("box", (0, 5), (10, 7)), line]), ("along the boundary", [("poly", [(0, 0), (10, 0)]), ("box", (10, 0), (10, 10))]), ("all but on its line", [("poly", [(0, 5.00006), (10, 5.00006)])]), ("less than a cell long", [("poly", [(5.2, 5), (5.3, 5)])]), ("posts", [("poly", [(5.25, 5)] * 3), ("poly", [(5.25, 6)]), ("box", (2.25, 5), (2.25, 5)), ("circle", (2.25, 6), 0)]), ("a corner twice", [("poly", [(0, 5), (0, 5), (10, 5), (10, 5)])]),
+                         *((f"a wedge with its tip on it, {way}", [("poly", tip)]) for way, tip in (("along x", [(0, 5.0009), (10, 5), (0, 4.9991)]), ("back along x", [(0, 4.9991), (10, 5), (0, 5.0009)]), ("along y", [(5.0009, 0), (5, 10), (4.9991, 0)]), ("back along y", [(4.9991, 0), (5, 10), (5.0009, 0)])))):
+        for radius, least in ((0, 1), (0, 200), (1e-5, 1), (4e-5, 1), (6e-5, 1), (-1e-5, 1)):
+            baked(m, area, shapes, .5, radius, least, f"a wall on a line: {name}, radius {radius}")
+    baked(m, area, [("box", (2, 4), (8, 6))], .5, -1, 1, "a box that its radius makes a line")
     baked(m, area, [("box", (2, 2), (4, 8)), ("circle", (7, 5), 1.5), ("poly", [(5, 0), (5, 3)])], .5, .25, 3, "three")
     baked(m, wide, [("box", (0, 3 * k), (18, 3 * k + 1)) if k % 2 else ("box", (2, 3 * k), (20, 3 * k + 1)) for k in range(1, 6)], .5, 0, 1, "a winding way")
 

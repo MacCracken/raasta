@@ -1,6 +1,9 @@
 # mesh_erode.tcyr — a navigation mesh for an agent with a radius: the tests of 1.1.0's mesh.rs, and what the port adds,
 # which is every wall within the radius (ADR 005 row 19), polygons that become several (row 45), corners that nearly
-# meet, polygons that are none, refusals, and memory that can run out and is given back. Values are parity.tcyr's.
+# meet, slivers of ground between two rooms, corners that are there twice but for a hair or a few steps of f32, polygons
+# that have each their own corners, that do not quite meet, or that cross themselves at a thin end, meshes hardly larger
+# than a hair, polygons that are none, refusals, and memory that can run out and is given back. Values are
+# parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -19,7 +22,7 @@ include "src/mesh.cyr"
 include "src/mesh_search.cyr"
 include "src/mesh_erode.cyr"
 
-var outline: i64[8];                                       # HVec2f records
+var outline: i64[16];                                      # HVec2f records
 var corners = 0;                                           # how many of them count
 var words: i64[8];                                         # neighbours
 var mesh: *RaastaNavMesh = 0;
@@ -407,6 +410,877 @@ fn odd() {
     return 0;
 }
 
+const STEP = 0.00000095367431640625;                       # 2^-20: from one f32 to the next between 8 and 16
+
+# Makes the mesh two rooms, from x = 8 to 10 and on to 12, with a strip of three slivers between them, each two steps of
+# f32 wide. The one in the middle has the cost and the layer, and lists `beside`; the second room has the layer `last`.
+fn strip(beside: cstring, cost: f64, layer, last): i64 {
+    raasta_nav_mesh_new(mesh);
+    box(8.0, 0.0, 10.0, 4.0);
+    add("1");
+    box(10.0, 0.0, 10.0 + 2.0 * STEP, 4.0);
+    add("02");
+    box(10.0 + 2.0 * STEP, 0.0, 10.0 + 4.0 * STEP, 4.0);
+    add_as(-1, beside, cost, layer);
+    box(10.0 + 4.0 * STEP, 0.0, 10.0 + 6.0 * STEP, 4.0);
+    add("24");
+    box(10.0 + 6.0 * STEP, 0.0, 12.0, 4.0);
+    return add_as(-1, "3", 1.0, last);
+}
+
+# What is one floor stays one, though ground between its parts is too thin to keep, and what is shut stays shut.
+fn slivers() {
+    test_group("slivers between two parts of a floor");
+    # A hall of 6 by 2 and a room of 2 by 2 on its side, turned by 14 degrees: corners that belong on one line are a
+    # hair off it as f32s, and between room and hall lies a needle.
+    corners = 0;
+    at(1.940591455, 0.483843803);
+    at(3.881182909, 0.967687607);
+    at(3.397339106, 2.908279061);
+    at(5.337930679, 3.392122746);
+    at(4.854086876, 5.332714081);
+    at(-0.967687607, 3.881182909);
+    at(-0.483843803, 1.940591455);
+    at(1.456747651, 2.424435139);
+    assert_eq(raasta_nav_mesh_bake(mesh, &outline, 8, 0), RAASTA_ERR_NONE, "a floor at an angle");
+    assert(erode(0.0) == 3 && ground(mesh) > 15.9999, "... is two polygons with a needle between them");
+    assert_eq(way(2.450714, 1.744707, 2.427826, 3.903287), 3, "... over which a way leads");
+    assert(erode(0.3) > 3, "it is cut in pieces for an agent with a radius");
+    assert(way(2.450714, 1.744707, 2.427826, 3.903287) > 0, "... and still a way leads over it");
+    assert(way(2.427826, 3.903287, 2.450714, 1.744707) > 0, "... and back");
+
+    strip("13", 1.0, 0, 0);
+    assert_eq(erode(0.5), 2, "three slivers between two rooms are gone");
+    assert(is_box(0, 8.5, 0.5, 10.0, 3.5) == 1, "... and take nothing with them");
+    assert(beside(0, "1") == 1 && beside(1, "0") == 1, "... and the rooms meet");
+    strip("13", F64_INFINITY, 0, 0);
+    assert(erode(0.5) == 2 && beside(0, "") == 1 && beside(1, "") == 1, "... but not over a closed one");
+    strip("13", 1.0, 3, 0);
+    assert(erode(0.5) == 2 && beside(0, "") == 1 && beside(1, "") == 1, "... nor over one on a layer of its own");
+    strip("13", 1.0, 3, 3);
+    assert(erode(0.5) == 2 && beside(0, "1") == 1 && beside(1, "0") == 1, "... which may be that of a room");
+    strip("1", 1.0, 0, 0);
+    assert(erode(0.5) == 2 && beside(0, "") == 1 && beside(1, "0") == 1, "... and a door in one list leads one way");
+    strip("1", 1.0, 0, 0);
+    _raasta_mesh_poly(mesh, 3).neighbors.len = 0;
+    assert(erode(0.5) == 2 && beside(0, "") == 1 && beside(1, "") == 1, "a door that is shut stays shut");
+    assert(is_box(0, 8.5, 0.5, 9.5 + 4.0 * STEP, 3.5) == 1, "... and takes its radius on either side");
+
+    # Three rooms round a sliver with a point, near which the first one has a corner in the middle of its side.
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(8.0, 0.0);
+    at(10.0, 0.0);
+    at(10.0, 2.0);
+    at(10.0, 4.0);
+    at(8.0, 4.0);
+    add("1");
+    corners = 0;
+    at(10.0, 0.0);
+    at(10.0 + 2.0 * STEP, 2.0);
+    at(10.0, 4.0);
+    add("023");
+    corners = 0;
+    at(10.0, 0.0);
+    at(12.0, 0.0);
+    at(12.0, 2.0);
+    at(10.0 + 2.0 * STEP, 2.0);
+    add("13");
+    corners = 0;
+    at(10.0 + 2.0 * STEP, 2.0);
+    at(12.0, 2.0);
+    at(12.0, 4.0);
+    at(10.0, 4.0);
+    add("12");
+    assert_eq(erode(0.5), 3, "a sliver whose point is near another's corner");
+    assert(is_box(0, 8.5, 0.5, 10.0, 3.5) == 1, "... is no wall");
+    assert(beside(0, "12") == 1 && beside(1, "20") == 1 && beside(2, "10") == 1, "... and parts nobody");
+
+    # A wedge between two rooms above it and two below, with a gap between the left ones and the right ones: round the
+    # gap it is cut in two, and only its thick end is kept.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 4.0);
+    add("2");
+    box(1.25, 0.0, 10.0, 4.0);
+    add("2");
+    corners = 0;
+    at(0.0, 0.0);
+    at(10.0, -10.0 * STEP);
+    at(10.0, 0.0);
+    add("0134");
+    corners = 0;
+    at(0.0, 0.0);
+    at(0.0, -4.0);
+    at(1.0, -4.0);
+    at(1.0, -STEP);
+    add("2");
+    corners = 0;
+    at(1.25, -1.25 * STEP);
+    at(1.25, -4.0);
+    at(10.0, -4.0);
+    at(10.0, -10.0 * STEP);
+    add("2");
+    assert(erode(0.25) > 4 && way(5.0, 1.0, 5.0, -1.0) == 3, "a wedge, over its thick end");
+    assert(way(0.5, 1.0, 0.5, -1.0) == 2, "... and over the thin one, which is gone");
+    assert_eq(way(0.5, 1.0, 5.0, 1.0), 0, "... but not along it");
+    return 0;
+}
+
+# Slivers whose corners are as near to each other as the corners of two polygons that do not quite meet: they stay
+# apart, wherever a sliver would become flat, or turn over, or cross itself.
+fn apart() {
+    test_group("corners of slivers, which are not one");
+    # Two rooms that are open to each other over three triangles.
+    var x: f64 = 10.0 + 3.0 * STEP;
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(x, 0.0);
+    at(14.0, 0.0);
+    at(14.0, 4.0);
+    at(x, 4.0);
+    at(x, 0.125);
+    add("34");
+    box(6.0, 0.0, 10.0, 4.0);
+    add("2");
+    corners = 0;
+    at(10.0, 4.0);
+    at(10.0, 0.0);
+    at(x, 4.0);
+    add("14");
+    corners = 0;
+    at(10.0, 0.0);
+    at(x, 0.0);
+    at(x, 0.125);
+    add("04");
+    corners = 0;
+    at(10.0, 0.0);
+    at(x, 0.125);
+    at(x, 4.0);
+    add("023");
+    assert_eq(erode(0.5), 2, "three triangles between two rooms");
+    assert(is_box(0, x, 0.5, 13.5, 3.5) == 1 && is_box(1, 6.5, 0.5, 10.0, 3.5) == 1, "... are no wall");
+    assert(beside(0, "1") == 1 && beside(1, "0") == 1, "... and the rooms meet");
+
+    # A room and another one with a side that leans away from it by four steps, and two slivers between them: no polygon
+    # has both of the corners where they are farthest apart.
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(8.0, -2.0);
+    at(10.0, -2.0);
+    at(10.0, 0.0);
+    at(10.0, 4.0);
+    at(8.0, 4.0);
+    add("12");
+    corners = 0;
+    at(10.0, -2.0);
+    at(12.0, -2.0);
+    at(12.0, 4.0);
+    at(10.0 + 4.0 * STEP, 4.0);
+    at(10.0, 0.0);
+    add("03");
+    corners = 0;
+    at(10.0, 0.0);
+    at(10.0 + 2.0 * STEP, 4.0);
+    at(10.0, 4.0);
+    add("03");
+    corners = 0;
+    at(10.0, 0.0);
+    at(10.0 + 4.0 * STEP, 4.0);
+    at(10.0 + 2.0 * STEP, 4.0);
+    add("12");
+    assert_eq(erode(0.5), 2, "two slivers in a corner");
+    assert(is_box(0, 8.5, -1.5, 10.0, 3.5) == 1 && close(ground(small), 15.0) == 1, "... take nothing");
+    assert_eq(way(9.0, 3.0, 11.0, 3.0), 2, "... and part nobody");
+
+    # One sliver there, with a corner in the middle of a side: it would lose the side that it has on top.
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(8.0, -2.0);
+    at(10.0, -2.0);
+    at(10.0, 0.0);
+    at(10.0, 4.0);
+    at(8.0, 4.0);
+    add("12");
+    corners = 0;
+    at(10.0, -2.0);
+    at(12.0, -2.0);
+    at(12.0, 4.0);
+    at(10.0 + 16.0 * STEP, 4.0);
+    at(10.0 + 8.0 * STEP, 2.0);
+    at(10.0, 0.0);
+    add("02");
+    corners = 0;
+    at(10.0, 0.0);
+    at(10.0 + 8.0 * STEP, 2.0);
+    at(10.0 + 16.0 * STEP, 4.0);
+    at(10.0, 4.0);
+    add("01");
+    assert(erode(0.5) > 1 && way(9.0, 3.0, 11.0, 3.0) > 1, "a sliver with a corner in a side");
+    var top: f64 = 0.0;
+    var p: *RaastaNavPoly = _raasta_mesh_poly(small, 1);
+    for (var k = 0; k < p.vertices.len; k += 1) {
+        if (part(1, 2 * k + 1) != 3.5 || part(1, 2 * k) > 11.0) { continue; }
+        top = part(1, 2 * k);
+    }
+    assert(top == 10.0 + 14.0 * STEP, "... leaves the side beside it where it is");
+
+    # Rooms that list each other over two slivers, which are nearer to each other than two borders may be.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, -4.0, 4.0, 0.0);
+    add("13");
+    box(0.0, 0.0, 4.0, 0.5 * STEP);
+    add("02");
+    box(0.0, 0.5 * STEP, 4.0, STEP);
+    add("13");
+    box(0.0, STEP, 4.0, 4.0);
+    add("02");
+    assert_eq(erode(0.5), 2, "two rooms, one above the other, and two slivers");
+    assert(is_box(0, 0.5, -3.5, 3.5, 0.0) == 1 && is_box(1, 0.5, STEP, 3.5, 3.5) == 1, "... are where they were");
+    return 0;
+}
+
+# Makes the mesh an L, 20 by 20 and 10 wide, as it is baked, with corners that are there twice, a few steps of f32
+# apart: two of its polygons have a side in common that leans by five of them.
+fn leaning(): i64 {
+    corners = 0;
+    at(1500.0, -700.0);
+    at(1500.00048828125, -700.0001831054688);
+    at(1510.0, -700.0);
+    at(1509.99951171875, -699.999755859375);
+    at(1520.0, -700.0);
+    at(1520.0, -690.0);
+    at(1520.0, -680.0);
+    at(1510.0, -680.0);
+    at(1510.0, -690.0);
+    at(1510.0003662109375, -690.0000610351562);
+    at(1500.0, -690.0);
+    return raasta_nav_mesh_bake(mesh, &outline, 11, 0);
+}
+
+# Two polygons can lose a strip that is too thin to keep on either side of their border, and still meet.
+fn both_sides() {
+    test_group("a strip lost on either side of a border");
+    assert(leaning() == RAASTA_ERR_NONE && mesh.polys.len == 4, "a floor with corners twice");
+    assert_eq(erode(3.0), 8, "its pieces");
+    assert(way(1505.5, -695.0, 1514.5, -695.0) > 0, "... are one floor");
+    assert(way(1514.5, -695.0, 1505.5, -695.0) > 0, "... and back");
+
+    # A gap wider than two borders may be apart, where f32 is coarse, for an agent hardly wider than that.
+    var x: f64 = 524288.0;
+    raasta_nav_mesh_new(mesh);
+    box(x, 0.0, x + 4.0, 4.0);
+    add("1");
+    box(x + 4.1875, 0.0, x + 8.0, 4.0);
+    add("0");
+    assert_eq(erode(0.125), 2, "a gap between two rooms");
+    assert(beside(0, "") == 1 && beside(1, "") == 1, "... is a wall, however narrow");
+    return 0;
+}
+
+# Makes the mesh an L of three squares, each 4 wide, with its inner corner at (0, 0), where the outline ends at (x, 0).
+fn corner_room(x: f64): i64 {
+    corners = 0;
+    at(0.0, 0.0);
+    at(4.0, 0.0);
+    at(4.0, 4.0);
+    at(-4.0, 4.0);
+    at(-4.0, -4.0);
+    at(0.0, -4.0);
+    at(x, 0.0);
+    assert_eq(raasta_nav_mesh_bake(mesh, &outline, 7, 0), RAASTA_ERR_NONE, "a room round a corner");
+    return erode(0.25);
+}
+
+# A wall so short that its ends are one point as seen from the polygon's first corner takes its ground too.
+fn short_wall() {
+    test_group("a corner that is there twice, but for a hair");
+    var many = corner_room(0.0);
+    var want: f64 = ground(small);
+    var x: f64 = -0.6;
+    for (var k = 0; k < 3; k += 1) { x = x + 0.2; }
+    assert(x != 0.0 && f64_abs(x) < 0.000000000000001, "a sum that ought to be 0");
+    assert_eq(corner_room(x), many, "as many pieces");
+    var got: f64 = ground(small);
+    assert(f64_abs(got - want) < 0.000001, "... of as much ground");
+    var from: HVec2f;
+    var near: HVec2f;
+    put(&from, 0.0, 0.0);
+    assert_eq(raasta_nav_mesh_closest_point(small, &from, &near), 1, "a point next to the corner");
+    var u: f64 = near.x;
+    var v: f64 = near.y;
+    assert(f64_sqrt(u * u + v * v) > 0.249999, "... keeps the radius from it");
+    return 0;
+}
+
+# How far the point (x, y) is from what is left.
+fn from_ground(x: f64, y: f64): f64 {
+    var p: HVec2f;
+    var near: HVec2f;
+    put(&p, x, y);
+    assert_eq(raasta_nav_mesh_closest_point(small, &p, &near), 1, "ground is left");
+    var u: f64 = near.x;
+    var v: f64 = near.y;
+    return f64_sqrt((u - x) * (u - x) + (v - y) * (v - y));
+}
+
+const HAIR = 0.0000002384185791015625;                     # 2^-22: from one f32 to the next between 2 and 4
+
+# Makes the mesh a room over a hall, with a needle on the hall's side that is `high` steps at the corner (2, 2) of the
+# room, whose own corner is (u, v) steps from there.
+fn over_a_needle(high, u, v): i64 {
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(0.0, 2.0);
+    at(2.0 + f64_from(u) * HAIR, 2.0 + f64_from(v) * HAIR);
+    at(2.0, 4.0);
+    at(0.0, 4.0);
+    add("1");
+    corners = 0;
+    at(0.0, 2.0);
+    at(4.0, 2.0);
+    at(2.0, 2.0 + f64_from(high) * HAIR);
+    add("02");
+    box(0.0, 0.0, 4.0, 2.0);
+    return add("1");
+}
+
+# Three rooms round (0, 0) on an open floor, of which the first has that corner twice, a step apart, and each of the
+# others another one of the two: the side between them is no wall.
+fn step_in_the_open() {
+    test_group("a side of a step in open ground");
+    for (var steps = 1; steps < 5; steps += 1) {
+        var low: f64 = -0.0000019073486328125 * f64_from(steps);
+        raasta_nav_mesh_new(mesh);
+        corners = 0;
+        at(-1.0, -1.0);
+        at(0.0, -1.0);
+        at(0.0, low);
+        at(0.0, 0.0);
+        at(0.0, 1.0);
+        at(-1.0, 1.0);
+        add("12");
+        corners = 0;
+        at(0.0, -1.0);
+        at(1.0, -1.0);
+        at(1.0, 0.0);
+        at(0.0, low);
+        add("02");
+        corners = 0;
+        at(0.0, 0.0);
+        at(1.0, 0.0);
+        at(1.0, 1.0);
+        at(0.0, 1.0);
+        add("01");
+        erode(0.25);
+        for (var k = 0; k < 4; k += 1) {
+            var x: f64 = 0.1 - 0.2 * f64_from(k % 2);
+            var y: f64 = 0.1 - 0.2 * f64_from(k / 2);
+            assert(from_ground(x, y) < 0.0001, "the ground about it stays");
+        }
+        assert(way(-0.5, 0.0, 0.5, 0.0) > 0, "... and one gets over it");
+        assert(from_ground(1.0, 0.0) > 0.2499, "... and it is worn from its sides");
+    }
+    return 0;
+}
+
+# Polygons that have each their own copy of a corner, a few steps of f32 from the others', keep the radius from it.
+fn own_corners() {
+    test_group("polygons that have each their own corners");
+    # Where a needle lies at the corner of a room, the room's corner cannot be made one with the needle's.
+    over_a_needle(1, 1, 0);
+    assert(erode(0.4) > 3, "a room, a needle and a hall");
+    assert(from_ground(2.0, 2.0) > 0.3999, "... keep the radius from the corner");
+    assert(way(3.5, 1.5, 1.5, 3.5) > 0 && way(1.5, 3.5, 3.5, 1.5) > 0, "... and are one floor");
+    var lost = 0;
+    for (var k = 0; k < 84; k += 1) {
+        over_a_needle(1 + k % 3, k / 3 % 7 - 3, -(k / 21));
+        erode(0.4);
+        lost = lost + (from_ground(2.0, 2.0) < 0.3999 || way(3.5, 1.5, 1.5, 3.5) == 0);
+    }
+    assert_eq(lost, 0, "... with its corner anywhere up to three steps away");
+
+    # A hall with a corner in the middle of a side, past which the wedge's side reaches by a step.
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(16.0, 26.0);
+    at(12.0, 26.0);
+    at(12.0, 22.0 - 2.0 * STEP);
+    add("2");
+    corners = 0;
+    at(8.0, 18.0);
+    at(16.0, 18.0);
+    at(16.0, 22.0);
+    at(12.0 + 2.0 * STEP, 22.0);
+    at(8.0, 22.0);
+    add("2");
+    corners = 0;
+    at(12.0, 22.0);
+    at(16.0, 22.0);
+    at(16.0, 26.0);
+    add("01");
+    assert(erode(0.4) > 3, "a hall, a wedge and a room");
+    assert(from_ground(12.0, 22.0) > 0.3999, "... keep the radius from the corner");
+    assert(way(9.0, 21.0, 12.5, 24.5) > 0, "... and are one floor");
+
+    # Two triangles and a needle between them, a step wide where it begins, that ends at the corner of the three.
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(2.0, -3.0);
+    at(3.250628709793091, -3.0713858604431152);
+    at(2.221667528152466, -0.2533658444881439);
+    add("1");
+    corners = 0;
+    at(2.2216670513153076, -0.25336581468582153);
+    at(2.907641887664795, -2.1320457458496094);
+    at(2.2216672897338867, -0.25336578488349915);
+    add("02");
+    corners = 0;
+    at(2.221667528152466, -0.25336578488349915);
+    at(2.9076414108276367, -2.1320462226867676);
+    at(4.0, -2.0);
+    add("1");
+    erode(0.2);
+    assert(from_ground(2.907641410827637, -2.1320457458496094) > 0.1999, "a needle that ends at a corner");
+    return 0;
+}
+
+# Makes the mesh a hall of 4 by 4, open everywhere, with two slivers side by side in it: the second one begins at (a, 0)
+# and ends at (a, 4), where the first one ends at `top`.
+fn two_slivers(a: f64, top: f64): i64 {
+    var end: f64 = a + (a - 2.0);
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 2.0, 4.0);
+    add("1");
+    corners = 0;
+    at(2.0, 0.0);
+    at(a, 0.0);
+    at(top, 4.0);
+    at(2.0, 4.0);
+    add("02");
+    box(a, 0.0, end, 4.0);
+    add("13");
+    box(end, 0.0, 4.0, 4.0);
+    return add("2");
+}
+
+# The side that two slivers have in common is where they lie side by side, though it is not on one line and their outer
+# sides are hardly farther from each other.
+fn side_by_side() {
+    test_group("slivers side by side");
+    for (var wide = 3; wide < 300; wide = 2 * wide) {
+        for (var off = -1; off < 2; off += 1) {
+            var a: f64 = 2.0 + f64_from(wide) * HAIR;
+            two_slivers(a, a + f64_from(off) * HAIR);
+            erode(0.3);
+            assert(close(ground(small), 11.56) == 1, "a hall with two slivers in it loses a strip along its walls");
+            assert(way(1.0, 1.0, 3.0, 1.0) > 0 && way(3.0, 1.0, 1.0, 1.0) > 0, "... and is one floor");
+        }
+    }
+
+    # Two of them that are wound either way, and which side of each the other one lies at.
+    var parts: RaastaBuf;
+    raasta_buf_init(&parts, 0);
+    for (var turned = 0; turned < 4; turned += 1) {
+        corners = 0;
+        at(2.0, 0.0);
+        at(2.0 + 3.0 * HAIR, 0.0);
+        at(2.0 + 4.0 * HAIR, 4.0);
+        at(2.0, 4.0);
+        at(2.0 + 3.0 * HAIR, 0.0);
+        at(2.0 + 6.0 * HAIR, 0.0);
+        at(2.0 + 6.0 * HAIR, 4.0);
+        at(2.0 + 3.0 * HAIR, 4.0);
+        var other = &outline + 4 * sizeof(HVec2f);
+        if ((turned & 1) == 1) { _raasta_vec2_reverse(&outline, 4); }
+        if (turned > 1) { _raasta_vec2_reverse(other, 4); }
+        parts.len = 0;
+        var e = _raasta_border_parts(&outline, 4, other, 4, turned == 1 || turned == 2, 0, &parts);
+        assert(e == RAASTA_ERR_NONE && parts.len == 1, "one border");
+        var p: *RaastaBorder = _raasta_border_at(parts.ptr);
+        assert(p.edge == 1 && p.other == 3, "... on the right of the first and on the left of the second");
+    }
+    raasta_buf_drop(&parts);
+    return 0;
+}
+
+# Makes the mesh a room of 1 by 1 and one of 1 by 0.6 at its right side, both open to each other and `gap` apart. The
+# second one's corners lie in the middle of the first one's side. With a `sliver` above 0 a polygon as wide as that, 0.4
+# high, lies between the two, as far from either.
+fn ajar(gap: f64, sliver: f64): i64 {
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 1.0, 1.0);
+    add("1");
+    var x: f64 = 1.0 + gap;
+    if (sliver > 0.0) {
+        box(x, 0.3, x + sliver, 0.7);
+        add("02");
+        x = x + sliver + gap;
+    }
+    box(x, 0.2, 2.0, 0.8);
+    if (sliver > 0.0) { return add("1"); }
+    return add("0");
+}
+
+# Whether what a radius of 0.1 leaves of these two rooms is one floor, and the same from either side.
+fn one_floor(): i64 {
+    erode(0.1);
+    var there = way(0.5, 0.5, 1.5, 0.5) > 0;
+    assert_eq(way(1.5, 0.5, 0.5, 0.5) > 0, there, "there and back");
+    return there;
+}
+
+# Polygons that are open to each other are one floor where they do not quite meet. The mesh leads from one to the
+# other, and so does what is left of it.
+fn gaps() {
+    test_group("borders that are a gap");
+    assert_eq(ajar(0.0, 0.0) == 0 && one_floor() == 1, 1, "two rooms that meet");
+    ajar(0.000002, 0.0);
+    assert_eq(one_floor(), 1, "a gap of 0.000002");
+    ajar(0.00002, 0.0);
+    assert_eq(one_floor(), 1, "... of 0.00002");
+    ajar(0.00009, 0.0);
+    assert_eq(one_floor(), 1, "... of 0.00009");
+    ajar(-0.00009, 0.0);
+    assert_eq(one_floor(), 1, "... or as far over each other");
+    ajar(0.0002, 0.0);
+    assert_eq(one_floor(), 0, "wider than two borders may be apart");
+    ajar(0.00002, 2.0 * HAIR);
+    assert_eq(one_floor(), 1, "a sliver between them, 0.00002 from either");
+    assert(stands(1.00002, 0.5) == 0 && stands(1.0000203, 0.5) == 0, "... which is too thin to keep");
+    ajar(0.00009, 2.0 * HAIR);
+    assert_eq(one_floor(), 1, "... and 0.00009 from either");
+    ajar(0.0002, 2.0 * HAIR);
+    assert_eq(one_floor(), 0, "... and farther than borders may be");
+
+    # Two rooms side by side on a hall whose side leans away from them: the first one is 0.00003 from it at most, and
+    # the second one 0.00008. Nothing leads from one room to the other.
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(0.0, 0.0);
+    at(4.0, 0.0);
+    at(4.0, 1.0 - 0.00008);
+    at(0.0, 1.0);
+    add("12");
+    box(0.0625, 1.0, 1.5, 2.0);
+    add("0");
+    box(2.0, 1.0, 3.75, 2.0);
+    add("0");
+    erode(0.2);
+    assert(way(1.0, 0.5, 0.75, 1.5) > 0 && way(0.75, 1.5, 1.0, 0.5) > 0, "a room by a hall that leans away");
+    assert(way(1.0, 0.5, 3.0, 1.5) > 0 && way(3.0, 1.5, 1.0, 0.5) > 0, "... and one farther along it");
+    assert(way(0.75, 1.5, 3.0, 1.5) > 2, "... from one to the other through the hall");
+
+    # A room whose door is off by a few steps of f32: two strips that are too thin to keep lie side by side in it, and
+    # what is left on their two sides is farther apart than one of them is wide.
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(1.00000286102294921875, 2.00000095367431640625);
+    at(1.99646425247192382812, 2.08401298522949218750);
+    at(1.91244983673095703125, 3.08047676086425781250);
+    at(0.91598510742187500000, 2.99646472930908203125);
+    add("1");
+    corners = 0;
+    at(1.95447731018066406250, 2.58199691772460937500);
+    at(2.99293136596679687500, 2.16802597045898437500);
+    at(2.90891551971435546875, 3.16448974609375000000);
+    at(1.95443677902221679688, 2.58249568939208984375);
+    add("0");
+    erode(0.00015);
+    assert(way(1.36, 2.5, 2.55, 2.66) > 0 && way(2.55, 2.66, 1.36, 2.5) > 0, "a room that lost two strips");
+    return 0;
+}
+
+# The outline is wound as it is told, from whatever corner on, and the other way when it is turned round.
+fn runs(way): i64 {
+    var held = 1;
+    for (var k = 0; k < corners; k += 1) {
+        var first = outline[0];
+        held = held & (_raasta_poly_way(&outline, corners) == way);
+        for (var i = 1; i < corners; i += 1) { outline[i - 1] = outline[i]; }
+        outline[corners - 1] = first;
+    }
+    _raasta_vec2_reverse(&outline, corners);
+    held = held & (_raasta_poly_way(&outline, corners) == -way);
+    _raasta_vec2_reverse(&outline, corners);
+    return held;
+}
+
+# A polygon whose corners are off by a step can cross itself at a thin end: it is wound as its area is.
+fn crossed_tip() {
+    test_group("a tip that crosses itself");
+    box(2.0, 1.0, 4.0, 3.0);
+    assert_eq(runs(1), 1, "a square");
+    corners = 0;
+    at(0.0, 0.0);
+    at(1.0, 1.0);
+    at(3.0, 3.0);
+    assert_eq(runs(0), 1, "a line");
+    corners = 0;
+    at(0.0, 0.0);
+    at(16777215.0, 16777214.0);
+    at(16777214.0, 16777213.0);
+    assert_eq(runs(-1), 1, "a needle whose area is less than rounding");
+    corners = 0;
+    at(2.0 * HAIR, 0.0);
+    at(6250335.0, 6250335.0);
+    at(6041101.0, 6041101.0);
+    at(4365213.0, 4365213.0);
+    at(6239105.0, 6239105.0);
+    assert_eq(runs(1), 1, "... and seems to be the other way round for it");
+    corners = 0;
+    at(0.0, 0.0);
+    at(8.0, 8.0);
+    at(7.9975585938, 8.0024414062);
+    at(-STEP, -2.0 * STEP);
+    assert_eq(runs(1), 1, "a slanted needle with a corner of its side beyond the tip");
+    corners = 2;
+    assert_eq(_raasta_poly_way(&outline, corners), 0, "two corners");
+    corners = 0;
+    at(0.0, 0.0);
+    at(8.0, 0.0);
+    at(8.0, 4.0);
+    at(-STEP, -3.0 * STEP);
+    assert_eq(runs(1), 1, "a triangle with a corner of its side beyond the tip");
+
+    # A room behind it: the radius is taken from the triangle's own sides, and the two are one floor.
+    raasta_nav_mesh_new(mesh);
+    add("1");
+    box(8.0, 0.0, 12.0, 4.0);
+    add("0");
+    erode(0.5);
+    assert(stands(7.0, 0.4) == 0 && stands(7.0, 0.6) == 1, "it keeps the radius");
+    assert(way(6.0, 1.5, 11.0, 2.0) > 0 && way(11.0, 2.0, 6.0, 1.5) > 0, "... and is open to the room behind it");
+
+    # A door 0.02 wide as it is baked, with every corner off by a step at most: one of its two needles is such a
+    # polygon.
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at(265.572052001953125, -277.68359375);
+    at(267.494659423828125, -277.132537841796875);
+    at(267.22186279296875, -276.180877685546875);
+    at(265.29925537109375, -276.73193359375);
+    add("3");
+    corners = 0;
+    at(265.04376220703125, -275.876617431640625);
+    at(263.121185302734375, -276.427703857421875);
+    at(263.3505859375, -277.227996826171875);
+    at(265.2841796875, -276.71539306640625);
+    add("2");
+    corners = 0;
+    at(263.350555419921875, -277.228057861328125);
+    at(263.34954833984375, -277.228302001953125);
+    at(265.289642333984375, -276.734619140625);
+    at(265.29931640625, -276.73193359375);
+    at(265.284149169921875, -276.71539306640625);
+    add("13");
+    corners = 0;
+    at(265.293792724609375, -276.712677001953125);
+    at(265.284149169921875, -276.7154541015625);
+    at(265.29931640625, -276.73193359375);
+    at(267.221832275390625, -276.180877685546875);
+    at(267.222076416015625, -276.1807861328125);
+    add("02");
+    erode(0.002);
+    assert(way(265.1872, -276.74, 265.3974, -276.7114) > 0, "a door with needles in it stays open");
+    assert(way(265.3974, -276.7114, 265.1872, -276.74) > 0, "... both ways");
+    return 0;
+}
+
+# Adds the corner (x, y), in units of `size`, to the outline.
+fn at_unit(x: f64, y: f64, size: f64): i64 { return at(x * size, y * size); }
+
+# Makes the mesh a rhombus, 2 wide and 20 long, with a triangle on one of its sides, in units of `size`, and takes an
+# eighth of a unit from it.
+fn rhombus(size: f64): i64 {
+    raasta_nav_mesh_new(mesh);
+    corners = 0;
+    at_unit(0.0, 10.0, size);
+    at_unit(-1.0, 0.0, size);
+    at_unit(0.0, -10.0, size);
+    at_unit(1.0, 0.0, size);
+    add("1");
+    corners = 0;
+    at_unit(1.0, 0.0, size);
+    at_unit(10.0, 5.0, size);
+    at_unit(0.0, 10.0, size);
+    add("0");
+    return erode(0.125 * size);
+}
+
+# A mesh that is hardly larger than borders may be apart, and whose corners all meet, is eroded as any other.
+fn smallest() {
+    test_group("as small as a hair");
+    var large: RaastaNavMesh;
+    raasta_nav_mesh_init(&large, 0);
+    assert_eq(rhombus(1.0), 6, "a rhombus and a triangle");
+    assert_eq(raasta_nav_mesh_clone(&large, small), RAASTA_ERR_NONE, "... to compare with");
+    var size: f64 = 1.0;
+    for (var k = 1; k <= 24; k += 1) {
+        size = size * 0.5;
+        var same = rhombus(size) == 6;
+        for (var i = 0; i < small.polys.len && same == 1; i += 1) {
+            var p: *RaastaNavPoly = _raasta_mesh_poly(&large, i);
+            same = _raasta_mesh_poly(small, i).vertices.len == p.vertices.len;
+            for (var c = 0; c < 2 * p.vertices.len && same == 1; c += 1) {
+                var x: f32 = load32(p.vertices.ptr + 4 * c);
+                var wide: f64 = x;
+                same = part(i, c) == wide * size;
+            }
+        }
+        assert_eq(same, 1, "the same in units half as large");
+    }
+    raasta_nav_mesh_drop(&large);
+
+    # Two triangles with one side in common. Another of each is as near to one of the other's as borders may be apart,
+    # and runs against it, but not along it.
+    size = 0.0000152587890625;
+    var parts: RaastaBuf;
+    raasta_buf_init(&parts, 0);
+    corners = 0;
+    at_unit(0.0, 0.0, size);
+    at_unit(-1.0, -6.0, size);
+    at_unit(4.0, -4.0, size);
+    at_unit(4.0, -4.0, size);
+    at_unit(-1.0, -6.0, size);
+    at_unit(2.0, -10.0, size);
+    var e = _raasta_border_parts(&outline, 3, &outline + 3 * sizeof(HVec2f), 3, 0, 7, &parts);
+    var p: *RaastaBorder = _raasta_border_at(parts.ptr);
+    assert(e == RAASTA_ERR_NONE && parts.len == 1, "one border");
+    assert(p.edge == 1 && p.other == 0 && p.beside == 7 && p.exact == 1, "... where they have a side in common");
+
+    # A side below another, at either of its ends: their nearest corners are farther apart than borders may be, and the
+    # part that they have in common is shorter than that.
+    for (var end = 0; end < 2; end += 1) {
+        var x: f64 = 24.0 * f64_from(end);
+        corners = 0;
+        at_unit(0.0, 0.0, size);
+        at_unit(20.0, 0.0, size);
+        at_unit(10.0, 20.0, size);
+        at_unit(x + 5.0, -6.0, size);
+        at_unit(x - 9.0, -6.0, size);
+        at_unit(x - 2.0, -20.0, size);
+        parts.len = 0;
+        e = _raasta_border_parts(&outline, 3, &outline + 3 * sizeof(HVec2f), 3, 0, 7, &parts);
+        assert(e == RAASTA_ERR_NONE && parts.len == 0, "no border over less than what may be between two");
+    }
+    raasta_buf_drop(&parts);
+    return 0;
+}
+
+var state = 0x2545F4914F6CDD1D;
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Adds the convex piece whose corners are the digits of `at`, the place of each in a square of one with its corner at
+# (x, y), to those that are left.
+fn piece(w: *RaastaErosion, x, y, at: cstring): i64 {
+    var part: RaastaPiece;
+    part.at = w.left.len;
+    part.len = strlen(at);
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < part.len; k += 1) {
+        var c = load8(at + k) - 48;
+        var s: RaastaSpot;
+        s.x = f64_from(x + (c == 1 || c == 2));
+        s.y = f64_from(y + (c > 1));
+        e = e | _raasta_buf_append(_raasta_erosion_buf(w, offsetof(RaastaErosion, left)), &s, 1, sizeof(RaastaSpot));
+    }
+    var parts: *RaastaBuf = _raasta_erosion_buf(w, offsetof(RaastaErosion, left_parts));
+    return e | _raasta_buf_append(parts, &part, 1, sizeof(RaastaPiece));
+}
+
+# Joins what is left in the plainest way: from the first pair again after every join.
+fn join_plainly(w: *RaastaErosion): i64 {
+    var k = 0;
+    var e = RAASTA_ERR_NONE;
+    while (k < w.left_parts.len && e == RAASTA_ERR_NONE) {
+        var joined = 0;
+        for (var j = k + 1; j < w.left_parts.len && joined == 0; j += 1) { e, joined = _raasta_piece_join(w, k, j); }
+        k = k + 1;
+        if (joined == 1) { k = 0; }
+    }
+    return e;
+}
+
+# Whether the same pieces are left of both, each with the same corners from the same one on.
+fn same_left(w: *RaastaErosion, o: *RaastaErosion): i64 {
+    if (w.left_parts.len != o.left_parts.len) { return 0; }
+    for (var k = 0; k < w.left_parts.len; k += 1) {
+        var p: *RaastaPiece = _raasta_piece_at(w.left_parts.ptr + k * sizeof(RaastaPiece));
+        var q: *RaastaPiece = _raasta_piece_at(o.left_parts.ptr + k * sizeof(RaastaPiece));
+        if (p.len != q.len) { return 0; }
+        var a = w.left.ptr + p.at * sizeof(RaastaSpot);
+        if (memeq(a, o.left.ptr + q.at * sizeof(RaastaSpot), p.len * sizeof(RaastaSpot)) == 0) { return 0; }
+    }
+    return 1;
+}
+
+# Pieces are joined in the order of the plainest way, though no pair is tried in vain twice.
+fn joins() {
+    test_group("the order in which pieces are joined");
+    var w: RaastaErosion;
+    var o: RaastaErosion;
+    var at = offsetof(RaastaErosion, seen);
+    for (var b = 0; b < _RAASTA_EROSION_BUFS; b += 1) {
+        raasta_buf_init(&w + at + b * sizeof(RaastaBuf), 0);
+        raasta_buf_init(&o + at + b * sizeof(RaastaBuf), 0);
+    }
+    var same = 0;
+    var fewer = 0;
+    for (var round = 0; round < 600; round += 1) {
+        w.left.len = 0;
+        w.left_parts.len = 0;
+        o.left.len = 0;
+        o.left_parts.len = 0;
+        var many = 4 + below(17);
+        for (var c = 0; c < many; c += 1) {
+            var way = below(3);
+            for (var k = 0; k < 2; k += 1) {
+                var some: *RaastaErosion = &w;
+                if (k == 1) { some = &o; }
+                match way {
+                    0 => { piece(some, c % 5, c / 5, "0123"); }
+                    1 => {
+                        piece(some, c % 5, c / 5, "012");
+                        piece(some, c % 5, c / 5, "023");
+                    }
+                    _ => {
+                        piece(some, c % 5, c / 5, "013");
+                        piece(some, c % 5, c / 5, "123");
+                    }
+                }
+            }
+        }
+        many = w.left_parts.len;
+        for (var i = many - 1; i > 0; i -= 1) {                               # in any order
+            var j = below(i + 1);
+            for (var k = 0; k < 2; k += 1) {
+                var parts = w.left_parts.ptr;
+                if (k == 1) { parts = o.left_parts.ptr; }
+                var held: RaastaPiece = *_raasta_piece_at(parts + i * sizeof(RaastaPiece));
+                *_raasta_piece_at(parts + i * sizeof(RaastaPiece)) = *_raasta_piece_at(parts + j * sizeof(RaastaPiece));
+                *_raasta_piece_at(parts + j * sizeof(RaastaPiece)) = held;
+            }
+        }
+        var e = _raasta_piece_rejoin(&w) | join_plainly(&o);
+        same = same + (e == RAASTA_ERR_NONE && same_left(&w, &o) == 1);
+        fewer = fewer + (w.left_parts.len < many);
+    }
+    assert_eq(same, 600, "as from the first pair again after each");
+    assert(fewer > 500, "... and most have some that can be joined");
+    for (var b = 0; b < _RAASTA_EROSION_BUFS; b += 1) {
+        raasta_buf_drop(&w + at + b * sizeof(RaastaBuf));
+        raasta_buf_drop(&o + at + b * sizeof(RaastaBuf));
+    }
+    return 0;
+}
+
 # 1 when `err` has the code `e` and that text. It is forgotten then.
 fn refused(err: *RaastaError, e, code, why: cstring): i64 {
     var good = e == code && err.code == e && err.msg.len == strlen(why);
@@ -444,7 +1318,7 @@ fn try(room, radius: f64): i64 {
 # Every allocation is refused in turn; what a mesh holds is its Allocator's.
 fn memory() {
     test_group("memory that runs out, and whose it is");
-    for (var round = 0; round < 3; round += 1) {
+    for (var round = 0; round < 5; round += 1) {
         var live = fl_live_count();
         raasta_nav_mesh_new(mesh);
         box(0.0, 0.0, 4.0, 4.0);
@@ -460,6 +1334,11 @@ fn memory() {
         add("0");
         var radius: f64 = 0.5;
         if (round == 2) { radius = 0.0; }
+        if (round == 3) { strip("13", 1.0, 0, 0); }
+        if (round == 4) {
+            leaning();
+            radius = 3.0;
+        }
         var room = 0;
         while (room < 200) {
             var e = try(room, radius);
@@ -470,7 +1349,7 @@ fn memory() {
             room = room + 1;
         }
         assert(room > 2 && room < 200, "there was too little memory at first");
-        assert(small.polys.len >= 3, "it is eroded at last");
+        assert(small.polys.len >= 3 - (round == 3), "it is eroded at last");
         raasta_nav_mesh_drop(mesh);
         raasta_nav_mesh_drop(small);
         assert(fl_live_count() <= live, "what was taken is given back");
@@ -505,6 +1384,17 @@ fn main(): i64 {
     walls();
     kept();
     odd();
+    slivers();
+    apart();
+    both_sides();
+    short_wall();
+    step_in_the_open();
+    own_corners();
+    side_by_side();
+    gaps();
+    crossed_tip();
+    smallest();
+    joins();
     memory();
     raasta_nav_mesh_drop(mesh);
     raasta_nav_mesh_drop(small);

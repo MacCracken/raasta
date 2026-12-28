@@ -688,6 +688,133 @@ fn documents() {
     return 0;
 }
 
+# Appends the k-th of five by five tiles to a document: with `right` with k + 7 for what its ground costs and in its
+# place, and else with other ground, elsewhere.
+fn list_tile(k, right): i64 {
+    var t: RaastaNavTile;
+    raasta_nav_tile_init(&t, 0);
+    raasta_nav_mesh_new(piece);
+    room(0, 0.0, 0.0, 10.0, 10.0, f64_from(k * right + 7), -1, -1);
+    t.mesh = *piece;                           # which stays the piece's
+    t.origin.x = f64_from(10 * (k / 5 - 2) * right);
+    t.origin.y = f64_from(10 * (k % 5 - 2) * right);
+    var e = RAASTA_ERR_NONE;
+    if (load8(out.ptr + out.len - 1) == 93) { e = _raasta_buf_cstr(&out, ","); }
+    e = e | _raasta_buf_cstr(&out, "[") | raasta_tile_coord_to_json(tile(k / 5 - 2, k % 5 - 2), &out);
+    return e | _raasta_buf_cstr(&out, ",") | raasta_nav_tile_to_json(&t, &out) | _raasta_buf_cstr(&out, "]");
+}
+
+# Which of the 25 tiles comes as the k-th: they rise, fall, go by rows, are mixed, or rise but for the first.
+fn nth(order, k): i64 {
+    if (order == 1) { return 24 - k; }
+    if (order == 2) { return k / 5 + k % 5 * 5; }
+    if (order == 3) { return k * 7 % 25; }
+    if (order == 4) { return (k + 1) % 25; }
+    return k;
+}
+
+# Writes the document of five by five tiles in that order. With `twice` most stand there before, too, as something else:
+# some directly before, and some with others between.
+fn scatter(order, twice): i64 {
+    out.len = 0;
+    var e = _raasta_buf_cstr(&out, "[10,[");
+    for (var k = 0; k < 25; k += 1) {
+        if (twice == 1 && k + 3 < 25) { e = e | list_tile(nth(order, k + 3), 0); }
+        if (twice == 1 && k % 4 == 0) { e = e | list_tile(nth(order, k), 0); }
+        e = e | list_tile(nth(order, k), 1);
+    }
+    e = e | _raasta_buf_cstr(&out, "],[[[[0,0],0],[[1,0],0],10],[[[2,2],0],[[3,2],0],10]]]");
+    return assert_eq(e, RAASTA_ERR_NONE, "a document");
+}
+
+# The tiles of a document may stand there in any order: it is one world, for which as much is asked, and as much kept.
+fn scattered() {
+    test_group("documents in any order");
+    var a = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    var first: RaastaTiledNavMesh;
+    raasta_tiled_nav_mesh_init(&first, a);
+    scatter(0, 0);
+    given = 0;
+    var live = fl_live_count();
+    assert_eq(raasta_tiled_nav_mesh_from_json(&first, out.ptr, out.len, 0), RAASTA_ERR_NONE, "a world in order");
+    var asked = given;
+    var held = fl_live_count() - live;
+    for (var k = 1; k < 10; k += 1) {
+        scatter(k % 5, k / 5);
+        var t: RaastaTiledNavMesh;
+        raasta_tiled_nav_mesh_init(&t, a);
+        given = 0;
+        live = fl_live_count();
+        var e = raasta_tiled_nav_mesh_from_json(&t, out.ptr, out.len, 0);
+        assert(e == RAASTA_ERR_NONE && t.tiles.len == 25 && t.joins.len == 2, "a world out of order");
+        assert(given == asked || k >= 5, "... for which no more memory is asked");
+        assert_eq(fl_live_count() - live, held, "... of which as many blocks are kept");
+        var good = 1;
+        for (var i = 0; i < 25; i += 1) {
+            var p: *RaastaTilePlace = _raasta_tiled_place(&t, i);
+            var cost: f64 = p.tile.mesh.min_cost;
+            var x: f64 = p.tile.origin.x;
+            good = good && p.at.x == i / 5 - 2 && p.at.y == i % 5 - 2 && cost == f64_from(i + 7);
+            good = good && x == 10.0 * f64_from(i / 5 - 2);
+        }
+        assert(good == 1 && same_world(&first, &t) == 1, "... is the same, and of one place the last counts");
+        raasta_tiled_nav_mesh_drop(&t);
+    }
+    raasta_tiled_nav_mesh_drop(&first);
+    return 0;
+}
+
+# 1 when the corner of the tile (0, 0) is stored as (x, y).
+fn corner_is(x: f64, y: f64): i64 {
+    var held: *RaastaNavTile = raasta_tiled_nav_mesh_get_tile(world, tile(0, 0));
+    var a: f64 = held.origin.x;
+    var b: f64 = held.origin.y;
+    return a == x && b == y;
+}
+
+# What a document says of a tile, its corner and its joins, holds until something else is put there.
+fn replaced() {
+    test_group("tiles over those of a document");
+    var doc = "[10,[[[0,0],[[[[0,[[0,0],[10,0],[10,10],[0,10]],[],1,0]]],[7,-7]]]],[[[[0,0],0],[[1,0],0],1]]]";
+    whole();
+    full();
+    for (var k = 0; k < 3; k += 1) {
+        assert_eq(raasta_tiled_nav_mesh_from_json(world, doc, strlen(doc), 0), RAASTA_ERR_NONE, "a document");
+        assert(corner_is(7.0, -7.0) == 1 && world.joins.len == 1, "a corner of its own, and a join to no tile");
+        var e = RAASTA_ERR_NONE;
+        if (k == 0) {
+            fl_fail_after(1);
+            e = raasta_tiled_nav_mesh_load_tile(world, tile(0, 0), piece, 0);
+            fl_fail_after(0 - 1);
+            assert(e == RAASTA_ERR_OUT_OF_MEMORY && corner_is(7.0, -7.0) == 1, "one that is refused changes nothing");
+            e = raasta_tiled_nav_mesh_load_tile(world, tile(0, 0), piece, 0);
+        }
+        if (k == 1) { e = raasta_tiled_nav_mesh_rebake_tile(world, tile(0, 0), &outline, 4, 0); }
+        if (k == 2) {
+            load(1, 0);
+            assert(corner_is(7.0, -7.0) == 1 && polys(1, 0) == 1, "another tile comes");
+            assert(world.joins.len == 0 && way(5.0, 5.0, 15.0, 5.0) == 0, "... and is joined to nothing");
+        } else {
+            assert(e == RAASTA_ERR_NONE && corner_is(0.0, 0.0) == 1, "a new tile has the corner of its place");
+            assert_eq(world.joins.len, 0, "... and is joined to nothing");
+        }
+    }
+    # Pairs of a document that count as equal in the order stay in front of a tile's own.
+    var odd = "[10,[[[0,0],[[[[0,[[0,0],[10,0],[10,10],[0,10]],[],1,0]]],[0,0]]]],[[[[5,0],0],[[6,0],0],1],"
+        + "[[[0,0],0],[[3,0],0],1],[[[0,0],0],[[1,0],0],1],[[[-1,0],0],[[0,0],0],1]]]";
+    assert_eq(raasta_tiled_nav_mesh_from_json(world, odd, strlen(odd), 0), RAASTA_ERR_NONE, "pairs in disorder");
+    load(1, 0);
+    var e2 = raasta_tiled_nav_mesh_rebuild_tile_connections(world, tile(1, 0), 0);
+    assert(e2 == RAASTA_ERR_NONE && world.joins.len == 4, "a tile's own pair among them");
+    var ends: i64[4];
+    for (var i = 0; i < 4; i += 1) {
+        var j: *RaastaTileJoin = _raasta_tiled_join(world, i);
+        ends[i] = j.to.tile.x;
+    }
+    assert(ends[0] == 0 && ends[1] == 3 && ends[2] == 1 && ends[3] == 6, "... all in their order");
+    return 0;
+}
+
 # Tiles that are the world's own, and what a tile keeps to itself.
 fn places() {
     test_group("tiles and their places");
@@ -872,6 +999,12 @@ fn try(k, allowed, code): i64 {
     out.len = 0;
     if (k == 6) { e = e | raasta_tiled_nav_mesh_to_json(world, &out); }
     if (k == 7) { e = e | raasta_nav_tile_to_json(raasta_tiled_nav_mesh_get_tile(world, &c), &out); }
+    if (k == 10) { e = e | raasta_tiled_nav_mesh_to_json(&t, &out); }
+    if (k == 15) {                             # tiles in disorder, one of them twice
+        e = e | _raasta_buf_cstr(&out, "[10,[[[1,1],[[[[0,[[0,0]],[1],1,0]]],[0,0]]],");
+        e = e | _raasta_buf_cstr(&out, "[[0,1],[[[[0,[[0,0]],[1],1,0]]],[0,0]]],[[0,1],[[[]],[0,0]]],");
+        e = e | _raasta_buf_cstr(&out, "[[0,0],[[[[0,[[0,0]],[1],1,0]]],[0,0]]]],[]]");
+    }
     if (k == 11) { e = e | _raasta_buf_append(&text, &a, 1, 8); }
     else {                                     # a block that has room for the first two bytes, and no more
         e = e | _raasta_buf_cstr(&text, "[");
@@ -885,7 +1018,7 @@ fn try(k, allowed, code): i64 {
     if (k == 1 || k == 2) { e = raasta_tiled_nav_mesh_load_tile(&t, &c, piece, &err); }
     if (k == 3 || k == 4) { e = raasta_tiled_nav_mesh_rebake_tile(&t, &c, &outline, 4, &err); }
     if (k == 5) { e = raasta_tiled_nav_mesh_rebuild_connections(&t, &err); }
-    if (k == 6) { e = raasta_tiled_nav_mesh_from_json(&t2, out.ptr, out.len, &err); }
+    if (k == 6 || k == 15) { e = raasta_tiled_nav_mesh_from_json(&t2, out.ptr, out.len, &err); }
     if (k == 7) { e = raasta_nav_tile_from_json(&there, out.ptr, out.len, &err); }
     if (k == 8) { e = raasta_tiled_nav_mesh_to_json(&t, &text); }
     if (k == 9) { e = raasta_nav_tile_to_json(raasta_tiled_nav_mesh_get_tile(&t, &c), &text); }
@@ -903,9 +1036,15 @@ fn try(k, allowed, code): i64 {
         oy = there.origin.y;
         good = good && ox == 0.0 && oy == 0.0;
         if (k != 10) { good = good && same_world(world, &t) == 1; }
-        if ((k > 0 && k < 8) || k == 10 || k == 11) { good = good && err.code == e && err.msg.len > 0; }
+        if ((k > 0 && k < 8) || k == 10 || k == 11 || k == 15) { good = good && err.code == e && err.msg.len > 0; }
         if (k == 11) { good = good && load64(text.ptr) == load64(&a); }
-        if (k == 10) { good = good && t.joins.len == world.joins.len && t.tiles.len == world.tiles.len; }
+        if (k == 10) {                         # the pairs are in disorder still
+            var now: RaastaBuf;
+            raasta_buf_init(&now, 0);
+            good = good && raasta_tiled_nav_mesh_to_json(&t, &now) == RAASTA_ERR_NONE && now.len == out.len;
+            good = good && memeq(now.ptr, out.ptr, out.len) == 1;
+            raasta_buf_drop(&now);
+        }
     } else {
         if (k == 0 || k == 6) { good = same_world(world, &t2); }
         if (k == 1) { good = t.tiles.len == 4 && t.joins.len == 2; }
@@ -914,7 +1053,8 @@ fn try(k, allowed, code): i64 {
         if (k == 4) { good = t.tiles.len == 5 && t.joins.len == 4; }
         if (k == 5 || k == 10) { good = same_world(world, &t); }
         if (k == 7 || k == 12) { good = there.mesh.polys.len == 1; }
-        if (k == 8 || k == 9 || k > 12) { good = text.len > had; }
+        if (k == 8 || k == 9 || k == 13 || k == 14) { good = text.len > had; }
+        if (k == 15) { good = t2.tiles.len == 3 && t2.count == 2; }
         if (k == 11) { good = text.len == 3; }
     }
     store64(code, e);
@@ -976,7 +1116,7 @@ fn memory() {
     out.len = 0;
     assert_eq(_raasta_buf_reserve(&out, 8192, 1), RAASTA_ERR_NONE, "room for a document");
     var live = fl_live_count();
-    for (var k = 0; k < 15; k += 1) {
+    for (var k = 0; k < 16; k += 1) {
         var good = 1;
         var refusals = 0;
         for (var allowed = 0; allowed < 90; allowed += 1) {
@@ -1035,6 +1175,8 @@ fn main(): i64 {
     ported_worlds();
     refusals();
     documents();
+    scattered();
+    replaced();
     places();
     sorted();
     borders();

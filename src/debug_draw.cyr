@@ -5,7 +5,9 @@
 # from the cells and rounded once.
 #
 # Each raasta_debug_draw_draw_* adds to what is there, in order. It returns RAASTA_ERR_NONE;
-# RAASTA_ERR_INVALID_PARAMETER for a count below 0, or RAASTA_ERR_OUT_OF_MEMORY, with nothing added.
+# RAASTA_ERR_INVALID_PARAMETER for a count below 0, or RAASTA_ERR_OUT_OF_MEMORY, with nothing added. A colour may be
+# that of a line or a point drawn before. Each drawing may move the lines and the points, one that is refused memory
+# too: take the address of such a colour anew for each.
 
 # A line from `start` to `end`. A colour is red, green, blue and how opaque it is; nothing here reads it.
 struct RaastaDebugLine { start: HVec2f; end: HVec2f; color: HVec4f; }
@@ -94,7 +96,8 @@ fn raasta_debug_draw_clear(d: *RaastaDebugDraw): i64 {
 
 # ── drawing ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-# Makes room for so many more lines and points.
+# Makes room for so many more lines and points. The blocks may move, and nothing that lies in them can be read by its
+# old address any more: each drawing copies its colour first. It may be 0 where nothing is drawn in it.
 #must_use
 fn _raasta_debug_room(d: *RaastaDebugDraw, lines, points): i64 {
     var e = _raasta_buf_reserve(_raasta_debug_lines(d), d.lines.len + lines, sizeof(RaastaDebugLine));
@@ -129,6 +132,8 @@ fn raasta_debug_draw_draw_navmesh(d: *RaastaDebugDraw, m: *RaastaNavMesh, color:
         var one: *RaastaNavPoly = _raasta_mesh_poly(m, k);
         sides = sides + one.vertices.len;
     }
+    var ink: HVec4f;                           # the colour, which may be one of the drawing's own
+    if (color != 0) { ink = *color; color = &ink; }
     var e = _raasta_debug_room(d, sides, m.polys.len);
     if (e != RAASTA_ERR_NONE) { return e; }
     for (var k = 0; k < m.polys.len; k += 1) {
@@ -146,10 +151,13 @@ fn raasta_debug_draw_draw_navmesh(d: *RaastaDebugDraw, m: *RaastaNavMesh, color:
     return e;
 }
 
-# Draws the path through the `n` HVec2f records at `waypoints`: a line for each step, and a point for each of them.
+# Draws the path through the `n` HVec2f records at `waypoints`: a line for each step, and a point for each of them. The
+# waypoints, unlike a colour, must not lie in `d` itself.
 #must_use
 fn raasta_debug_draw_draw_path(d: *RaastaDebugDraw, waypoints, n, color: *HVec4f): i64 {
     if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var ink: HVec4f;
+    if (color != 0) { ink = *color; color = &ink; }
     var e = _raasta_debug_room(d, n, n);
     if (e != RAASTA_ERR_NONE) { return e; }
     for (var k = 0; k < n; k += 1) {
@@ -164,6 +172,8 @@ fn raasta_debug_draw_draw_path(d: *RaastaDebugDraw, waypoints, n, color: *HVec4f
 #must_use
 fn raasta_debug_draw_draw_grid_path(d: *RaastaDebugDraw, g: *RaastaNavGrid, path, n, color: *HVec4f): i64 {
     if (n < 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    var ink: HVec4f;
+    if (color != 0) { ink = *color; color = &ink; }
     var e = _raasta_debug_room(d, n, n);
     if (e != RAASTA_ERR_NONE) { return e; }
     var last: HVec2f;
@@ -189,6 +199,8 @@ fn raasta_debug_draw_draw_flow_field(d: *RaastaDebugDraw, g: *RaastaNavGrid, fie
         var one: *RaastaGridPos = _raasta_grid_pos_at(field + k * sizeof(RaastaGridPos));
         if (one.x != 0 || one.y != 0) { arrows = arrows + 1; }
     }
+    var ink: HVec4f;
+    if (color != 0) { ink = *color; color = &ink; }
     var e = _raasta_debug_room(d, arrows, 0);
     if (e != RAASTA_ERR_NONE) { return e; }
     var size: f64 = g.cell_size;
@@ -227,6 +239,10 @@ fn _raasta_step_unit(step: *RaastaGridPos): (f64, f64) {
 #must_use
 fn raasta_debug_draw_draw_grid_walkability(d: *RaastaDebugDraw, g: *RaastaNavGrid, walkable: *HVec4f,
   blocked: *HVec4f): i64 {
+    var open: HVec4f;
+    var shut: HVec4f;
+    if (walkable != 0) { open = *walkable; walkable = &open; }
+    if (blocked != 0) { shut = *blocked; blocked = &shut; }
     var e = _raasta_debug_room(d, 4 * g.width * g.height, 0);
     if (e != RAASTA_ERR_NONE) { return e; }
     var size: f64 = g.cell_size;

@@ -11,7 +11,9 @@
 #
 # `workers` is how many threads work, the caller's own among them: at least 1, and 0 for RAASTA_WORKERS. No more than
 # there are requests take part, and no more than 64. Where the system starts fewer, or none, those that there are do
-# all of it. To start a thread costs some tens of microseconds, so a few short searches are done sooner by one.
+# all of it. But each takes room for its stack and for a search of its own, so a batch can be refused memory that fewer
+# workers would not need: after RAASTA_ERR_OUT_OF_MEMORY ask again with 1. To start a thread costs some tens of
+# microseconds, so a few short searches are done sooner by one.
 #
 # sakshi keeps one stack of spans for the whole process. So a batch has one span, and the searches in it have none.
 
@@ -66,7 +68,7 @@ fn _raasta_crew_path(c: *RaastaCrew, q: *RaastaSearch, start: *RaastaGridPos, go
     var g: *RaastaNavGrid = _raasta_nav_grid_at(c.over);
     if (c.kind == _RAASTA_CREW_CUSTOM) { return callptr(c.algorithm, c.ctx, g, start, goal, path); }
     if (c.kind == _RAASTA_CREW_THETA) { return _raasta_search_theta(q, g, start, goal, 0, path, 0); }
-    if (c.kind == _RAASTA_CREW_JPS && g.allow_diagonal == 1 && g.non_unit_costs == 0) {
+    if (c.kind == _RAASTA_CREW_JPS && g.allow_diagonal != 0 && g.non_unit_costs == 0) {
         return _raasta_search_jps(q, g, start, goal, path, 0);
     }
     return _raasta_search_astar(q, g, start, goal, 1.0, path, 0);              # lit: the weight of plain A*

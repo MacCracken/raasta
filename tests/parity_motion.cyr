@@ -142,6 +142,24 @@ fn _par_follow(): i64 {
     return 1;
 }
 
+# PathFollower: the index that it says, and whether it is finished, when a document says where it is.
+fn _par_follower_index(): i64 {
+    var many = _par_i(0);
+    var points = alloc(sizeof(HVec2f) * many + 8);
+    memset(points, 0, sizeof(HVec2f) * many);
+    var f: RaastaPathFollower;
+    raasta_path_follower_init(&f, 0);
+    var e = raasta_path_follower_new(&f, points, many, 0.5, 1.0, 0);
+    f.current = _par_i(1);
+    e = e | _par_follower_again(&f, 1);
+    if (f.current != _par_i(1)) { e = RAASTA_ERR_DESERIALIZE; }                            # it keeps what was written
+    _par_got(105, raasta_path_follower_current_index(&f));
+    _par_got(105, raasta_path_follower_is_finished(&f));
+    raasta_path_follower_drop(&f);
+    if (e != RAASTA_ERR_NONE) { _par_got(110, 0); }
+    return 1;
+}
+
 # Puts a copy of `a` in its place, as _par_follower_again does.
 fn _par_agent_again(a: *RaastaAgent, way): i64 {
     var other: RaastaAgent;
@@ -403,6 +421,7 @@ fn _par_swarm(fp, n): i64 {
 # Every row of the eight modules but the documents.
 fn _par_motion(fp, n): i64 {
     if (_par_eq(fp, n, "PathFollower::steer") == 1) { return _par_follow(); }
+    if (_par_eq(fp, n, "PathFollower::current_index") == 1) { return _par_follower_index(); }
     if (_par_eq(fp, n, "Agent::update") == 1) { return _par_agent(); }
     if (_par_eq(fp, n, "Formation::slot_position") == 1) { return _par_formation(); }
     if (_par_swarm(fp, n) == 1) { return 1; }

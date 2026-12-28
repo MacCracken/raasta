@@ -31,6 +31,9 @@ Everything 1.1.0 does but the bridges, accurate by two gates ([ADR 006](../adr/0
 
 Demand-gated — features added when consumers need them.
 
+- [ ] Tiled navmesh: an index that is changed in place, or made when a search asks for it, so that a tile that is loaded or joined costs what the tile costs and not what the whole world does
+- [ ] A record for a mesh's ground that a caller keeps, so that strings for an agent with a radius do not make it anew each time
+- [ ] A crowd made with its own `neighbor_dist`, and many obstacles, factors or exclusions added in one call
 - [ ] SIMD-vectorized RVO inner loop (explicit SIMD intrinsics beyond auto-vectorization)
 - [ ] NavMesh auto-LOD (simplify distant tiles)
 - [ ] Predictive avoidance (velocity obstacles with time-to-collision ranking)

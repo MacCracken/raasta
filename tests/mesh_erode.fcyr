@@ -1,10 +1,13 @@
 # mesh_erode.fcyr — random floors for an agent with a radius, under `cyrius fuzz --poison=ab --bounds`.
 #
 # A floor is a board of rooms of many sizes, some of which are not there, with some doors shut; every line is a whole
-# number of sixteenths, scaled by a power of two. The harness knows each wall, and judges points by their distance to
-# the nearest one, in whole numbers: a point too near to a wall is on nothing that is left, one that is far enough is on
-# a piece of its own room, and a short step that stays clear of the walls has a path. Pieces that cut a corner may take
-# two hundredths of the radius more. Then come polygons of any shape, which must do no harm. Memory that runs out
+# number of sixteenths, scaled by a power of two. At times a column of rooms is a few steps of f32 wide: slivers, of
+# which nothing is kept near a wall, each a rectangle or three triangles. The harness knows each wall, and judges points
+# by their distance to the nearest one, in whole numbers: a point too near to a wall is on nothing that is left, one
+# that is far enough is on a piece of its own room, and a short step that stays clear of the walls has a path, over
+# slivers too, with a portal between each two of its pieces. Pieces that cut a corner may take two hundredths of the
+# radius more. In some floors every room has its own corners, each a step or none beside where it belongs: there a point
+# too near to a wall is asked for alone. Then come polygons of any shape, which must do no harm. Memory that runs out
 # changes nothing. Values are parity.tcyr's.
 
 include "src/constants.cyr"
@@ -23,10 +26,12 @@ include "src/offmesh.cyr"
 include "src/mesh.cyr"
 include "src/mesh_search.cyr"
 include "src/mesh_erode.cyr"
+include "src/smooth.cyr"
 
 const ROUNDS = 1200;
 const WIDE = 5;                    # rooms in a row, at most
 const MOST = 25;                   # rooms
+const UNIT = 32768;                # parts of a sixteenth, in which lengths are counted: a floor is less than 2^24 wide
 
 var state = 0x2545F4914F6CDD1D;
 var bad = 0;
@@ -35,21 +40,27 @@ var clear = 0;                     # points that an agent can stand on
 var near = 0;                      # that it cannot
 var steps = 0;                     # steps that have a path
 var across = 0;                    # of them into another room
+var over = 0;                      # ... and over a sliver
+var doors = 0;                     # pairs of rooms that do not quite meet, with a door that is wide enough
 
 var columns = 0;
 var rows = 0;
 var scale: f64 = 1.0;
-var xs: i64[6];                    # the lines between the rooms, in sixteenths
+var xs: i64[6];                    # the lines between the rooms
 var ys: i64[6];
+var sliver = -1;                   # the column of rooms that are slivers, or -1
+var needle: i64[6];                # for each row the first of two more triangles of its sliver, or -1 for a rectangle
 var room: i64[MOST];               # a room's id, or -1 for one that is not there
 var east: i64[MOST];               # 1 when a door leads to the room on the right
 var north: i64[MOST];              # ... or to the one above
-var radius = 0;                    # in sixteenths
+var radius = 0;
+var loose = 0;                     # 1 when every room has its own corners
 
 var mesh: *RaastaNavMesh = 0;
 var small: *RaastaNavMesh = 0;
 var other: *RaastaNavMesh = 0;
 var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var portals: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
 
 # The next pseudo-random integer in 0 to n - 1 (xorshift64*).
 fn below(n): i64 {
@@ -73,11 +84,18 @@ fn expect(held, what: cstring): i64 {
     return 0;
 }
 
-# Puts the point (x, y), in sixteenths, at p.
+# Puts the point (x, y) at p.
 fn put(p: *HVec2f, x, y): i64 {
     p.x = f64_from(x) * scale;
     p.y = f64_from(y) * scale;
     return 0;
+}
+
+# Puts a corner at p that belongs to (x, y), a step beside that at most when the rooms have their own.
+fn put_corner(p: *HVec2f, x, y): i64 {
+    if (loose == 0) { return put(p, x, y); }
+    x = x + below(3) - 1;
+    return put(p, x, y + below(3) - 1);
 }
 
 # The room in the column i and the row j, or -1.
@@ -91,14 +109,20 @@ fn floor_plan(): i64 {
     raasta_nav_mesh_new(mesh);
     columns = 1 + below(WIDE);
     rows = 1 + below(5);
-    scale = 0.0625;
+    scale = 0.0625 / f64_from(UNIT);
     for (var s = below(16); s > 0; s -= 1) { scale = scale * 0.5; }
     var finest = 8 << below(3);
     xs[0] = 0;
     ys[0] = 0;
-    for (var k = 0; k < columns; k += 1) { xs[k + 1] = xs[k] + finest + below(48); }
-    for (var k = 0; k < rows; k += 1) { ys[k + 1] = ys[k] + finest + below(48); }
-    radius = 1 + below(28);
+    loose = below(4) == 0;
+    sliver = -1;
+    if (columns > 2 && below(2) == 0) { sliver = 1 + below(columns - 2); }
+    for (var k = 0; k < columns; k += 1) {
+        xs[k + 1] = xs[k] + (finest + below(48)) * UNIT;
+        if (k == sliver) { xs[k + 1] = xs[k] + 1 + 3 * loose + below(2); }
+    }
+    for (var k = 0; k < rows; k += 1) { ys[k + 1] = ys[k] + (finest + below(48)) * UNIT; }
+    radius = (1 + below(28)) * UNIT;
     var pillars = below(4);
     var shut = below(3);
     var count = 0;
@@ -114,6 +138,13 @@ fn floor_plan(): i64 {
             count = count + 1;
         }
     }
+    var cut = shut == 0 && below(2) == 0;
+    for (var j = 0; j < 6; j += 1) {
+        needle[j] = -1;
+        if (cut == 0 || room_at(sliver, j) < 0) { continue; }
+        needle[j] = count;
+        count = count + 2;
+    }
     for (var j = 0; j < rows; j += 1) {
         for (var i = 0; i < columns; i += 1) {
             if (room_at(i, j) < 0) { continue; }
@@ -125,20 +156,24 @@ fn floor_plan(): i64 {
         for (var i = 0; i < columns; i += 1) {
             var c = WIDE * j + i;
             if (room[c] < 0) { continue; }
+            if (i == sliver && needle[j] >= 0) {
+                triangle(room[c], xs[i], ys[j + 1], xs[i], ys[j], xs[i + 1], ys[j + 1]);
+                continue;
+            }
             var p: RaastaNavPoly;
             var corner: i64[5];
-            var list: i64[4];
+            var list: i64[5];
             var m = 0;
             var v = 0;
-            put(&corner, xs[i], ys[j]);
+            put_corner(&corner, xs[i], ys[j]);
             v = 1;
-            if (below(4) == 0) {                           # a corner in a side, which is none
+            if (i != sliver && loose == 0 && below(4) == 0) {                 # a corner in a side, which is none
                 put(&corner + 8, xs[i] + 1 + below(xs[i + 1] - xs[i] - 1), ys[j]);
                 v = 2;
             }
-            put(&corner + 8 * v, xs[i + 1], ys[j]);
-            put(&corner + 8 * v + 8, xs[i + 1], ys[j + 1]);
-            put(&corner + 8 * v + 16, xs[i], ys[j + 1]);
+            put_corner(&corner + 8 * v, xs[i + 1], ys[j]);
+            put_corner(&corner + 8 * v + 8, xs[i + 1], ys[j + 1]);
+            put_corner(&corner + 8 * v + 16, xs[i], ys[j + 1]);
             v = v + 3;
             if (east[c] == 1) {
                 list[m] = room[c + 1];
@@ -151,6 +186,11 @@ fn floor_plan(): i64 {
             if (i > 0) {
                 if (east[c - 1] == 1) {
                     list[m] = room[c - 1];
+                    if (i == sliver + 1 && needle[j] >= 0) {
+                        list[m] = needle[j];
+                        m = m + 1;
+                        list[m] = needle[j] + 1;
+                    }
                     m = m + 1;
                 }
             }
@@ -165,12 +205,70 @@ fn floor_plan(): i64 {
             var cost: f64 = f64_from(room[c] + 1);
             p.cost = cost;
             p.layer = below(3);
+            if (sliver >= 0) { p.layer = 1; }              # who may walk on the rooms may on a sliver
             var e = raasta_nav_poly_set(&p, &corner, v, &list, m) | raasta_nav_mesh_add_poly(mesh, &p, 0);
             expect(e == RAASTA_ERR_NONE, "a room");
             raasta_nav_poly_drop(&p);
         }
     }
+    for (var j = 0; j < rows; j += 1) {
+        if (needle[j] < 0) { continue; }
+        var x = xs[sliver];
+        var u = xs[sliver + 1];
+        var y = ys[j] + (ys[j + 1] - ys[j]) / (2 << below(6));
+        triangle(needle[j], x, ys[j], u, ys[j], u, y);
+        triangle(needle[j] + 1, x, ys[j], u, y, u, ys[j + 1]);
+    }
     return 0;
+}
+
+# Adds a triangle of a sliver, the polygon `id`, to the mesh, with those that have a side in common with it.
+fn triangle(id, x, y, u, v, s, t): i64 {
+    var corner: i64[3];
+    put_corner(&corner, x, y);
+    put_corner(&corner + 8, u, v);
+    put_corner(&corner + 16, s, t);
+    var p: RaastaNavPoly;
+    raasta_nav_poly_init(&p, 0);
+    p.id = id;
+    var cost: f64 = f64_from(id + 1);
+    p.cost = cost;
+    p.layer = 1;
+    var list: i64[5];
+    var m = 0;
+    for (var j = 0; j < rows; j += 1) {
+        if (needle[j] < 0) { continue; }
+        var left = room_at(sliver, j);
+        var low = needle[j];
+        if (id == left) {                                  # the one on the left, whose other side is on top
+            list[0] = room_at(sliver - 1, j);
+            list[1] = low + 1;
+            list[2] = needle[j + 1];
+            m = 3;
+        }
+        if (id == low) {                                   # the one below
+            list[0] = room_at(sliver + 1, j);
+            list[1] = low + 1;
+            list[2] = room_at(sliver, j - 1);
+            m = 3;
+        }
+        if (id == low + 1) {                               # the one on the right
+            list[0] = room_at(sliver + 1, j);
+            list[1] = low;
+            list[2] = left;
+            m = 3;
+        }
+    }
+    var some = 0;
+    for (var k = 0; k < m; k += 1) {
+        if (list[k] < 0) { continue; }                     # there is none
+        list[some] = list[k];
+        some = some + 1;
+    }
+    var e = raasta_nav_poly_set(&p, &corner, 3, &list, some) | raasta_nav_mesh_add_poly(mesh, &p, 0);
+    expect(e == RAASTA_ERR_NONE, "a triangle");
+    raasta_nav_poly_drop(&p);
+    return e;
 }
 
 # How far x is outside of a to b.
@@ -225,13 +323,17 @@ fn judge(): i64 {
     var y = below(ys[rows]);
     var here = inside(x, y);
     if (here < 0) { return 0; }
+    if (sliver >= 0) {
+        if (x > xs[sliver] && x < xs[sliver + 1]) { return 0; }
+    }
     put(&a, x, y);
     var far = nearest(x, y);
     var k = raasta_nav_mesh_find_poly_at(small, &a);
-    if (10000 * far < 9999 * radius * radius) {
+    if (10000 * far < (9999 - 9 * loose) * radius * radius) {
         near = near + 1;
         return expect(k < 0, "a point too near to a wall");
     }
+    if (loose == 1) { return 0; }                          # a sliver can be as wide as its corners are off
     if (10000 * far <= 10404 * radius * radius) { return 0; }
     clear = clear + 1;
     expect(k >= 0, "a point far enough from every wall");
@@ -241,7 +343,7 @@ fn judge(): i64 {
     expect(cost == f64_from(here + 1), "... is on a piece of its room");
 
     # A step is clear when the walls are farther away than the radius and all of it.
-    var long = 1 + below(12);
+    var long = (1 + below(12)) * UNIT;
     var reach = 102 * radius + 100 * long;
     if (10000 * far <= reach * reach) { return 0; }
     var u = x;
@@ -250,9 +352,15 @@ fn judge(): i64 {
     if (below(2) == 0) { u = u + long; } else { v = v + long; }
     var there = inside(u, v);
     if (there < 0) { return 0; }
+    if (sliver >= 0) {
+        if (u > xs[sliver] && u < xs[sliver + 1]) { return 0; }
+        over = over + ((x < xs[sliver]) != (u < xs[sliver]));
+    }
     put(&b, u, v);
     var e = raasta_nav_mesh_find_path(small, &a, &b, &path, 0);
     expect(e == RAASTA_ERR_NONE && path.len > 0, "a step has a path");
+    e = raasta_extract_portals(small, path.ptr, path.len, &a, &b, &portals, 0);
+    expect(e == RAASTA_ERR_NONE && portals.len == path.len + 1, "... with a portal between each two of its pieces");
     steps = steps + 1;
     across = across + (there != here);
     return 0;
@@ -321,7 +429,7 @@ fn tangle(): i64 {
         var c = below(9);
         var m = below(5);
         for (var i = 0; i < c; i += 1) {
-            put(&corner + 8 * i, below(5) * 16, below(5) * 16);
+            put(&corner + 8 * i, below(5) * 16 * UNIT, below(5) * 16 * UNIT);
             if (below(80) == 0) { store32(&corner + 8 * i, 0x7F800000 + below(2)); }
         }
         for (var i = 0; i < m; i += 1) { list[i] = below(n + 1); }
@@ -331,6 +439,68 @@ fn tangle(): i64 {
         var e = raasta_nav_poly_set(&p, &corner, c, &list, m) | raasta_nav_mesh_add_poly(mesh, &p, 0);
         expect(e == RAASTA_ERR_NONE, "a polygon");
         raasta_nav_poly_drop(&p);
+    }
+    return 0;
+}
+
+# Two rooms side by side, each open to the other, that do not quite meet: they are up to 0.00009 apart, or lie over each
+# other as far, and the corners of the second one lie in the middle of the first one's side, or beyond its end. They are
+# one floor when what they have in common is wider than an agent, by a little more than what arcs take, and two when it
+# is narrower.
+fn pair(): i64 {
+    raasta_nav_mesh_new(mesh);
+    loose = 0;
+    scale = 0.000001;                                      # lengths are millionths here
+    var turned = below(2);
+    var x = below(3) * 1000000;
+    var low = 100000 * below(8) + below(50000);
+    var high = low + 200000 + below(700000);
+    var gap = below(181) - 90;
+    for (var k = 0; k < 2; k += 1) {
+        var corner: i64[4];
+        var from = x;
+        var y = 0;
+        var top = 1000000;
+        if (k == 1) {
+            from = x + 1000000 + gap;
+            y = low;
+            top = high;
+        }
+        for (var c = 0; c < 4; c += 1) {
+            var u = from + (c == 1 || c == 2) * 1000000;
+            var v = y;
+            if (c > 1) { v = top; }
+            if (turned == 1) { put(&corner + 8 * c, -v, u); } else { put(&corner + 8 * c, u, v); }
+        }
+        var p: RaastaNavPoly;
+        raasta_nav_poly_init(&p, 0);
+        p.id = k;
+        var other = 1 - k;
+        var e = raasta_nav_poly_set(&p, &corner, 4, &other, 1) | raasta_nav_mesh_add_poly(mesh, &p, 0);
+        expect(e == RAASTA_ERR_NONE, "a room of two");
+        raasta_nav_poly_drop(&p);
+    }
+    var door = less(high, 1000000) - low;                  # what the two have in common
+    var r = 20000 + below(150000);
+    var wide: f32 = f64_from(r) * scale;
+    erode(wide);
+    var a: HVec2f;
+    var b: HVec2f;
+    var up = (low + high) / 2;                             # the middle of the second one
+    if (turned == 1) {
+        put(&a, -500000, x + 300000);
+        put(&b, -up, x + 1500000);
+    } else {
+        put(&a, x + 300000, 500000);
+        put(&b, x + 1500000, up);
+    }
+    var e2 = raasta_nav_mesh_find_path(small, &a, &b, &path, 0);
+    if (100 * door > 204 * r + 60000) {
+        doors = doors + 1;
+        expect(e2 == RAASTA_ERR_NONE && path.len > 0, "two rooms that do not quite meet are one floor");
+    }
+    if (door < 2 * r - 300) {
+        expect(e2 == RAASTA_ERR_NONE && path.len == 0, "... and two when the door is too narrow");
     }
     return 0;
 }
@@ -355,16 +525,20 @@ fn main(): i64 {
         erode(r);
         for (var k = 0; k < 30; k += 1) { judge(); }
         tangle();
-        r = f64_from(1 + below(16)) * scale;
+        r = f64_from(1 + below(16)) * scale * f64_from(UNIT);
         erode(r);
+        pair();
     }
     raasta_nav_mesh_drop(mesh);
     raasta_nav_mesh_drop(small);
     raasta_buf_drop(&path);
+    raasta_buf_drop(&portals);
     expect(fl_live_count() == live, "every block is given back");
     expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
     expect(clear > 2 * ROUNDS && near > 2 * ROUNDS && refusals > ROUNDS / 4, "every kind of answer is among them");
     expect(steps > ROUNDS && across > ROUNDS / 10, "... and steps, some of them through a door");
+    expect(over > ROUNDS / 40, "... or over a sliver");
+    expect(doors > ROUNDS / 4, "... and rooms that do not quite meet");
     if (bad > 0) {
         print_num(clear);
         println(" clear");
@@ -374,6 +548,8 @@ fn main(): i64 {
         println(" steps");
         print_num(across);
         println(" of them through a door");
+        print_num(over);
+        println(" over a sliver");
         print_num(refusals);
         println(" refusals");
         return 1;

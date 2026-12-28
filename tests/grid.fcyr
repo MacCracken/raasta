@@ -39,7 +39,8 @@ fn expect(held, what: cstring): i64 {
     return 0;
 }
 
-# A cost: 1 most often, few others so that many cells share the least, and what is not stored as it is.
+# A cost: 1 most often, few others so that many cells share the least, some below 1 that no other cell has, and what is
+# not stored as it is.
 fn some_cost(): f32 {
     var k = below(12);
     var c: f32 = 1.0;
@@ -49,6 +50,7 @@ fn some_cost(): f32 {
     if (k == 3) { c = F32_INFINITY; }
     if (k == 4) { c = -1.0; }
     if (k == 5) { c = F32_NAN; }
+    if (k == 6) { c = f64_from(1 + below(4096)) / 4096.0; }
     return c;
 }
 
@@ -76,6 +78,14 @@ fn edit(g: *RaastaNavGrid): i64 {
     if (what == 0) { raasta_nav_grid_block_rect(g, x0, y0, x1, y1); }
     if (what == 1) { raasta_nav_grid_unblock_rect(g, x0, y0, x1, y1); }
     if (what == 2) { raasta_nav_grid_set_cost_rect(g, x0, y0, x1, y1, c); }
+    if (what == 4 && below(2) == 0) {                          # the cell of the least cost, often the last that has it
+        var least = 0;
+        for (var i = 1; i < w * h; i += 1) {
+            if (price[i] < price[least]) { least = i; }
+        }
+        x0 = least % w;
+        y0 = least / w;
+    }
     if (what == 3 || what == 4) {
         x1 = x0;
         y1 = y0;
@@ -144,34 +154,35 @@ fn compare(g: *RaastaNavGrid): i64 {
     return 0;
 }
 
-# The nearest open cell against the whole list, in f64 for near positions, where it is exact.
+# The nearest open cell against the whole list, from near the grid, from anywhere, and from the corners of the i32s.
 fn nearest(g: *RaastaNavGrid): i64 {
+    nearest_to(g, below(60) - 25, below(60) - 25);
+    nearest_to(g, below(4294967296) - 2147483648, below(4294967296) - 2147483648);
+    return nearest_to(g, below(2) * 4294967295 - 2147483648, below(2) * 4294967295 - 2147483648);
+}
+
+# The same from (x, y). Whether one cell is nearer than another is the sign of the difference of two squares, which an
+# i64 holds as the product of the cells' difference and their sum.
+fn nearest_to(g: *RaastaNavGrid, x, y): i64 {
     var p: RaastaGridPos;
     var q: RaastaGridPos;
     q.x = 77;
     q.y = 78;
-    var x = below(60) - 25;
-    var y = below(60) - 25;
-    if (raasta_grid_pos_new(&p, x, y) != RAASTA_ERR_NONE) { expect(0, "a cell near the grid"); }
+    if (raasta_grid_pos_new(&p, x, y) != RAASTA_ERR_NONE) { expect(0, "a cell of the i32s"); }
     var best = 0 - 1;
-    var gap = 0;
     for (var i = 0; i < g.width * g.height; i += 1) {
         if (is_open[i] == 0) { continue; }
-        var dx = i % g.width - x;
-        var dy = i / g.width - y;
-        if (best >= 0 && dx * dx + dy * dy >= gap) { continue; }
+        var cx = i % g.width;
+        var cy = i / g.width;
+        var bx = best % g.width;
+        var by = best / g.width;
+        if (best >= 0 && (cx - bx) * (cx + bx - 2 * x) + (cy - by) * (cy + by - 2 * y) >= 0) { continue; }
         best = i;
-        gap = dx * dx + dy * dy;
     }
     var found = raasta_nav_grid_nearest_walkable(g, &p, &q);
     expect(found == (best >= 0), "a nearest cell where one is open");
     if (found == 1) { expect(q.y * g.width + q.x == best, "... and no other is nearer"); }
     if (found == 0) { expect(q.x == 77 && q.y == 78, "... and none is written without one"); }
-    # From the corners of the i32s, an answer is an open cell.
-    p.x = (below(2) << 32) - 2147483648 - below(2);
-    p.y = (below(2) << 32) - 2147483648 - below(2);
-    if (raasta_nav_grid_nearest_walkable(g, &p, &q) == 1) { found = raasta_nav_grid_is_walkable(g, q.x, q.y); }
-    expect(found == (best >= 0), "from as far as there is");
     return 0;
 }
 

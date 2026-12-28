@@ -868,28 +868,32 @@ def mesh_costs(rng):
 @check(6)
 def mesh_ends(rng):
     """Paths between points of a plan of squares, on their corners and sides too, against every simple path from every square that
-    holds the one point to every square that holds the other; closed squares can only be left. Partial paths against all of them."""
+    holds the one point to every square that holds the other; squares closed by their cost or by the agent's factor can only be left, and a
+    cost or a factor below 0 is 0. Partial paths against all of them."""
     n = 0
     for _ in range(14):
         cells = [c for c in product(range(4), range(3)) if rng.random() < .85]
         rng.shuffle(cells)
-        cost = {c: rng.choice((F(1), F(1), F(1, 4), F(3), math.inf)) for c in cells}
+        cost = {c: rng.choice((F(1), F(1), F(1, 4), F(3), F(-2), F(-2), math.inf)) for c in cells}
         ids = {c: k for k, c in enumerate(cells)}
         beside = {(x, y): [d for d in ((x + 1, y), (x, y + 1), (x - 1, y), (x, y - 1)) if d in ids] for x, y in cells}
         polys = [mesh.Poly([exact.point((x + a, y + b)) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))], [ids[d] for d in beside[x, y]], cost[x, y])
                  for x, y in cells]
-        shut, factor = {c for c in cells if rng.random() < .1}, {c: rng.choice((F(1), F(2), F(1, 2))) for c in cells}
+        shut, factor = {c for c in cells if rng.random() < .1}, {c: rng.choice((F(1), F(2), F(1, 2), F(-3), F(-3), math.inf)) for c in cells}
         for plain in (True, False):
             a, b = ((F(rng.randint(-1, 17), 4), F(rng.randint(-1, 13), 4)) for _ in range(2))
             open_ = [c for c in cells if plain or c not in shut]
             how = {} if plain else {"allowed": lambda i: cells[i] not in shut, "multiplier": lambda i: factor[cells[i]]}
 
+            def closed(c):
+                return cost[c] == math.inf or not plain and factor[c] == math.inf
+
             def of(p):
                 own = [c for c in open_ if all(c[k] <= p[k] <= c[k] + 1 for k in (0, 1))]
-                return [c for c in own if cost[c] != math.inf] or own
+                return [c for c in own if not closed(c)] or own
 
             def each(c):
-                return 0 if cost[c] == math.inf else cost[c] * (1 if plain else factor[c])
+                return 0 if closed(c) or cost[c] < 0 or not plain and factor[c] < 0 else cost[c] * (1 if plain else factor[c])
 
             def far(p, r):
                 return R.hypot(R.Real(p[0] - r[0]), R.Real(p[1] - r[1]))
@@ -897,14 +901,14 @@ def mesh_ends(rng):
             def mid(c):
                 return c[0] + F(1, 2), c[1] + F(1, 2)
             first, last = of(a), of(b)
-            assert sorted(ids[c] for c in first) == sorted(mesh.holding(polys, a, how.get("allowed")))
+            assert sorted(ids[c] for c in first) == sorted(mesh.holding(polys, a, **how))
             with R.wide_range():
                 ways = []
 
                 def walk(way, paid):
                     ways.append((way, paid))
                     for d in beside[way[-1]]:
-                        if d not in way and d in open_ and cost[d] != math.inf:
+                        if d not in way and d in open_ and not closed(d):
                             walk([*way, d], paid + R.Real(each(d)))         # the middles of two squares lie 1 apart
                 for c in first:
                     walk([c], far(a, mid(c)) * each(c))
@@ -1043,6 +1047,22 @@ def sleeve(rng, n, reach, apart=False):
             portals.append((left, right))
 
 
+def doors(rng, n):
+    """(start, portals, goal): doors in one wall, beside each other, which the way goes through to and fro. The ends may lie on its line."""
+    out, at = [], (0, 0)
+    while len(out) < n:
+        low = rng.randint(0, 20)
+        high = low + rng.randint(1, 6)
+        if out and low < at[1] and high > at[0]:
+            continue
+        at = low, high
+        out.append(tuple(exact.point((x, 0)) for x in (at if len(out) % 2 else at[::-1])))
+    start = exact.point((rng.randint(0, 20), rng.randint(0, 3)))
+    while (goal := exact.point((rng.randint(0, 20), rng.randint(0, 3) * (-1) ** n))) == start:
+        pass
+    return start, out, goal
+
+
 def strait(rng, n, reach, apart=True):
     """The same with parallel portals one behind the other, whose ends both move: they never overlap. They stand at the angle of a triangle of
     3, 4 and 5, so that no point that `ringed` puts on a circle lies on a portal's line, where it would be through without going there."""
@@ -1088,8 +1108,8 @@ def strings(rng):
     gates = [(exact.point((x, 1)), exact.point((x, -1))) for x in (1, 2)]
     ends = exact.point((0, 0)), exact.point((3, 0))
     assert mesh.passes(*ends, gates) and not mesh.passes(*ends, gates[::-1]) and mesh.passes(*ends[::-1], gates[::-1])
-    for _ in range(60):
-        start, portals, goal = sleeve(rng, rng.randint(1, 12), rng.choice((3, 8, 30)))
+    for k in range(80):
+        start, portals, goal = sleeve(rng, rng.randint(1, 12), rng.choice((3, 8, 30))) if k < 60 else doors(rng, rng.randint(1, 7))
         length, corners = mesh.shortest_string(start, portals, goal)
         path = [start, *(portals[k][0 if side > 0 else 1] for k, side in corners), goal]
         assert mesh.judge_string(path, start, portals, goal) == length
@@ -1105,6 +1125,58 @@ def strings(rng):
         assert abs(least - float(length)) <= 1e-11 * (1 + float(length)), (start, portals, goal, least, float(length))
         n += 1
     return n
+
+
+@check(2)
+def taut_walls(rng):
+    """The string along a wall on its left, told from the wall's corners alone, against the exact one through portals that go out from them."""
+    n = bent = 0
+    for _ in range(60):
+        x, y, corners = 0, 0, []
+        for _ in range(rng.randint(1, 8)):                      # whole numbers, never back and never down
+            corners.append((x, y))
+            u, v = rng.choice([(p, r) for p in range(5) for r in range(5) if p or r])
+            x, y = x + u, y + v
+        out = [(F(a), F(b)) for a, b in corners]
+        portals = [(p, (p[0] + 40, p[1] - 40)) for p in out]    # each out to the right of the wall
+        start, goal = (F(-rng.randint(1, 9)), F(rng.randint(-9, 0))), (F(x), F(y + rng.randint(0, 9)))
+        best, bends = mesh.shortest_string(start, portals, goal)
+        assert all(side == 1 for _, side in bends), bends
+        got = mesh.taut([tuple(map(float, p)) for p in (start, *out, goal)])
+        assert abs(got - float(best)) < 1e-9, (start, corners, goal, got, float(best))
+        n, bent = n + 1, bent + (len(bends) > 1)
+    assert bent > 20, (n, bent)
+    return n
+
+
+@check(4)
+def hairs_off(rng):
+    """Whether a path comes near portals in turn, against a walk along it in small steps, which looks at one place after another."""
+    def gap(x, y, a, b):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        t = min(max(((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy), 0.0), 1.0) if dx or dy else 0.0
+        return math.hypot(x - a[0] - t * dx, y - a[1] - t * dy)
+    said, step = {}, 1 / 200
+    for _ in range(400):
+        spot = lambda: (float(rng.randint(0, 6)), float(rng.randint(0, 6)))  # noqa: E731
+        path = [spot() for _ in range(rng.randint(1, 4))]
+        portals, off = [rng.choice(((spot(), spot()), (spot(),) * 2)) for _ in range(rng.randint(0, 3))], rng.choice((.1, .7, 1.3))
+        legs = list(zip(path, path[1:])) or [(path[0],) * 2]
+        walk = [(a[0] + k * step * (b[0] - a[0]), a[1] + k * step * (b[1] - a[1])) for a, b in legs for k in range(201)]
+
+        def comes(off):
+            at = 0
+            for a, b in portals:
+                at = next((k for k in range(at, len(walk)) if gap(*walk[k], a, b) <= off), None)
+                if at is None:
+                    return False
+            return True
+        got, room = mesh.comes_within(path, portals, off), 5 * step     # no leg is longer than 9, so half a step is less than that
+        assert got or not comes(off - 1e-9), (path, portals, off)
+        assert not got or comes(off + room), (path, portals, off)
+        said[got] = said.get(got, 0) + 1
+    assert min(said.values()) > 50 and len(said) == 2, said
+    return sum(said.values())
 
 
 @check(16)
@@ -1482,7 +1554,8 @@ def orca_speeds(rng):
 @check(2)
 def agent_ticks(rng):
     """An agent's tick, in decimal arithmetic: the route's next waypoint, the two pushes, their sum held to the force, the velocity held to
-    the speed and to the waypoint."""
+    the speed and to the waypoint. A limit that is not finite: no force, or none when anything pushes; but an infinite force is as great
+    as a number can be."""
     n = 0
     with localcontext() as c:
         c.prec = 110
@@ -1501,11 +1574,20 @@ def agent_ticks(rng):
             rocks = [((f32(rng, -5, 5), f32(rng, -5, 5)), f32(rng, .1, 1.5)) for _ in range(rng.choice((0, 1, 1, 2)))]
             if rng.random() < .1:
                 v = (0., 0.)
+            elif rng.random() < .2:
+                v = tuple(M.f32(c * 1e-4) for c in v)
+            speed, whole = (rng.choice((x, x, x, x, math.nan, math.inf, -math.inf)) for x in (most, force))
+            if whole == math.inf:                               # no limit: as strong as a number can be
+                force = M.from_bits32(0x7F7FFFFF)
             left = route[start:]
             while left and long([dec(a) - dec(b) for a, b in zip(left[0], p)]) < dec(near):
                 left = left[1:]
-            aimed, answers = motion.agent_tick(p, v, most, force, route, start, near, slow, rocks, dt)
+            aimed, answers = motion.agent_tick(p, v, speed, whole, route, start, near, slow, rocks, dt)
             assert aimed == len(route) - len(left)
+            n += 1
+            if speed != most:
+                assert [[float(x) for x in both] for both in answers[0]] == [[0, 0]] * 2 and len(answers) == 1
+                continue
             wish, gap = [Decimal(0)] * 2, None
             if left:
                 d = [dec(a) - dec(b) for a, b in zip(left[0], p)]
@@ -1516,13 +1598,16 @@ def agent_ticks(rng):
                 tuple(map(dec, x)) for x in motion.avoid(p, v, rocks, 2 * F(most), force)]     # closed_forms has tried these
             assert len(answers) == len(pushes)
             for (total, moves), push in zip(answers, pushes):
-                want = held([a + b for a, b in zip(wish, push)], dec(force))
+                want = [a + b for a, b in zip(wish, push)]
+                if whole > 0:
+                    want = held(want, dec(force))
+                elif whole < 0 or any(push):
+                    want = [Decimal(0)] * 2
                 assert all(close(dec(a), b) for a, b in zip(total, want)), (p, v, route, rocks)
                 want = held(want, dec(most))
                 if gap is not None and dt:
                     want = held(want, gap / dec(dt))
                 assert all(close(dec(a), b) for a, b in zip(moves, want)), (p, v, route, rocks)
-            n += 1
     return n
 
 
@@ -1823,6 +1908,15 @@ def columns(rng):
     return n
 
 
+def corners(shape):
+    """Those of a collider."""
+    kind, *of = shape
+    if kind == "box":
+        (ax, ay), (bx, by) = of
+        return [(ax, ay), (bx, ay), (bx, by), (ax, by)]
+    return [tuple(v) for v in of[0]] if kind == "poly" else [tuple(of[0])]
+
+
 @check(12)
 def colliders(rng):
     """A collider blocks a square when no direction holds the two apart by the padding; and the whole judge of cell meshes, on
@@ -1842,6 +1936,30 @@ def colliders(rng):
             assert bake.blocks(shape, pad, sq) == (gap is None or gap < reach ** 2), (shape, pad, sq)
         n += 1
     assert not bake.blocks(("circle", (0., 0.), 1.), -3., bake.square((0, 0), (0, 0), 1))
+    for _ in range(9):                                          # walls between cells, by points on the sides: quarters, for ends on half cells
+        shapes, unit = [], rng.choice((1, F(1, 10)))
+        for _ in range(rng.randint(1, 3)):
+            a = [F(rng.randint(-1, 11), 2) for _ in "xy"]
+            b = [c + rng.choice((0, 0, F(1, 2), 1, 3)) for c in a]
+            shapes.append(rng.choice((("box", a, b), ("poly", [a, b]), ("poly", [b, a]), ("poly", [a, (b[0], a[1]), b]), ("circle", a, 0))))
+        scaled = [(k, [[c * unit for c in v] for v in of[0]]) if k == "poly" else (k, [c * unit for c in of[0]], 0 if k == "circle" else [c * unit for c in of[1]]) for k, *of in shapes]
+        cells = {c for c in product(range(5), repeat=2) if not any(bake.blocks(s, 0, bake.square(c, (0, 0), 1)) for s in shapes)}
+        want, crossed = set(), set()
+        for x, y in cells:
+            for c, side in (((x + 1, y), [(x + 1, y + F(k, 4)) for k in range(5)]), ((x, y + 1), [(x + F(k, 4), y + 1) for k in range(5)])):
+                held = [[plane.contains(b, p) or any(plane.on_segment(p, u, v) for u, v in plane.edges(b)) for p in side] for b in map(corners, shapes) if len(set(b)) > 1] \
+                    if c in cells else []
+                if any(p and q for on in held for p, q in zip(on, on[1:])):
+                    want |= {(x, y), c}
+                if any(on[2] for on in held):                   # the middle of the side is on the way from cell to cell
+                    crossed.add(((x, y), c))
+        assert bake.walled(cells, scaled, (0, 0), unit, 0) == want, (shapes, cells)
+        assert bake.walled(cells, scaled, (0, 0), unit, 0, F(1, 9)) >= want and not bake.walled(cells, scaled, (0, 0), unit, 1)
+        assert (bake.walked_through(cells, scaled, (0, 0), unit, 0) is None) == (not crossed), (shapes, cells)
+        assert bake.walked_through(cells - want, scaled, (0, 0), unit, 0) is None
+        n += 1
+    long = [("poly", [(0, 1), (9, 1)])]
+    assert bake.walked_through({(0, 0), (1, 0)}, long, (0, 0), 1, F(1, 2)) is None and bake.walked_through({(0, 0), (1, 0)}, long, (0, 0), 1, F(3, 5)) == ((0, 0), (1, 0))
     for _ in range(4):
         outline = [tuple(map(float, v)) for v in (star(rng, 7, 6) if rng.random() < .5 else staircase(rng, 3))]
         (w, h), cells = bake.clear_cells(outline, [], .5, 0.)
@@ -2144,8 +2262,9 @@ FAULTS = (
     ("mesh.py", "(tile, v), cost)", "(tile, v), cost * 2)", "mesh_costs"),
     ("mesh.py", "            if j in factor:", "            if j in factor and i in factor:", "mesh_ends"),
     ("mesh.py", "            if place(r.verts, p) > 0:\n                break", "            break", "mesh_ends"),
-    ("mesh.py", "return [i for i in out if polys[i].cost != math.inf] or out", "return out", "mesh_ends"),
-    ("mesh.py", "walk = ZERO if c == math.inf else distance(p, centroid(polys[i].verts)) * (", "walk = ZERO * (", "mesh_ends"),
+    ("mesh.py", "return [i for i in out if unit(polys, i, multiplier) != math.inf] or out", "return out", "mesh_ends"),
+    ("mesh.py", "walk = ZERO if c == math.inf else distance(p, centroid(polys[i].verts)) * c", "walk = ZERO", "mesh_ends"),
+    ("mesh.py", "math.prod(q(c) if c > 0 else 0 for c in own)", "max(math.prod(map(q, own)), 0)", "mesh_ends"),
     ("mesh.py", "if path is None or len(path) != 1 or path[0] not in both:", "if path is None or path[0] not in both:", "mesh_ends"),
     ("mesh.py", "if path[-1] not in near or path[0] not in first:", "if path[0] not in first:", "mesh_ends"),
     ("mesh.py", "best = min((costs[i] for i in near))", "best = max((costs[i] for i in near))", "mesh_ends"),
@@ -2181,6 +2300,12 @@ FAULTS = (
     ("orca.py", "        if size > 0:\n            n = _scaled(n, 1 / size)", "        if size > 0:\n            n = _scaled(n, 1)", "orca_speeds"),
     ("orca.py", "if not _in_cone(_sub(v, want), touched + pull, near):", "if False:", "orca_speeds"),
     ("mesh.py", "4 * Fraction(radius) ** 2", "Fraction(radius) ** 2", "rounded"),
+    ("mesh.py", "for c in (a, b):\n        x, y =", "for c in (a,):\n        x, y =", "hairs_off"),
+    ("mesh.py", "((dx, dy, 0.0, size), (-dy, dx, -off, off))", "((dx, dy, 0.0, size), (-dy, dx, 0.0, off))", "hairs_off"),
+    ("mesh.py", "            leg, at = leg + 1, 0.0\n        if leg >=", "            leg, at = leg + 1, at\n        if leg >=", "hairs_off"),
+    ("mesh.py", "        at = stop\n", "", "hairs_off"),
+    ("mesh.py", "            kept.pop()\n", "            break\n", "taut_walls"),
+    ("mesh.py", "while len(kept) > 1 and (kept[-1][0]", "if len(kept) > 1 and (kept[-1][0]", "taut_walls"),
     ("mesh.py", "if any(least(part, p) < 0 for p in piece):", "if False:", "false_strings"),
     ("mesh.py", "if not all(on_border(*bend) for bend in bends):", "if False:", "false_strings"),
     ("mesh.py", "if turn < 0:\n            raise", "if False:\n            raise", "false_strings"),
@@ -2196,6 +2321,10 @@ FAULTS = (
     ("orca.py", "out = [_size(v) - max(q(limit), 0), ", "out = [", "orca_speeds"),
     ("motion.py", "if n > force:\n", "if n > most:\n", "agent_ticks"),
     ("motion.py", "if n * q(dt) > left:", "if False:", "agent_ticks"),
+    ("motion.py", "if obstacles else [STILL]", "if obstacles and _len2(_vec(velocity)) > NEAR else [STILL]", "agent_ticks"),
+    ("motion.py", "if below or _len2(push) > 0:", "if below:", "agent_ticks"),
+    ("motion.py", "force = float(2 ** 128 - 2 ** 104)", "force = float(2 ** 128 - 2 ** 105)", "agent_ticks"),
+    ("motion.py", "if below or _len2(push) > 0:", "if _len2(push) > 0:", "agent_ticks"),
     ("motion.py", "avoid(position, velocity, obstacles, 2 * most, force)", "avoid(position, velocity, obstacles, most, force)", "agent_ticks"),
     ("motion.py", "if current == len(route) - 1 else seek(", "if current == len(route) else seek(", "agent_ticks"),
     ("motion.py", "if t < 0 or _len2(out) > t * t:", "if t < 0 or _len2(out) < t * t:", "closed_forms"),
@@ -2214,6 +2343,11 @@ FAULTS = (
     ("bake.py", "return polygon_gap2(sq, body) < reach * reach", "return polygon_gap2(sq, body) <= reach * reach", "colliders"),
     ("bake.py", "not any(runs_inside(sq, a, b) for a, b in edges(outline))", "True", "colliders"),
     ("bake.py", "if len(owner) != len(cells):", "if False:", "colliders"),
+    ("bake.py", "if len(set(body)) > 1]", "]", "colliders"),
+    ("bake.py", "else reach == 0 and _along(body, side) for", "else _along(body, side) for", "colliders"),
+    ("bake.py", "out |= {(x, y), other}", "out |= {other}", "colliders"),
+    ("bake.py", ") < reach * reach or gap == 0 for", ") < reach * reach for", "colliders"),
+    ("bake.py", "if any((gap := polygon_gap2(way, body)) < reach * reach or", "if any((gap := polygon_gap2(way, body)) < 0 or", "colliders"),
     ("bake.py", "q(o) + (c + 1) * s + more)", "q(o) + (c + 1) * s)", "bakes"),
     ("bake.py", "less, pad = max(-pad, 0), max(pad, 0)", "less, pad = 0, max(pad, 0)", "bakes"),
     ("bake.py", "[point(v) for v in of[0]], max(pad, 0)", "[point(v) for v in of[0]], pad", "bakes"),

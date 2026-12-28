@@ -1,5 +1,6 @@
 # smooth.bcyr — the twin of 1.1.0's bench of a path that is made smooth: twenty waypoints in a zigzag. And what strings
-# cost, for which 1.1.0 has no bench: through the borders of twenty squares, and with a radius.
+# cost, for which 1.1.0 has no bench: through the borders of twenty squares, and with a radius; for an agent wider than
+# the way, and one that is many of its cells wide, on a short way and on one eight times as long.
 #
 # A call frees what it makes, as Rust's does. The times in docs/benchmarks-rust-v-cyrius.md hold the loop itself too,
 # whose own time is printed last. Another number of points fails the harness.
@@ -30,6 +31,9 @@ enum What {
     AGENT = 2;
     CORRIDOR = 3;
     NOTHING = 4;
+    NARROW = 5;
+    THIN = 6;
+    LONG = 7;
 }
 
 var bad = 0;
@@ -38,6 +42,10 @@ var points: i64[20];
 var portals: i64[42];
 var way: *RaastaPathCorridor = 0;
 var row: *RaastaNavMesh = 0;
+var hall_way: *RaastaPathCorridor = 0;
+var hall: *RaastaNavMesh = 0;
+var long_way: *RaastaPathCorridor = 0;
+var long_hall: *RaastaNavMesh = 0;
 
 # Puts the point (x, y) at p.
 fn put(p: *HVec2f, x: f64, y: f64): i64 {
@@ -90,18 +98,58 @@ fn build(n): i64 {
     return 0;
 }
 
+# Makes the empty mesh `m` a hall of n thin slabs, each a quarter wide and 10 high, and `c` the way through all of them.
+fn build_hall(m: *RaastaNavMesh, c: *RaastaPathCorridor, n): i64 {
+    var e = RAASTA_ERR_NONE;
+    for (var i = 0; i < n; i += 1) {
+        var x: f64 = 0.25 * f64_from(i);
+        var corners: i64[4];
+        var beside: i64[2];
+        var k = 0;
+        put(&corners, x, 0.0);
+        put(&corners + 8, x + 0.25, 0.0);
+        put(&corners + 16, x + 0.25, 10.0);
+        put(&corners + 24, x, 10.0);
+        if (i > 0) {
+            beside[k] = i - 1;
+            k = k + 1;
+        }
+        if (i < n - 1) {
+            beside[k] = i + 1;
+            k = k + 1;
+        }
+        var p: RaastaNavPoly;
+        raasta_nav_poly_init(&p, 0);
+        p.id = i;
+        e = e | raasta_nav_poly_set(&p, &corners, 4, &beside, k) | raasta_nav_mesh_add_poly(m, &p, 0);
+        raasta_nav_poly_drop(&p);
+    }
+    var a: HVec2f;
+    var b: HVec2f;
+    var found = 0;
+    put(&a, 0.125, 5.0);
+    put(&b, 0.25 * f64_from(n) - 0.125, 5.0);
+    e = e | raasta_path_corridor_find(c, m, &a, &b, &found, 0);
+    if (e != RAASTA_ERR_NONE || found == 0) { bad = bad + 1; }
+    return 0;
+}
+
 # One call.
 fn call(what): i64 {
     var path: RaastaBuf;
     var e = RAASTA_ERR_NONE;
     var none: f32 = 0.0;
     var radius: f32 = 0.3;
+    var wide: f32 = 3.0;
     raasta_buf_init(&path, 0);
     match what {
         SMOOTH => { e = raasta_funnel_smooth(&points, 20, &path, 0); }
         POINT => { e = raasta_funnel_portals(&portals, 21, none, &path, 0, 0); }
         AGENT => { e = raasta_funnel_portals(&portals, 21, radius, &path, 0, 0); }
         CORRIDOR => { e = raasta_path_corridor_smooth_path(way, row, radius, &path, 0, 0); }
+        NARROW => { e = raasta_path_corridor_smooth_path(way, row, wide, &path, 0, 0); }
+        THIN => { e = raasta_path_corridor_smooth_path(hall_way, hall, wide, &path, 0, 0); }
+        LONG => { e = raasta_path_corridor_smooth_path(long_way, long_hall, wide, &path, 0, 0); }
         _ => { count = count + 0; }
     }
     count = count + path.len;
@@ -138,6 +186,20 @@ fn main(): i64 {
     raasta_nav_mesh_init(row, 0);
     raasta_path_corridor_init(way, 0);
     build(20);
+    var h: RaastaNavMesh;
+    var d: RaastaPathCorridor;
+    hall = &h;
+    hall_way = &d;
+    raasta_nav_mesh_init(hall, 0);
+    raasta_path_corridor_init(hall_way, 0);
+    build_hall(hall, hall_way, 40);
+    var long: RaastaNavMesh;
+    var along: RaastaPathCorridor;
+    long_hall = &long;
+    long_way = &along;
+    raasta_nav_mesh_init(long_hall, 0);
+    raasta_path_corridor_init(long_way, 0);
+    build_hall(long_hall, long_way, 320);
     for (var i = 0; i < 20; i += 1) {
         var y: f64 = 0.0;
         if (i % 3 == 0) { y = 1.0; }
@@ -149,6 +211,9 @@ fn main(): i64 {
     time_calls("a string through 20 squares, a point", POINT, 100, 2000, 2);
     time_calls("... with a radius", AGENT, 100, 100, 4);
     time_calls("... in a corridor, by the mesh's walls", CORRIDOR, 100, 50, 4);
+    time_calls("... and an agent wider than that", NARROW, 50, 10, 24);
+    time_calls("... through 40 slabs far thinner than it", THIN, 50, 10, 2);
+    time_calls("... through 320 of them", LONG, 10, 5, 2);
     time_calls("the floor: a call that asks nothing", NOTHING, 20, 100000, 0);
     return bad > 0;
 }

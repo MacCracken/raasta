@@ -2,14 +2,21 @@
 # the borders between them are found once, and a path is then looked for among those and filled in cell by cell.
 # spec: hpa.rs
 #
-# Every search over cells stays inside one cluster, so it costs the same however large the grid is. A path is legal and
+# Over a grid as it was when its graph was made, every search over cells stays inside one cluster, so it costs the same
+# however large the grid is; only where the graph has no route the whole grid is searched, once. A path is legal and
 # good, not always a cheapest one: within a cluster it is the cheapest that stays there, and between clusters it leads
 # over the one pair of cells by which each border's opening is crossed.
 #
 # RaastaGridClusters and RaastaAbstractGraph describe a grid as it was when they were made. After a change of the grid
 # make both again. Until then a path is still legal, since each piece is looked at before it is used, and there is one
-# where there is a way, since the grid's own A* is asked when the graph has none; but it can be dearer than it need be,
-# for a way that was opened since is not known to the graph. Over a grid of other sides neither is of use.
+# where there is a way, since the grid's own A* is asked when the graph has none. But it can be dearer than it need be,
+# and take longer to find, with no limit but the grid's size:
+# - a way that was opened since is not known to the graph;
+# - a piece of the route that has no way left inside its cluster is looked for over the whole grid, by a search of its
+#   own that knows nothing of the next piece. A wall across each cluster on the way, with its gap at the far side of the
+#   grid, made a path 20 times as dear as the best over 256 cells a side; and 126 pieces that were cut took 30 times as
+#   long as one A* from the start to the goal, over 2,048 cells a side.
+# Over a grid of other sides neither is of use.
 
 # ── clusters and entrances ──────────────────────────────────────────────────────────────────────────────────────────
 
@@ -964,7 +971,8 @@ fn _raasta_hpa_follow(h: *RaastaAbstractGraph, g: *RaastaNavGrid, i, path: *Raas
 
 # Appends to the path in `w` the way from the node with index a, where it has got to, to the one with index b. What the
 # graph has is taken when it can still be walked; else a way inside the cluster is looked for, and then one over the
-# grid. A crossing is a straight step, which fails only when its far cell cannot be entered: no other way leads there.
+# whole grid, for this piece alone. A crossing is a straight step, which fails only when its far cell cannot be entered:
+# no other way leads there.
 # Returns a code, and whether there is a way.
 fn _raasta_hpa_advance(h: *RaastaAbstractGraph, g: *RaastaNavGrid, w: *RaastaHpaWork, a, b): (i64, i64) {
     var path: *RaastaBuf = _raasta_hpa_list(w, offsetof(RaastaHpaWork, path));
@@ -1053,7 +1061,7 @@ fn _raasta_hpa_find(h: *RaastaAbstractGraph, g: *RaastaNavGrid, w: *RaastaHpaWor
 # the cheapest that stays there; else it follows the cheapest route over the graph. It has no cell when there is no
 # path, when an end is closed or off the grid, or when `c` has no clusters. `c` are the clusters that `h` was built
 # from, and `g` may have changed since: the path is legal over `g` as it is now, and when the graph has no route the
-# grid's own A* is asked.
+# grid's own A* is asked. What a graph out of date costs is said at the head of this file.
 #
 # RAASTA_ERR_INVALID_PARAMETER when `g`, `h` and `c` are not of the same sides, or `h` and `c` of the same cluster size;
 # it and RAASTA_ERR_OUT_OF_MEMORY leave `path` as it was. The two ends may lie in `path`.

@@ -150,6 +150,23 @@ def houses(m, rng):
         script(m, [("D", (layers, connections)), *(s for s in steps if s[0] == "P")], "the same from a document")
 
 
+def disorder(m, rng):
+    """Documents whose layers stand there in any order, some more than once: of one number the last counts."""
+    for case in range(24):
+        n = 60 if case == 0 else rng.randint(2, 12)
+        names = sorted(rng.sample(range(3 * n), n)) if case % 3 else [*range(n - 1), LAST]
+        if case % 4 == 1:
+            names.reverse()
+        elif case % 4 != 3:
+            rng.shuffle(names)
+        for _ in range(rng.choice((0, 1, 2, 5))):
+            names.insert(rng.randrange(len(names) + 1), rng.choice(names))
+        layers = [(k, rooms(*((x, 0, x + 1, 1, [j for j in (x - 1, x + 1) if 0 <= j < 3], rng.choice((1, 1, .5, 2))) for x in range(rng.choice((2, 3)))))) for k in names]
+        stairs = [((rng.choice(names), rng.randrange(3)), (rng.choice(names), rng.randrange(3)), rng.choice((1, .5, 2)), rng.random() < .6) for _ in range(2 * n)]
+        ways = [("P", rng.choice(names), rng.choice(names), [((rng.randint(0, 6) / 2, .5), (rng.randint(0, 6) / 2, .5)) for _ in range(2)]) for _ in range(4)]
+        script(m, [("D", (layers, stairs)), *(("G", k) for k in rng.sample(names, 2)), *ways, ("R", names[0]), ways[0]], "a document in no order")
+
+
 # ── documents ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def documents(m, rng):
@@ -176,4 +193,5 @@ def emit():
     named(m)
     houses(m, random.Random(3101))
     documents(m, random.Random(3102))
+    disorder(m, random.Random(3103))
     return m

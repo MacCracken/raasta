@@ -243,12 +243,18 @@ fn outlines(): i64 {
     }
     var sum = whole();
     if (sum < 0) { sum = 0 - sum; }
+    var from = &outline;
+    if (below(3) == 0) {                       # the outline may lie in the buffer that gets the points
+        points.len = 0;
+        expect(_raasta_buf_append(&points, &outline, n, sizeof(HVec2f)) == RAASTA_ERR_NONE, "room for the outline");
+        from = points.ptr;
+    }
     var spots = points.len;
     starve();
-    var f = raasta_triangulate_points(&outline, n, &points, 0);
+    var f = raasta_triangulate_points(from, n, &points, 0);
     if (again(f) == 1) {
         expect(points.len == spots, "nor does one for points");
-        f = raasta_triangulate_points(&outline, n, &points, 0);
+        f = raasta_triangulate_points(from, n, &points, 0);
     }
     expect(f == e && points.len == 3 * tris.len, "the points are those of the triangles");
     for (var k = 0; k < points.len; k += 1) {

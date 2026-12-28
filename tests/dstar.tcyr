@@ -294,6 +294,227 @@ fn early() {
     assert_eq(errand(&d, &g, 0), 0, "each step is a best one, until there is no way left");
     raasta_nav_grid_clear(&g);
     assert_eq(errand(&d, &g, 1), 1, "... and up to the goal where there always is one");
+    # A goal so dear that a step is no more than some units of the last place of the sum.
+    raasta_nav_grid_clear(&g);
+    raasta_nav_grid_set_cost(&g, 31, 7, 900000000000000.0);
+    assert_eq(errand(&d, &g, 0), 0, "none is taken once the way to a dear goal is lost");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# A search over 40 by 40 cells that cost `low`, for a goal beyond a wall that costs `goal`, while the only door shuts
+# and opens again. Returns whether it has given up, or -1 when an answer was not a best one.
+fn dear_goal(low: f32, goal: f32): i64 {
+    var g: RaastaNavGrid;
+    var d: RaastaDStarLite;
+    grid(&g, 40, 40);
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 39, 39, low);
+    raasta_nav_grid_set_cost(&g, 33, 30, goal);
+    raasta_nav_grid_block_rect(&g, 20, 0, 20, 39);
+    raasta_nav_grid_set_walkable(&g, 20, 11, 1);
+    search(&d, &g, 4, 25, 33, 30);
+    var sound = walk(&d, &g) > 0 && best(&d, &g, &way) == 1;
+    for (var open = 0; open < 2; open += 1) {
+        put(&d, &g, 20, 11, open);
+        sound = sound && (walk(&d, &g) > 0) == open && best(&d, &g, &way) == 1 && steps(&d, &g) == 1;
+    }
+    var gave_up = d.by_grid;
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    if (sound == 0) { return 0 - 1; }
+    return gave_up;
+}
+
+# Walls whose doors shut and open again, on maps where many cells lose their way to the goal at once.
+fn doors() {
+    test_group("doors on larger maps");
+    var g: RaastaNavGrid;
+    var d: RaastaDStarLite;
+    grid(&g, 64, 64);
+    raasta_nav_grid_block_rect(&g, 32, 0, 32, 63);
+    raasta_nav_grid_set_walkable(&g, 32, 30, 1);
+    search(&d, &g, 5, 20, 50, 40);
+    var n = walk(&d, &g);
+    assert(n > 45 && best(&d, &g, &way) == 1, "through the only door");
+    put(&d, &g, 32, 30, 0);
+    assert(walk(&d, &g) == 0 && d.by_grid == 0, "it shuts, and the search does not give up");
+    put(&d, &g, 32, 30, 1);
+    assert(walk(&d, &g) == n && best(&d, &g, &way) == 1 && d.by_grid == 0, "... and opens again");
+    var next: RaastaGridPos;
+    var found = 0;
+    fl_fail_after(0);
+    var e = raasta_dstar_lite_next_step(&d, &g, &next, &found, 0);
+    fl_fail_after(0 - 1);
+    assert(e == RAASTA_ERR_NONE && found == 1, "a step still takes no memory");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    # One door or two, whole and with the early stop, on ground of 1 and where a tenth of the cells cost 10¹².
+    rolls = 0x00D57A73;
+    var gave_up = 0;
+    var sound = 1;
+    var ways = 0;
+    for (var round = 0; round < 24; round += 1) {
+        grid(&g, 32, 32);
+        for (var i = 0; i < 1024 && round % 4 == 3; i += 1) {
+            if (rolled(10) == 0) { raasta_nav_grid_set_cost(&g, i % 32, i / 32, 1000000000000.0); }
+        }
+        var wall = 8 + rolled(16);
+        var y = rolled(32);
+        raasta_nav_grid_block_rect(&g, wall, 0, wall, 31);
+        raasta_nav_grid_set_walkable(&g, wall, y, 1);
+        if (round % 3 == 0) { raasta_nav_grid_set_walkable(&g, wall, rolled(32), 1); }
+        var x = rolled(wall);
+        var from_y = rolled(32);
+        var to_x = wall + 1 + rolled(31 - wall);
+        search(&d, &g, x, from_y, to_x, rolled(32));
+        for (var turn = 0; turn < 3; turn += 1) {
+            if (turn > 0) { put(&d, &g, wall, y, turn - 1); }
+            if (round % 5 == 4) { e = raasta_dstar_lite_compute_path_lazy(&d, &g, 0); } else {
+                e = raasta_dstar_lite_compute_path(&d, &g, 0);
+            }
+            e = e | raasta_dstar_lite_path(&d, &g, &way, 0);
+            ways = ways + (way.len > 0);
+            sound = sound && e == RAASTA_ERR_NONE && best(&d, &g, &way) == 1;
+        }
+        gave_up = gave_up + d.by_grid;
+        raasta_dstar_lite_drop(&d);
+        raasta_nav_grid_drop(&g);
+    }
+    assert(sound == 1 && ways > 48 && ways < 72, "a cheapest path where there is one");
+    assert_eq(gave_up, 0, "... and none of the searches gives up");
+    # Up to 2⁴¹ times the cheapest step a way can cost what it likes. The sums over 0.949827 round down the most there.
+    assert_eq(dear_goal(0.949827, 1899654000000.0), 0, "a goal that costs 2·10¹² times what a step does");
+    assert_eq(dear_goal(0.51, 1020000000000.0), 0, "... over other ground");
+    assert_eq(dear_goal(0.51, 2550000000000.0), 1, "past that the search gives up, and its answers are as good");
+    return 0;
+}
+
+# Opens the cell (x, y) or closes it, as often as `times` says, and computes with the early stop after each. Returns the
+# most entries that `d` had then, or -1 when a call failed.
+fn flips(d: *RaastaDStarLite, g: *RaastaNavGrid, x, y, times): i64 {
+    var p: RaastaGridPos;
+    var most = 0;
+    var e = raasta_grid_pos_new(&p, x, y);
+    for (var k = 0; k < times; k += 1) {
+        raasta_nav_grid_set_walkable(g, x, y, 1 - raasta_nav_grid_is_walkable(g, x, y));
+        e = e | raasta_dstar_lite_update_cell(d, g, &p, 0) | raasta_dstar_lite_compute_path_lazy(d, g, 0);
+        if (d.queue.len > most) { most = d.queue.len; }
+    }
+    if (e != RAASTA_ERR_NONE) { return 0 - 1; }
+    return most;
+}
+
+# A cell that opens and closes where the early stop does not come: what the queue holds is bounded by the grid's cells,
+# and not by how often that has happened.
+fn far_changes() {
+    test_group("changes that the early stop does not come to");
+    var g: RaastaNavGrid;
+    var d: RaastaDStarLite;
+    grid(&g, 24, 5);
+    search(&d, &g, 1, 2, 4, 2);
+    assert_eq(walk(&d, &g), 4, "a short way at one end");
+    var most = flips(&d, &g, 20, 2, 1000);
+    var limit = 2 * 120 + 64 + _RAASTA_DSTAR_ENTRIES;
+    assert(most > 240 && most <= limit, "two entries a cell, 64, and what one change brings");
+    fl_fail_after(0);
+    most = flips(&d, &g, 20, 2, 2001);
+    fl_fail_after(0 - 1);
+    assert(most > 240 && most <= limit, "... and it takes no more memory after that");
+    assert(steps(&d, &g) == 1 && raasta_nav_grid_is_walkable(&g, 20, 2) == 0, "the step is right");
+    move(&d, 23, 2);
+    assert(walk(&d, &g) == 20 && best(&d, &g, &way) == 1 && d.queue.len == 0, "... and the way from the other end");
+    raasta_dstar_lite_drop(&d);
+    # The same without a search between the changes: the one that finds the queue full is not lost in it.
+    raasta_nav_grid_clear(&g);
+    search(&d, &g, 1, 2, 4, 2);
+    walk(&d, &g);
+    var sound = 1;
+    most = 0;
+    for (var k = 1; k < 61; k += 1) {
+        for (var x = 8; x < 24; x += 1) {
+            put(&d, &g, x, k % 5, (x + k) % 3 > 0);
+            if (d.queue.len > most) { most = d.queue.len; }
+        }
+        if (k % 20 > 0) { continue; }
+        move(&d, 23, k % 5);
+        walk(&d, &g);
+        sound = sound && best(&d, &g, &way) == 1 && d.queue.len == 0;
+        move(&d, 1, 2);
+    }
+    assert(sound == 1 && most > 240 && most <= limit, "changes by the hundred, and then one search for them all");
+    raasta_dstar_lite_drop(&d);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
+# How many cells `d` knows a cost of.
+fn known(d: *RaastaDStarLite): i64 {
+    var n = 0;
+    for (var i = 0; i < d.cost.len; i += 1) {
+        var c: f64 = _raasta_dstar_cost(d, i);
+        n = n + (f64_is_finite(c) == 1);
+    }
+    return n;
+}
+
+# Computes with the early stop, and returns whether the path and the step are best ones.
+fn sound_early(d: *RaastaDStarLite, g: *RaastaNavGrid): i64 {
+    var e = raasta_dstar_lite_compute_path_lazy(d, g, 0) | raasta_dstar_lite_path(d, g, &way, 0);
+    return e == RAASTA_ERR_NONE && best(d, g, &way) == 1 && steps(d, g) == 1;
+}
+
+# Opens or closes seven cells across the way between (16, 20) and (24, 20).
+fn cross_wall(d: *RaastaDStarLite, g: *RaastaNavGrid, open): i64 {
+    for (var y = 17; y < 24; y += 1) { put(d, g, 20, y, open); }
+    return 0;
+}
+
+# A cell far off the way that is cheap for a while. The estimate is as short as it has to be then, and grows again with
+# the least cost: otherwise every early stop after that would go through most of the grid.
+fn cheap_spells() {
+    test_group("ground that is cheap for a while");
+    var g: RaastaNavGrid;
+    var d: RaastaDStarLite;
+    var usual: RaastaDStarLite;
+    grid(&g, 40, 40);
+    raasta_nav_grid_set_cost(&g, 3, 3, 0.1);
+    search(&d, &g, 16, 20, 24, 20);
+    price(&d, &g, 3, 3, 1.0);
+    search(&usual, &g, 16, 20, 24, 20);
+    assert(sound_early(&d, &g) == 1 && sound_early(&usual, &g) == 1, "one search was made while a cell was cheap");
+    assert(known(&d) == known(&usual) && known(&d) < 100, "... and goes no further than the other");
+    raasta_dstar_lite_drop(&usual);
+    # It comes and goes while the search is in use.
+    price(&d, &g, 3, 3, 0.5);
+    assert(sound_early(&d, &g) == 1 && d.least == 0.5, "the estimate has to be shorter at once");
+    price(&d, &g, 3, 3, 1.0);
+    assert(sound_early(&d, &g) == 1 && d.least == 0.5, "it stays so where the start is settled");
+    cross_wall(&d, &g, 0);
+    assert(sound_early(&d, &g) == 1 && d.least == 1.0, "... and grows when there is something to look for");
+    cross_wall(&d, &g, 1);
+    assert(sound_early(&d, &g) == 1 && d.least == 1.0, "... for good");
+    # A closed cell can be the cheapest too, and no way changes with it.
+    put(&d, &g, 3, 3, 0);
+    price(&d, &g, 3, 3, 0.5);
+    assert(walk(&d, &g) == 9 && d.least == 0.5 && d.queue.len == 0, "a whole search leaves nothing in the queue");
+    price(&d, &g, 3, 3, 1.0);
+    assert(sound_early(&d, &g) == 1 && d.least == 1.0, "... and then the estimate grows at once");
+    raasta_dstar_lite_drop(&d);
+    # A cell that is cheap at every other turn, while an agent walks and the wall shuts and opens.
+    raasta_nav_grid_clear(&g);
+    search(&d, &g, 4, 20, 36, 20);
+    var next: RaastaGridPos;
+    var found = 0;
+    var sound = 1;
+    for (var turn = 0; turn < 15; turn += 1) {                              # it does not come to the wall
+        if (turn % 2 == 0) { price(&d, &g, 30, 3, 0.25); } else { price(&d, &g, 30, 3, 1.0); }
+        if (turn % 3 == 1) { cross_wall(&d, &g, turn % 2); }
+        sound = sound && sound_early(&d, &g) == 1;
+        sound = sound && raasta_dstar_lite_next_step(&d, &g, &next, &found, 0) == RAASTA_ERR_NONE && found == 1;
+        move(&d, next.x, next.y);
+    }
+    assert_eq(sound, 1, "each step is a best one, whatever comes and goes");
+    raasta_dstar_lite_drop(&d);
     raasta_nav_grid_drop(&g);
     return 0;
 }
@@ -421,6 +642,14 @@ fn refused() {
     raasta_dstar_lite_drop(&d);
     raasta_nav_grid_drop(&g);
     raasta_error_drop(&err);
+    grid(&g, 2, 2);
+    e = raasta_dstar_lite_compute_path_lazy(&d, &g, &err);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && says(&err, e, sides) == 1, "the lazy way says why it is refused");
+    raasta_error_drop(&err);
+    e = raasta_dstar_lite_next_step(&d, &g, &next, &found, &err);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && says(&err, e, sides) == 1, "... and so does a step");
+    raasta_error_drop(&err);
+    raasta_nav_grid_drop(&g);
     return 0;
 }
 
@@ -743,6 +972,9 @@ fn main(): i64 {
     raasta_buf_init(&way, 0);
     ported();
     early();
+    doors();
+    far_changes();
+    cheap_spells();
     random();
     refused();
     given_up();

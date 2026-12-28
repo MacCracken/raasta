@@ -676,6 +676,97 @@ fn corners() {
     return 0;
 }
 
+# How much farther the goal `from` is from the cell (x, y) than the goal `to`: by how many cells along the longer way of
+# each, across or down, and along the shorter.
+fn farther(x, y, from: *RaastaGridPos, to: *RaastaGridPos): (i64, i64) {
+    var a = _raasta_apart(x, from.x);
+    var b = _raasta_apart(y, from.y);
+    var c = _raasta_apart(x, to.x);
+    var d = _raasta_apart(y, to.y);
+    var most = a;
+    var least = b;
+    if (b > a) {
+        most = b;
+        least = a;
+    }
+    if (d > c) { return (most - d, least - c); }
+    return (most - c, least - d);
+}
+
+# The goal that the partial search of `g` takes for (x, y): 1 when it is near the grid, and `at_goal` farther than it by
+# as much from one cell as from another.
+fn drawn_in(g: *RaastaNavGrid, x, y): i64 {
+    var near: RaastaGridPos;
+    var to_x, to_y = _raasta_nav_grid_draw_in(g, x, y);
+    at_goal.x = x;
+    at_goal.y = y;
+    near.x = to_x;
+    near.y = to_y;
+    if (_raasta_nav_grid_index(g, x, y) >= 0) { return raasta_grid_pos_eq(&near, &at_goal); }
+    var more, less = farther(0, 0, &at_goal, &near);
+    for (var i = 1; i < g.width * g.height; i += 1) {
+        var m, l = farther(i % g.width, i / g.width, &at_goal, &near);
+        if (m != more || l != less) { return 0; }
+    }
+    # Along one axis it is on the grid, and off it along the other by no more than the grid is long along the first.
+    var past_x = _raasta_cells_past(to_x, g.width);
+    var past_y = _raasta_cells_past(to_y, g.height);
+    return (past_x == 0 || past_y == 0) && past_x < g.height && past_y < g.width;
+}
+
+# The partial path to a goal that is as far off the grid as a cell can be: beside such a distance an f64 has no room for
+# small differences of costs.
+fn far_goals() {
+    test_group("goals far off the grid");
+    var g: RaastaNavGrid;
+    var low = _RAASTA_I32_MIN;
+    var high = _RAASTA_I32_MAX;
+    # Two ways to the corner next to the goal, of which one goes over a cell that costs a little more.
+    for (var k = 0; k < 8; k += 1) {
+        var x = k & 1;
+        var y = (k >> 1) & 1;
+        grid(&g, 2, 2);
+        g.allow_diagonal = 0;
+        if (k < 4) { raasta_nav_grid_set_cost(&g, 1 - x, y, 1.0000004); }
+        if (k >= 4) { raasta_nav_grid_set_cost(&g, x, 1 - y, 1.0000004); }
+        walk(PARTIAL, &g, 1 - x, 1 - y, low + x * (high - low), low + y * (high - low));
+        cell(&at_goal, x, y);
+        assert_eq(cheapest(&g), 1, "the cheaper of two ways round a corner");
+        raasta_nav_grid_drop(&g);
+    }
+    # Two cells are the nearest to the goal, on either side of a closed one, and one of them costs a little more.
+    for (var k = 0; k < 4; k += 1) {
+        var x = 2 * (k & 1);
+        var y = k >> 1;
+        grid(&g, 3, 2);
+        raasta_nav_grid_set_walkable(&g, 1, 1 - y, 0);
+        raasta_nav_grid_set_cost(&g, x, y, 1.0000001);
+        walk(PARTIAL, &g, 1, y, 1, high - y * (high - low));
+        cell(&at_goal, 2 - x, 1 - y);
+        assert_eq(cheapest(&g), 1, "of two cells as near the goal, the one that is cheaper to reach");
+        raasta_nav_grid_drop(&g);
+    }
+    # The goal that is searched for in place of a far one, on grids of several shapes.
+    var right = 0;
+    var tried = 0;
+    for (var shape = 0; shape < 4; shape += 1) {
+        grid(&g, 1 + 4 * (shape & 1), 1 + 6 * (shape >> 1));
+        for (var y = -12; y < 20; y += 1) {
+            for (var x = -12; x < 20; x += 1) {
+                right = right + drawn_in(&g, x, y) + drawn_in(&g, x * 107374182, y);
+                right = right + drawn_in(&g, x, y * 107374182) + drawn_in(&g, x * 107374182, y * 107374182);
+                tried = tried + 4;
+            }
+        }
+        right = right + drawn_in(&g, low, high) + drawn_in(&g, high, low);
+        right = right + drawn_in(&g, low, 0) + drawn_in(&g, 0, high);
+        tried = tried + 4;
+        raasta_nav_grid_drop(&g);
+    }
+    assert_eq(right, tried, "a goal near the grid that is nearer to every cell by as much");
+    return 0;
+}
+
 # 1 when `err` says that memory ran out during a search.
 fn starved(err: *RaastaError): i64 {
     var why = "a search over a grid";
@@ -873,6 +964,7 @@ fn main(): i64 {
     ported_components();
     ported_rectangles();
     corners();
+    far_goals();
     memory();
     owners();
     raasta_buf_drop(&found);

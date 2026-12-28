@@ -360,6 +360,47 @@ def space_chances(rng, rules, t):
             t.add("random_point in space, evenly spread", wrong="" if fine else f"{got:.3f} below {float(cut)}, not {share:.3f}", says=says)
 
 
+def there_and_back(rng):
+    """A ring that has no area, from any corner on: one that runs to its last corner and back the same way, or a thin polygon so far out that
+    f32 has only one side of it. The second may come out with an area."""
+    far, n = rng.choice((0, 0, 1e4, 1e6)), rng.randint(1, 4)
+    a, b = ([s * far + rng.uniform(-9, 9) for s in (1, -1, 1)] for _ in range(2))
+    if rng.random() < .5:
+        way = [[s * far + rng.uniform(-9, 9) for s in (1, -1, 1)] for _ in range(n)]
+        ring = [a, *way, b, *way[::-1]]
+    else:
+        parts, off = sorted(rng.random() for _ in range(n)), [rng.uniform(-1, 1) * far * 2.0 ** -26 for _ in range(3)]
+        way = [[x + part * (y - x) for x, y in zip(a, b)] for part in parts]
+        ring = [a, *([x + o for x, o in zip(p, off)] for p in way), b, *([x - o for x, o in zip(p, off)] for p in way[::-1])]
+    k = rng.randrange(len(ring))
+    return [tuple(map(M.f32, p)) for p in ring[k:] + ring[:k]]
+
+
+@sweep(4)
+def folded(rng, rules, t):
+    """A polygon without area has no direction, has nothing on it, however near, and gets no random point: there is none, or it is on the other
+    ground there is."""
+    for _ in range(250):
+        ring = there_and_back(rng)
+        if any(space.normal([point(v) for v in ring])):
+            continue
+        mesh = solid.NavMesh3D(rules)
+        mesh.add_poly(NavPoly(0, ring))
+        t.add("the normal of no area", wrong="" if solid.normal(ring, rules) == (0.0, 0.0, 0.0) else f"{solid.normal(ring, rules)}", says=f"{ring}")
+        got, want = solid.centroid(ring, rules), space.centroid([point(v) for v in ring])
+        off = max(abs(float(q(g) - c)) for g, c in zip(got, want))
+        t.close("the middle of no area", off, max(abs(c) for v in ring for c in v) * HAIR, f"{got}, not {tuple(map(float, want))}", f"{ring}")
+        r = [M.f32(rng.random()) for _ in range(3)]
+        t.add("random_point on no area", wrong="" if mesh.random_point(*r) is None else f"{mesh.random_point(*r)} for {r}", says=f"{ring}")
+        for p in (stand(rng, mesh), tuple(M.f32(c + rng.uniform(-90, 90)) for c in ring[0])):
+            t.add("find_poly_at on no area", wrong="" if mesh.find_poly_at(p) is None else "found", says=f"{p} {ring}")
+        x, y, z = (M.f32(c) for c in ring[0])
+        mesh.add_poly(NavPoly(1, [(x, y, z), (x, y, M.f32(z + 8)), (M.f32(x + 8), y, M.f32(z + 8)), (M.f32(x + 8), y, z)]))
+        for _ in range(4):
+            got = mesh.random_point(*(M.f32(rng.random()) for _ in range(3)))
+            t.add("random_point beside no area", wrong="" if got and mesh.find_poly_at(got) == 1 else f"{got}", says=f"{mesh.polys[1].vertices} {ring}")
+
+
 def cut_off(verts, axis, cut):
     """Twice the area of the part of a polygon in space with a coordinate below a value."""
     out = []
@@ -491,7 +532,7 @@ def nearest32(x):
 
 @sweep(16)
 def tile_paths(rng, rules, t):
-    """Which polygons are joined across borders, and paths over worlds of tiles that come and go."""
+    """Which polygons are joined across borders, and which not yet, and paths over worlds of tiles that come and go."""
     for _ in range(16):
         tiles = world(rng, rules)
         if not tiles.tiles:
@@ -516,6 +557,10 @@ def tile_paths(rng, rules, t):
                 off = max(abs(q(g) - w) - q(ulp(float(w))) / 2 for p, r in zip(line, want) for g, w in zip(p, r))
                 t.close("waypoints of a path over tiles", off if len(line) == len(path) else INF, (max(abs(c) for w in want for c in w) + q(tiles.size)) * q(HAIR), f"{line}",
                         f"{path} {says}")
+        last = max(tiles.tiles)                                 # as in a document whose joins lead to a tile that is not there, and then comes
+        tiles.load_tile(last, tiles.tiles.pop(last))
+        t.add("a tile that comes is joined to nothing", wrong="" if [j[:2] for j in tiles.joins] == [j for j in order if last not in (j[0][0], j[1][0])] else
+              f"joined to {last}", says=says)
 
 
 @sweep(4)
@@ -809,7 +854,8 @@ for rule, names in {
     "f64": "in_space tile_paths layer_paths", "whole_cells": "tile_places", "exact_signs": "odd_families", "own_origin": "space_middles in_space",
     "area_centroid": "space_paths", "zero_tests": "in_space space_chances layer_paths", "every_border": "space_paths", "cost_checked": "odd_families",
     "finite_only": "odd_families", "chances_held": "odd_families", "on_the_mesh": "space_chances", "noise_room": "space_chances", "exact_border": "tile_paths",
-    "foot_on_plane": "in_space", "stands_over": "in_space odd_families", "tile_frames": "tile_places tile_paths tile_ties",
+    "foot_on_plane": "in_space", "stands_over": "in_space odd_families", "folds_empty": "folded", "tile_frames": "tile_places tile_paths tile_ties",
     "tile_borders": "tile_paths odd_families", "joined_in_place": "odd_families", "joins_in_order": "tile_paths", "closed_landing": "layer_paths odd_families",
+    "joined_when_asked": "tile_paths",
 }.items():
     needs(rule, names)

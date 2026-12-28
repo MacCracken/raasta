@@ -138,6 +138,17 @@ def shaped(m, rng):
         cut(m, f32s(points[::-1]), "large, the other way")
 
 
+def walls(m):
+    """A part with a long side that has many corners, along which it is joined to nothing: a hall with bays, pointed or square, and a comb."""
+    n = 24
+    pointed = [(0, -2), (4 * n, -2), *(p for k in range(n, 0, -1) for p in ((4 * k, 0), (4 * k - 2, 50))), (0, 0)]
+    niches = [(0, -2), (4 * n, -2), *(p for k in range(n, 0, -1) for p in ((4 * k, 0), (4 * k - 1, 0), (4 * k - 1, 3), (4 * k - 3, 3), (4 * k - 3, 0)))]
+    teeth = [(n - k, 0 if k in (0, 2 * n) else 1 if k % 2 else 100) for k in range(2 * n + 1)]
+    for note, points in (("a wall with pointed bays", pointed), ("a wall with square bays", niches), ("a comb", teeth)):
+        cut(m, f32s(points), note, more=True)
+        cut(m, f32s(points[::-1]), f"{note}, clockwise" if note != "a comb" else "a comb, the other way", more=True)
+
+
 def tangled(m, rng):
     """Outlines of a few whole numbers: most of them touch or cross themselves."""
     for _ in range(420):
@@ -245,4 +256,5 @@ def emit():
     shaped(m, random.Random(2102))
     tangled(m, random.Random(2103))
     patches(m, random.Random(2104))
+    walls(m)
     return m

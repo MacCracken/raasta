@@ -86,7 +86,7 @@ fn beaten(x: f64, y: f64, rx: f64, ry: f64, wx: f64, wy: f64, limit: f64): i64 {
     var mine: f64 = broken(x, y);
     var its: f64 = broken(rx, ry);
     if (its < mine - 4.0 * room) { return 1; }
-    if (its > _raasta_max(mine - 4.0 * room, 0.0)) { return 0; }           # it may only be nearer by breaking more
+    if (its > mine + 0.000000000001) { return 0; }         # it may only be nearer by breaking more
     var far: f64 = f64_sqrt((x - wx) * (x - wx) + (y - wy) * (y - wy));
     var near: f64 = f64_sqrt((rx - wx) * (rx - wx) + (ry - wy) * (ry - wy));
     return near < far - 40.0 * room;
@@ -113,18 +113,25 @@ fn judge(x: f64, y: f64, wx: f64, wy: f64, limit: f64): i64 {
             step = step * 8.0;
         }
     }
-    for (var k = 0; k < many; k += 1) {                    # the nearest to what is wanted on each line, and corners
+    for (var i = 0; i < 2 * many; i += 1) {                # the nearest to what is wanted on each line, and corners
+        var k = i / 2;
+        var least: f64 = 0.001;
+        var give: f64 = 0.000002;
+        if (i % 2 == 1) {                                  # and where every line gives way by as much as it does
+            least = 0.01;
+            give = -worst;
+        }
         var nx: f64 = planes[3 * k];
         var ny: f64 = planes[3 * k + 1];
-        var c: f64 = planes[3 * k + 2] + 0.000002;
+        var c: f64 = planes[3 * k + 2] + give;
         var off: f64 = c - nx * wx - ny * wy;
         better = better + beaten(x, y, wx + nx * off, wy + ny * off, wx, wy, limit);
         for (var j = 0; j < k; j += 1) {
             var mx: f64 = planes[3 * j];
             var my: f64 = planes[3 * j + 1];
-            var b: f64 = planes[3 * j + 2] + 0.000002;
+            var b: f64 = planes[3 * j + 2] + give;
             var turn: f64 = nx * my - ny * mx;
-            if (f64_abs(turn) < 0.001) { continue; }
+            if (f64_abs(turn) < least) { continue; }
             better = better + beaten(x, y, (c * my - b * ny) / turn, (nx * b - mx * c) / turn, wx, wy, limit);
         }
     }
@@ -290,7 +297,8 @@ fn run(round): i64 {
     return raasta_crowd_simulation_drop(&full);
 }
 
-# Half-planes of whole numbers: any way, against each other, and some that say nothing.
+# Half-planes of whole numbers: any way, against each other, some that say nothing, two back to back through rest that
+# overlap by a hair, and now and then one far away, which must not loosen the others.
 fn solve(): i64 {
     var rules: f32[48];
     var n = below(9);
@@ -298,6 +306,8 @@ fn solve(): i64 {
     if (below(4) == 0) { limit = F64_INFINITY; }
     if (below(9) == 0) { limit = 1000000000000.0; }
     many = 0;
+    var tight = below(4) == 0;
+    var hair: f64 = 1.0 / f64_from(1 << (24 + below(36)));
     for (var k = 0; k < n; k += 1) {
         var h: *RaastaHalfPlane = _raasta_half_plane_at(&rules + k * sizeof(RaastaHalfPlane));
         var nx: f64 = about(2);
@@ -309,6 +319,36 @@ fn solve(): i64 {
         }
         var px: f64 = about(4);
         var py: f64 = about(4);
+        if (k > 0 && below(4) == 0) {                      # an earlier one again, or turned round, with a longer normal
+            var more: f64 = f64_from(3 + 2 * below(6));    # and by a point as many steps along it
+            var steps: f64 = f64_from((below(2001) - 1000) * below(2));
+            if (below(2) == 0) { more = -more; }
+            var one: *RaastaHalfPlane = _raasta_half_plane_at(&rules + below(k) * sizeof(RaastaHalfPlane));
+            px = one.point.x;
+            py = one.point.y;
+            nx = one.normal.x;
+            ny = one.normal.y;
+            if (f64_abs(nx) + f64_abs(ny) < 99.0) {        # so far an f32 holds them
+                px = px - steps * ny;
+                py = py + steps * nx;
+            }
+            nx = nx * more;
+            ny = ny * more;
+        }
+        if (k == 0 && tight == 1) {
+            px = nx * hair;
+            py = ny * hair;
+        }
+        if (k == 1 && tight == 1) {
+            var one: *RaastaHalfPlane = _raasta_half_plane_at(&rules);
+            var more: f64 = -f64_from(3 + 2 * below(6));
+            px = 0.0;
+            py = 0.0;
+            nx = one.normal.x;
+            ny = one.normal.y;
+            nx = nx * more;
+            ny = ny * more;
+        }
         h.point.x = px;
         h.point.y = py;
         h.normal.x = nx;
@@ -317,7 +357,18 @@ fn solve(): i64 {
             h.point.x = F64_NAN;
             continue;
         }
-        if (nx != 0.0 || ny != 0.0) { line(nx, ny, nx * px + ny * py); }
+        if (px == px && (nx != 0.0 || ny != 0.0)) { line(nx, ny, nx * px + ny * py); }
+    }
+    if (below(3) == 0) {
+        var away: f64 = f64_from(1024 << below(40));
+        var h: *RaastaHalfPlane = _raasta_half_plane_at(&rules + n * sizeof(RaastaHalfPlane));
+        h.point.x = 0.0;
+        h.point.y = -away;
+        h.normal.x = 0.0;
+        h.normal.y = 1.0;
+        line(0.0, 1.0, -away);
+        n = n + 1;
+        kinds[7] = kinds[7] + 1;
     }
     var want: HVec2f;
     var got: HVec2f;
@@ -353,7 +404,7 @@ fn main(): i64 {
     raasta_buf_drop(&held);
     expect(fl_live_count() == live, "every block is given back");
     expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
-    for (var k = 0; k < 7; k += 1) {
+    for (var k = 0; k < 8; k += 1) {
         expect(kinds[k] > ROUNDS / 2, "every kind of answer comes up");
         if (bad > 0) {
             print_num(kinds[k]);

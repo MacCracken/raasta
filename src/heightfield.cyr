@@ -3,23 +3,24 @@
 # spec: heightfield.rs
 #
 # A heightfield has a column over each square cell of the ground, x and z, and y is up. A triangle is cut to every cell
-# that it runs through, and fills the column there from its lowest point to its highest, in whole voxels. So walls and
-# steep faces block the cells that they pass, however thin they are. What overlaps or touches in a column is one span.
+# that it runs through, and fills the column there from its lowest point to its highest, in whole voxels. So a wall is
+# met in every cell that it passes, however thin it is. What overlaps or touches in a column is one span.
 #
 # A span can be walked on when a triangle that faces up, no steeper than the slope allowed, comes near enough to its
 # top. A triangle faces up when its normal (v1 − v0) × (v2 − v0) does: counter-clockwise when seen from above in a
 # right-handed frame, as glTF, OpenGL and Recast have it. Ceilings and floors that are wound the other way are never
 # walked on, though they block.
 #
-# Beside its whole voxels a span keeps how high its top is exactly (E26), and that is what a climb is compared with. So
-# neither a step nor an agent's radius is rounded to whole voxels or cells (ADR 005 rows 21 and 88). What is measured
-# against cells and voxels counts from a 10⁻⁴th of one on: the f32s of a scene in tenths are off by a hair (row 93).
+# Beside its whole voxels a span keeps how high its top is exactly (E26), and that is what a climb is compared with, and
+# where the air over it begins. So neither a step nor an agent's radius is rounded to whole voxels or cells (ADR 005
+# rows 21 and 88), and a floor is not refused for where it lies between two voxels. What is measured against cells and
+# voxels counts from a 10⁻⁴th of one on: the f32s of a scene in tenths are off by a hair (row 93).
 
 # ── a column's spans ────────────────────────────────────────────────────────────────────────────────────────────────
 
 # What is solid in a column, from the voxel `min_y` to before `max_y`, both u32s counted from the heightfield's lowest
 # corner. `walkable` is 1 when one can stand on it. `top` is its height exactly, in voxels: `max_y` or at most one below
-# it, except where the voxels end or a document says otherwise.
+# it, but for a hair, except where the voxels end or a document says otherwise.
 struct RaastaHeightSpan { min_y; max_y; walkable; top: f64; }
 
 # A column: where its spans begin among all, how many it has, and for how many there is room.
@@ -44,6 +45,19 @@ struct RaastaHeightfield {
 # voxel; `max_slope` the steepest slope that can be walked, in radians; `agent_height` the air that an agent needs above
 # the ground, and `agent_radius` how far it keeps from walls, edges and steps that it cannot climb; ground of fewer
 # than `min_region_area` cells is left out; and `max_climb` is the highest step.
+#
+# The air above a floor ends at the lower edge of a voxel, and what hangs no more than a voxel above it does not count,
+# as raasta_heightfield_filter_clearance says.
+#
+# A cell that a floor covers in part is ground all over, unless something in it is too high to climb or hangs too low.
+# So along the edge of a drop, where a floor ends or lower ground begins, up to a cell of the radius is lost, and more
+# in the corners of a hole; and without a radius the mesh stands out by up to the diagonal of a cell. As much is lost at
+# the foot of a slope too steep to walk, and where the floor goes on beneath the slope also as much as that takes to
+# rise by two voxels. A gap that no whole cell fits into, which can be some two cells wide, is closed for any radius.
+# Smaller cells and lower voxels make all this less.
+#
+# A slope that is over the limit by less than 5·10⁻⁵ of a radian is taken: the f32s of a ramp of 45 degrees in tenths
+# often are, by no more than that up to some 1,000 from (0, 0) and from a length of 2 on.
 struct RaastaHeightfieldConfig {
     cell_size: f32;
     cell_height: f32;
@@ -192,8 +206,13 @@ fn _raasta_cell_or_one(size: f32): f32 {
 }
 
 # Makes `h` an empty heightfield over the ground from `min` to `max`, from the height of `min` up, in place of what it
-# was. It has one column when `cell_size` or `cell_height` is not finite and above 0, which then counts as 1, and when
-# there would be more than 2³¹ − 1; nothing is baked from that. RAASTA_ERR_OUT_OF_MEMORY leaves `h` as it was.
+# was. A last column that would begin less than a 10⁻⁴th of a cell before `max` is left out, so a piece of a world has
+# the columns that it was meant to have. Farther than about a thousand cells from (0, 0) the f32s of `min` and `max` can
+# be off by more than that, and there may be one too many.
+#
+# It has one column when `cell_size` or `cell_height` is not finite and above 0, which then counts as 1, and when there
+# would be more than 2³¹ − 1. That one stands for no ground and is not to be baked: what is filled into it is a cell of
+# ground like any other. RAASTA_ERR_OUT_OF_MEMORY leaves `h` as it was.
 #must_use
 fn raasta_heightfield_new(h: *RaastaHeightfield, min: *HVec3f, max: *HVec3f, cell_size: f32, cell_height: f32): i64 {
     var width = 1;
@@ -507,8 +526,8 @@ const _RAASTA_PLANE_RISE = 64.0;
 
 # Goes over the cells that a triangle runs through, and adds what it fills there to the columns, or with `marks` not 0
 # notes on their spans what that says. A triangle that only touches a cell along a side is not in it, but one that is
-# upright is, and in both of two cells when it stands on the side between them. What is below the heightfield is left
-# out.
+# upright is, and in both of two cells when it stands on the side between them. What is below the heightfield, by more
+# than a hair, is left out.
 #
 # RAASTA_ERR_OUT_OF_MEMORY, only without `marks`, leaves some of the triangle added: a second time adds the rest.
 #must_use
@@ -566,7 +585,7 @@ fn _raasta_heightfield_run(h: *RaastaHeightfield, a: *HVec3f, b: *HVec3f, c: *HV
                 if (n < 3) { continue; }
                 lo, hi = _raasta_cut_range(part + 8, n);
             }
-            if (hi < 0.0) { continue; }
+            if (hi < -_RAASTA_SNAP) { continue; }
             var bottom: f64 = f64_floor(lo + _RAASTA_SNAP);
             if (bottom < 0.0) { bottom = 0.0; }
             if (bottom >= most) { bottom = most - 1.0; }
@@ -716,14 +735,17 @@ fn _raasta_heightfield_say(h: *RaastaHeightfield, on): i64 {
     return RAASTA_ERR_NONE;
 }
 
-# The least that a normal's height is of its length on a slope of at most `max_slope` radians: more than 1, which none
-# has, for a NaN or a slope below 0, and less than 0 for one of a right angle or more, under which all that faces up can
-# be walked.
+# What a slope may be over the limit, in radians. At 45 degrees that is a 10⁻⁴th of the run more to rise.
+const _RAASTA_SLOPE_SNAP = 0.00005;                                         # lit: 5·10⁻⁵
+
+# The least that a normal's height is of its length on a slope of at most `max_slope` radians, but for a hair: more than
+# 1, which none has, for a NaN or a slope below 0, and less than 0 for one of a right angle or more, under which all
+# that faces up can be walked.
 #must_use
 fn _raasta_slope_least(max_slope: f64): f64 {
     if ((max_slope >= 0.0) == 0) { return 2.0; }                            # lit: more than all of it
     if (max_slope >= 2.0 * _RAASTA_FRAC_PI_4) { return -1.0; }              # lit: a right angle, and less than nothing
-    return _raasta_cos(max_slope);
+    return _raasta_cos(max_slope + _RAASTA_SLOPE_SNAP);
 }
 
 # The highest step in voxels that a climb of `max_climb` allows, with what rounding may add: 0 for a NaN and for less
@@ -739,7 +761,9 @@ fn _raasta_heightfield_climb(h: *RaastaHeightfield, max_climb: f32): f64 {
 
 # raasta_heightfield_mark_walkable_from_triangles, where a slope that can be walked need come no nearer to the top of a
 # span than `max_climb`, unless the top is that of a ceiling. What is above it is then a step, a curb or the riser of a
-# stair that shares the cell, and no higher than one can climb. The bake uses this one; 1.1.0 has the other.
+# stair that shares the cell, and no higher than one can climb. A slope too steep to walk counts as such a step in every
+# cell that has a floor too, beside the slope or less than two voxels below it. So where one more step leads from there
+# to its top it is walked over, at most twice `max_climb` high. The bake uses this one; 1.1.0 has the other.
 #must_use
 fn raasta_heightfield_mark_walkable_from_triangles_climb(h: *RaastaHeightfield, triangles, n, max_slope: f32,
   max_climb: f32, err: *RaastaError): i64 {
@@ -803,6 +827,14 @@ fn raasta_heightfield_mark_walkable_from_triangles(h: *RaastaHeightfield, triang
 
 # Takes from the spans that can be walked those with less air above them than `agent_height`, up to the next span in
 # their column. The last one always has enough. A NaN changes nothing. Returns RAASTA_ERR_NONE.
+#
+# The air goes from the exact top of the one to the lower edge of the voxel in which the next one begins. So between two
+# spans too little is never let through. Just enough will do where what hangs over the floor is on a voxel's edge, and
+# elsewhere up to a voxel more may be asked for: on an edge too farther than some 700 voxels from a height of 0, where
+# the f32s of a scene can be off by more than a 10⁻⁴th of a voxel.
+#
+# What hangs no more than a voxel above a floor is one span with it, and there is no air to count. A floor under a sheet
+# that hangs so low stays ground, however high the agent is.
 fn raasta_heightfield_filter_clearance(h: *RaastaHeightfield, agent_height: f32): i64 {
     var need: f64 = agent_height;
     var height: f64 = h.cell_height;
@@ -812,7 +844,7 @@ fn raasta_heightfield_filter_clearance(h: *RaastaHeightfield, agent_height: f32)
         for (var k = 0; k + 1 < c.len; k += 1) {
             var s: *RaastaHeightSpan = _raasta_heightfield_span(h, c, k);
             var above: *RaastaHeightSpan = _raasta_heightfield_span(h, c, k + 1);
-            var air: f64 = f64_from(above.min_y - s.max_y);
+            var air: f64 = f64_from(above.min_y) - s.top;
             if (air < need) { s.walkable = 0; }
         }
     }
@@ -977,7 +1009,9 @@ fn _raasta_disc_near(x, z, reach: f64): i64 {
 # Takes the ground from every column that an agent of `agent_radius` cannot stand in: one nearer than that, from square
 # to square, to a column that is off the heightfield or has no ground, or that he does not reach over columns as near by
 # steps of at most `max_climb`. So he keeps clear of boxes, of their edges when he is on top, and of cliffs. The ground
-# of a column is its lowest span that can be walked, as it is in the bake.
+# of a column is its lowest span that can be walked, as it is in the bake. A cell that a floor covers in part has ground
+# all over, so along the edge of a drop up to a cell of the radius is lost, and more in the corners of a hole; and a gap
+# that no whole cell fits into does not count. RaastaHeightfieldConfig says what else is lost.
 #
 # A radius that is a NaN or not above 0 takes nothing. RAASTA_ERR_OUT_OF_MEMORY leaves `h` as it was.
 #must_use

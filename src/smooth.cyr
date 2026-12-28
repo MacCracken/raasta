@@ -103,15 +103,28 @@ fn raasta_funnel_smooth(points, n, out: *RaastaBuf, err: *RaastaError): i64 {
 # ── portals ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 # Makes `p` the whole of a border, whatever corners lie along it, from its parts in `parts`, as _raasta_border_parts
-# finds them for a polygon that is wound the way `way`. There is one part at least.
+# finds them for a polygon that is wound the way `way`. There is one part at least. The border runs as the longest one
+# does: a short end of a needle can be a part too, and lies across.
 fn _raasta_portal_over(p: *RaastaPortal, parts: *RaastaBuf, way): i64 {
     var one: *RaastaBorder = _raasta_border_at(parts.ptr);
     var first: *HVec2f = _raasta_border_a(one);
     var last: *HVec2f = _raasta_border_b(one);
-    var dx: f64 = _raasta_along(last, 0) - _raasta_along(first, 0);
-    var dy: f64 = _raasta_along(last, 1) - _raasta_along(first, 1);
+    var from: *HVec2f = first;
+    var to: *HVec2f = last;
+    var most: f64 = _raasta_vec2_gap2(first, last);
+    for (var i = 1; i < parts.len; i += 1) {
+        var other: *RaastaBorder = _raasta_border_at(parts.ptr + i * sizeof(RaastaBorder));
+        var long: f64 = _raasta_vec2_gap2(_raasta_border_a(other), _raasta_border_b(other));
+        if (long > most) {
+            most = long;
+            from = _raasta_border_a(other);
+            to = _raasta_border_b(other);
+        }
+    }
+    var dx: f64 = _raasta_along(to, 0) - _raasta_along(from, 0);
+    var dy: f64 = _raasta_along(to, 1) - _raasta_along(from, 1);
     var turn = f64_abs(dx) < f64_abs(dy);
-    if (_raasta_along(last, turn) <= _raasta_along(first, turn)) { turn = turn + 2; }
+    if (_raasta_along(to, turn) <= _raasta_along(from, turn)) { turn = turn + 2; }
     for (var k = 1; k < parts.len; k += 1) {
         var more: *RaastaBorder = _raasta_border_at(parts.ptr + k * sizeof(RaastaBorder));
         var a: *HVec2f = _raasta_border_a(more);
@@ -139,6 +152,71 @@ fn _raasta_portal_way(m: *RaastaNavMesh, id): i64 {
     return _raasta_poly_way(p.vertices.ptr, p.vertices.len);
 }
 
+# Whether the polygon `p` lists `id`.
+#must_use
+fn _raasta_portal_listed(p: *RaastaNavPoly, id): i64 {
+    for (var k = 0; k < p.neighbors.len; k += 1) {
+        if (load64(p.neighbors.ptr + 8 * k) == id) { return 1; }
+    }
+    return 0;
+}
+
+# How far apart two pieces that erosion joins can be, in a mesh no coordinate of which is larger than `far`. It keeps
+# nothing that is thinner than its hair, which is 2^-21 of `far`, and either piece can have lost such a strip, with a
+# sliver as thin between them: three hairs. Three slivers side by side are as wide, and a longer row can be wider.
+#must_use
+fn _raasta_portal_most(far: f64): f64 {
+    return 3.0 * (4.0 * _RAASTA_F32_EPSILON * far);                           # lit: as _raasta_erosion_run has it
+}
+
+# The largest coordinate of `m`, without the polygons that have a corner which is not finite.
+#must_use
+fn _raasta_portal_far(m: *RaastaNavMesh): f64 {
+    var far: f64 = 0.0;
+    for (var k = 0; k < m.polys.len; k += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+        if (_raasta_all_finite(p.vertices.ptr, p.vertices.len) == 0) { continue; }
+        far = _raasta_farthest(p.vertices.ptr, p.vertices.len, far);
+    }
+    return far;
+}
+
+# Makes `parts`, which is empty, the border of two polygons of `m` of which the first lists the second, and that are too
+# far apart to have one, as pieces of an eroded mesh can be; `turned` is 1 when they are wound differently.
+#
+# They may be as far apart as _raasta_portal_most has it for the largest coordinate of the two, and by three times
+# 0.0001 at least, which is a hair in a mesh whose corners do not meet. A border has to be longer than its sides may be
+# apart: where there is none for all that is allowed, the door can be a short one, and then the sides that are nearest
+# to each other are asked for alone.
+#
+# A sliver that reaches far out is dropped by its farthest corner, and a loose mesh has one hair for all of it: so where
+# the two are farther apart than that, it is held against the largest coordinate of `m`. Then sides up to three times as
+# far apart as the nearest ones count, and no others, for the hair of a mesh that reaches far out is no small thing
+# beside its middle. `whole` holds that coordinate, or less than 0 as long as nobody has looked for it.
+#must_use
+fn _raasta_portal_past(m: *RaastaNavMesh, one: *RaastaNavPoly, two: *RaastaNavPoly, turned, whole: *f64,
+  parts: *RaastaBuf): i64 {
+    var a = one.vertices.ptr;
+    var b = two.vertices.ptr;
+    var far: f64 = _raasta_farthest(b, two.vertices.len, _raasta_farthest(a, one.vertices.len, 0.0));
+    var most: f64 = _raasta_max(_raasta_portal_most(far), 3.0 * _RAASTA_BORDER_NEAR);         # lit: three hairs too
+    var e = _raasta_border_parts_near(a, one.vertices.len, b, two.vertices.len, turned, 0, most, parts);
+    if (e != RAASTA_ERR_NONE || parts.len > 0) { return e; }
+    var gap: f64 = _raasta_border_gap(a, one.vertices.len, b, two.vertices.len, turned);
+    if (gap > most) {
+        far = *whole;
+        if (far < 0.0) {
+            far = _raasta_portal_far(m);
+            *whole = far;
+        }
+        most = _raasta_min(_raasta_portal_most(far), 3.0 * gap);              # lit: as above
+        if (gap > most) { return RAASTA_ERR_NONE; }
+        e = _raasta_border_parts_near(a, one.vertices.len, b, two.vertices.len, turned, 0, most, parts);
+        if (e != RAASTA_ERR_NONE || parts.len > 0) { return e; }
+    }
+    return _raasta_border_parts_near(a, one.vertices.len, b, two.vertices.len, turned, 0, gap, parts);
+}
+
 # Makes `portals`, which is empty, those of raasta_extract_portals, with `parts` for its work.
 #must_use
 fn _raasta_portals_find(m: *RaastaNavMesh, path, n, start: *HVec2f, goal: *HVec2f, portals: *RaastaBuf,
@@ -149,6 +227,7 @@ fn _raasta_portals_find(m: *RaastaNavMesh, path, n, start: *HVec2f, goal: *HVec2
     var p: *RaastaPortal = _raasta_portal_at(portals.ptr);
     p.left = *start;
     p.right = *start;
+    var whole: f64 = -1.0;                     # lit: not looked for yet
     var way = 0;
     if (n > 1) { way = _raasta_portal_way(m, load64(path)); }
     for (var k = 1; k < n; k += 1) {
@@ -159,6 +238,9 @@ fn _raasta_portals_find(m: *RaastaNavMesh, path, n, start: *HVec2f, goal: *HVec2
         parts.len = 0;
         e = _raasta_border_parts(one.vertices.ptr, one.vertices.len, two.vertices.ptr, two.vertices.len, way != next, 0,
           parts);
+        if (e == RAASTA_ERR_NONE && parts.len == 0 && _raasta_portal_listed(one, load64(path + 8 * k)) == 1) {
+            e = _raasta_portal_past(m, one, two, way != next, &whole, parts);
+        }
         if (e != RAASTA_ERR_NONE || parts.len == 0) { return e; }
         _raasta_portal_over(_raasta_portal_at(portals.ptr + k * sizeof(RaastaPortal)), parts, way);
         way = next;
@@ -174,6 +256,23 @@ fn _raasta_portals_find(m: *RaastaNavMesh, path, n, start: *HVec2f, goal: *HVec2
 # `path`: first a portal of no width at `start`, then one between each two polygons, and last one of no width at `goal`.
 # There is none at all for an empty path, or when two polygons that follow each other have no border: neither has one
 # that is not in `m`, has no area, or has a corner that is not finite.
+#
+# Two polygons have a border where their sides are no farther apart than 0.0001, or than 2^-22 of the largest coordinate
+# when that is more. Pieces that raasta_erode_navmesh has joined over a sliver can be farther apart, when either has
+# lost a strip that was too thin to keep and the sliver lay between them. So where the first one lists the second, they
+# have a border also where they are up to 0.0003 apart, or 3 * 2^-21 of the largest coordinate, and that over a longer
+# part than they are apart. It is the largest coordinate of the two; or when they are farther apart than that, of all of
+# `m`, as a sliver that reaches far out can be that wide near the origin too. The ends of a portal are corners of the
+# two, so a string through it leaves them by less than one and a half times what they may be apart.
+#
+# There is still none where the two are farther apart: past a row of slivers that are wider together, or past one that
+# reached farther out than all that is left of the mesh; and for a radius of a few times 2^-21 of the largest coordinate
+# also where erosion has joined pieces past a strip beside the sliver that it kept. Nor is there one at an off-mesh link
+# between polygons that do not list each other.
+#
+# Nothing in an eroded mesh tells a thin wall from the door beside it. Where a wall between two pieces that list each
+# other and twice the radius are less than 3 * 2^-21 of the largest coordinate together, the portal spans the wall too.
+# That takes a radius below 3 * 2^-22 of the largest coordinate, as 0.3 is beyond 420,000.
 #
 # RAASTA_ERR_INVALID_PARAMETER for a negative `n`, and RAASTA_ERR_OUT_OF_MEMORY, leave `out` as it was.
 #must_use
@@ -201,54 +300,487 @@ fn raasta_extract_portals(m: *RaastaNavMesh, path, n, start: *HVec2f, goal: *HVe
 
 # ── a string ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
+# Of three points on one line, 1 when `p` and `q` lie on the same side of `o`, -1 when it is between them, and 0 when it
+# is one of them. The sign is exact: no part of the sum is above 0 and another below it. For points that are only within
+# a hair of one line it can be any when one of them is that near to `o`.
+#must_use
+fn _raasta_funnel_side(o: *HVec2f, p: *HVec2f, q: *HVec2f): i64 {
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var px: f64 = p.x;
+    var py: f64 = p.y;
+    var qx: f64 = q.x;
+    var qy: f64 = q.y;
+    var along: f64 = (px - ox) * (qx - ox) + (py - oy) * (qy - oy);
+    if (along > 0.0) { return 1; }
+    if (along < 0.0) { return -1; }
+    return 0;
+}
+
+# Whether `p` is nearer to `o` than `q`. The sign is exact for two points ahead on one line, for no part of the sum is
+# above 0 then and another below it; and right for points that are a hair off one, also when `p` is that near to `o`.
+#must_use
+fn _raasta_funnel_nearer(o: *HVec2f, p: *HVec2f, q: *HVec2f): i64 {
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var px: f64 = p.x;
+    var py: f64 = p.y;
+    var qx: f64 = q.x;
+    var qy: f64 = q.y;
+    return (qx - px) * ((qx - ox) + (px - ox)) + (qy - py) * ((qy - oy) + (py - oy)) > 0.0;
+}
+
+# The `n` portals at `portals` that a funnel goes through, and what its signs need to know of them: the largest size of
+# a coordinate, how far apart the borders of polygons may be there, and what _raasta_funnel_hair2 says, which is below 0
+# until a sign asks for it.
+struct RaastaFunnel { portals; n; far: f64; slack: f64; hair2: f64; }
+
+# The bits of the largest size among the coordinates of the `n` HVec2f records at `points`, as an f32. They are in the
+# order of the sizes, and those of an infinity and of a NaN come behind all others.
+#must_use
+fn _raasta_most_bits(points, n): i64 {
+    var most = 0;
+    for (var k = 0; k < n; k += 1) {
+        var both = load64(points + k * sizeof(HVec2f)) & 0x7FFFFFFF7FFFFFFF;
+        var high = both >> 32;
+        both = both & 0xFFFFFFFF;
+        if (both > most) { most = both; }
+        if (high > most) { most = high; }
+    }
+    return most;
+}
+
+# When `q` is to the right of the way from `o` to `p`, where it must not be: the larger of `most` and the square of how
+# far the three points are off one line, as _raasta_funnel_near sees it from the one of them that sees the most. But
+# `most` alone when that square is above `allowed`, and when `q` is where it may be.
+#must_use
+fn _raasta_funnel_behind(o: *HVec2f, p: *HVec2f, q: *HVec2f, allowed: f64, most: f64): f64 {
+    if (_raasta_turn(o, p, q) >= 0) { return most; }
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var px: f64 = p.x;
+    var py: f64 = p.y;
+    var qx: f64 = q.x;
+    var qy: f64 = q.y;
+    var dx: f64 = qx - px;
+    var dy: f64 = qy - py;
+    px = px - ox;
+    py = py - oy;
+    qx = qx - ox;
+    qy = qy - oy;
+    var one: f64 = px * px + py * py;
+    var two: f64 = qx * qx + qy * qy;
+    var three: f64 = dx * dx + dy * dy;
+    var off: f64 = px * qy - py * qx;
+    off = off * off / _raasta_max(_raasta_min(one, two), _raasta_min(_raasta_max(one, two), three));
+    if (off > allowed) { return most; }
+    return _raasta_max(most, off);
+}
+
+# Whether the portal from `a` to `b` is clearly beyond the one from `l` to `r`, and that one before it; 0 tells nothing.
+#
+# With u from l to r, v from a to b and w from l to a, the turns that tell it are u x w for a and u x w + u x v for b,
+# seen from the first portal, and v x w for l and v x w + u x v for r, seen from the second. For two portals that share
+# an end two turns are 0, and the others are one and the same.
+#must_use
+fn _raasta_funnel_ahead(l: *HVec2f, r: *HVec2f, a: *HVec2f, b: *HVec2f): i64 {
+    var lx: f64 = l.x;
+    var ly: f64 = l.y;
+    var rx: f64 = r.x;
+    var ry: f64 = r.y;
+    var ax: f64 = a.x;
+    var ay: f64 = a.y;
+    var bx: f64 = b.x;
+    var by: f64 = b.y;
+    var u: f64 = (rx - lx) * (ay - ly);        # one part of u x w, and so on
+    var v: f64 = (ry - ly) * (ax - lx);
+    var uw: f64 = u - v;
+    var sum: f64 = f64_abs(u) + f64_abs(v);
+    u = (bx - ax) * (ay - ly);
+    v = (by - ay) * (ax - lx);
+    var vw: f64 = u - v;
+    sum = sum + f64_abs(u) + f64_abs(v);
+    u = (rx - lx) * (by - ay);
+    v = (ry - ly) * (bx - ax);
+    var uv: f64 = u - v;
+    sum = sum + f64_abs(u) + f64_abs(v);
+    var least: f64 = uv;
+    if (ax != lx || ay != ly) {
+        least = uw;
+        if (bx != rx || by != ry) {
+            if (vw < uw) { least = vw; }
+            if (uv < 0.0) { least = least + uv; }
+        }
+    }
+    return least > f64_add(4.0 * _RAASTA_SIDE_ROUNDING * sum, F64_TINY);     # lit: four of these errors add up at most
+}
+
+# The square of the hair: of how far off a line of the funnel a point may be and still count as on it. It is 0 for a way
+# that does not turn back.
+#
+# Rounding, or a gap between polygons, can put an end of a portal a little behind the portal before it, or beyond the
+# next one, and so turn the way back. The hair is 64 times the most that an end is off so, for the others can be off by
+# more than the ones that show it; but at least what rounding to f32 can make, and at most what the borders of polygons
+# may be apart. Where an end is farther off than that the way really turns back, and it does not count.
+#must_use
+fn _raasta_funnel_hair2(f: *RaastaFunnel): f64 {
+    var allowed: f64 = f.slack * f.slack;
+    var most: f64 = -1.0;                      # lit: below every square: no end is off yet
+    for (var i = 1; i < f.n; i += 1) {
+        var p: *RaastaPortal = _raasta_portal_at(f.portals + (i - 1) * sizeof(RaastaPortal));
+        var l: *HVec2f = _raasta_portal_left(p);
+        var r: *HVec2f = _raasta_portal_right(p);
+        p = _raasta_portal_at(f.portals + i * sizeof(RaastaPortal));
+        var a: *HVec2f = _raasta_portal_left(p);
+        var b: *HVec2f = _raasta_portal_right(p);
+        if (_raasta_funnel_ahead(l, r, a, b) == 1) { continue; }
+        most = _raasta_funnel_behind(l, r, a, allowed, most);
+        most = _raasta_funnel_behind(l, r, b, allowed, most);
+        most = _raasta_funnel_behind(b, a, l, allowed, most);
+        most = _raasta_funnel_behind(b, a, r, allowed, most);
+    }
+    if (most < 0.0) { return 0.0; }
+    var least: f64 = 2.0 * _RAASTA_F32_EPSILON * f.far;
+    return _raasta_min(allowed, _raasta_max(least * least, 4096.0 * most));  # lit: the square of the 64 above
+}
+
+# _raasta_turn from `o` for the points `p` and `q`, but 0 when the nearer of the two is within the hair of the line from
+# `o` through the other. The hair is never more than the slack, so that beyond that the sign is clear; and the slack is
+# far more than f64 can be off by.
+#must_use
+fn _raasta_funnel_turn(f: *RaastaFunnel, o: *HVec2f, p: *HVec2f, q: *HVec2f): i64 {
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var px: f64 = p.x;
+    var py: f64 = p.y;
+    var qx: f64 = q.x;
+    var qy: f64 = q.y;
+    px = px - ox;
+    py = py - oy;
+    qx = qx - ox;
+    qy = qy - oy;
+    var off: f64 = px * qy - py * qx;
+    var most: f64 = f.slack * (f64_abs(px) + f64_abs(py) + f64_abs(qx) + f64_abs(qy));
+    if (off > most) { return 1; }
+    if (off < -most) { return -1; }
+    return _raasta_funnel_near(f, o, p, q);
+}
+
+# _raasta_funnel_turn for points of which one is near the line through the other. The hair is 0, or far more than f64
+# can be off by: only a way without one needs the exact sign.
+#must_use
+fn _raasta_funnel_near(f: *RaastaFunnel, o: *HVec2f, p: *HVec2f, q: *HVec2f): i64 {
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var px: f64 = p.x;
+    var py: f64 = p.y;
+    var qx: f64 = q.x;
+    var qy: f64 = q.y;
+    if ((ox == px && px == qx) || (oy == py && py == qy) || (px == qx && py == qy)) { return 0; }
+    if (f.hair2 <= 0.0) {
+        var way = _raasta_side(ox, oy, px, py, qx, qy);
+        if (way == 0 || f.hair2 == 0.0) { return way; }
+        f.hair2 = _raasta_funnel_hair2(f);
+        if (f.hair2 == 0.0) { return way; }
+    }
+    px = px - ox;
+    py = py - oy;
+    qx = qx - ox;
+    qy = qy - oy;
+    var off: f64 = px * qy - py * qx;
+    if (off * off <= f.hair2 * _raasta_max(px * px + py * py, qx * qx + qy * qy)) { return 0; }
+    if (off > 0.0) { return 1; }
+    return -1;
+}
+
+# The square of the hair, worked out when it is first asked for.
+#must_use
+fn _raasta_funnel_hair(f: *RaastaFunnel): f64 {
+    if (f.hair2 < 0.0) { f.hair2 = _raasta_funnel_hair2(f); }
+    return f.hair2;
+}
+
+# Whether `p`, which is another point than `o`, is no farther from it than the hair: a string that is at `o` is there
+# too.
+#must_use
+fn _raasta_funnel_near_to(f: *RaastaFunnel, o: *HVec2f, p: *HVec2f): i64 {
+    var off: f64 = _raasta_vec2_gap2(p, o);
+    if (off > f.slack * f.slack) { return 0; }
+    return off <= _raasta_funnel_hair(f);
+}
+
+# Whether the portal `g` comes to within the distance of `o` that has the square `off2`.
+#must_use
+fn _raasta_funnel_comes(o: *HVec2f, g: *RaastaPortal, off2: f64): i64 {
+    var p: *HVec2f = _raasta_portal_left(g);
+    var q: *HVec2f = _raasta_portal_right(g);
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var px: f64 = p.x;
+    var py: f64 = p.y;
+    var qx: f64 = q.x;
+    var qy: f64 = q.y;
+    var dx: f64 = qx - px;
+    var dy: f64 = qy - py;
+    px = px - ox;
+    py = py - oy;
+    var on: f64 = -(px * dx + py * dy);
+    var size: f64 = dx * dx + dy * dy;
+    if (on > 0.0) {
+        if (on < size) {
+            var off: f64 = px * dy - py * dx;
+            return off * off <= off2 * size;
+        }
+        px = qx - ox;
+        py = qy - oy;
+    }
+    return px * px + py * py <= off2;
+}
+
+# Whether a string that goes from `o` straight to `p` leaves the portal `g` out. `p` is an end of a later portal, on one
+# line with an end of `g`: it does when `p` is nearer than both ends of `g` and does not come to it, nor the way there
+# cross it. A way without a hair has none such. Within two hairs is near enough: one for the line, and one for what the
+# way turns back by.
+#must_use
+fn _raasta_funnel_leaves(f: *RaastaFunnel, o: *HVec2f, p: *HVec2f, g: *RaastaPortal): i64 {
+    var l: *HVec2f = _raasta_portal_left(g);
+    var r: *HVec2f = _raasta_portal_right(g);
+    if (_raasta_funnel_nearer(o, p, l) == 0 || _raasta_funnel_nearer(o, p, r) == 0) { return 0; }
+    if (_raasta_funnel_hair(f) <= 0.0) { return 0; }
+    if (_raasta_funnel_comes(p, g, 4.0 * f.hair2) == 1) { return 0; }        # lit: the square of two hairs
+    return _raasta_turn(l, r, p) < 0 || _raasta_turn(o, p, l) < 0 || _raasta_turn(o, p, r) > 0;
+}
+
+# Whether `p`, a new end of one side of the funnel, is wider than `end`, the last one of that side, with which it is on
+# one line only because of the hair. The last one stays then, for else the hairs would add up from portal to portal.
+# `wide` is the turn from `end` to what is wider.
+#must_use
+fn _raasta_funnel_wider(apex: *HVec2f, end: *HVec2f, p: *HVec2f, wide): i64 {
+    if (_raasta_funnel_side(apex, end, p) != 1) { return 0; }
+    return _raasta_turn(apex, end, p) == wide;
+}
+
+# Whether `p` and `q` lie on one line from `o`, on the same side of it.
+#must_use
+fn _raasta_funnel_flat(f: *RaastaFunnel, o: *HVec2f, p: *HVec2f, q: *HVec2f): i64 {
+    if (_raasta_funnel_side(o, p, q) != 1) { return 0; }
+    return _raasta_funnel_turn(f, o, p, q) == 0;
+}
+
+# What the portal `g` from `l` to `r`, the first one behind a bend at `o`, makes of the funnel: 0 when it opens it, 1
+# when both ends lie ahead on one line, and 2 when the string is there already: between the ends, to within the hair.
+# From an end of the portal itself the funnel opens like any other.
+#
+# On a way with a hair the ends also count as on one line when the portal is seen from behind by up to two hairs: one
+# that the string may be short of the portal before it, and one that the way turns back by.
+#must_use
+fn _raasta_funnel_opens(f: *RaastaFunnel, o: *HVec2f, l: *HVec2f, r: *HVec2f, g: *RaastaPortal): i64 {
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var px: f64 = l.x;
+    var py: f64 = l.y;
+    var qx: f64 = r.x;
+    var qy: f64 = r.y;
+    px = px - ox;
+    py = py - oy;
+    qx = qx - ox;
+    qy = qy - oy;
+    # As in _raasta_funnel_turn: farther off its line than any hair.
+    if (qx * py - qy * px > f.slack * (f64_abs(px) + f64_abs(py) + f64_abs(qx) + f64_abs(qy))) { return 0; }
+    if (_raasta_funnel_side(o, l, r) == 1) {
+        var way = _raasta_funnel_turn(f, o, r, l);
+        if (way == 0) { return 1; }
+        if (way > 0) { return 0; }
+        var off: f64 = qx * py - qy * px;
+        var size: f64 = 4.0 * _raasta_max(px * px + py * py, qx * qx + qy * qy);         # lit: the square of two hairs
+        if (off * off > f.slack * f.slack * size || _raasta_funnel_hair(f) <= 0.0) { return 0; }
+        return off * off <= f.hair2 * size;
+    }
+    if (_raasta_vec2_same(o, l) == 1 || _raasta_vec2_same(o, r) == 1) { return 0; }
+    if (_raasta_funnel_comes(o, g, f.slack * f.slack) == 0 || _raasta_funnel_hair(f) <= 0.0) { return 0; }
+    return 2 * _raasta_funnel_comes(o, g, f.hair2);
+}
+
+# Whether `p`, a new end of one side of the funnel from `apex` to `left` and `right`, has come over to the other side,
+# which ends at `end` and on whose line it lies. It has when that end is the apex: the string is at a corner, portal
+# after portal. It has not when both lie ahead, nor when the funnel is half a turn wide: from between the ends of a
+# portal every way along its line is open.
+#
+# On a way with a hair an end can lie on that line by less than a hair without having come over. So it only has there at
+# the apex itself.
+#must_use
+fn _raasta_funnel_meets(f: *RaastaFunnel, apex: *HVec2f, left: *HVec2f, right: *HVec2f, end: *HVec2f,
+  p: *HVec2f): i64 {
+    if (_raasta_vec2_same(apex, end) == 1) { return 1; }
+    if (_raasta_funnel_side(apex, end, p) == 1) { return 0; }
+    if (_raasta_funnel_turn(f, apex, left, right) == 0) { return 0; }
+    return _raasta_funnel_hair(f) <= 0.0;
+}
+
+# Whether the way straight from `p` to `q`, which has the left end of the portal `g` on its right, passes that by.
+#must_use
+fn _raasta_funnel_misses(p: *HVec2f, q: *HVec2f, g: *RaastaPortal): i64 {
+    var l: *HVec2f = _raasta_portal_left(g);
+    var r: *HVec2f = _raasta_portal_right(g);
+    if (_raasta_turn(p, q, r) < 0) { return 1; }
+    return _raasta_turn(l, r, p) * _raasta_turn(l, r, q) > 0;
+}
+
 # Makes `path`, a buffer of HVec2f, the shortest string through the `n` portals at `portals`, by Mononen's funnel: from
 # the first one's left end to the last one's, with the ends of others where it bends. There is none without portals, or
 # when one is not finite. RAASTA_ERR_OUT_OF_MEMORY leaves `path` as it was.
+#
+# The way must not turn back through a portal: what comes behind one has to lie beyond it. On a way that a search over a
+# mesh finds it does, but for a hair where rounding, or a gap between polygons, has moved a corner. On such a way what
+# is within a hair of a line counts as on it (_raasta_funnel_hair2), and the string can pass a portal by about as much,
+# which is at most what the borders of polygons may be apart; it does not add up from portal to portal. On all others
+# the signs are exact. Where a way turns back by more, the string can be longer than the shortest, or pass a portal by.
+# So it can on a way with a hair where rooms are only a few hairs wide, and where it runs along a wall only a few hairs
+# off: then it can be longer by some hairs, or leave out a door in that wall.
+#
+# When both ends of the funnel lie ahead on one line, it has no width, and the string runs along to the nearer of them.
+# So it turns at the near end of a door in the wall that it follows, however wide the door is.
+#
+# The last portal can have a width too. The goal is its left end then, and can lie to the left of the funnel: the string
+# turns on its last leg as well, where it would pass a portal by.
+#
+# Behind each bend it looks at the portals from there on once more. A string that bends at each of `n` portals, all of
+# them in sight from the first, as on a long gentle curve, so takes n * n / 2 steps.
 #must_use
 fn _raasta_funnel(portals, n, path: *RaastaBuf): i64 {
-    var e = _raasta_buf_reserve(path, n + 1, sizeof(HVec2f));                 # each portal has one bend at most
+    # At most the first portal's left end, a bend at each portal, the first and the last among them, and the last one's
+    # left end.
+    var e = _raasta_buf_reserve(path, n + 2, sizeof(HVec2f));
     if (e != RAASTA_ERR_NONE) { return e; }
     path.len = 0;
-    if (n == 0 || _raasta_all_finite(portals, 2 * n) == 0) { return e; }
+    var bits = _raasta_most_bits(portals, 2 * n);
+    if (n == 0 || bits >= _RAASTA_F32_EXPONENT) { return e; }
+    var far: f32 = load32(&bits);
+    var f: RaastaFunnel;
+    f.portals = portals;
+    f.n = n;
+    f.far = far;
+    f.slack = _raasta_border_slack(f.far);
+    f.hair2 = -1.0;                            # lit: below 0, for no sign has asked yet
     var from: *RaastaPortal = _raasta_portal_at(portals);
     var apex: *HVec2f = _raasta_portal_left(from);
     var left: *HVec2f = apex;
     var right: *HVec2f = _raasta_portal_right(from);
-    var left_at = 0;
+    var left_at = 0;                           # the portal of each end, and the first one with an end on the same line
     var right_at = 0;
+    var left_from = 0;
+    var right_from = 0;
+    var thin = 0;                              # 1 when both ends lie ahead on one line
+    if (_raasta_vec2_same(apex, right) == 1) { right = apex; }
     _raasta_funnel_put(path, apex);
+    var last: *RaastaPortal = _raasta_portal_at(portals + (n - 1) * sizeof(RaastaPortal));
     var i = 1;
     while (i < n) {
         var p: *RaastaPortal = _raasta_portal_at(portals + i * sizeof(RaastaPortal));
         var l: *HVec2f = _raasta_portal_left(p);
         var r: *HVec2f = _raasta_portal_right(p);
-        if (_raasta_turn(apex, right, r) >= 0) {                              # no wider on the right
-            if (_raasta_vec2_same(apex, right) == 0 && _raasta_turn(apex, left, r) >= 0) {
-                _raasta_funnel_put(path, left);                               # it has crossed the left: turn there
+        if (left == apex && right == apex) {   # behind a bend
+            thin = _raasta_funnel_opens(&f, apex, l, r, p);
+            if (thin == 2) {
+                i = i + 1;
+                continue;
+            }
+            left = l;
+            right = r;
+            left_at = i;
+            right_at = i;
+            left_from = i;
+            right_from = i;
+        } else {
+            var side = _raasta_funnel_turn(&f, apex, right, r);
+            if (side >= 0) {                   # no wider on the right
+                if (_raasta_vec2_same(apex, right) == 1) {
+                    thin = _raasta_funnel_flat(&f, apex, left, r);
+                } else {
+                    var over = _raasta_funnel_turn(&f, apex, left, r);
+                    if (over >= 0) {
+                        if (over > 0 || _raasta_funnel_meets(&f, apex, left, right, left, r) == 1) {
+                            _raasta_funnel_put(path, left);                   # it has crossed the left: turn there
+                            apex = left;
+                            right = left;
+                            right_at = left_at;
+                            i = left_at + 1;
+                            continue;
+                        }
+                        thin = _raasta_funnel_side(apex, left, r) == 1;
+                    }
+                }
+                if (side > 0) { right_from = i; }
+                if (side > 0 || f.hair2 <= 0.0 || _raasta_funnel_wider(apex, right, r, -1) == 0) {
+                    right = r;
+                    right_at = i;
+                }
+            }
+            if (thin == 0) { side = _raasta_funnel_turn(&f, apex, left, l); }
+            if (thin == 0 && side <= 0) {
+                if (_raasta_vec2_same(apex, left) == 1) {
+                    thin = _raasta_funnel_flat(&f, apex, right, l);
+                } else {
+                    var under = _raasta_funnel_turn(&f, apex, right, l);
+                    if (under <= 0) {
+                        if (under < 0 || _raasta_funnel_meets(&f, apex, left, right, right, l) == 1) {
+                            _raasta_funnel_put(path, right);
+                            apex = right;
+                            left = right;
+                            left_at = right_at;
+                            i = right_at + 1;
+                            continue;
+                        }
+                        thin = _raasta_funnel_side(apex, right, l) == 1;
+                    }
+                }
+                if (side < 0) { left_from = i; }
+                if (side < 0 || f.hair2 <= 0.0 || _raasta_funnel_wider(apex, left, l, 1) == 0) {
+                    left = l;
+                    left_at = i;
+                }
+            }
+        }
+        if (thin == 1) {                       # every way on goes by the nearer of them
+            if (_raasta_funnel_nearer(apex, left, right) == 1) {
+                right = left;
+                right_at = left_at;
+            }
+            # But first by the portal at which the line began, when that would be left out.
+            if (right_from > left_from) { right_from = left_from; }
+            if (right_at > right_from) {
+                var first: *RaastaPortal = _raasta_portal_at(portals + right_from * sizeof(RaastaPortal));
+                if (_raasta_funnel_leaves(&f, apex, right, first) == 1) {
+                    right = _raasta_portal_right(first);
+                    right_at = right_from;
+                    if (_raasta_funnel_nearer(apex, _raasta_portal_left(first), right) == 1) {
+                        right = _raasta_portal_left(first);
+                    }
+                }
+            }
+            if (_raasta_funnel_near_to(&f, apex, right) == 0) {
+                _raasta_funnel_put(path, right);
+                apex = right;
+            }
+            left = apex;
+            right = apex;
+            left_at = right_at;
+            i = right_at;
+            thin = 0;
+        }
+        i = i + 1;
+        # The goal lies to the left of the funnel, and no portal comes behind it at which the string would turn.
+        if (i == n && left_at < n - 1) {
+            var held: *RaastaPortal = _raasta_portal_at(portals + left_at * sizeof(RaastaPortal));
+            if (_raasta_funnel_misses(apex, _raasta_portal_left(last), held) == 1) {
+                _raasta_funnel_put(path, left);
                 apex = left;
                 right = left;
                 right_at = left_at;
                 i = left_at + 1;
-                continue;
             }
-            right = r;
-            right_at = i;
         }
-        if (_raasta_turn(apex, left, l) <= 0) {
-            if (_raasta_vec2_same(apex, left) == 0 && _raasta_turn(apex, right, l) <= 0) {
-                _raasta_funnel_put(path, right);
-                apex = right;
-                left = right;
-                left_at = right_at;
-                i = right_at + 1;
-                continue;
-            }
-            left = l;
-            left_at = i;
-        }
-        i = i + 1;
     }
-    var last: *RaastaPortal = _raasta_portal_at(portals + (n - 1) * sizeof(RaastaPortal));
     _raasta_funnel_put(path, _raasta_portal_left(last));
     return e;
 }

@@ -348,6 +348,75 @@ fn blanks() {
     return 0;
 }
 
+# Whether nothing was written but (0, 0), and fills the answer with something else for the next.
+fn none_given(): i64 {
+    var none = vx() == 0.0 && vy() == 0.0;
+    raasta_steer_output_new(out, 7.0, 7.0);
+    return none;
+}
+
+# Places and velocities that are not finite.
+fn nowhere() {
+    test_group("a place or a velocity that is not finite gives no velocity");
+    var here = at(0.0, 0.0);
+    var there = at(3.0, 4.0);
+    raasta_steer_output_new(out, 7.0, 7.0);
+    for (var k = 0; k < 6; k += 1) {
+        var x: f64 = F64_NAN;
+        if ((k >> 1) == 1) { x = F64_INFINITY; }
+        if ((k >> 1) == 2) { x = -F64_INFINITY; }
+        var y: f64 = 1.0;
+        if ((k & 1) == 1) {
+            y = x;
+            x = 1.0;
+        }
+        var odd = at(x, y);
+        for (var kind = 0; kind < 3; kind += 1) {
+            go(kind, 3.0, 4.0, 2.0, x, y, 5.0);
+            assert_eq(none_given(), 1, "from nowhere");
+            go(kind, x, y, 2.0, 0.0, 0.0, 5.0);
+            assert_eq(none_given(), 1, "to nowhere");
+        }
+        raasta_pursuit(odd, there, here, 5.0, out);
+        var given = none_given();
+        raasta_pursuit(here, odd, there, 5.0, out);
+        given = given & none_given();
+        raasta_pursuit(here, there, odd, 5.0, out);
+        given = given & none_given();
+        raasta_evade(here, there, odd, 5.0, out);
+        assert_eq(given & none_given(), 1, "after one that is nowhere, or away from it");
+        var e = raasta_separation(odd, there, 1, 9.0, 5.0, out);
+        given = none_given();
+        e = e | raasta_separation(here, odd, 1, 9.0, 5.0, out);
+        given = given & none_given();
+        e = e | raasta_alignment(odd, there, 1, 5.0, out);
+        given = given & none_given();
+        e = e | raasta_alignment(here, odd, 1, 5.0, out);
+        given = given & none_given();
+        e = e | raasta_cohesion(odd, there, 1, 5.0, out);
+        given = given & none_given();
+        e = e | raasta_cohesion(here, odd, 1, 5.0, out);
+        assert(e == RAASTA_ERR_NONE && given == 1 && none_given() == 1, "among neighbours");
+        rock(3.0, 4.0, 1.0, 1);
+        e = raasta_avoid_obstacles(odd, there, &some, 1, 9.0, 5.0, out);
+        given = none_given();
+        e = e | raasta_avoid_obstacles(here, odd, &some, 1, 9.0, 5.0, out);
+        given = given & none_given();
+        rock(x, y, 1.0, 1);
+        e = e | raasta_avoid_obstacles(here, there, &some, 1, 9.0, 5.0, out);
+        assert(e == RAASTA_ERR_NONE && given == 1 && none_given() == 1, "past an obstacle");
+        raasta_wander(here, odd, 5.0, 2.0, 0.0, 0.0, out);
+        if (k < 2) {
+            assert(vx() == 5.0 && vy() == 0.0, "but one that wanders at a NaN counts as one that stands");
+        } else {
+            assert_eq(none_given(), 1, "wandering without end");
+        }
+        raasta_wander(odd, there, 5.0, 2.0, 0.0, 0.0, out);
+        assert_eq(is(3.0, 4.0), 1, "... and where one wanders does not matter");
+    }
+    return 0;
+}
+
 # What the port refuses, with the answer left as it was.
 fn refusals() {
     test_group("refusals");
@@ -536,6 +605,7 @@ fn main(): i64 {
     ported_space();
     nearness();
     blanks();
+    nowhere();
     refusals();
     equality();
     documents();

@@ -1,10 +1,11 @@
 # mesh_search.fcyr — random meshes searched for paths, under `cyrius fuzz --poison=ab --bounds`.
 #
-# A mesh is a board of squares with whole numbers for corners, scaled by a power of two, some of which are closed, cost
-# less than nothing, have another id than their place, or have no corners; some neighbours are missing or lead one way,
-# and links lead anywhere. The harness knows the least cost of each polygon from relaxing every way until nothing gets
-# cheaper, which needs no order, no estimate and no open list, and judges by that: whether there is a path, that it
-# holds together, and that none is cheaper. Memory that runs out changes nothing. Values are parity.tcyr's.
+# A mesh is a board of squares with whole numbers for corners, scaled by a power of two and at times turned so that they
+# stay whole; some are closed, cost less than nothing, have another id than their place, or have no corners; some
+# neighbours are missing or lead one way, and links lead anywhere. The harness knows the least cost of each polygon from
+# relaxing every way until nothing gets cheaper, which needs no order, no estimate and no open list, and judges by that:
+# whether there is a path, that it holds together, and that none is cheaper. Memory that runs out changes nothing.
+# Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -49,6 +50,9 @@ var over = 0;                      # over a link
 var wide = 0;                      # squares in a row
 var n = 0;                         # and in all
 var scale: f64 = 1.0;
+var turn_x = 1;                    # where the board's own x leads, and how long that is
+var turn_y = 0;
+var norm: f64 = 1.0;
 var unit: f64[MOST];               # what each costs this agent
 var usable: i64[MOST];             # 1 when a path can have it, 0 when it is broken or not allowed
 var beside: i64[1296];             # 1 at MOST·i + j when j is a neighbour of i
@@ -91,10 +95,10 @@ fn expect(held, what: cstring): i64 {
     return 0;
 }
 
-# Puts the point (x, y), whole numbers, at p.
+# Puts the point (x, y) of the board, whole numbers, at p.
 fn put(p: *HVec2f, x, y): i64 {
-    p.x = f64_from(x) * scale;
-    p.y = f64_from(y) * scale;
+    p.x = f64_from(turn_x * x - turn_y * y) * scale;
+    p.y = f64_from(turn_y * x + turn_x * y) * scale;
     return 0;
 }
 
@@ -102,7 +106,7 @@ fn put(p: *HVec2f, x, y): i64 {
 fn far(k, x, y): f64 {
     var dx = 2 * (k % wide) + 1 - x;
     var dy = 2 * (k / wide) + 1 - y;
-    return f64_sqrt(f64_from(dx * dx + dy * dy)) * scale;
+    return f64_sqrt(f64_from(dx * dx + dy * dy)) * norm * scale;
 }
 
 # The least number that is at least `low` away from x's side: how far x is outside of 2k to 2k + 2.
@@ -144,6 +148,19 @@ fn board(): i64 {
     n = wide * (1 + below(6));
     scale = 1.0;
     for (var s = below(30); s > 0; s -= 1) { scale = scale * 0.5; }
+    turn_x = 1;
+    turn_y = 0;
+    norm = 1.0;
+    if (below(2) == 0) {
+        turn_x = 3;
+        turn_y = 4;
+        norm = 5.0;
+        if (below(2) == 0) {
+            turn_x = -5;
+            turn_y = 12;
+            norm = 13.0;
+        }
+    }
     var plain = below(3);                                  # one mesh in three has nothing odd
     for (var i = 0; i < n * MOST; i += 1) { beside[i] = 0; }
     for (var k = 0; k < n; k += 1) {
@@ -210,12 +227,13 @@ fn equip(agent): i64 {
             var factor: f64 = f64_from(1 + below(12)) * 0.25;
             if (below(8) == 0) { factor = 0.0; }
             if (below(8) == 0) { factor = F64_INFINITY; }
+            if (below(8) == 0) { factor = -factor; }
             var f: f32 = factor;
             expect(raasta_area_cost_multiplier_set(costs, i, f) == RAASTA_ERR_NONE, "a factor");
             if (i < n) {
                 var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, i);
                 var cost: f64 = p.cost;
-                unit[i] = counted(cost * factor);
+                unit[i] = counted(counted(cost) * counted(factor));            # 0 times infinity is no number
             }
         }
     }
@@ -418,7 +436,7 @@ fn search(agent): i64 {
     var had = path.len;
     var first = 0;
     if (had > 0) { first = load64(path.ptr); }
-    if (below(4) == 0) { fl_fail_after(below(7)); }
+    if (below(4) == 0) { fl_fail_after(below(8)); }
     var e = seek(agent, &a, &b);
     fl_fail_after(0 - 1);
     if (e == RAASTA_ERR_OUT_OF_MEMORY) {

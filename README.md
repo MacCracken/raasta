@@ -2,11 +2,11 @@
 
 **Raasta** (راستہ — Urdu/Hindi for "path/way/route") — navigation and pathfinding engine for the [AGNOS](https://github.com/MacCracken/agnosticos) ecosystem.
 
-Built on [hisab](https://github.com/MacCracken/hisab) for math. Used by [kiran](https://github.com/MacCracken/kiran) (game engine), [joshua](https://github.com/MacCracken/joshua) (simulation), and [impetus](https://github.com/MacCracken/impetus) (physics).
+Built on [hisab](https://github.com/MacCracken/hisab) for math. Made for [kiran](https://github.com/MacCracken/kiran) (game engine), [joshua](https://github.com/MacCracken/joshua) (simulation), and [impetus](https://github.com/MacCracken/impetus) (physics).
 
 ## Status
 
-**2.0.0 is the port of the Rust crate 1.1.0 to Cyrius.** It has every public item, test, benchmark and example of 1.1.0, but its bridges to impetus, jantu and pavan, which follow in 2.1.0. Where 1.1.0 is not accurate, 2.0.0 is: [ADR 005](docs/adr/005-port-api-divergences.md) lists every difference, with how often it shows. Answers are the same to the bit on x86_64, aarch64 and Windows.
+**2.0.0 is the port of the Rust crate 1.1.0 to Cyrius.** It has every public item, test, benchmark and example of 1.1.0, but its bridges to impetus, jantu and pavan, which follow in 2.1.0. Where 1.1.0 is not accurate, 2.0.0 is: [ADR 005](docs/adr/005-port-api-divergences.md) lists every difference, with how often it shows where that was measured. Answers are the same to the bit on x86_64, aarch64 and Windows.
 
 1.1.0 is the final Rust release. It stays on crates.io and receives no new features.
 
@@ -101,11 +101,11 @@ raasta_rvo_simulation_drop(&sim);
 
 ### Grid Pathfinding
 - **A\*** — standard optimal pathfinding with per-cell costs
-- **Jump Point Search** — symmetry-pruned A\* for uniform-cost grids (no corner cutting; falls back to A\* on weighted grids)
+- **Jump Point Search** — symmetry-pruned A\* for grids whose cells all cost 1 (no corner cutting; A\* itself on any other); mostly faster than A\* among walls and where one cell in a hundred or more is closed, and over open ground only to some goals
 - **Theta\*** — any-angle paths via LOS shortcuts
 - **Lazy Theta\*** — deferred LOS checks, fewer line-of-sight tests
-- **Bidirectional A\*** — dual-frontier search, fewer node expansions
-- **Fringe search** — IDA\*-like cache-friendly algorithm
+- **Bidirectional A\*** — a search from each end; paths as cheap as A\*'s, mostly for more work
+- **Fringe search** — IDA\*-like, without a heap; paths as cheap as A\*'s, for far more work where costs differ
 - **Weighted A\*** — bounded-suboptimal for faster results
 - **D\* Lite** — incremental replanning for dynamic environments
 - **Flow fields** — precomputed direction grids for crowd movement
@@ -116,7 +116,7 @@ raasta_rvo_simulation_drop(&sim);
 - **Heightfield baking** — Recast-style pipeline from 3D triangle geometry, with wall, slope, clearance and step-height (climb) filtering
 - **Collider generation** — NavMesh from physics collider shapes
 - **A\* pathfinding** — with area costs, query filters, off-mesh links, obstacle carving
-- **Tiled navmesh** — streaming, localized re-baking for open worlds
+- **Tiled navmesh** — tiles that are loaded, unloaded and baked again one by one, and paths across them
 - **Multi-layer** — overlapping surfaces for bridges and multi-story buildings
 - **Serialization** — compact binary save/load (RNAV format)
 - **Navigation queries** — closest point, raycast, random point, height snap
@@ -124,14 +124,14 @@ raasta_rvo_simulation_drop(&sim);
 ### Steering & Agents
 - **Core behaviors** — seek, flee, arrive, pursuit, evade, wander
 - **Flocking** — separation, alignment, cohesion
-- **Obstacle avoidance** — ray-cone detection with urgency scaling
+- **Obstacle avoidance** — a push aside from the first obstacle that a ray ahead enters, the harder the nearer
 - **Behavior blending** — weighted combination + priority-based selection
 - **Formation movement** — line, wedge, circle, grid, custom slot patterns
 - **Path following** — waypoint progression with arrive steering
 - **Path corridor** — sliding window with local replanning
 
 ### Simulation
-- **RVO/ORCA** — reciprocal collision avoidance with spatial hashing
+- **RVO/ORCA** — reciprocal collision avoidance, with neighbours found by cells
 - **Crowd simulation** — density-aware velocity damping
 - **Influence maps** — 2D overlay grids for danger zones and strategic value
 
@@ -144,7 +144,7 @@ raasta_rvo_simulation_drop(&sim);
 ### Performance
 - **Incremental pathfinding** — time-sliced A\* across frames
 - **Request batching** — priority queue with per-frame budget
-- **Query objects** — pre-allocated scratch buffers, zero per-path allocation
+- **Query objects** — scratch memory kept from one path to the next, and asked for only when a search needs more than those before
 - **RVO without allocation** — a group asks for no memory after its first step
 - **Parallel pathfinding** — batch operations on worker threads (a bundle of its own)
 
@@ -153,7 +153,7 @@ raasta_rvo_simulation_drop(&sim);
 | 1.1.0 | 2.0.0 |
 |---|---|
 | `logging` | the build flag `-D RAASTA_LOGGING` |
-| `soorat-compat` | part of the one bundle |
+| `soorat-compat` | part of both bundles |
 | `parallel` | a bundle of its own, `dist/raasta-parallel.cyr`: the library with batches on worker threads, to be included in place of `dist/raasta.cyr` |
 
 ## Development

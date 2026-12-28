@@ -24,6 +24,8 @@ var b: *RaastaRvoAgent = 0;
 var plane: *RaastaHalfPlane = 0;                           # the one that a keeps to for b
 var rules: f32[64];                                        # half-planes
 var many = 0;                                              # how many
+var hairs: i64[36] = { -7, -2, 5, -4, -2, 4, 6, -8, -4, 2, 2, -1, -8, -8, 6, 3, -2, 2, -3, 5, 0, -2, 3, 5,
+    8, 6, 6, 7, -6, -1, -5, -2, 1, -3, 4, 0 };                                             # for the lines of `beside`
 var best: *HVec2f = 0;                                     # the last velocity
 var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
 
@@ -460,6 +462,29 @@ fn search_only() {
         assert_eq(is(1.0, 0.5), 1, "a wall holds, whatever the limit");
         many = 2;
     }
+    rule(0.0, -2.0, 0.0, 1.0, 1);                          # so far out that f64 cannot tell which is broken most
+    rule(0.0, -100000000.0, 0.0, -1.0, 0);
+    rule(100000000.0, 0.0, 1.0, 0.0, 0);
+    rule(0.0, -100000000.0, 0.0, -1.0, 0);
+    solve(-2.0, 0.0, 1.0);
+    assert_eq(is(f64_sqrt(0.5), -f64_sqrt(0.5)), 1, "between two that are far out of reach");
+    rule(499999997952.0, 1199999942656.0, 5.0, 12.0, 1);
+    rule(-1199999942656.0, 499999997952.0, -12.0, 5.0, 0);
+    rule(499999997952.0, 1199999942656.0, 5.0, 12.0, 0);
+    solve(-1.0, -3.0, 5.0);
+    var off: f64 = f64_abs(best.x + 1.903749) + f64_abs(best.y - 4.623390);
+    assert(off < 0.0001, "... and farther still");
+    var far: f64 = 1000.0;
+    for (var k = 0; k < 12; k += 1) {
+        rule(1.0, 0.0, 1.0, 0.0, 1);
+        rule(0.0, -far, 0.0, 1.0, 0);
+        rule(-1.0, 0.0, -1.0, 0.0, 0);
+        solve(5.0, 0.0, F64_INFINITY);
+        assert_eq(is(0.0, 0.0), 1, "a line far away does not loosen a squeeze");
+        solve(5.0, 0.0, _RAASTA_F32_MAX);
+        assert_eq(is(0.0, 0.0), 1, "... nor under a limit that is none");
+        far = far * 1000.0;
+    }
     many = 0;
     solve(100000000000000000000.0, 0.0, F64_INFINITY);
     assert(best.x == 100000002004087734272.0, "without a limit any speed will do");
@@ -508,6 +533,197 @@ fn search_only() {
     return 0;
 }
 
+# Walls of which two say the same, or all but. Brought to length 1, a normal and one that is longer may differ in their
+# last bits.
+fn walls_twice() {
+    test_group("walls that are given twice");
+    var r: f64 = f64_sqrt(2.0 / 13.0);
+    var x: f64 = (2.0 / 3.0 + r) / (1.0 + 2.0 * r);        # where all three are broken by as much
+    for (var k = 1; k < 24; k += 1) {
+        var more: f64 = f64_from(k);
+        rule(-3.0, 1.0, 1.0, 1.0, 1);
+        rule(0.0, -3.0, -2.0, 3.0, 0);
+        rule(1.0, -3.0, -2.0, -3.0, 0);
+        rule(-3.0, 1.0, more, more, 0);
+        solve(0.0, 1.0, 10.0);
+        assert_eq(is(x, -8.0 / 3.0), 1, "squeezed: a wall given again changes nothing");
+        rule(0.0, 0.0, 1.0, -5.0, 1);
+        rule(1.0, -2.0, 1.0, 0.0, 0);
+        rule(-3.0, 0.0, -1.0, 4.0, 0);
+        rule(0.0, 0.0, more, -5.0 * more, 0);
+        solve(-1.0, 1.0, 50.0);
+        assert_eq(is(0.619153, 0.512220), 1, "... nor one that goes through (0, 0)");
+        rule(0.0, 1.0, 2.0, -5.0, 1);
+        rule(0.0, 1.0, -2.0 * more, 5.0 * more, 0);
+        solve(1.0, 0.0, 50.0);
+        assert_eq(is(15.0 / 29.0, 35.0 / 29.0), 1, "two back to back leave the line between them");
+        solve(1.0, 0.0, F64_INFINITY);
+        assert_eq(is(15.0 / 29.0, 35.0 / 29.0), 1, "... also without a limit");
+        rule(0.0, 1.0, 2.0, -5.0, 1);
+        rule(0.0, 2.0, -2.0 * more, 5.0 * more, 0);
+        solve(1.0, 0.0, 50.0);
+        assert_eq(is(10.0 / 29.0, 47.5 / 29.0), 1, "two that leave nothing are broken by as much");
+        solve(1.0, 0.0, F64_INFINITY);
+        assert_eq(is(10.0 / 29.0, 47.5 / 29.0), 1, "... also without a limit");
+    }
+    for (var k = 0; k < 2; k += 1) {                       # 2⁻⁴³ of a radian apart, which is more than rounding makes
+        rule(-1.0, 0.0, -7997575.0, -1032188.0, 1);
+        if (k == 1) { many = 0; }
+        rule(-1.0, 0.0, -2628321.0, -339218.0, 0);
+        if (k == 1) { rule(-1.0, 0.0, -7997575.0, -1032188.0, 0); }                        # the other way round
+        solve(1.1138850450515747, 1.2467279434204102, 50.0);
+        assert_eq(is(-1.123635, 0.957947), 1, "two that are almost alike are not parallel");
+    }
+    return 0;
+}
+
+# Two walls back to back, through rest or a hair from it, and one across them that lets rest be: the best velocity is
+# where they meet, as far from rest as that is.
+fn walls_across() {
+    test_group("two walls back to back, and one across");
+    for (var k = 0; k < 3; k += 1) {
+        var most: f64 = 5.0;
+        if (k == 1) { most = 50.0; }
+        if (k == 2) { most = F64_INFINITY; }
+        rule(-4.0, 10.0, -10.0, -4.0, 1);
+        rule(2.0, -5.0, 15.0, 6.0, 0);
+        rule(2.0, -3.0, 2.0, 2.0, 0);
+        solve(1.0, -4.0, most);
+        assert_eq(is(2.0 / 3.0, -5.0 / 3.0), 1, "to where the third wall ends the way");
+        rule(10.0, 4.0, -4.0, 10.0, 1);
+        rule(-25.0, -10.0, 6.0, -15.0, 0);
+        rule(-35.0, 45.0, 12.0, 9.0, 0);
+        solve(-4.0, 1.0, most);
+        assert_eq(is(-25.0 / 26.0, -5.0 / 13.0), 1, "... by points far along them");
+        rule(75.0, 30.0, -8.0, 20.0, 1);
+        rule(75.0, 30.0, 6.0, -15.0, 0);
+        rule(-9.0, -1.0, 0.0, 4.0, 0);
+        solve(-4.0, 1.0, most);
+        assert_eq(is(-2.5, -1.0), 1, "... and by one point");
+        var gap: f64 = 1.0;
+        for (var j = 0; j < 100; j += 1) {
+            gap = gap * 0.5;
+            if (j < 21) { continue; }
+            rule(-gap, -gap, -1.0, -1.0, 1);
+            rule(0.0, 0.0, 9.0, 9.0, 0);
+            rule(-2.0, 1.0, 2.0, -9.0, 0);
+            solve(0.0, 3.0, most);
+            assert_eq(is(-13.0 / 11.0, 13.0 / 11.0), 1, "where they overlap by a hair, too");
+        }
+    }
+    return 0;
+}
+
+# A wall says the same by any point along it, however far, and however often.
+fn walls_along() {
+    test_group("walls by other points of them");
+    for (var k = 0; k < 2; k += 1) {
+        var most: f64 = 10.0;
+        if (k == 1) { most = F64_INFINITY; }
+        rule(-58.0, 60.0, 6.0, 6.0, 1);
+        rule(194.0, -192.0, 4.0, 4.0, 0);
+        rule(-136.0, 138.0, -12.0, -12.0, 0);
+        rule(-244.0, 246.0, 12.0, 12.0, 0);
+        solve(1.0, 0.0, most);
+        assert_eq(is(1.5, 0.5), 1, "one line, four times over");
+        rule(909.0, 308.0, -33.0, 99.0, 1);
+        rule(-3.0, 4.0, -3.0, 9.0, 0);
+        rule(1200.0, 405.0, 6.0, -18.0, 0);
+        rule(-3.0, 4.0, -63.0, 189.0, 0);
+        solve(4.0, 4.0, most);
+        assert_eq(is(3.3, 6.1), 1, "... of any direction");
+        rule(0.0, -1.0, -45.0, -35.0, 1);
+        rule(-105.0, 134.0, -27.0, -21.0, 0);
+        rule(0.0, -1.0, 9.0, 7.0, 0);
+        rule(91.0, -118.0, -36.0, -28.0, 0);
+        solve(-3.0, -2.0, most);
+        assert_eq(is(-42.0 / 65.0, -11.0 / 65.0), 1, "... near rest");
+        rule(-180.0, -543.0, -9.0, 3.0, 1);
+        rule(-102.0, -309.0, -54.0, 18.0, 0);
+        rule(-36.0, -111.0, 18.0, -6.0, 0);
+        rule(0.0, -3.0, -45.0, 15.0, 0);
+        rule(246.0, 735.0, -18.0, 6.0, 0);
+        solve(-2.0, -3.0, most);
+        assert_eq(is(-0.2, -3.6), 1, "five times");
+        rule(-397.0, -633.0, -40.0, 25.0, 1);
+        rule(18.0, 31.0, -72.0, 45.0, 0);
+        rule(-1127.0, -1801.0, 56.0, -35.0, 0);
+        rule(-2.0, -1.0, -48.0, 30.0, 0);
+        rule(-537.0, -857.0, -40.0, 25.0, 0);
+        solve(3.0, 3.0, most);
+        assert_eq(is(107.0 / 89.0, 367.0 / 89.0), 1, "... of any direction");
+        var far: f64 = 1.0;
+        for (var j = 0; j < 125; j += 1) {
+            rule(4.0 * far, -3.0 * far, 3.0, 4.0, 1);
+            solve(-1.0, -2.0, most);
+            assert_eq(is(0.32, -0.24), 1, "a point says no more than that the wall goes through it");
+            far = far * 2.0;
+        }
+    }
+    return 0;
+}
+
+# Walls through one point that leave a narrow wedge, and one that cuts the point off. Rounding can say that the point is
+# all there is, or not even that; but the last wall leaves the wedge beyond it.
+fn walls_wedge() {
+    test_group("a narrow wedge whose point is cut off");
+    for (var k = 0; k < 3; k += 1) {
+        var most: f64 = 10.0;
+        if (k == 1) { most = 1000000.0; }
+        if (k == 2) { most = F64_INFINITY; }
+        rule(2.0, -5.0, 19.0, -58.0, 1);
+        rule(2.0, -5.0, -19.0, 59.0, 0);
+        rule(2.0, -5.0, 54.0, -60.0, 0);
+        rule(1.984375, -4.984375, -16.0, 50.0, 0);
+        solve(-3.0, -1.0, most);
+        assert(f64_abs(best.x - 4.71875) < 0.00001 && f64_abs(best.y + 4.109375) < 0.00001,
+            "no farther in than it must");
+        rule(0.0, 1.0, 831.0, 3307.0, 1);
+        rule(0.0, 1.0, -6580.0, -26371.0, 0);
+        rule(0.0, 1.0, 31.0, 22.0, 0);
+        rule(0.25, 0.9375, -8009.0, -32053.0, 0);
+        rule(0.0, 1.0, 11.0, -24.0, 0);
+        solve(-3.0, 3.0, most);
+        assert(f64_abs(best.x - 0.023381) < 0.0001 && f64_abs(best.y - 0.994125) < 0.0001, "... whatever the limit");
+    }
+    return 0;
+}
+
+# Whether (x, y) is the best velocity for `n` lines: the first three are nx·x + ny·y ≥ c, and a fourth is their other
+# side, from d on. Each is off by a few times 2⁻⁵⁰, as `hairs` has it from place `at` on, three for a line.
+fn beside(n, at, nx: f64, ny: f64, c: f64, d: f64, wx: f64, wy: f64, x: f64, y: f64): i64 {
+    var lines[96];
+    var room[96];
+    var hair: f64 = 1.0 / 1125899906842624.0;
+    var v: HVec2d;
+    for (var k = 0; k < n; k += 1) {
+        var line: *RaastaOrcaLine = _raasta_orca_at(&lines + k * sizeof(RaastaOrcaLine));
+        var i: f64 = f64_from(hairs[at + 3 * k]);
+        var j: f64 = f64_from(hairs[at + 3 * k + 1]);
+        var o: f64 = f64_from(hairs[at + 3 * k + 2]);
+        if (k == 3) {
+            nx = -nx;
+            ny = -ny;
+            c = d;
+        }
+        line.x = nx + i * hair;
+        line.y = ny + j * hair;
+        line.c = c + o * hair;
+    }
+    _raasta_orca_best(&lines, n, 5.0, wx, wy, &room, &v);
+    return f64_abs(v.x - x) < 0.000001 && f64_abs(v.y - y) < 0.000001;
+}
+
+# What the last bits of an f64 leave between neighbours on one spot.
+fn lines_beside() {
+    test_group("lines that are all but one");
+    assert_eq(beside(2, 0, 1.0, 0.0, 2.0, 0.0, -2.0, 1.0, 2.0, 1.0), 1, "two on one side");
+    assert_eq(beside(2, 6, -0.6, 0.8, 2.0, 0.0, 2.0, -3.0, -1.36, 1.48), 1, "... aslant");
+    assert_eq(beside(4, 12, -0.8, 0.6, 1.25, 0.75, 2.0, 2.0, 1.48, 2.39), 1, "three, and one against them");
+    assert_eq(beside(4, 24, -0.8, 0.6, 1.25, 0.0, 0.0, 0.0, -0.5, 0.375), 1, "... that leaves a little more");
+    return 0;
+}
+
 # What the port adds to groups.
 fn groups_only() {
     test_group("groups");
@@ -519,6 +735,60 @@ fn groups_only() {
     one_of(2).velocity.y = 1.0;
     run(0.05, 1);
     assert(one_of(0).velocity.x == 0.0 && one_of(0).velocity.y == 0.0, "squeezed from two sides it stays");
+    for (var k = 0; k < 90; k += 1) {                      # between two that touch it, and all three stand
+        var up, over = _raasta_sin_cos(_RAASTA_TAU * f64_from(k) / 90.0);
+        gather(2.0, 10.0);
+        join(0.0, 0.0, 0.3, 0.8, 0.5, 2.0);
+        join(9.0, 0.0, 0.0, 0.0, 1.0, 2.0);
+        join(-9.0, 0.0, 0.0, 0.0, 2.0, 2.0);
+        one_of(1).position.x = 1.5 * over;
+        one_of(1).position.y = 1.5 * up;
+        one_of(2).position.x = -2.5 * over;
+        one_of(2).position.y = -2.5 * up;
+        run(0.016666667, 1);
+        var free: f64 = 0.8 * over - 0.3 * up;
+        var vx: f64 = one_of(0).velocity.x;
+        var vy: f64 = one_of(0).velocity.y;
+        assert(f64_abs(vx + up * free) < 0.000002 && f64_abs(vy - over * free) < 0.000002,
+            "between two that touch it, it slides out");
+    }
+    for (var k = 0; k < 720; k += 1) {                     # the same with a third in the way
+        var up, over = _raasta_sin_cos(_RAASTA_TAU * f64_from(k) / 720.0);
+        gather(2.0, 10.0);
+        join(0.0, 0.0, -1.5 * up, 1.5 * over, 0.5, 2.0);
+        join(9.0, 0.0, 0.0, 0.0, 1.0, 2.0);
+        join(-9.0, 0.0, 0.0, 0.0, 2.0, 2.0);
+        join(0.0, 9.0, 0.0, 0.0, 0.5, 2.0);
+        one_of(1).position.x = 1.5 * over;
+        one_of(1).position.y = 1.5 * up;
+        one_of(2).position.x = -2.5 * over;
+        one_of(2).position.y = -2.5 * up;
+        one_of(3).position.x = -2.5 * up + 0.2 * over;
+        one_of(3).position.y = 2.5 * over + 0.2 * up;
+        run(0.016666667, 1);
+        var vx: f64 = one_of(0).velocity.x;
+        var vy: f64 = one_of(0).velocity.y;
+        var goes: f64 = vy * over - vx * up;
+        assert(f64_abs(goes - 0.378201) < 0.000002 && f64_abs(vx * over + vy * up) < 0.000002,
+            "... as far as a third one lets it");
+    }
+    for (var k = 0; k < 4; k += 1) {
+        gather(1.0, F64_INFINITY);
+        join(0.0, 0.0, 5.0, 0.0, 0.5, F64_INFINITY);
+        for (var i = 0; i < 6; i += 1) {
+            var up, over = _raasta_sin_cos(_RAASTA_TAU * f64_from(i) / 6.0);
+            join(0.99 * over, 0.99 * up, 0.0, 0.0, 0.5, 0.0);
+        }
+        if (k == 1) { join(0.0, 1000000000.0, 0.0, 0.0, 0.5, 0.0); }
+        if (k == 2) { join(0.0, 100000000000.0, 0.0, 0.0, 0.5, 0.0); }
+        if (k == 3) {
+            join(0.0, 10.0, 0.0, 0.0, 0.5, 0.0);
+            one_of(7).velocity.y = 100000000000.0;
+        }
+        run(0.05, 1);
+        assert(f64_abs(one_of(0).velocity.x) < 0.000002 && f64_abs(one_of(0).velocity.y) < 0.000002,
+            "who is shut in stays, whoever else is far away");
+    }
     gather(2.0, 0.0);
     join(0.0, 0.0, 1.0, 0.0, 0.5, F64_INFINITY);
     join(1.5, 0.0, -1.0, 0.0, 0.5, F64_INFINITY);
@@ -710,6 +980,11 @@ fn main(): i64 {
     ported_groups();
     ported_cells();
     search_only();
+    walls_twice();
+    walls_across();
+    walls_along();
+    walls_wedge();
+    lines_beside();
     groups_only();
     documents();
     memory();

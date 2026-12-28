@@ -2,7 +2,10 @@
 #
 # After every few changes the path and the step it gives are held to the least cost that a solver without order finds
 # (walks.cyr), whether the search was computed whole or stopped early. Memory that runs out is asked for again, and
-# then nothing is different; what an answer is written to stays as it was. Values are parity.tcyr's.
+# then nothing is different; what an answer is written to stays as it was. Now and then a grid is large and has a wall
+# with one door that opens and shuts, a cell changes some hundred times over, or one is cheap for a while: a search
+# gives up only where costs are far apart, its queue stays within some entries a cell, and an early stop goes by the
+# least cost that the grid has now, and not by one that it had. Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -20,12 +23,16 @@ include "tests/walks.cyr"
 const SEARCHES = 3000;
 const TURNS = 5;
 const SIDE = 11;
+const WIDE = 40;                   # the most cells a side of a grid with a door
 
 var state = 0x2545F4914F6CDD1D;
 var bad = 0;
 var gave_up = 0;                   # searches that the grid's A* answered for in the end
 var refusals = 0;                  # calls that memory was refused to
 var ways = 0;                      # answers with a path
+var doors = 0;                     # changes of a door
+var full = 0;                      # queues that came to be made anew
+var spells = 0;                    # early stops with nothing to do, after ground that was cheaper than any there is
 
 # The next pseudo-random integer in 0 to n - 1 (xorshift64*).
 fn below(n): i64 {
@@ -79,15 +86,30 @@ fn again(e): i64 {
     return 1;
 }
 
-# Computes, whole or `lazy`, as often as it takes.
+# A number that is another one when a cost that `d` holds has changed.
+fn costs_of(d: *RaastaDStarLite): i64 {
+    var sum = 0;
+    for (var i = 0; i < d.cost.len; i += 1) { sum = sum * 31 + load64(d.cost.ptr + 8 * i); }
+    return sum;
+}
+
+# Computes, whole or `lazy`, as often as it takes. The estimate must not be longer than the grid's least cost allows.
+# After an early stop it is shorter only where the start was settled before, and then no cost has changed.
 fn compute(d: *RaastaDStarLite, g: *RaastaNavGrid, lazy): i64 {
     var e = RAASTA_ERR_OUT_OF_MEMORY;
+    var before = costs_of(d);
     while (e != RAASTA_ERR_NONE) {
         starve();
         if (lazy == 1) { e = raasta_dstar_lite_compute_path_lazy(d, g, 0); } else {
             e = raasta_dstar_lite_compute_path(d, g, 0);
         }
         if (again(e) == 1 && e != RAASTA_ERR_OUT_OF_MEMORY) { return 0; }
+    }
+    var least: f64 = g.min_cost;
+    expect(d.least <= least, "no estimate is too long");
+    if (lazy == 1 && d.least < least) {
+        spells = spells + 1;
+        expect(costs_of(d) == before, "an early stop goes no further than the least cost calls for");
     }
     return 0;
 }
@@ -134,6 +156,36 @@ fn judge(d: *RaastaDStarLite, g: *RaastaNavGrid, a: *RaastaGridPos, b: *RaastaGr
     return 0;
 }
 
+# Opens the cell `p` or closes it some hundred times over, and computes with the early stop after each.
+fn flips(d: *RaastaDStarLite, g: *RaastaNavGrid, p: *RaastaGridPos): i64 {
+    var cells = g.width * g.height;
+    for (var k = 100 + below(300); k > 0; k += -1) {
+        raasta_nav_grid_set_walkable(g, p.x, p.y, 1 - raasta_nav_grid_is_walkable(g, p.x, p.y));
+        var entries = d.queue.len;
+        if (raasta_dstar_lite_update_cell(d, g, p, 0) != RAASTA_ERR_NONE) { return expect(0, "a change of many"); }
+        full = full + (d.queue.len < entries);
+        compute(d, g, 1);
+        expect(d.queue.len <= 3 * cells + 80, "the queue is bounded by the cells");
+    }
+    return 0;
+}
+
+# Makes the cell `p` half as dear as the cheapest ground for a while, and computes with the early stop before and after.
+fn spell(d: *RaastaDStarLite, g: *RaastaNavGrid, p: *RaastaGridPos): i64 {
+    var cost: f32 = raasta_nav_grid_cost(g, p.x, p.y);
+    var least: f64 = g.min_cost;
+    var half: f64 = 0.5 * least;
+    compute(d, g, 1);
+    for (var on = 1; on >= 0; on += -1) {
+        if (on == 1) { raasta_nav_grid_set_cost(g, p.x, p.y, half); } else {
+            raasta_nav_grid_set_cost(g, p.x, p.y, cost);
+        }
+        if (raasta_dstar_lite_update_cell(d, g, p, 0) != RAASTA_ERR_NONE) { return expect(0, "another cost"); }
+        compute(d, g, 1);
+    }
+    return 0;
+}
+
 # One search, from its grid to its end, in the record `d` of the one before it.
 fn one_search(d: *RaastaDStarLite): i64 {
     var g: RaastaNavGrid;
@@ -141,11 +193,16 @@ fn one_search(d: *RaastaDStarLite): i64 {
     var b: RaastaGridPos;
     var p: RaastaGridPos;
     raasta_nav_grid_init(&g, 0);
-    if (raasta_nav_grid_try_new(&g, 1 + below(SIDE), 1 + below(SIDE), 1.0, 0) != RAASTA_ERR_NONE) {
-        return expect(0, "a small grid");
+    var wide = below(150) == 0;
+    var w = 1 + below(SIDE);
+    var h = 1 + below(SIDE);
+    if (wide == 1) {
+        w = WIDE - below(12);
+        h = WIDE - below(12);
     }
+    if (raasta_nav_grid_try_new(&g, w, h, 1.0, 0) != RAASTA_ERR_NONE) { return expect(0, "a small grid"); }
     var diagonal = below(3) > 0;
-    var closed = below(40);
+    var closed = below(40) >> (2 * wide);
     var kind = below(5);
     var n = g.width * g.height;
     g.allow_diagonal = diagonal;
@@ -157,6 +214,11 @@ fn one_search(d: *RaastaDStarLite): i64 {
     a.y = below(g.height);
     b.x = below(g.width);
     b.y = below(g.height);
+    var door = RaastaGridPos { w >> 1, below(h) };
+    if (wide == 1) {
+        raasta_nav_grid_block_rect(&g, door.x, 0, door.x, h - 1);
+        raasta_nav_grid_set_walkable(&g, door.x, door.y, 1);
+    }
     starve();
     var e = raasta_dstar_lite_new(d, &g, &a, &b, 0);
     if (again(e) == 1 && raasta_dstar_lite_new(d, &g, &a, &b, 0) != RAASTA_ERR_NONE) { expect(0, "a search"); }
@@ -173,6 +235,21 @@ fn one_search(d: *RaastaDStarLite): i64 {
                 expect(0, "a change");
             }
         }
+        if (wide == 1 && turn > 0) {
+            raasta_nav_grid_set_walkable(&g, door.x, door.y, 1 - (turn & 1));
+            if (raasta_dstar_lite_update_cell(d, &g, &door, 0) != RAASTA_ERR_NONE) { expect(0, "a door"); }
+            doors = doors + 1;
+        }
+        if (turn > 0 && below(60) == 0) {
+            p.x = below(w);
+            p.y = below(h);
+            flips(d, &g, &p);
+        }
+        if (turn > 0 && below(20) == 0) {
+            p.x = below(w);
+            p.y = below(h);
+            spell(d, &g, &p);
+        }
         if (below(2) == 0) {
             a.x = below(g.width);
             a.y = below(g.height);
@@ -184,6 +261,7 @@ fn one_search(d: *RaastaDStarLite): i64 {
         judge(d, &g, &a, &b);
     }
     gave_up = gave_up + d.by_grid;
+    expect(d.by_grid == 0 || kind == 3, "a search gives up only where costs are far apart");
     raasta_nav_grid_drop(&g);
     return 0;
 }
@@ -203,6 +281,8 @@ fn main(): i64 {
     expect(fl_live_count() == live, "every block is given back");
     expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
     expect(gave_up > 50 && refusals > 500 && ways > SEARCHES, "every kind of search is among them");
+    expect(doors > 40 && full > 10, "... and doors, and queues that are full");
+    expect(spells > 100, "... and ground that was cheap for a while");
     if (bad > 0) { return 1; }
     println("fuzz: ok");
     return 0;

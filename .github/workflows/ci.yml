@@ -77,12 +77,13 @@ jobs:
 
       - name: Install Cyrius toolchain
         # The cyrius.cyml [package].cyrius pin is the single source of truth for the toolchain version: never hardcode it here.
+        # The installer is run once it is here whole: a shell that is fed by the download runs half of one that breaks off.
         run: |
           set -eo pipefail
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf --retry 5 --retry-all-errors https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Fetch hisab

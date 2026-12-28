@@ -204,8 +204,8 @@ fn _raasta_layered_find(m: *RaastaMultiLayerNavMesh, id): i64 {
     return -1;
 }
 
-# The mesh of the layer `id`, or 0 when there is none. It is the layer's own, to be read and not changed, and holds
-# until a layer is added or taken out.
+# The mesh of the layer `id`, or 0 when there is none. It is the layer's own, to be read and not changed. The address
+# holds until a layer is taken out or the mesh dropped, or until adding one is tried, whether or not that succeeds.
 #must_use
 fn raasta_multi_layer_nav_mesh_get_layer(m: *RaastaMultiLayerNavMesh, id): *RaastaNavMesh {
     var k = _raasta_layered_find(m, id);
@@ -356,8 +356,8 @@ fn _raasta_layered_insert(m: *RaastaMultiLayerNavMesh, k, id): i64 {
 
 # Makes a copy of `mesh`, which stays the caller's, the layer `id`, in place of the one that there may be; it may be one
 # of the mesh's own. The connections stay: those to a layer that is replaced lead to the polygons that have their ids
-# in the new one. RAASTA_ERR_INVALID_PARAMETER for an id that is no u32, and RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it
-# was.
+# in the new one. This takes time that grows with all layers, polygons and connections, and so does taking a layer out.
+# RAASTA_ERR_INVALID_PARAMETER for an id that is no u32, and RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
 #must_use
 fn raasta_multi_layer_nav_mesh_add_layer(m: *RaastaMultiLayerNavMesh, id, mesh: *RaastaNavMesh,
   err: *RaastaError): i64 {
@@ -415,8 +415,9 @@ fn raasta_multi_layer_nav_mesh_remove_layer(m: *RaastaMultiLayerNavMesh, id): i6
 
 # Adds a copy of the connection `conn`, behind the others. Whether its two polygons are there is not asked: over one
 # that leads to a polygon that is not, or whose id is not its place, or that is nowhere, no path leads, until a layer is
-# added that has it. RAASTA_ERR_INVALID_PARAMETER for a layer or a polygon that is no u32 and for a cost that is NaN,
-# and RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
+# added that has it. It takes time that grows with the connections that the two polygons have, and on average with no
+# others: only now and then are the lists of all copied to where there is more room. RAASTA_ERR_INVALID_PARAMETER for a
+# layer or a polygon that is no u32 and for a cost that is NaN, and RAASTA_ERR_OUT_OF_MEMORY, leave `m` as it was.
 #must_use
 fn raasta_multi_layer_nav_mesh_add_connection(m: *RaastaMultiLayerNavMesh, conn: *RaastaLayerConnection,
   err: *RaastaError): i64 {
@@ -742,8 +743,34 @@ fn _raasta_json_key_u32(r: *RaastaJson, key: Str): i64 {
     return _raasta_json_refuse(r, "expected a 32-bit count for a key");
 }
 
-# Gives `m`, which is new, the layers of the object node `v`, of which the last counts where there are several of one
-# number.
+# Whether the layer `a` comes before `b`: by its number, and of one number the one with the lower `first`.
+#must_use
+fn _raasta_layer_before(a: *RaastaLayer, b: *RaastaLayer): i64 {
+    if (a.id != b.id) { return a.id < b.id; }
+    return a.first < b.first;
+}
+
+# Puts the layers of `m`, whose `first` tell the order in which they came, in their order, and keeps the last of those
+# of one number. The others, which are held until all are read, are dropped. It asks for no memory.
+fn _raasta_layered_settle(m: *RaastaMultiLayerNavMesh): i64 {
+    var spare: RaastaLayer;
+    _raasta_json_entries_sort(m.layers.ptr, m.layers.len, sizeof(RaastaLayer), &_raasta_layer_before, &spare);
+    var many = 0;
+    for (var k = 0; k < m.layers.len; k += 1) {
+        var l: *RaastaLayer = _raasta_layered_layer(m, k);
+        if (many > 0 && _raasta_layered_is(m, many - 1, l.id) == 1) {
+            many = many - 1;
+            raasta_nav_mesh_drop(_raasta_layered_mesh(m, many));
+        }
+        if (many < k) { *_raasta_layered_layer(m, many) = *l; }
+        many = many + 1;
+    }
+    m.layers.len = many;
+    return 0;
+}
+
+# Gives `m`, which is new, the layers of the object node `v`, in any order, of which the last counts where there are
+# several of one number.
 fn _raasta_json_layers(r: *RaastaJson, v, m: *RaastaMultiLayerNavMesh): i64 {
     if (bayan_json_v_is_obj(v) == 0) { return _raasta_json_not(r, v, "expected an object"); }
     var n = bayan_json_v_obj_len(v);
@@ -755,15 +782,13 @@ fn _raasta_json_layers(r: *RaastaJson, v, m: *RaastaMultiLayerNavMesh): i64 {
         var mesh = _raasta_json_struct(r, bayan_json_v_obj_val(v, i), 1);
         var polys = _raasta_json_field(r, mesh, 0, "polys");
         if (r.code != RAASTA_ERR_NONE) { return 0; }
-        var k = _raasta_layered_slot(m, id);
-        if (_raasta_layered_is(m, k, id) == 1) {
-            raasta_nav_mesh_drop(_raasta_layered_mesh(m, k));
-        } else {
-            _raasta_layered_insert(m, k, id);
-        }
-        _raasta_json_polys(r, polys, _raasta_layered_mesh(m, k));
+        _raasta_layered_insert(m, i, id);
+        var l: *RaastaLayer = _raasta_layered_layer(m, i);
+        l.first = i;
+        _raasta_json_polys(r, polys, _raasta_layered_mesh(m, i));
     }
-    return 0;
+    if (r.code != RAASTA_ERR_NONE) { return 0; }
+    return _raasta_layered_settle(m);
 }
 
 # Gives `m`, which is new, the connections of the array node `v`.

@@ -10,6 +10,7 @@ from .mesh import NavMesh, NavPoly
 from .rules import EPSILON, M, PORT
 
 SNAP = 1e-4                                                     # of a cell or a voxel (1.1.0's CLIP_EPS)
+SLOPE_SNAP = 5e-5                                               # radians: at 45°, SNAP of the run more
 MOST_CELLS = 2 ** 31 - 1                                        # of a grid
 TOP_1_1_0, TOP = 2 ** 16 - 1, 2 ** 32 - 1                       # the highest voxel
 CONN, SEAM, MIXED = 1, 2, 3
@@ -122,8 +123,9 @@ def mesh_of_cells(ids, width, height, origin, size, connected=lambda a, b: True,
 
 
 def cells_across(extent, size, rules=PORT):
-    """How many cells cover an extent, as Rust casts it: 0 for a NaN, and no more than a usize holds."""
+    """How many cells cover an extent, but for less than SNAP of one; as Rust casts it: 0 for a NaN, and no more than a usize holds."""
     k = rules.e(rules.e(extent) / size)
+    k = k - SNAP if rules.snapped else k
     return 0 if isnan(k) or k <= 0.0 else 2 ** 64 - 1 if k >= 2.0 ** 64 else ceil(k)
 
 
@@ -171,15 +173,56 @@ def clear_cells(boundary, colliders, size, padding, rules=PORT):
             for x in _span(across, 0, size, width):
                 if clear[y * width + x] and _meets(*side, *box(x, y)):
                     clear[y * width + x] = False
-    for shape in colliders:
-        shape = _seen_from(low, shape, padding, rules)
-        if shape is None:
-            continue
+    shapes = [s for shape in colliders if (s := _seen_from(low, shape, padding, rules))]
+    for shape in shapes:
         for y in _span(shape, 1, size, height):
             for x in _span(shape, 0, size, width):
                 if clear[y * width + x] and _reaches(shape, *box(x, y), rules):
                     clear[y * width + x] = False
+    if rules.walls_between:
+        for pair in {p for shape in shapes for p in _between(shape, size, off, width, height) if all(clear[i] for i in p)}:
+            for i in pair:
+                clear[i] = False
     return width, height, clear, low
+
+
+def _between(shape, size, off, width, height):
+    """The pairs of cells side by side that a collider comes between: into the gap that their squares, smaller by `off`, leave between them.
+    When it reaches into neither of them it lies along a line of the grid, thinner than the gap, and is a wall there. One that reaches as
+    far as a gap is wide on one side gets to the squares by itself, and what has no length is a post: neither is asked."""
+    kind, points, reach = shape
+    if reach >= off:
+        return
+    for k in (0, 1):                                            # along x, between two rows; then along y, between two columns
+        along, across, step, over = (width, height, 1, width) if k == 0 else (height, width, width, 1)
+        if kind == "box" and not points[1][1 - k] - points[0][1 - k] <= 2.0 * off:
+            continue
+        for lo, hi, ends in _lines(points, k):                  # of a box, the line from corner to corner is as good as all of it in a gap
+            for row in _span(("side", ((lo,), (hi,)), 0.0), 0, size, across):
+                under, above = (row + 1) * size - off, (row + 1) * size + off
+                if row + 1 == across or hi < under or lo > above:
+                    continue
+                first, last = ends(under, above)
+                for i in _span(("side", ((first,), (last,)), 0.0), 0, size, along):
+                    if last >= i * size + off and first <= (i + 1) * size - off:
+                        yield row * over + i * step, (row + 1) * over + i * step
+
+
+def _lines(points, k):
+    """Of each side of a polygon that has a length: from where to where it goes across the axis k, and a function for the stretch along k that
+    it has between two such places."""
+    for a, b in _sides(points):
+        if a == b:
+            continue
+        if a[1 - k] > b[1 - k]:
+            a, b = b, a
+        (u, s), (v, t) = (a[k], a[1 - k]), (b[k], b[1 - k])
+
+        def ends(under, above, u=u, s=s, v=v, t=t):
+            p = u if s >= under else u + (v - u) * ((under - s) / (t - s))
+            r = v if t <= above else u + (v - u) * ((above - s) / (t - s))
+            return min(p, r), max(p, r)
+        yield s, t, ends
 
 
 def _from(points, low):
@@ -398,7 +441,7 @@ class Heightfield:
                     if len(cell) < 3:
                         continue
                     lo, hi = min(p[1] for p in cell), max(p[1] for p in cell)
-                if hi < 0.0:
+                if hi < (-SNAP if self.rules.snapped else 0.0):
                     continue                                    # below the heightfield
                 least = int(min(max(0.0, _down(lo + SNAP)), most - 1.0))
                 yield x, z, least, max(int(min(most, -_down(SNAP - hi))), least + 1), hi
@@ -448,7 +491,8 @@ class Heightfield:
                     s.walkable = True
 
     def filter_clearance(self, agent_height):
-        """A walkable span needs as many empty voxels above it as the agent is high; the last one has them."""
+        """A walkable span needs as much air above it as the agent is high, from its exact top to the voxel that the next one begins in; the
+        last one has it."""
         rules = self.rules
         need = rules.e(agent_height / self.cell_height)
         if isnan(need):
@@ -457,7 +501,7 @@ class Heightfield:
         for column in self.spans:
             column.sort(key=lambda s: s.min)
             for s, above in zip(column, column[1:]):
-                if above.min - s.max < (need if rules.wide_integers else min(ceil(need), TOP_1_1_0)):
+                if above.min - (s.top if rules.exact_room else s.max) < (need if rules.wide_integers else min(ceil(need), TOP_1_1_0)):
                     s.walkable = False
 
     # ── erosion ──
@@ -583,13 +627,14 @@ def _length(n, e):
 
 
 def walkable(n, max_slope, rules=PORT):
-    """Whether a triangle with this normal faces up, no steeper than the slope. No slope, or one below 0, admits nothing."""
+    """Whether a triangle with this normal faces up, no steeper than the slope but for SLOPE_SNAP. No slope, or one below 0, admits
+    nothing."""
     e, size = rules.e, _length(n, rules.e)
     if not rules.slope_checked:
         return not e(n[1] / size) < e(M.cos(max_slope)) if isfinite(max_slope) else True
     if not n[1] > 0.0 or not max_slope >= 0.0:
         return False
-    return max_slope >= 1.5707963267948966 or n[1] >= M.cos(max_slope) * size
+    return max_slope >= 1.5707963267948966 or n[1] >= M.cos(max_slope + SLOPE_SNAP if rules.slope_snapped else max_slope) * size
 
 
 def _touched(poly, axis, count):

@@ -11,6 +11,7 @@ from .rules import EPSILON, F32_MAX, M, PORT
 CARDINAL = ((0, 1), (0, -1), (1, 0), (-1, 0))
 DIAGONAL = ((1, 1), (1, -1), (-1, 1), (-1, -1))
 I32_MIN, I32_MAX = -2 ** 31, 2 ** 31 - 1
+LEG_ROOM = 1.0 + 2.0 ** -48         # what rounding can part a leg and a step by that cost the same: 32 roundings, ADR 006's hair
 
 
 def to_i32(x):
@@ -99,9 +100,11 @@ class NavGrid:
         i = self.index(x, y)
         if i is not None and not isnan(cost):
             self._write_cost(i, max(cost, EPSILON))
+            self._weigh()
 
     def _write_cost(self, i, new):
-        """Keeps min(1, least cost), how many cells hold it, and how many costs are not 1, without reading the map again."""
+        """Keeps min(1, least cost), how many cells hold it, and how many costs are not 1, without reading the map again. Once no cell holds
+        the least cost, 0 cells do until `_weigh` finds the next one."""
         old = self.costs[i]
         if old == new:
             return
@@ -115,8 +118,10 @@ class NavGrid:
             self.min_cells += 1
         if old == self.min_cost:
             self.min_cells -= 1
-            if self.min_cells == 0:
-                self.min_cost, self.min_cells, self.non_unit = self.cost_stats()
+
+    def _weigh(self):
+        if self.min_cells == 0:
+            self.min_cost, self.min_cells, self.non_unit = self.cost_stats()
 
     def cost_stats(self):
         least = min(1.0, min(self.costs, default=1.0))
@@ -132,8 +137,10 @@ class NavGrid:
             self.set_walkable(x, y, on)
 
     def set_cost_rect(self, x0, y0, x1, y1, cost):
-        for x, y in self.rect(x0, y0, x1, y1):
-            self.set_cost(x, y, cost)
+        """The map is read again once at the most: every cell of the rectangle gets the same cost, so none is the least again meanwhile."""
+        for x, y in self.rect(x0, y0, x1, y1) if not isnan(cost) else ():
+            self._write_cost(self.index(x, y), max(cost, EPSILON))
+        self._weigh()
 
     def fill_circle(self, centre, radius, on):
         for x, y in cells_in_circle(self.width, self.height, self.cell_size, centre, radius, self.rules) if radius >= 0 else ():
@@ -245,6 +252,8 @@ class NavGrid:
         nearest the goal the first is where the path leads. 1.1.0 searches twice, and the second search repeats the first."""
         if not self.walkable(*start):
             return None
+        if self.rules.goal_drawn_in:
+            goal = self._drawn_in(goal)
         if start == goal:
             return [start]
         search = AStar(self, start, goal)
@@ -254,6 +263,16 @@ class NavGrid:
             if d < nearest:
                 best, nearest = i, d
         return search.path() if search.found else self._walk(search.parent, best)
+
+    def _drawn_in(self, goal):
+        """A goal near the grid from which every cell is nearer than from `goal` by the same length, in exact arithmetic: so the cells close
+        in the same order, and the same is the nearest. One off the grid on both axes comes nearer along both at once, and then along the
+        one that is left while no cell is farther off along the other."""
+        (x, y), w, h = goal, self.width, self.height
+        off_x, off_y = max(-x, x - (w - 1), 0), max(-y, y - (h - 1), 0)
+        both = min(off_x, off_y)
+        by_x, by_y = both + max(off_x - both - (h - 1), 0), both + max(off_y - both - (w - 1), 0)
+        return x + (by_x if x < 0 else -by_x), y + (by_y if y < 0 else -by_y)
 
     def find_path_jps(self, start, goal):
         if not self.allow_diagonal or self.non_unit > 0:
@@ -397,7 +416,7 @@ class NavGrid:
         ends = self._ends(start, goal)
         if ends is not False:
             return ends
-        e, scale = self.rules.e, self.min_cost
+        e, scale, room = self.rules.e, self.min_cost, LEG_ROOM if self.rules.leg_margin else 1.0
         n, s, target = self.width * self.height, self.index(*start), self.index(*goal)
         g, parent, closed = [inf] * n, [None] * n, [False] * n
         g[s], heap = 0.0, [(e(self.straight(start, goal) * scale), s)]
@@ -416,7 +435,7 @@ class NavGrid:
                 there, by = e(g[i] + e(step * self.costs[j])), i
                 if up is not None and self.has_line_of_sight(self.cell(up), (x, y)):
                     leg = e(g[up] + self._line_cost(self.cell(up), (x, y)))
-                    if self.non_unit == 0 or leg <= there:
+                    if self.non_unit == 0 or leg <= there * room:
                         there, by = leg, up
                 if there < g[j]:
                     g[j], parent[j] = there, by
@@ -427,7 +446,7 @@ class NavGrid:
         ends = self._ends(start, goal)
         if ends is not False:
             return ends
-        e, scale = self.rules.e, self.min_cost
+        e, scale, room = self.rules.e, self.min_cost, LEG_ROOM if self.rules.leg_margin else 1.0
         n, s, target = self.width * self.height, self.index(*start), self.index(*goal)
         g, parent, closed = [inf] * n, [None] * n, [False] * n
         g[s], heap = 0.0, [(e(self.straight(start, goal) * scale), s)]
@@ -458,7 +477,7 @@ class NavGrid:
                 there, by = e(g[i] + e(step * self.costs[j])), i
                 if up is not None:
                     leg = e(g[up] + self._line_cost(self.cell(up), (x, y)))
-                    if self.non_unit == 0 or leg <= there:
+                    if self.non_unit == 0 or leg <= there * room:
                         there, by = leg, up
                 if there < g[j]:
                     g[j], parent[j] = there, by

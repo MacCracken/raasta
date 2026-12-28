@@ -10,7 +10,7 @@ from mpfr_ref import round_exact32
 
 from . import real as R
 from .exact import Wrong, point, q
-from .plane import apart, contains, edges, judge_neighbours, judge_parts, orient, place, polygon_gap2, runs_inside
+from .plane import apart, contains, edges, judge_neighbours, judge_parts, orient, place, polygon_gap2, runs_inside, shared_part
 from .space import cross as cross3
 from .space import dot, minus, points
 
@@ -33,29 +33,75 @@ def _meets_inside(sq, shape):
     return any(runs_inside(sq, a, b) for a, b in edges(shape))
 
 
-def blocks(shape, padding, sq):
-    """Whether a collider, grown by the padding on all sides, covers part of the inside of a square. A shape is ("circle", centre,
-    radius), ("box", least, greatest) or ("poly", vertices). A negative padding makes a circle or a box smaller, and what it leaves
-    nothing of blocks nothing (K4); a polygon stays as it is, as in 1.1.0."""
+def _body(shape, padding):
+    """(the corners of a collider, how far it reaches round them) for a padding; None when that leaves nothing of it."""
     kind, *of = shape
     pad = q(padding)
     if kind == "circle":
         reach, body = q(of[1]) + pad, [point(of[0])]
         if reach < 0:
-            return False
+            return None
     else:
         if kind == "box":
             less, pad = max(-pad, 0), max(pad, 0)
             (ax, ay), (bx, by) = (c + less for c in point(of[0])), (c - less for c in point(of[1]))
             if ax > bx or ay > by:
-                return False
+                return None
             corners = [(ax, ay), (bx, ay), (bx, by), (ax, by)]
         else:
             corners, pad = [point(v) for v in of[0]], max(pad, 0)
         body, reach = [v for k, v in enumerate(corners) if v != corners[k - 1] or len(corners) == 1] or corners[:1], pad
+    return body, reach
+
+
+def blocks(shape, padding, sq):
+    """Whether a collider, grown by the padding on all sides, covers part of the inside of a square. A shape is ("circle", centre,
+    radius), ("box", least, greatest) or ("poly", vertices). A negative padding makes a circle or a box smaller, and what it leaves
+    nothing of blocks nothing (K4); a polygon stays as it is, as in 1.1.0."""
+    left = _body(shape, padding)
+    if left is None:
+        return False
+    body, reach = left
     if reach == 0:
         return _meets_inside(sq, body)
     return polygon_gap2(sq, body) < reach * reach
+
+
+def _walls(shapes, padding):
+    """The colliders that have a length, as `_body` gives them: a point is a post, and round it goes a way on either side."""
+    return [(body, reach) for shape in shapes for body, reach in [_body(shape, padding) or ((), 0)] if len(set(body)) > 1]
+
+
+def walled(cells, shapes, low, size, padding, near=0):
+    """The cells, of `cells`, which are clear, that a wall parts from another of them. A stretch of it lies on the side between the two, so it
+    is inside neither, and yet nobody gets from the one to the other. With `near`, also where a collider only comes as near to the side as
+    that part of a cell."""
+    out, s, walls = set(), q(size), _walls(shapes, padding)
+    for x, y in cells:
+        for other in ((x + 1, y), (x, y + 1)):
+            if other in cells:                                  # whose least corner is one end of the side
+                side = [tuple(q(o) + c * s for o, c in zip(low, v)) for v in (other, (x + 1, y + 1))]
+                if any(polygon_gap2(side, body) < (near * s) ** 2 if near else reach == 0 and _along(body, side) for body, reach in walls):
+                    out |= {(x, y), other}
+    return out
+
+
+def _along(body, side):
+    """Whether a part of a segment, longer than nothing, is on a body without area: its border goes there and back."""
+    return any(shared_part(a, b, *side) for a, b in edges(body) if a != b)
+
+
+def walked_through(cells, shapes, low, size, padding):
+    """Two of these cells side by side with a collider in the way that leads straight from the middle of the one to that of the other; None when
+    there are none."""
+    s, walls = q(size), _walls(shapes, padding)
+    for x, y in sorted(cells):
+        for other in ((x + 1, y), (x, y + 1)):
+            if other in cells:
+                way = [tuple(q(o) + (c + Fraction(1, 2)) * s for o, c in zip(low, v)) for v in ((x, y), other)]
+                if any((gap := polygon_gap2(way, body)) < reach * reach or gap == 0 for body, reach in walls):
+                    return (x, y), other
+    return None
 
 
 def within(outline, sq):

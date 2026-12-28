@@ -1,10 +1,14 @@
 # smooth.fcyr — random waypoints and strings through random portals, under `cyrius fuzz --poison=ab --bounds`.
 #
+# Doors in one wall are gone through as they are and turned by an angle, which must not change how long the way is.
+#
 # Waypoints and portals have whole numbers, so that most is judged exactly. A string for a point goes through every
-# portal in turn and bends only round ends of portals, to their side: that makes it the shortest. One for a radius keeps
-# the distance that it tells from the lines between the ends of the portals, and less than the radius only where it
-# touches them so. Portals of any bits give a string from the first to the last, or none. Memory that runs out changes
-# nothing. Values are parity.tcyr's.
+# portal in turn and bends only round ends of portals, to their side: that makes it the shortest, unless it bends by
+# half a turn. So it is also no longer than the best of all ways by the ends of portals. The last portal is the goal
+# alone, or has a width, and the goal is its left end. One for a radius keeps the distance that it tells from the lines
+# between the ends of the portals, and less than the radius only where it touches them so. Through triangles whose ends
+# go anywhere it keeps no less for a wider agent, and is as long and as wide on the way back. Portals of any bits give a
+# string from the first to the last, or none. Memory that runs out changes nothing. Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -35,6 +39,7 @@ var bends = 0;                     # points between the ends of a string
 var roomy = 0;                     # strings that keep the radius
 var narrow = 0;                    # and that do not
 var nowhere = 0;                   # portals without a string
+var crossed = 0;                   # sleeves whose ends go anywhere
 
 var n = 0;                         # portals
 var lx: i64[MOST];                 # their left ends, and their right ones
@@ -158,6 +163,86 @@ fn strait(): i64 {
     return write();
 }
 
+# Makes the portals doors in one wall, which the way goes through to and fro, from one side of it to the other in turn.
+fn wall(): i64 {
+    n = 3 + below(7);
+    lx[0] = below(24);
+    ly[0] = below(4);
+    var up = 0;
+    var from = -1;
+    var to = -1;
+    for (var k = 1; k + 1 < n; k += 1) {
+        var low = from;
+        var high = to;
+        while ((from < high && to > low) || from < 0) {                        # beside the door before it
+            from = below(24);
+            to = from + 1 + below(6);
+        }
+        lx[k] = to;
+        rx[k] = from;
+        if (up == 1) {
+            lx[k] = from;
+            rx[k] = to;
+        }
+        ly[k] = 0;
+        ry[k] = 0;
+        up = 1 - up;
+    }
+    lx[n - 1] = below(24);
+    ly[n - 1] = below(4);
+    if (up == 1) { ly[n - 1] = -ly[n - 1]; }
+    rx[0] = lx[0];
+    ry[0] = ly[0];
+    rx[n - 1] = lx[n - 1];
+    ry[n - 1] = ly[n - 1];
+    return write();
+}
+
+# Makes the portals triangles in a row whose ends go anywhere on a board, one after the other, so that a later one can
+# lie before an earlier one; the way can come back over itself. Whether there are enough of them.
+fn mingled(): i64 {
+    var size = 8 + 2 * below(4);
+    var most = 5 + below(6);
+    n = 2;
+    lx[1] = below(size + 1);
+    ly[1] = below(size + 1);
+    rx[1] = below(size + 1);
+    ry[1] = below(size + 1);
+    for (var k = 0; k < 100 && n < most; k += 1) {
+        var x = below(size + 1);
+        var y = below(size + 1);
+        if (side(lx[n - 1], ly[n - 1], rx[n - 1], ry[n - 1], x, y) <= 0) { continue; }
+        lx[n] = lx[n - 1];
+        ly[n] = ly[n - 1];
+        rx[n] = rx[n - 1];
+        ry[n] = ry[n - 1];
+        if (below(2) == 0) {
+            lx[n] = x;
+            ly[n] = y;
+        } else {
+            rx[n] = x;
+            ry[n] = y;
+        }
+        n = n + 1;
+    }
+    # Where the last one would be is the goal, and the start on the other side of the first.
+    rx[n - 1] = lx[n - 1];
+    ry[n - 1] = ly[n - 1];
+    lx[0] = below(size + 5) - 2;
+    ly[0] = below(size + 5) - 2;
+    rx[0] = lx[0];
+    ry[0] = ly[0];
+    write();
+    if (side(rx[1], ry[1], lx[1], ly[1], lx[0], ly[0]) <= 0) { return 0; }
+    return n == most && side(lx[n - 2], ly[n - 2], rx[n - 2], ry[n - 2], lx[n - 1], ly[n - 1]) > 0;
+}
+
+# Takes the last portal away, so that the string ends at the left end of the one before it, which has a width.
+fn no_goal(): i64 {
+    if (n > 2) { n = n - 1; }
+    return 0;
+}
+
 # Writes the portals as records.
 fn write(): i64 {
     for (var k = 0; k < n; k += 1) {
@@ -204,6 +289,13 @@ fn judge_point(): i64 {
         expect(leg < last, "it goes through the portals in turn");
         if (leg == last) { return 0; }
     }
+    var long: f64 = 0.0;
+    for (var j = 1; j <= last; j += 1) {
+        var dx: f64 = part(2 * j) - part(2 * j - 2);
+        var dy: f64 = part(2 * j + 1) - part(2 * j - 1);
+        long = long + f64_sqrt(dx * dx + dy * dy);
+    }
+    if (n < 10) { expect(long <= shortest() + 0.000001, "no way by the ends of portals is shorter"); }
     for (var k = 1; k < last; k += 1) {
         var x = f64_to(part(2 * k));
         var y = f64_to(part(2 * k + 1));
@@ -212,7 +304,8 @@ fn judge_point(): i64 {
         var held = 0;
         var left = 0;
         var right = 0;
-        for (var i = 1; i + 1 < n; i += 1) {
+        for (var i = 1; i < n; i += 1) {
+            if (i == n - 1 && lx[i] == rx[i] && ly[i] == ry[i]) { continue; }                  # the goal alone
             left = left + (lx[i] == x && ly[i] == y);
             right = right + (rx[i] == x && ry[i] == y);
         }
@@ -223,6 +316,110 @@ fn judge_point(): i64 {
         bends = bends + 1;
     }
     return 0;
+}
+
+# Judges the string of a point through the same portals turned by an angle, where ends that were on one line are so only
+# as far as f32 can tell. The shortest way is as long as it was. Half of them lie some way from the origin, and the
+# agent stands by up to a hair farther in front of the first door: that changes how long the way is by no more.
+fn judge_turned(): i64 {
+    if (n > 9) { return 0; }
+    var any = below(6283);
+    var up, right = _raasta_sin_cos(f64_from(any) * 0.001);
+    var from: f64 = 60.0 * f64_from(any % 2);
+    var high: f64 = 0.0000125 * f64_from(any % 9);
+    for (var i = 0; i < 2; i += 1) {
+        var start: *HVec2f = _raasta_vec2_at(&given + 8 * i);
+        start.y = f64_from(ly[0]) + high;
+    }
+    for (var k = 0; k < 2 * n; k += 1) {
+        var p: *HVec2f = _raasta_vec2_at(&given + 8 * k);
+        var x: f64 = p.x;
+        var y: f64 = p.y;
+        p.x = x * right - y * up + from;
+        p.y = x * up + y * right + from;
+    }
+    string(0.0);
+    var long: f64 = 0.0;
+    for (var j = 1; j < path.len; j += 1) {
+        var dx: f64 = part(2 * j) - part(2 * j - 2);
+        var dy: f64 = part(2 * j + 1) - part(2 * j - 1);
+        long = long + f64_sqrt(dx * dx + dy * dy);
+    }
+    expect(f64_abs(long - shortest()) < 0.0005, "a floor that is turned has strings as long as before");
+    return write();
+}
+
+# Where the way from (ax, ay) to (bx, by) meets the portal g: from the first number to the second, in parts of the way,
+# which has as many as the third says; that is 0 when they do not meet.
+fn part_of(ax, ay, bx, by, g): (i64, i64, i64) {
+    var s = side(ax, ay, bx, by, lx[g], ly[g]);
+    var t = side(ax, ay, bx, by, rx[g], ry[g]);
+    if (s == 0 && t == 0) {
+        var all = (bx - ax) * (bx - ax) + (by - ay) * (by - ay);
+        if (all == 0) {
+            var on = side(lx[g], ly[g], rx[g], ry[g], ax, ay) == 0 && over(ax, ax, lx[g], rx[g]) == 1;
+            return (0, 1, on == 1 && over(ay, ay, ly[g], ry[g]) == 1);
+        }
+        var u = (lx[g] - ax) * (bx - ax) + (ly[g] - ay) * (by - ay);
+        var v = (rx[g] - ax) * (bx - ax) + (ry[g] - ay) * (by - ay);
+        var first = u;
+        var last = v;
+        if (u > v) {
+            first = v;
+            last = u;
+        }
+        if (first < 0) { first = 0; }
+        if (last > all) { last = all; }
+        if (first > last) { return (0, 0, 0); }
+        return (first, last, all);
+    }
+    if ((s > 0 && t > 0) || (s < 0 && t < 0)) { return (0, 0, 0); }
+    var p = side(lx[g], ly[g], rx[g], ry[g], ax, ay);
+    var q = side(lx[g], ly[g], rx[g], ry[g], bx, by);
+    if (p < q) {
+        p = -p;
+        q = -q;
+    }
+    if (p == q || p < 0 || q > 0) { return (0, 0, 0); }
+    return (p, p, p - q);
+}
+
+# Whether the way from (ax, ay) to (bx, by) goes through the portals after `from` and before `to` one after the other.
+fn through(ax, ay, bx, by, from, to): i64 {
+    var at = 0;
+    var parts = 1;
+    for (var g = from + 1; g < to; g += 1) {
+        var first, last, all = part_of(ax, ay, bx, by, g);
+        if (all == 0 || last * parts < at * all) { return 0; }
+        if (first * parts > at * all) {
+            at = first;
+            parts = all;
+        }
+    }
+    return 1;
+}
+
+# The length of the shortest way from the start to the goal by ends of portals, through all of them in turn.
+fn shortest(): f64 {
+    var best: f64[32];                                     # to the left end and to the right one of each portal
+    best[0] = 0.0;
+    best[1] = 0.0;
+    for (var k = 2; k < 2 * n; k += 1) {
+        best[k] = F64_INFINITY;
+        var x, y = end_of(k);
+        for (var i = 0; i / 2 < k / 2; i += 1) {
+            var u, v = end_of(i);
+            var far: f64 = best[i] + f64_sqrt(f64_from((x - u) * (x - u) + (y - v) * (y - v)));
+            if (far < best[k]) { if (through(u, v, x, y, i / 2, k / 2) == 1) { best[k] = far; } }
+        }
+    }
+    return best[2 * n - 2];
+}
+
+# The left end of the portal k / 2 for an even k, and else the right one.
+fn end_of(k): (i64, i64) {
+    if (k % 2 == 0) { return (lx[k / 2], ly[k / 2]); }
+    return (rx[k / 2], ry[k / 2]);
 }
 
 # The distance between the leg k of the path and the line from (ax, ay) to (bx, by), which do not cross, seen from its
@@ -267,8 +464,65 @@ fn judge_round(): i64 {
     return 0;
 }
 
+# The length of the path, and what it can be longer by for the corners of its arcs, which can lie elsewhere on the way
+# back: 1.4 hundredths of the radius for each radian that it turns, of which there are no more than 1.6 for each unit
+# that the direction changes by.
+fn long(radius: f64): (f64, f64) {
+    var sum: f64 = 0.0;
+    var turned: f64 = 0.0;
+    var ux: f64 = 0.0;
+    var uy: f64 = 0.0;
+    for (var k = 1; k < path.len; k += 1) {
+        var dx: f64 = part(2 * k) - part(2 * k - 2);
+        var dy: f64 = part(2 * k + 1) - part(2 * k - 1);
+        var size: f64 = f64_sqrt(dx * dx + dy * dy);
+        sum = sum + size;
+        dx = dx / size;
+        dy = dy / size;
+        if (k > 1) { turned = turned + f64_sqrt((dx - ux) * (dx - ux) + (dy - uy) * (dy - uy)); }
+        ux = dx;
+        uy = dy;
+    }
+    return (sum, 0.0224 * radius * turned + 0.00001);
+}
+
+# Judges the strings of three agents through triangles whose ends go anywhere, there and back.
+fn judge_mingled(): i64 {
+    for (var k = 0; mingled() == 0; k += 1) {
+        if (k == 5) { return 0; }
+    }
+    crossed = crossed + 1;
+    var least: f64 = 0.0;
+    var radius: f64 = 0.25;
+    for (var i = 0; i < 3; i += 1) {
+        radius = radius + 0.25 * f64_from(1 + below(4));
+        var clear: f64 = string(radius);
+        var sum, more = long(radius);
+        expect(clear >= least - 0.000001 && clear <= radius, "a wider agent keeps no less");
+        least = clear;
+        turn_round();
+        var again: f64 = string(radius);
+        var back, slack = long(radius);
+        expect(f64_abs(again - clear) < 0.000001, "the way back is as wide");
+        expect(f64_abs(back - sum) <= more + slack, "... and as long");
+        turn_round();
+    }
+    return 0;
+}
+
+# Turns the portals round, for the way back.
+fn turn_round(): i64 {
+    for (var i = 0; i < n; i += 1) {
+        var held = load64(&given + 8 * i);
+        store64(&given + 8 * i, load64(&given + 8 * (2 * n - 1 - i)));
+        store64(&given + 8 * (2 * n - 1 - i), held);
+    }
+    return 0;
+}
+
 # Judges a string through portals of any bits.
 fn judge_any(): i64 {
+    raasta_buf_drop(&path);                                # a new buffer, which has no more room than is asked for
     n = below(7);
     var whole = 1;
     var tame = below(2);
@@ -343,9 +597,18 @@ fn main(): i64 {
     for (var i = 0; i < ROUNDS; i += 1) {
         sleeve();
         judge_point();
+        no_goal();
+        judge_point();
+        wall();
+        judge_point();
+        judge_turned();
+        no_goal();
+        judge_point();
+        judge_turned();
         strait();
         judge_point();
         judge_round();
+        judge_mingled();
         judge_any();
         judge_waypoints();
     }
@@ -354,6 +617,7 @@ fn main(): i64 {
     expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
     expect(bends > ROUNDS && refusals > ROUNDS / 4 && nowhere > ROUNDS / 8, "every kind of answer is among them");
     expect(roomy > ROUNDS / 8 && narrow > ROUNDS / 8, "... and strings with room, and without");
+    expect(crossed > ROUNDS / 4, "... and sleeves whose ends go anywhere");
     if (bad > 0) {
         print_num(bends);
         println(" bends");
@@ -365,6 +629,8 @@ fn main(): i64 {
         println(" nowhere");
         print_num(refusals);
         println(" refusals");
+        print_num(crossed);
+        println(" with ends anywhere");
         return 1;
     }
     println("fuzz: ok");

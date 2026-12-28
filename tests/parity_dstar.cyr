@@ -15,6 +15,16 @@ fn _par_dstar_state(d: *RaastaDStarLite): i64 {
     return _par_got(105, d.by_grid);
 }
 
+# Opens the cell (x, y) of `g`, or closes it, as often as `times` says, and computes lazily after each. Returns a code.
+fn _par_dstar_flip(d: *RaastaDStarLite, g: *RaastaNavGrid, x, y, times): i64 {
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < times; k += 1) {
+        raasta_nav_grid_set_walkable(g, x, y, 1 - raasta_nav_grid_is_walkable(g, x, y));
+        e = e | _par_dstar_told(d, g, x, y) | raasta_dstar_lite_compute_path_lazy(d, g, 0);
+    }
+    return e;
+}
+
 # One act, its name at input k and its arguments behind it. Returns the input after them, or a number past them all for
 # a name this suite does not know and for an act that failed.
 fn _par_dstar_act(d: *RaastaDStarLite, g: *RaastaNavGrid, k): i64 {
@@ -36,6 +46,9 @@ fn _par_dstar_act(d: *RaastaDStarLite, g: *RaastaNavGrid, k): i64 {
         raasta_nav_grid_set_cost_rect(g, _par_i(k + 2), y, _par_i(k + 3), y, _par_h(k + 4));
         for (var x = _par_i(k + 2); x <= _par_i(k + 3); x += 1) { e = e | _par_dstar_told(d, g, x, y); }
         next = k + 5;
+    } elif (_par_eq(p, n, "flip") == 1) {
+        e = _par_dstar_flip(d, g, _par_i(k + 1), _par_i(k + 2), _par_i(k + 3));
+        next = k + 4;
     } elif (_par_eq(p, n, "diagonal") == 1) {
         g.allow_diagonal = _par_i(k + 1);
         next = k + 2;

@@ -1,9 +1,10 @@
 """The port's ORCA and crowds: rvo.rs and crowd.rs.
 
-A half-plane is (nx, ny, c): the velocities v with n·v ≥ c, for a unit normal n. A velocity breaks it by c − n·v. No two planes are ever
-"almost parallel": where the numbers cannot tell, either answer breaks the planes by no more than those numbers are off, which is what
-SLACK allows. What they are off by goes by the velocities at hand, and not by the speed limit, which may be infinite. The steps are RVO2's:
-the planes in their order, each tried on the line where it is just kept."""
+A half-plane is (nx, ny, c): the velocities v with n·v ≥ c, for a unit normal n. A velocity breaks it by c − n·v. Two planes are parallel
+when their normals agree, or are opposite, to within NOISE, which is what rounding may leave between equal ones. No others are, however
+near: then either answer breaks the planes by no more than the numbers are off, which is what SLACK allows. What they are off by goes by the
+velocities at hand and by how far the plane itself is, not by the speed limit, which may be infinite, nor by the other planes. The steps are
+RVO2's: the planes in their order, each tried on the line where it is just kept."""
 from dataclasses import dataclass
 from math import floor, fma, inf, isnan, sqrt
 
@@ -15,7 +16,8 @@ from .steer import STILL, dot, length, minus, plus, stored, times
 
 LEAST_SPAN = M.from_decimal32("0.001")                          # seconds: an overlap is never resolved in less without a time step
 PARALLEL = M.from_decimal32("0.00001")                          # RVO2's RVO_EPSILON, which only 1.1.0's form uses
-NOISE = 2.0 ** -48                                              # of a velocity: what a plane may seem to be broken by
+NOISE = 2.0 ** -48                                              # of a velocity: what a plane may seem to be broken by, or by more than another; and
+#                                                                 what may seem to lie between two unit normals that are the same
 SLACK = 2.0 ** -30                                              # of a velocity: a least violation is not told from one this near
 
 
@@ -80,12 +82,13 @@ def as_line(point, normal):
 
 
 def lines_of(planes):
-    """The planes with their normals at length 1. One without a direction, or that is not finite, says nothing."""
+    """The planes with their normals at length 1. One without a direction, or that is not finite, says nothing. How far a plane is from rest is
+    divided last: so it is off by its own last digits, not by those of a point that lies far along the plane."""
     out = []
     for p, n in planes:
         size = length(n, float)
         if size > 0.0 and finite(p, n):
-            out.append(as_line(p, (n[0] / size, n[1] / size)))
+            out.append((n[0] / size, n[1] / size, (n[0] * p[0] + n[1] * p[1]) / size))
     return out
 
 
@@ -103,8 +106,8 @@ def _on_line(lines, k, limit, want, along):
     lo = -hi
     for mx, my, b in lines[:k]:
         slope, short = dx * mx + dy * my, b - (mx * x + my * y)
-        if slope == 0.0:
-            if short > 0.0:
+        if abs(slope) <= NOISE:                                 # parallel: it permits the whole line, or nothing of it
+            if short > NOISE * abs(c):                          # where this is close, b is about as large as c
                 return None
         elif slope > 0.0:
             lo = max(lo, short / slope)
@@ -119,27 +122,40 @@ def _on_line(lines, k, limit, want, along):
     return x + dx * t, y + dy * t
 
 
-def _nearest(lines, limit, want, along=False):
-    """(the velocity nearest `want` within the limit and the planes, or the one farthest along it; the first plane that leaves none)."""
+def _crossing(v, w, a, b):
+    """Where the way from v to w crosses a line that v is `a` from, on the one side, and w is `b` from, on the other."""
+    part = a / (a + b) if a > 0.0 else 0.0
+    return v[0] + (w[0] - v[0]) * part, v[1] + (w[1] - v[1]) * part
+
+
+def _nearest(lines, limit, want, along=False, known=None):
+    """(the velocity nearest `want` within the limit and the planes, or the one farthest along it; the first plane that leaves none). `known` is a
+    velocity that keeps to all of them, if there is one at hand. Then every plane leaves some, and only rounding can say that one does not: where
+    two others meet on its line, back to back, or its line is all but theirs. What it leaves is where the way from `known` crosses the line."""
     size = length(want, float)
     v = times(want, limit / size, float) if along or size > limit else want
     for k, line in enumerate(lines):
         if broken(line, v) > NOISE * (abs(line[2]) + abs(v[0]) + abs(v[1])):
             on = _on_line(lines, k, limit, want, along)
             if on is None:
-                return v, k
+                if known is None:
+                    return v, k
+                on = _crossing(known, v, -broken(line, known), broken(line, v))
             v = on
     return v, len(lines)
 
 
 def _least_broken(lines, first, limit, v):
-    """The velocity whose greatest violation is least. v is the best for the planes before `first`. When a plane is broken by more than
-    those before it, the best is where it is broken least while no other is broken by more: a problem of the same kind, in which the
-    planes are the bisectors."""
+    """The velocity whose greatest violation is least, but no less than 0. v is the best for the planes before `first`. When a plane is broken
+    by more than all before it, the best is where it is broken least while no other is broken by more: a problem of the same kind, in which the
+    planes are the bisectors, and v keeps to them. By more than rounding makes it, that is: else v may lie on the wrong side of the bisector
+    with a plane that is almost the same, and the best is lost. Where that keeps to the plane by more than just, something keeps to all of them,
+    and only rounding has said that nothing does: then the way there ends on the plane's line, for it may lead to any speed."""
     worst = 0.0
     for i in range(first, len(lines)):
         a, b, c = lines[i]
-        if not broken(lines[i], v) > worst:
+        much, room = broken(lines[i], v), NOISE * (abs(c) + abs(v[0]) + abs(v[1]))
+        if not all(much > by + room for by in (worst, *(broken(line, v) for line in lines[:i]))):
             continue
         between = []
         for p, q, r in lines[:i]:
@@ -147,10 +163,10 @@ def _least_broken(lines, first, limit, v):
             size = sqrt(x * x + y * y)
             if size > 0.0:
                 between.append((x / size, y / size, (r - c) / size))
-        best, done = _nearest(between, limit, (a, b), True)
-        if done == len(between):
-            v = best
-        worst = broken(lines[i], v)
+        best, _ = _nearest(between, limit, (a, b), True, v)
+        worst = broken(lines[i], best)
+        v = best if not worst < 0.0 else _crossing(v, best, much, -worst)
+        worst = max(worst, 0.0)
     return v
 
 
@@ -166,10 +182,8 @@ def best_velocity(lines, want, limit, rules=PORT):
     v = _least_broken(lines, k, limit, v)
     if not rules.nearest_least:
         return v
-    size = abs(v[0]) + abs(v[1]) + max(abs(c) for _, _, c in lines)
-    give = max(broken(line, v) for line in lines) + SLACK * min(limit, size)
-    near, k = _nearest([(a, b, c - give) for a, b, c in lines], limit, want)
-    return near if k == len(lines) else v
+    give, size = max(broken(line, v) for line in lines), abs(v[0]) + abs(v[1])
+    return _nearest([(a, b, c - (give + SLACK * min(limit, size + abs(c)))) for a, b, c in lines], limit, want, known=v)[0]
 
 
 def solve_velocity(planes, preferred, max_speed, rules=PORT):

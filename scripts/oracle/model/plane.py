@@ -1,7 +1,9 @@
 """Plane geometry as the port computes it: signs, areas, centroids, membership, borders and nearest points.
 
-A point is a pair of f32 values. A sign that decides structure is exact, by hisab's orient2d_sign; every other formula runs in f64
-on coordinates moved to a vertex, and nothing is rounded to f32 before it is stored or returned."""
+A point is a pair of f32 values. A sign that decides structure is exact, by hisab's orient2d_sign, and so is which of two places is nearer
+to a point; every other formula runs in f64 on coordinates moved to a vertex, and nothing is rounded to f32 before it is stored or
+returned."""
+from collections import namedtuple
 from fractions import Fraction
 from math import inf, isfinite, sqrt
 
@@ -65,8 +67,24 @@ def area2(verts, rules=PORT):
 
 
 def winding(verts, rules=PORT):
-    """Above 0 for a simple polygon that runs counter-clockwise, below 0 for clockwise, 0 without area: the turn at its lowest
-    vertex (least x, then least y), where a simple polygon cannot be reflex or straight."""
+    """Above 0 for a polygon that runs counter-clockwise, below 0 for clockwise, 0 without area: the sign of its area, and where rounding could
+    turn that, the turn at its lowest vertex. For a polygon that does not cross itself the two are the same. One whose vertices are off by a
+    step of f32 can cross itself at a thin end, and there its lowest vertex can lie."""
+    if not (rules.exact_signs and rules.own_origin):
+        return area2(verts, rules)
+    if len(verts) < 3 or not finite(*verts):
+        return 0
+    (ox, oy), total, size = verts[0], 0.0, 0.0
+    for (ax, ay), (bx, by) in zip(verts[1:], verts[2:]):
+        left, right = (ax - ox) * (by - oy), (ay - oy) * (bx - ox)
+        total, size = total + (left - right), size + (abs(left) + abs(right))
+    if abs(total) > size * (len(verts) * 2.0 ** -50):
+        return 1 if total > 0.0 else -1
+    return winding_at_lowest(verts, rules)
+
+
+def winding_at_lowest(verts, rules=PORT):
+    """The same for a simple polygon alone: the turn at its lowest vertex (least x, then least y), where it cannot be reflex or straight."""
     if not (rules.exact_signs and rules.own_origin):
         return area2(verts, rules)
     if len(verts) < 3 or not finite(*verts):
@@ -159,24 +177,75 @@ def gap2(p, q, e):
     return e(e(dx * dx) + e(dy * dy))
 
 
-def nearer(p, a, b, rules=PORT):
-    """Whether a lies nearer to p than b. The squares of the two distances are not compared but subtracted, as (a − b)·(2p − a − b):
-    seen from far away they are the same f64 for every point of a mesh."""
+Place = namedtuple("Place", "at a b")
+Place.__doc__ = """Where a segment is nearest to a point: the place in f64, and the segment from a to b that it lies on, whose ends are one where
+it is an end exactly, or the point itself."""
+
+
+def place_on_segment(p, a, b, rules=PORT):
+    """Where a segment of f32 ends is nearest to p, an f32 point too. Which end that is, or that it is neither, is told exactly; and so is how
+    far along it lies, where f64 cannot tell that to a 2⁻³⁰th of the segment, as from a million times its length away."""
+    if not (rules.exact_places and (rules.finite_only or finite(p, a, b))):
+        return Place(nearest_on_segment(p, a, b, rules), a, b)
+    ux, uy = b[0] - a[0], b[1] - a[1]
+    x, y, full = (p[0] - a[0]) * ux, (p[1] - a[1]) * uy, ux * ux + uy * uy
+    along, room = x + y, 2.0 ** -50 * (abs(x) + abs(y) + full)
+    if along < -room:
+        return Place(a, a, a)
+    if along > full + room:
+        return Place(b, b, b)
+    if not (room < along < full - room and room <= 2.0 ** -30 * full):
+        (px, py), (ax, ay), (bx, by) = ((Fraction(x), Fraction(y)) for x, y in (p, a, b))
+        exact, whole = (px - ax) * (bx - ax) + (py - ay) * (by - ay), (bx - ax) ** 2 + (by - ay) ** 2
+        if exact <= 0 or exact >= whole:
+            return Place(*[a if exact <= 0 else b] * 3)
+        along = float(exact)
+    t = along / full
+    return Place((a[0] + ux * t, a[1] + uy * t) if t < 1.0 else b, a, b)
+
+
+def gap2_exact(p, place):
+    """The square of the distance from p to a place, exactly: to the line it lies on, or to an end."""
+    (px, py), (ax, ay), (bx, by) = ((Fraction(x), Fraction(y)) for x, y in (p, place.a, place.b))
+    if place.a == place.b:
+        return (px - ax) ** 2 + (py - ay) ** 2
+    return ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) ** 2 / ((bx - ax) ** 2 + (by - ay) ** 2)
+
+
+def nearer(p, one, two, rules=PORT):
+    """Whether the first of two places is nearer to p than the second, exactly. In f64 the squares of the distances are not compared but
+    subtracted, as (a − b)·(2p − a − b): seen from far away they are the same f64 for every point of a mesh. What that cannot tell for sure
+    is worked out in fractions."""
+    a, b = one.at, two.at
     if not rules.f64:
         return distance(p, a, rules.e) < distance(p, b, rules.e)
-    return (a[0] - b[0]) * ((p[0] - a[0]) + (p[0] - b[0])) + (a[1] - b[1]) * ((p[1] - a[1]) + (p[1] - b[1])) > 0.0
+    x, y = a[0] - b[0], a[1] - b[1]
+    less = x * ((p[0] - a[0]) + (p[0] - b[0])) + y * ((p[1] - a[1]) + (p[1] - b[1]))
+    if not (rules.exact_places and (rules.finite_only or finite(p, *one, *two))):
+        return less > 0.0
+    size = sum(abs(c) for u, v in (one[1:], two[1:]) if u != v for c in (*u, v[0] - u[0], v[1] - u[1]))
+    wide = sum(abs(p[k] - q[k]) for q in (a, b) for k in (0, 1))
+    if abs(less) > 2.0 ** -48 * (abs(x) + abs(y) + size) * (wide + 2.0 ** -48 * size):
+        return less > 0.0
+    return gap2_exact(p, one) < gap2_exact(p, two)
 
 
-def nearest_on_polygon(p, verts, rules=PORT):
-    """The point of a convex polygon nearest p, in f64: p itself inside it, and of equals the first edge's. None without vertices."""
+def place_on_polygon(p, verts, rules=PORT):
+    """The Place of a convex polygon that is nearest to p: p itself inside it, and of equals the first edge's. None without vertices."""
     if holds(verts, p, rules):
-        return p
+        return Place(p, p, p)
     best = None
     for a, b in zip(verts, verts[1:] + verts[:1]):
-        near = nearest_on_segment(p, a, b, rules)
+        near = place_on_segment(p, a, b, rules)
         if best is None or nearer(p, near, best, rules):
             best = near
     return best
+
+
+def nearest_on_polygon(p, verts, rules=PORT):
+    """The same as a point, in f64."""
+    place = place_on_polygon(p, verts, rules)
+    return place and place.at
 
 
 # ── rounding a point that lies on a polygon ─────────────────────────────────────────────────────────────────────────
@@ -221,8 +290,9 @@ def placed(p, verts, rules=PORT, others=()):
 def edge_overlap(a0, a1, b0, b1, rules=PORT, near=NEAR):
     """The part of a0 → a1 that b0–b1 lies along, as (first, last) in a's direction; None when they do not lie along each other over
     some length. Exactly collinear edges meet over any length. Others may be apart by as much as rounding their vertices to f32 can
-    part them, or by `near`, and must then meet over more than that. It is the shorter one's ends that are measured, from the line of
-    the longer: the line through two rounded vertices close to each other leads anywhere."""
+    part them, or by `near`, and must then meet over more than that; when it is `near`, measured along the longer one, for the ends of the
+    part can then be much farther apart than it is long. It is the shorter one's ends that are measured, from the line of the longer: the line
+    through two rounded vertices close to each other leads anywhere."""
     part = _overlap(a0, a1, b0, b1, rules, near) if rules.exact_border else _overlap_1_1_0(a0, a1, b0, b1, rules)
     return part and part[:2]
 
@@ -233,14 +303,14 @@ def border_slack(points):
 
 
 def _overlap(a0, a1, b0, b1, rules, near):
-    """The same, and whether the two are exactly collinear."""
-    e = rules.e
+    """The same, and whether the two are exactly collinear, and how far apart they are: the shorter one's ends from the line of the longer."""
+    e, off = rules.e, 0.0
     if a0 == a1 or b0 == b1 or not finite(a0, a1, b0, b1):
         return None
     dx, dy, slack = e(a1[0] - a0[0]), e(a1[1] - a0[1]), 0.0
     exact = turn(a0, a1, b0, rules) == 0 and turn(a0, a1, b1, rules) == 0
     if not exact:
-        far, size, off, ends = a0, distance(a0, a1, e), 0.0, (b0, b1)
+        far, size, ends = a0, distance(a0, a1, e), (b0, b1)
         if distance(b0, b1, e) > size:
             dx, dy, far, size, ends = e(b1[0] - b0[0]), e(b1[1] - b0[1]), b0, distance(b0, b1, e), (a0, a1)
         for p in ends:
@@ -248,8 +318,9 @@ def _overlap(a0, a1, b0, b1, rules, near):
         slack = 2.0 * EPSILON * max(abs(c) for p in (a0, a1, b0, b1) for c in p) if rules.far_border else 0.0
         if off > slack:
             slack = near
-        if off > slack:
-            return None
+            at = [e(e(e(p[0] - far[0]) * dx) + e(e(p[1] - far[1]) * dy)) for p in ends]    # along the longer one, times its length
+            if off > slack or e(min(max(at), e(e(dx * dx) + e(dy * dy))) - max(min(at), 0.0)) <= e(slack * size):
+                return None
     axis = 0 if abs(dx) >= abs(dy) else 1                       # the order along a line is that of one coordinate, which is exact
     up = 1.0 if a1[axis] > a0[axis] else -1.0
 
@@ -261,27 +332,85 @@ def _overlap(a0, a1, b0, b1, rules, near):
     last = b1 if along(b1) < along(a1) else a1
     if along(first) >= along(last) or slack and distance(first, last, e) <= slack:
         return None
-    return first, last, exact
+    return first, last, exact, off
+
+
+def edge_gap(a0, a1, b0, b1, rules=PORT):
+    """How far apart two edges are: the ends of the shorter one from the line of the longer, as `edge_overlap` measures them."""
+    e, ends = rules.e, (b0, b1)
+    if distance(b0, b1, e) > distance(a0, a1, e):
+        a0, a1, ends = b0, b1, (a0, a1)
+    dx, dy, size = e(a1[0] - a0[0]), e(a1[1] - a0[1]), distance(a0, a1, e)
+    return max(abs(e(cross(dx, dy, e(p[0] - a0[0]), e(p[1] - a0[1]), e) / size)) for p in ends)
+
+
+def border_gap(one, two, rules=PORT):
+    """The least that the sides of two convex polygons may be apart for them to have a border: how far apart they are where they come nearest
+    to each other over more than that. Infinite where they never do."""
+    turned, gap = (winding(one, rules) > 0) != (winding(two, rules) > 0), inf
+    for a0, a1 in zip(one, one[1:] + one[:1]):
+        for b0, b1 in zip(two, two[1:] + two[:1]):
+            along = (a1[0] - a0[0]) * (b1[0] - b0[0]) + (a1[1] - a0[1]) * (b1[1] - b0[1])
+            if a0 != a1 and b0 != b1 and (along > 0) == turned and (off := edge_gap(a0, a1, b0, b1, rules)) < gap and edge_overlap(a0, a1, b0, b1, rules, off):
+                gap = off
+    return gap
 
 
 def border_parts(one, two, rules=PORT, near=NEAR, ways=None):
     """[(edge of the first, first, last)] of the border of two convex polygons that lie beside each other. Their edges run against
     each other there, when both are wound the same way; `ways` says how, where that is known. Two needles can seem to meet on both sides:
-    then the border is where they meet exactly, or else where they meet longest."""
+    then the border is where they meet exactly, or else where they meet longest and each is on its own side. Where only their tips cross, over
+    a few steps of f32, it is both sides: which is whose is rounding there, and a wall would stand on the other."""
+    return [(k, p, q) for k, _, p, q, _ in border_edges(one, two, rules, near, ways)]
+
+
+def _across(ring, p, q):
+    """How far to the left of the middle between p and q a convex polygon lies on the line square to p → q there: the sum of its two ends,
+    times the length of p → q."""
+    ux, uy, total = q[0] - p[0], q[1] - p[1], 0.0
+    x, y = p[0] + ux * 0.5, p[1] + uy * 0.5
+    for a, b in zip(ring, ring[1:] + ring[:1]):
+        s, t = (a[0] - x) * ux + (a[1] - y) * uy, (b[0] - x) * ux + (b[1] - y) * uy
+        if (s < 0.0) != (t < 0.0):
+            w = s / (s - t)
+            total += ux * (a[1] - y + w * (b[1] - a[1])) - uy * (a[0] - x + w * (b[0] - a[0]))
+    return total
+
+
+def border_edges(one, two, rules=PORT, near=NEAR, ways=None):
+    """The same with the edge of the second one, and how far apart the two edges are: [(edge of the first, of the second, first, last, apart)]."""
     way, other = ways or (winding(one, rules), winding(two, rules))
     found = []
     for k, (a0, a1) in enumerate(zip(one, one[1:] + one[:1])):
-        for b0, b1 in zip(two, two[1:] + two[:1]):
+        for j, (b0, b1) in enumerate(zip(two, two[1:] + two[:1])):
             along = (a1[0] - a0[0]) * (b1[0] - b0[0]) + (a1[1] - a0[1]) * (b1[1] - b0[1])
             if other and way and (along > 0) == ((way > 0) == (other > 0)):
                 continue                                        # side by side, not face to face
             part = _overlap(a0, a1, b0, b1, rules, near)
             if part:
-                found.append((k, *part))
+                found.append((k, j, *part))
     if not found:
         return []
-    _, u, v, _ = max(found, key=lambda f: (f[3], gap2(f[1], f[2], rules.e)))
-    return [(k, p, q) for k, p, q, _ in found if (v[0] - u[0]) * (q[0] - p[0]) + (v[1] - u[1]) * (q[1] - p[1]) > 0.0]
+
+    def size(f):
+        return f[4], gap2(f[2], f[3], rules.e)
+
+    def on(f):
+        """Whether a part runs the way of the best one. All count where none is the best."""
+        if best is None:
+            return True
+        (a, b), (c, d) = best[2:4], f[2:4]
+        return (b[0] - a[0]) * (d[0] - c[0]) + (b[1] - a[1]) * (d[1] - c[1]) > 0.0
+    best = max(found, key=size)
+    back = [f for f in found if not on(f)]
+    few = 8.0 * EPSILON * max(abs(c) for p in best[2:4] for c in p)     # as f32 has them: near the origin borders may be farther apart
+    if back and not best[4] and all(gap2(best[2], p, float) <= few * few for f in found for p in f[2:4]):
+        best = None
+    elif back and not best[4] and way and other:                # a polygon that runs counter-clockwise has the other one on its right there
+        left = _across(one, *best[2:4]) - _across(two, *best[2:4])
+        if (left if way > 0 else -left) < 0.0:
+            best = max(back, key=size)
+    return [(*f[:4], f[5]) for f in found if on(f)]
 
 
 def _overlap_1_1_0(a0, a1, b0, b1, rules):

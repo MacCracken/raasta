@@ -1,10 +1,10 @@
 # plane.cyr — plane geometry for meshes: the exact sign that decides every structure on one (D9, ADR 005 row 43), and
-# from it what a convex polygon holds; its middle; the point of a side that is nearest to another; and where two
-# polygons lie beside each other.
+# from it what a convex polygon holds; its middle; the point of a side that is nearest to another, and which of two is
+# nearer, exactly too; and where two polygons lie beside each other.
 # own: 1.1.0 has glam's `perp_dot` in f32, and compares it with small numbers
 #
-# A polygon is `n` HVec2f records at an address. All but the sign is computed in f64 from one of its corners, so that it
-# does not depend on where the polygon lies (ADR 005 row 44), and is not rounded.
+# A polygon is `n` HVec2f records at an address. All but what is exact is computed in f64 from one of its corners, so
+# that it does not depend on where the polygon lies (ADR 005 row 44), and is not rounded.
 #
 # hisab's orient2d_sign gives the sign exactly, but as a call for each it makes a loop over a mesh's edges up to six
 # times as long. P5 measured this form instead: two products and their difference, inline, whose sign is taken where
@@ -146,8 +146,8 @@ fn _raasta_poly_middle(points, n): (f64, f64) {
     return (sum_x / many, sum_y / many);
 }
 
-# The point of the side from (ax, ay) to (bx, by) that is nearest to (px, py): one of its ends exactly, where that is
-# nearest.
+# The point of the side from (ax, ay) to (bx, by) that is nearest to (px, py), as f64 finds it: one of its ends exactly,
+# where that is nearest. _raasta_place_on_side is for a point that may be far away.
 #must_use
 fn _raasta_nearest_on_side(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64): (f64, f64) {
     var ux: f64 = bx - ax;
@@ -160,12 +160,339 @@ fn _raasta_nearest_on_side(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64)
     return (ax + ux * t, ay + uy * t);
 }
 
-# Whether (ax, ay) lies nearer to (px, py) than (bx, by) does. The squares of the two distances are not compared but
-# subtracted: seen from far away they are the same f64 for every point of a mesh (ADR 005 row 50).
-#must_use
-fn _raasta_nearer(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64): i64 {
-    return (ax - bx) * ((px - ax) + (px - bx)) + (ay - by) * ((py - ay) + (py - by)) > 0.0;
+# ── the nearest of several places ────────────────────────────────────────────────────────────────────────────────────
+#
+# Which of two places of a mesh is nearer to a point decides where an agent goes, so it is told exactly (ADR 005 row
+# 50): seen from far away the distances of all places are one f64, and places on two sides that are as near as each
+# other are rounded, each in its own way. f64 is asked first, with room for what rounding can come to, and whole numbers
+# for what it cannot tell.
+
+# Where a side is nearest to a point: at (x, y), which is rounded, on the side from (ax, ay) to (bx, by). At an end of
+# the side, or where the place is the point itself, nothing is: then the two ends are both the place, and `size` is 0.
+# Else that is what the sizes of ax and ay and the side's lengths along the axes add up to, and (x, y) is off the side
+# by less than 2^-50 of it.
+struct RaastaPlace { x: f64; y: f64; ax: f64; ay: f64; bx: f64; by: f64; size: f64; }
+
+# 2^-30: how far f64 may be off along a side, for each unit of its length, before whole numbers are asked. It is less
+# than an f32 tells of a number as large as the side; a coordinate of the place that is close to 0 can show it.
+const _RAASTA_PLACE_OFF = 0.000000000931322574615478515625;            # lit: 2⁻³⁰, a 64th of an f32's last place
+
+# 2^-48: more than the difference of two squares of distances can be off by, for each unit of the numbers in it.
+const _RAASTA_PLACE_ROUNDING = 0.000000000000003552713678800500929355621337890625;     # lit: 2⁻⁴⁸
+
+# Makes `out` the place (x, y), exactly.
+fn _raasta_place_point(out: *RaastaPlace, x: f64, y: f64): i64 {
+    out.x = x;
+    out.y = y;
+    out.ax = x;
+    out.ay = y;
+    out.bx = x;
+    out.by = y;
+    out.size = 0.0;
+    return 0;
 }
+
+# Makes `out` where the side from (ax, ay) to (bx, by) is nearest to (px, py). All are f32s, and finite. Whether that is
+# an end is told exactly. Returns 1 for the end (bx, by), where the next side of a polygon is as near or nearer, and
+# else 0.
+fn _raasta_place_on_side(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64, out: *RaastaPlace): i64 {
+    var ux: f64 = bx - ax;
+    var uy: f64 = by - ay;
+    var full: f64 = ux * ux + uy * uy;
+    var l: f64 = (px - ax) * ux;
+    var r: f64 = (py - ay) * uy;
+    var along: f64 = l + r;
+    var room: f64 = _RAASTA_SIDE_ROUNDING * (f64_abs(l) + f64_abs(r) + full);
+    if (along < -room) { return _raasta_place_point(out, ax, ay); }
+    if (along > full + room) { return _raasta_place_point(out, bx, by) + 1; }
+    if ((along > room && along < full - room && room <= _RAASTA_PLACE_OFF * full) == 0) {
+        var end, exactly = _raasta_place_along(px, py, ax, ay, bx, by);
+        if (end < 0) { return _raasta_place_point(out, ax, ay); }
+        if (end > 0) { return _raasta_place_point(out, bx, by) + 1; }
+        along = exactly;
+    }
+    var t: f64 = along / full;
+    out.x = ax + ux * t;
+    out.y = ay + uy * t;
+    if (t >= 1.0) {
+        out.x = bx;
+        out.y = by;
+    }
+    out.ax = ax;
+    out.ay = ay;
+    out.bx = bx;
+    out.by = by;
+    out.size = f64_abs(ax) + f64_abs(ay) + f64_abs(ux) + f64_abs(uy);
+    return 0;
+}
+
+# Whether the place `one` is nearer to (px, py) than `two`, exactly. The squares of the two distances are subtracted
+# without being worked out.
+#must_use
+fn _raasta_nearer(px: f64, py: f64, one: *RaastaPlace, two: *RaastaPlace): i64 {
+    var gx: f64 = one.x - two.x;
+    var gy: f64 = one.y - two.y;
+    var size: f64 = one.size + two.size;
+    var most: f64 = f64_abs(gx) + f64_abs(gy) + size;
+    if (most == 0.0) { return 0; }             # they are one
+    var ax: f64 = px - one.x;
+    var ay: f64 = py - one.y;
+    var bx: f64 = px - two.x;
+    var by: f64 = py - two.y;
+    var less: f64 = gx * (ax + bx) + gy * (ay + by);
+    var wide: f64 = f64_abs(ax) + f64_abs(bx) + f64_abs(ay) + f64_abs(by);
+    var room: f64 = _RAASTA_PLACE_ROUNDING * most * (wide + _RAASTA_PLACE_ROUNDING * size);
+    if (less > room) { return 1; }
+    if (less < -room) { return 0; }
+    return _raasta_nearer_exactly(px, py, one, two, 0.0) < 0;
+}
+
+# How far the square of the distance to a place of the size `size` can be off, for a distance whose parts along the axes
+# add up to `wide`.
+#must_use
+#inline
+fn _raasta_place_room(wide: f64, size: f64): f64 {
+    return _RAASTA_PLACE_ROUNDING * (wide + size) * (wide + _RAASTA_PLACE_ROUNDING * size);
+}
+
+# The square of the distance from (px, py) to the place `one`, or a little more: what is farther than that in f64 is not
+# nearer than the place.
+#must_use
+fn _raasta_place_reach(px: f64, py: f64, one: *RaastaPlace): f64 {
+    var x: f64 = px - one.x;
+    var y: f64 = py - one.y;
+    var room: f64 = _raasta_place_room(f64_abs(x) + f64_abs(y), one.size);
+    return x * x + y * y + 2.0 * room;
+}
+
+# Whether the place `one` is nearer to (px, py) than `r`, an f32 above 0, exactly.
+#must_use
+fn _raasta_within(px: f64, py: f64, one: *RaastaPlace, r: f64): i64 {
+    var x: f64 = px - one.x;
+    var y: f64 = py - one.y;
+    var less: f64 = r * r - (x * x + y * y);
+    var room: f64 = _raasta_place_room(f64_abs(x) + f64_abs(y), one.size);
+    if (less > room) { return 1; }
+    if (less < -room) { return 0; }
+    return _raasta_nearer_exactly(px, py, one, 0, r) < 0;
+}
+
+# ── whole numbers of any length ──────────────────────────────────────────────────────────────────────────────────────
+#
+# An f32 is a whole number of steps, if they are small enough. What is decided here is a sum of products of six such
+# numbers at most, which has no more than 1,810 bits. A number is words in a row: its sign, -1, 0 or 1; how many digits
+# it has; and these, 32 bits each, the least first, of which the last is not 0.
+
+const _RAASTA_WHOLE_MASK = 4294967295;
+
+# Words for a coordinate or the difference of two, for a sum of two products of such, for the square of that, and for
+# that times the one before.
+const _RAASTA_WHOLE_1 = 16;
+const _RAASTA_WHOLE_2 = 24;
+const _RAASTA_WHOLE_4 = 44;
+const _RAASTA_WHOLE_6 = 64;
+
+# The digit k of the whole number at w.
+#must_use
+#inline
+fn _raasta_whole_digit(w, k): i64 {
+    if (k >= load64(w + 8)) { return 0; }
+    return load64(w + 16 + 8 * k);
+}
+
+# Ends the whole number at w, which has got `n` digits and the sign `sign`: zeros in front are none, and 0 has no sign.
+fn _raasta_whole_end(w, sign, n): i64 {
+    while (n > 0 && load64(w + 8 + 8 * n) == 0) { n = n - 1; }
+    store64(w + 8, n);
+    store64(w, sign * (n > 0));
+    return 0;
+}
+
+# The lesser of `least` and the exponent of x, an f32, as the bits of an f64 have it; 0 has none.
+#must_use
+fn _raasta_whole_least(x: f64, least): i64 {
+    var e = (load64(&x) >> 52) & 2047;
+    if (e == 0 || e > least) { return least; }
+    return e;
+}
+
+# Makes the whole number at w the f32 x, in steps of the 2^-23rd part of the power of two with the exponent `least`,
+# which is no more than its own.
+fn _raasta_whole_set(w, x: f64, least): i64 {
+    var bits = load64(&x);
+    var up = ((bits >> 52) & 2047) - least;
+    if (up < 0) { return _raasta_whole_end(w, 0, 0); }                 # it is 0
+    var d = up >> 5;
+    for (var k = 0; k < d; k += 1) { store64(w + 16 + 8 * k, 0); }
+    var part = (((bits & 4503599627370495) | 4503599627370496) >> 29) << (up & 31);            # its 24 bits
+    store64(w + 16 + 8 * d, part & _RAASTA_WHOLE_MASK);
+    store64(w + 24 + 8 * d, part >> 32);
+    return _raasta_whole_end(w, 1 - 2 * (bits >> 63), d + 2);
+}
+
+# Makes the whole number at `out` a + way·b, for a `way` of 1 or -1. It may be a or b itself.
+fn _raasta_whole_add(out, a, b, way): i64 {
+    var n = load64(a + 8);
+    if (load64(b + 8) > n) { n = load64(b + 8); }
+    n = n + 1;
+    var one = load64(a);
+    var two = load64(b) * way;
+    var carry = 0;
+    for (var k = 0; k < n; k += 1) {
+        carry = carry + one * _raasta_whole_digit(a, k) + two * _raasta_whole_digit(b, k);
+        store64(out + 16 + 8 * k, carry & _RAASTA_WHOLE_MASK);
+        carry = carry >>> 32;
+    }
+    if (carry == 0) { return _raasta_whole_end(out, 1, n); }
+    carry = 1;                                 # below 0: what is there is its distance from a power of two
+    for (var i = 0; i < n; i += 1) {
+        carry = carry + (load64(out + 16 + 8 * i) ^ _RAASTA_WHOLE_MASK);
+        store64(out + 16 + 8 * i, carry & _RAASTA_WHOLE_MASK);
+        carry = carry >> 32;
+    }
+    return _raasta_whole_end(out, -1, n);
+}
+
+# Makes the whole number at `out`, which is another, a·b.
+fn _raasta_whole_times(out, a, b): i64 {
+    var n = load64(a + 8);
+    var m = load64(b + 8);
+    for (var k = 0; k < n + m; k += 1) { store64(out + 16 + 8 * k, 0); }
+    for (var i = 0; i < n; i += 1) {
+        var digit = load64(a + 16 + 8 * i);
+        var at = out + 16 + 8 * i;
+        var carry = 0;                         # this and a digit and a product of two are 64 bits at most
+        for (var j = 0; j < m; j += 1) {
+            carry = carry + digit * load64(b + 16 + 8 * j) + load64(at + 8 * j);
+            store64(at + 8 * j, carry & _RAASTA_WHOLE_MASK);
+            carry = carry >> 32;
+        }
+        store64(at + 8 * m, carry);
+    }
+    return _raasta_whole_end(out, load64(a) * load64(b), n + m);
+}
+
+# Makes the whole number at `out` y - x, in the steps that `least` tells.
+fn _raasta_whole_apart(out, x: f64, y: f64, least): i64 {
+    var other: i64[_RAASTA_WHOLE_1];
+    _raasta_whole_set(out, y, least);
+    _raasta_whole_set(&other, x, least);
+    return _raasta_whole_add(out, out, &other, -1);
+}
+
+# Makes the whole number at `out` a·b + way·c·d, of four differences of coordinates.
+fn _raasta_whole_pairs(out, a, b, c, d, way): i64 {
+    var other: i64[_RAASTA_WHOLE_2];
+    _raasta_whole_times(out, a, b);
+    _raasta_whole_times(&other, c, d);
+    return _raasta_whole_add(out, out, &other, way);
+}
+
+# The f64 nearest to the whole number at w, which is above 0, in squares of the steps that `least` tells; of two that
+# are as near the even one.
+#must_use
+fn _raasta_whole_f64(w, least): f64 {
+    var at = 32 * load64(w + 8);
+    var top = 0;                               # its first 62 bits, and in the last one whether any that follow are 1
+    while (at > 0 && top < 2305843009213693952) {
+        at = at - 1;
+        top = (top << 1) | ((load64(w + 16 + 8 * (at >> 5)) >> (at & 31)) & 1);
+    }
+    for (var k = 0; k < at; k += 1) { top = top | ((load64(w + 16 + 8 * (k >> 5)) >> (k & 31)) & 1); }
+    var power = (1023 + at + 2 * (least - 1046)) << 52;
+    var step: f64 = load64(&power);
+    return f64_from(top) * step;
+}
+
+# How far (px, py) is along the side from (ax, ay) to (bx, by), times the side's length, for a point that f64 finds near
+# the line square to it at an end, or far away: 0 and the f64 nearest to that when it is between the ends, and else -1
+# before the first or at it, and 1 behind the other or at it.
+#must_use
+fn _raasta_place_along(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64): (i64, f64) {
+    # Square to an end by its coordinates, as all is about meshes made of cells.
+    if ((px == ax || ax == bx) && (py == ay || ay == by)) { return (-1, 0.0); }
+    if ((px == bx || ax == bx) && (py == by || ay == by)) { return (1, 0.0); }
+    var least = _raasta_whole_least(px, _raasta_whole_least(py, 2047));
+    least = _raasta_whole_least(ax, _raasta_whole_least(ay, least));
+    least = _raasta_whole_least(bx, _raasta_whole_least(by, least));
+    var ux: i64[_RAASTA_WHOLE_1];
+    var uy: i64[_RAASTA_WHOLE_1];
+    var x: i64[_RAASTA_WHOLE_1];
+    var y: i64[_RAASTA_WHOLE_1];
+    var along: i64[_RAASTA_WHOLE_2];
+    var rest: i64[_RAASTA_WHOLE_2];
+    _raasta_whole_apart(&ux, ax, bx, least);
+    _raasta_whole_apart(&uy, ay, by, least);
+    _raasta_whole_apart(&x, ax, px, least);
+    _raasta_whole_apart(&y, ay, py, least);
+    _raasta_whole_pairs(&along, &x, &ux, &y, &uy, 1);
+    if (load64(&along) <= 0) { return (-1, 0.0); }
+    _raasta_whole_pairs(&rest, &ux, &ux, &uy, &uy, 1);
+    _raasta_whole_add(&rest, &rest, &along, -1);
+    if (load64(&rest) <= 0) { return (1, 0.0); }
+    var exactly: f64 = _raasta_whole_f64(&along, least);
+    return (0, exactly);
+}
+
+# The least exponent of the coordinates of the place `one`, or `least`.
+#must_use
+fn _raasta_place_least(one: *RaastaPlace, least): i64 {
+    least = _raasta_whole_least(one.ax, _raasta_whole_least(one.ay, least));
+    return _raasta_whole_least(one.bx, _raasta_whole_least(one.by, least));
+}
+
+# Makes the whole numbers at `top` and `under` a fraction that is the square of the distance from (px, py) to the place
+# `one`, in the steps that `least` tells.
+fn _raasta_place_gap(px: f64, py: f64, one: *RaastaPlace, least, top, under): i64 {
+    var x: i64[_RAASTA_WHOLE_1];
+    var y: i64[_RAASTA_WHOLE_1];
+    _raasta_whole_apart(&x, one.ax, px, least);
+    _raasta_whole_apart(&y, one.ay, py, least);
+    if (one.size == 0.0) {
+        store64(under + 16, 1);
+        _raasta_whole_end(under, 1, 1);
+        return _raasta_whole_pairs(top, &x, &x, &y, &y, 1);
+    }
+    var ux: i64[_RAASTA_WHOLE_1];
+    var uy: i64[_RAASTA_WHOLE_1];
+    var off: i64[_RAASTA_WHOLE_2];
+    _raasta_whole_apart(&ux, one.ax, one.bx, least);
+    _raasta_whole_apart(&uy, one.ay, one.by, least);
+    _raasta_whole_pairs(&off, &ux, &y, &uy, &x, -1);
+    _raasta_whole_times(top, &off, &off);
+    return _raasta_whole_pairs(under, &ux, &ux, &uy, &uy, 1);
+}
+
+# Below 0 when the place `one` is nearer to (px, py) than `two`, 0 when it is as near, and above 0 when it is not; for
+# no `two`, 0, than `r`, an f32.
+#must_use
+fn _raasta_nearer_exactly(px: f64, py: f64, one: *RaastaPlace, two: *RaastaPlace, r: f64): i64 {
+    var least = _raasta_whole_least(px, _raasta_whole_least(py, _raasta_whole_least(r, 2047)));
+    least = _raasta_place_least(one, least);
+    if (two != 0) { least = _raasta_place_least(two, least); }
+    var top: i64[_RAASTA_WHOLE_4];
+    var under: i64[_RAASTA_WHOLE_2];
+    var other: i64[_RAASTA_WHOLE_4];
+    var below: i64[_RAASTA_WHOLE_2];
+    _raasta_place_gap(px, py, one, least, &top, &under);
+    if (two != 0) {
+        _raasta_place_gap(px, py, two, least, &other, &below);
+    } else {
+        var far: i64[_RAASTA_WHOLE_1];
+        _raasta_whole_set(&far, r, least);
+        _raasta_whole_times(&other, &far, &far);
+        store64(&below + 16, 1);
+        _raasta_whole_end(&below, 1, 1);
+    }
+    var mine: i64[_RAASTA_WHOLE_6];
+    var its: i64[_RAASTA_WHOLE_6];
+    _raasta_whole_times(&mine, &top, &below);
+    _raasta_whole_times(&its, &other, &under);
+    _raasta_whole_add(&mine, &mine, &its, -1);
+    return load64(&mine);
+}
+
+# ── the f32 points about a place ─────────────────────────────────────────────────────────────────────────────────────
 
 # The f32 beside x, below it for a step of -1 and above it for 1; x itself for 0.
 #must_use
@@ -198,12 +525,50 @@ fn _raasta_f32_about(x: f32, step, reach: f64): f32 {
 
 # ── borders ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-# 1 for a simple polygon of the `n` corners at `points` that runs counter-clockwise, -1 for one that runs clockwise, and
-# 0 for one without area: the turn at its lowest corner, of least x and then of least y, where a simple polygon is
-# neither straight nor reflex. The corners must be finite.
+# 2^-50: a part of the products that make up an area that is more than f64 can be off by, for each corner.
+const _RAASTA_AREA_TINY = 0.00000000000000088817841970012523233890533447265625;       # lit: 2⁻⁵⁰
+
+# 1 for a polygon of the `n` corners at `points` that runs counter-clockwise, -1 for one that runs clockwise, and 0 for
+# one without area: the sign of its area, and where rounding could turn that, the turn at its lowest corner. For a
+# polygon that does not cross itself the two are the same. One whose corners are off by a step of f32 can cross itself
+# at a thin end, and there its lowest corner can lie. The corners must be finite.
 #must_use
 fn _raasta_poly_way(points, n): i64 {
     if (n < 3) { return 0; }
+    var first: *HVec2f = _raasta_vec2_at(points);
+    var ox: f64 = first.x;
+    var oy: f64 = first.y;
+    var b: *HVec2f = _raasta_vec2_at(points + sizeof(HVec2f));
+    var ax: f64 = b.x;
+    var ay: f64 = b.y;
+    ax = ax - ox;
+    ay = ay - oy;
+    var area: f64 = 0.0;                       # twice the area
+    var size: f64 = 0.0;                       # of the products that it is made of
+    for (var k = 2; k < n; k += 1) {
+        b = _raasta_vec2_at(points + k * sizeof(HVec2f));
+        var bx: f64 = b.x;
+        var by: f64 = b.y;
+        bx = bx - ox;
+        by = by - oy;
+        var left: f64 = ax * by;
+        var right: f64 = ay * bx;
+        area = area + (left - right);
+        size = size + (f64_abs(left) + f64_abs(right));
+        ax = bx;
+        ay = by;
+    }
+    if (f64_abs(area) > size * (f64_from(n) * _RAASTA_AREA_TINY)) {
+        if (area > 0.0) { return 1; }
+        return -1;
+    }
+    return _raasta_poly_way_low(points, n);
+}
+
+# The same for a polygon that does not cross itself, exactly: the turn at its lowest corner, of least x and then of
+# least y, where such a polygon is neither straight nor reflex.
+#must_use
+fn _raasta_poly_way_low(points, n): i64 {
     var low = 0;
     var o: *HVec2f = _raasta_vec2_at(points);
     var x: f64 = o.x;
@@ -272,8 +637,9 @@ fn _raasta_border_slack(far: f64): f64 {
 }
 
 # A part of the border of a polygon: from `a` to `b` along its side with the number `edge`, where the polygon `beside`
-# lies. `exact` is 1 when the sides of the two are on one line exactly.
-struct RaastaBorder { edge; beside; exact; a: HVec2f; b: HVec2f; }
+# lies with its side `other`. `exact` is 1 when the two sides are on one line exactly, and `apart` how far the ends of
+# the shorter one are from the line of the longer one at most.
+struct RaastaBorder { edge; beside; other; exact; apart: f64; a: HVec2f; b: HVec2f; }
 
 # The address p as a part of a border.
 #must_use
@@ -342,10 +708,11 @@ fn _raasta_spans_apart(a: f64, b: f64, c: f64, d: f64, most: f64): i64 {
 }
 
 # The part of the side from a0 to a1 along which the side from b0 to b1 lies: 1 with its ends, in the direction of the
-# first side, and `exact` in `out`; or 0. Sides that are on one line exactly meet over any length. Others may be apart
-# by as much as rounding their corners can part them, or by `near`, and must then meet over more than that. It is the
-# shorter one's ends that are measured, from the line of the longer: the line through two rounded corners close to each
-# other leads anywhere. The corners must be finite. What is farther apart than `most`, which is as
+# first side, and `exact` and `apart` in `out`; or 0. Sides that are on one line exactly meet over any length. Others
+# may be apart by as much as rounding their corners can part them, or by `near`, and must then meet over more than that;
+# when it is `near`, measured along the longer one, for the ends of the part can then be much farther apart than it is
+# long. It is the shorter one's ends that are measured, from the line of the longer: the line through two rounded
+# corners close to each other leads anywhere. The corners must be finite. What is farther apart than `most`, which is as
 # _raasta_border_most has it, is told first.
 #must_use
 fn _raasta_edge_overlap(a0: *HVec2f, a1: *HVec2f, b0: *HVec2f, b1: *HVec2f, near: f64, most: f64,
@@ -378,25 +745,38 @@ fn _raasta_edge_overlap(a0: *HVec2f, a1: *HVec2f, b0: *HVec2f, b1: *HVec2f, near
     }
     if (wide * wide > most * most * long2) { return 0; }
     if (_raasta_side(ax, ay, bx, by, cx, cy) == 0) { exact = _raasta_side(ax, ay, bx, by, dx, dy) == 0; }
+    var off: f64 = 0.0;
     if (exact == 0) {
         var size: f64 = f64_sqrt(size2);
         var other: f64 = f64_sqrt(other2);
-        var off: f64 = 0.0;
         var more: f64 = 0.0;
+        var from: f64 = 0.0;                   # where the shorter one's ends are along the longer one, times its length
+        var to: f64 = 0.0;
+        var full: f64 = size2;
+        var longer: f64 = size;
         if (other > size) {
             off = (vx * (ay - cy) - vy * (ax - cx)) / other;
             more = (vx * (by - cy) - vy * (bx - cx)) / other;
+            from = (ax - cx) * vx + (ay - cy) * vy;
+            to = (bx - cx) * vx + (by - cy) * vy;
             ux = vx;
             uy = vy;
+            full = other2;
+            longer = other;
         } else {
+            from = (cx - ax) * ux + (cy - ay) * uy;
+            to = (dx - ax) * ux + (dy - ay) * uy;
             off = (ux * (cy - ay) - uy * (cx - ax)) / size;
             more = (ux * (dy - ay) - uy * (dx - ax)) / size;
         }
         off = _raasta_max(f64_abs(off), f64_abs(more));
         var far: f64 = _raasta_farthest(a0, 1, _raasta_farthest(a1, 1, 0.0));
         slack = 2.0 * _RAASTA_F32_EPSILON * _raasta_farthest(b0, 1, _raasta_farthest(b1, 1, far));
-        if (off > slack) { slack = near; }
-        if (off > slack) { return 0; }
+        if (off > slack) {
+            slack = near;
+            full = _raasta_min(_raasta_max(from, to), full);
+            if (off > slack || full - _raasta_max(_raasta_min(from, to), 0.0) <= slack * longer) { return 0; }
+        }
     }
     # The order along a line is that of one coordinate, which is exact.
     var a_at: f64 = ax;
@@ -440,6 +820,7 @@ fn _raasta_edge_overlap(a0: *HVec2f, a1: *HVec2f, b0: *HVec2f, b1: *HVec2f, near
         if (long <= slack) { return 0; }
     }
     out.exact = exact;
+    out.apart = off;
     out.a = *first;
     out.b = *last;
     return 1;
@@ -476,15 +857,23 @@ fn _raasta_facing(a0: *HVec2f, a1: *HVec2f, b0: *HVec2f, b1: *HVec2f, turned): i
 # Appends the border of the convex polygon of the `n` corners at `one` with that of the `m` at `two`, the polygon
 # `beside`, to `out`: a RaastaBorder for each side and each part of it. `turned` is 1 when the two are wound
 # differently; both have an area. Two needles can seem to meet on both sides: then the border is where they meet
-# exactly, or else where they meet longest. RAASTA_ERR_OUT_OF_MEMORY leaves `out` with some of it.
+# exactly, or else where they meet longest and each is on its own side. Where only their tips cross, over a few steps of
+# f32, it is both sides: which is whose is rounding there, and a wall would stand on the other. RAASTA_ERR_OUT_OF_MEMORY
+# leaves `out` with some of it.
 #must_use
 fn _raasta_border_parts(one, n, two, m, turned, beside, out: *RaastaBuf): i64 {
+    return _raasta_border_parts_near(one, n, two, m, turned, beside, _RAASTA_BORDER_NEAR, out);
+}
+
+# The same where the sides of the two may be `near` apart, and not 0.0001.
+#must_use
+fn _raasta_border_parts_near(one, n, two, m, turned, beside, near: f64, out: *RaastaBuf): i64 {
     var from = out.len;
     var best = -1;
     var most: f64 = 0.0;
     var part: RaastaBorder;
     part.beside = beside;
-    var wide: f64 = _raasta_border_most(one, n, two, m, _RAASTA_BORDER_NEAR);
+    var wide: f64 = _raasta_border_most(one, n, two, m, near);
     var about: RaastaBox;
     _raasta_box_about(&about, two, m, wide);
     for (var k = 0; k < n; k += 1) {
@@ -498,8 +887,9 @@ fn _raasta_border_parts(one, n, two, m, turned, beside, out: *RaastaBuf): i64 {
             b1 = _raasta_vec2_at(two);
             if (j < m - 1) { b1 = _raasta_vec2_at(two + (j + 1) * sizeof(HVec2f)); }
             if (_raasta_facing(a0, a1, b0, b1, turned) == 0) { continue; }
-            if (_raasta_edge_overlap(a0, a1, b0, b1, _RAASTA_BORDER_NEAR, wide, &part) == 0) { continue; }
+            if (_raasta_edge_overlap(a0, a1, b0, b1, near, wide, &part) == 0) { continue; }
             part.edge = k;
+            part.other = j;
             var a: *HVec2f = _raasta_vec2_at(&part + offsetof(RaastaBorder, a));
             var long: f64 = _raasta_vec2_gap2(a, _raasta_vec2_at(&part + offsetof(RaastaBorder, b)));
             var held = 0;
@@ -516,6 +906,8 @@ fn _raasta_border_parts(one, n, two, m, turned, beside, out: *RaastaBuf): i64 {
         }
     }
     if (out.len < from + 2) { return RAASTA_ERR_NONE; }
+    best = _raasta_border_best(one, n, two, m, from, best, out);
+    if (best < 0) { return RAASTA_ERR_NONE; }
     var way: RaastaBorder = *_raasta_border_at(out.ptr + best * sizeof(RaastaBorder));
     var left = from;
     for (var i = from; i < out.len; i += 1) {
@@ -541,6 +933,138 @@ fn _raasta_border_along(p: *RaastaBorder, q: *RaastaBorder): i64 {
     var dx: f64 = q.b.x;
     var dy: f64 = q.b.y;
     return (bx - ax) * (dx - cx) + (by - ay) * (dy - cy) > 0.0;
+}
+
+# The place of the part that tells which way the border runs, of those in `out` from the place `from` on: `best`, the
+# longest, unless the two polygons lie the wrong way round there. Then two needles seem to meet on both sides, and it is
+# the longest of the parts that run back. Below 0 where only the tips of the two cross, so that no part is off.
+#must_use
+fn _raasta_border_best(one, n, two, m, from, best, out: *RaastaBuf): i64 {
+    var p: *RaastaBorder = _raasta_border_at(out.ptr + best * sizeof(RaastaBorder));
+    if (p.exact == 1) { return best; }
+    var back = -1;
+    var most: f64 = 0.0;
+    for (var k = from; k < out.len; k += 1) {
+        var q = out.ptr + k * sizeof(RaastaBorder);
+        if (_raasta_border_along(p, _raasta_border_at(q)) == 1) { continue; }
+        var a: *HVec2f = _raasta_vec2_at(q + offsetof(RaastaBorder, a));
+        var long: f64 = _raasta_vec2_gap2(a, _raasta_vec2_at(q + offsetof(RaastaBorder, b)));
+        if (back < 0 || long > most) {
+            back = k;
+            most = long;
+        }
+    }
+    if (back < 0) { return best; }
+    if (_raasta_border_tips(from, best, out) == 1) { return -1; }
+    # A polygon that runs counter-clockwise has the other one on its right.
+    var left: f64 = _raasta_border_across(one, n, p);
+    var right: f64 = _raasta_border_across(two, m, p);
+    left = left - right;
+    if (_raasta_poly_way(one, n) < 0) { left = -left; }
+    if (left < 0.0) { return back; }
+    return best;
+}
+
+# Whether the parts of a border in `out` from the place `from` on lie within a few steps of f32 of the one at `best`.
+#must_use
+fn _raasta_border_tips(from, best, out: *RaastaBuf): i64 {
+    var a: *HVec2f = _raasta_vec2_at(out.ptr + best * sizeof(RaastaBorder) + offsetof(RaastaBorder, a));
+    var b: *HVec2f = _raasta_vec2_at(out.ptr + best * sizeof(RaastaBorder) + offsetof(RaastaBorder, b));
+    var few: f64 = _raasta_farthest(a, 1, _raasta_farthest(b, 1, 0.0));
+    few = 8.0 * _RAASTA_F32_EPSILON * few;     # lit: 8 to 16 steps
+    for (var k = from; k < out.len; k += 1) {
+        var p = out.ptr + k * sizeof(RaastaBorder);
+        var one: f64 = _raasta_vec2_gap2(a, _raasta_vec2_at(p + offsetof(RaastaBorder, a)));
+        var two: f64 = _raasta_vec2_gap2(a, _raasta_vec2_at(p + offsetof(RaastaBorder, b)));
+        if ((_raasta_max(one, two) <= few * few) == 0) { return 0; }
+    }
+    return 1;
+}
+
+# How far to the left of the middle of the part `p` of a border the convex polygon of the `n` corners at `points` lies
+# on the line square to it there: the sum of its two ends, times the length of `p`.
+#must_use
+fn _raasta_border_across(points, n, p: *RaastaBorder): f64 {
+    var x: f64 = p.a.x;
+    var y: f64 = p.a.y;
+    var ux: f64 = p.b.x;
+    var uy: f64 = p.b.y;
+    ux = ux - x;
+    uy = uy - y;
+    x = x + ux * 0.5;                          # lit: the middle
+    y = y + uy * 0.5;                          # lit: the middle
+    var sum: f64 = 0.0;
+    var b: *HVec2f = _raasta_vec2_at(points);
+    for (var k = 0; k < n; k += 1) {
+        var a: *HVec2f = b;
+        b = _raasta_vec2_at(points);
+        if (k < n - 1) { b = _raasta_vec2_at(points + (k + 1) * sizeof(HVec2f)); }
+        var ax: f64 = a.x;
+        var ay: f64 = a.y;
+        var bx: f64 = b.x;
+        var by: f64 = b.y;
+        var s: f64 = (ax - x) * ux + (ay - y) * uy;
+        var t: f64 = (bx - x) * ux + (by - y) * uy;
+        if ((s < 0.0) == (t < 0.0)) { continue; }
+        var w: f64 = s / (s - t);
+        sum = sum + (ux * (ay - y + w * (by - ay)) - uy * (ax - x + w * (bx - ax)));
+    }
+    return sum;
+}
+
+# How far apart the sides from a0 to a1 and from b0 to b1 are: the ends of the shorter one from the line of the longer,
+# as _raasta_edge_overlap measures them.
+#must_use
+fn _raasta_edge_apart(a0: *HVec2f, a1: *HVec2f, b0: *HVec2f, b1: *HVec2f): f64 {
+    var size: f64 = f64_sqrt(_raasta_vec2_gap2(a0, a1));
+    var other: f64 = f64_sqrt(_raasta_vec2_gap2(b0, b1));
+    if (other > size) {
+        size = other;
+        var from: *HVec2f = a0;
+        var to: *HVec2f = a1;
+        a0 = b0;
+        a1 = b1;
+        b0 = from;
+        b1 = to;
+    }
+    var ax: f64 = a0.x;
+    var ay: f64 = a0.y;
+    var ux: f64 = a1.x;
+    var uy: f64 = a1.y;
+    ux = ux - ax;
+    uy = uy - ay;
+    var cx: f64 = b0.x;
+    var cy: f64 = b0.y;
+    var dx: f64 = b1.x;
+    var dy: f64 = b1.y;
+    var off: f64 = (ux * (cy - ay) - uy * (cx - ax)) / size;
+    var more: f64 = (ux * (dy - ay) - uy * (dx - ax)) / size;
+    return _raasta_max(f64_abs(off), f64_abs(more));
+}
+
+# The least that the sides of the two polygons of _raasta_border_parts may be apart for them to have a border: how far
+# apart they are where they come nearest to each other over more than that. Infinite where they never do.
+#must_use
+fn _raasta_border_gap(one, n, two, m, turned): f64 {
+    var gap: f64 = F64_INFINITY;
+    var part: RaastaBorder;
+    var most: f64 = _raasta_border_most(one, n, two, m, 0.0);
+    for (var k = 0; k < n; k += 1) {
+        var a0: *HVec2f = _raasta_vec2_at(one + k * sizeof(HVec2f));
+        var a1: *HVec2f = _raasta_vec2_at(one);
+        if (k < n - 1) { a1 = _raasta_vec2_at(one + (k + 1) * sizeof(HVec2f)); }
+        var b1: *HVec2f = _raasta_vec2_at(two);
+        for (var j = 0; j < m; j += 1) {
+            var b0: *HVec2f = b1;
+            b1 = _raasta_vec2_at(two);
+            if (j < m - 1) { b1 = _raasta_vec2_at(two + (j + 1) * sizeof(HVec2f)); }
+            if (_raasta_facing(a0, a1, b0, b1, turned) == 0) { continue; }
+            var off: f64 = _raasta_edge_apart(a0, a1, b0, b1);
+            if (off >= gap) { continue; }
+            if (_raasta_edge_overlap(a0, a1, b0, b1, off, _raasta_max(most, 2.0 * off), &part) == 1) { gap = off; }
+        }
+    }
+    return gap;
 }
 
 # Whether the two polygons of _raasta_border_parts have a border, where their sides may be `near` apart.

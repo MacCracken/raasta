@@ -357,6 +357,32 @@ fn ported_json() {
     return 0;
 }
 
+# Costs below 1 that rise from cell to cell, so that each cell in its turn is the only one of the least cost, and then
+# get one cost, as a rectangle or one by one.
+fn rising() {
+    test_group("costs that all differ");
+    var g: RaastaNavGrid;
+    grid(&g, 60, 50, 1.0);
+    for (var i = 0; i < 3000; i += 1) {
+        raasta_nav_grid_set_cost(&g, i % 60, i / 60, 0.25 + f64_from(i) / 8192.0);
+    }
+    assert(caches(&g, 0.25, 3000) == 1 && g.min_cost_cells == 1, "one cell has the least");
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 59, 24, 1.0);
+    assert(caches(&g, 0.25 + 1500.0 / 8192.0, 1500) == 1 && g.min_cost_cells == 1, "without half of them, another");
+    raasta_nav_grid_set_cost_rect(&g, 0, 25, 9, 25, 0.75);
+    assert(caches(&g, 0.25 + 1510.0 / 8192.0, 1500) == 1 && g.min_cost_cells == 1, "... and without ten more");
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 59, 49, 2.0);
+    assert(caches(&g, 1.0, 3000) == 1 && g.min_cost_cells == 3000, "where all cost 2, the least counts as 1");
+    raasta_nav_grid_set_cost_rect(&g, 10, 10, 19, 10, 0.5);
+    raasta_nav_grid_set_cost(&g, 0, 0, 0.75);
+    raasta_nav_grid_set_cost_rect(&g, 10, 10, 19, 10, 0.875);
+    assert(caches(&g, 0.75, 3000) == 1 && g.min_cost_cells == 1, "a cell outside the rectangle has the least");
+    raasta_nav_grid_set_cost(&g, 0, 0, 1.0);
+    assert(caches(&g, 0.875, 2999) == 1 && g.min_cost_cells == 10, "... until it costs more");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
 # A grid owns its cells, can be made again and again, and gives everything back.
 fn owned() {
     test_group("a grid's memory");
@@ -474,6 +500,7 @@ fn main(): i64 {
     ported_bounds();
     ported_nearest();
     ported_json();
+    rising();
     owned();
     owner();
     assert_eq(fl_live_count(), live, "every block was given back");

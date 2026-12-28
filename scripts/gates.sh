@@ -308,6 +308,9 @@ EOF
         done
     fi
     # The examples, on the bundle as a consumer builds them: no warning, and on each target the output that the model gives.
+    for e in docs/examples/*.cyr; do # shared.cyr is what the others include
+        [ "$e" = docs/examples/shared.cyr ] || [ -s "${e%.cyr}.expected" ] || fail "example-$(basename "$e" .cyr) (no ${e%.cyr}.expected says what it prints)"
+    done
     for e in docs/examples/*.expected; do
         e=$(basename "$e" .expected)
         for t in $TARGETS; do

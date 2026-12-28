@@ -5,7 +5,7 @@ that a caller can read."""
 from math import inf, isnan, pi
 
 from .plane import finite
-from .rules import EPSILON, M, PORT
+from .rules import EPSILON, F32_MAX, M, PORT
 from .steer import STILL, arrive, avoid_obstacles, dot, held, length, minus, plus, seek, stored, times
 
 
@@ -19,6 +19,10 @@ class PathFollower:
 
     def is_finished(self):
         return self.current >= len(self.waypoints)
+
+    def current_index(self):
+        """The number of waypoints when all are passed. A document may hold any number from there on, which it keeps."""
+        return min(self.current, len(self.waypoints)) if self.rules.index_held else self.current
 
     def current_target(self):
         return None if self.is_finished() else self.waypoints[self.current]
@@ -46,17 +50,20 @@ class Agent:
         return self.follower is not None and not self.follower.is_finished()
 
     def update(self, dt, obstacles=()):
-        """One tick. The force becomes the velocity, held to the greatest speed and to what reaches the waypoint in this tick. Returns the
-        force."""
+        """One tick. The force becomes the velocity, held to the greatest speed and to what reaches the waypoint in this tick. An infinite
+        greatest force is no limit. Any other limit that is not finite may give a force that is not, which would leave the agent nowhere for
+        good: that is no force. Nor is there any when the greatest speed is not finite. Returns the force."""
         rules, e, dt = self.rules, self.rules.e, span(dt, self.rules)
         path = self.follower.steer(self.position, self.max_speed) if self.has_path() else STILL
-        aside = STILL
-        if obstacles and dot(self.velocity, self.velocity, e) > EPSILON:
-            aside = avoid_obstacles(self.position, self.velocity, obstacles, e(self.max_speed * 2.0), self.max_force, rules)
+        aside, strongest = STILL, F32_MAX if rules.force_unlimited and self.max_force == inf else self.max_force
+        if obstacles and (rules.slow_pushed or dot(self.velocity, self.velocity, e) > EPSILON):
+            aside = avoid_obstacles(self.position, self.velocity, obstacles, e(self.max_speed * 2.0), strongest, rules)
         force = plus(path, aside, e)
         n = length(force, e)
-        if n > self.max_force and n > 0.0:                      # below 0 it turns a force round, as in 1.1.0, but no force stays none
-            force = times(force, e(self.max_force / n), e)
+        if n > strongest and n > 0.0:                           # below 0 it turns a force round, as in 1.1.0, but no force stays none
+            force = times(force, e(strongest / n), e)
+        if rules.force_finite and not finite(force, (self.max_speed,)):
+            force = STILL
         velocity = held(force, self.max_speed, rules) if length(force, e) > EPSILON else STILL
         target = self.follower.current_target() if self.follower else None
         if dt > 0.0 and target:

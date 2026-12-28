@@ -7,6 +7,7 @@ nearest, over a threshold — are taken on exact rationals, so none depends on r
 matter: only a zero vector has none (the audit's S9 and S11).
 """
 from fractions import Fraction
+from math import inf, isfinite
 
 from . import real as R
 from .exact import q
@@ -229,18 +230,30 @@ def next_waypoint(waypoints, current, position, threshold):
 @R.wide
 def agent_tick(position, velocity, most, force, route, current, near, slow, obstacles, dt):
     """(the waypoint it goes to next, [(force, velocity)]) of an agent that follows `route` from `current`: it seeks the waypoint, or
-    arrives at the last one, and is pushed aside by what it would run into within two seconds at its speed. The sum is held to its
-    force. That is its velocity, held to its speed, and to what takes it to the waypoint in this tick (E7). Several answers when two
-    obstacles are as near."""
+    arrives at the last one, and is pushed aside by what it would run into within two seconds at its speed, however slow it is. The sum is
+    held to its force. That is its velocity, held to its speed, and to what takes it to the waypoint in this tick (E7). Several answers when
+    two obstacles are as near.
+
+    An infinite force is no limit; its shares are those of the greatest f32. Another limit that is not finite: with such a speed the agent
+    stands still, and there is no force. A force that is a NaN holds no wish back, and one of −∞ leaves none. A push is a share of it, so that
+    is no number either: then there is no force, and the agent stands still."""
     current = next_waypoint(route, current, position, near)
-    aim, still, most, force = route[current] if current < len(route) else None, NEAR, q(most), q(force)
+    if force == inf:
+        force = float(2 ** 128 - 2 ** 104)
+    if not isfinite(most):
+        return current, [(STILL, STILL)]
+    endless, below = not isfinite(force), force == -inf
+    aim, still, most, force = route[current] if current < len(route) else None, NEAR, q(most), Fraction(1) if endless else q(force)
     wish = STILL if aim is None else arrive(position, aim, most, slow) if current == len(route) - 1 else seek(position, aim, most)
-    pushes = avoid(position, velocity, obstacles, 2 * most, force) if obstacles and _len2(_vec(velocity)) > NEAR else [STILL]
+    pushes = avoid(position, velocity, obstacles, 2 * most, force) if obstacles else [STILL]
     out = []
     for push in pushes:
         total = tuple(a + b for a, b in zip(wish, push))
         n = R.hypot(*total)
-        if n > force:
+        if endless:
+            if below or _len2(push) > 0:
+                total, n = STILL, R.Real(0)
+        elif n > force:
             total, n = tuple(c * (force / n) for c in total), force
         v = total if n > still else STILL
         n = R.hypot(*v)

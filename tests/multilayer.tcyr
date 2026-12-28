@@ -412,6 +412,72 @@ fn documents() {
     return 0;
 }
 
+# Which of the 25 layers comes as the k-th: they rise, fall, are mixed, or rise but for the first.
+fn nth(order, k): i64 {
+    if (order == 1) { return 24 - k; }
+    if (order == 2) { return k * 7 % 25; }
+    if (order == 3) { return (k + 1) % 25; }
+    return k;
+}
+
+# Appends the layer `id` to a document, whose ground costs that.
+fn list_layer(id, cost): i64 {
+    var e = RAASTA_ERR_NONE;
+    if (load8(out.ptr + out.len - 1) == 93) { e = _raasta_buf_cstr(&out, ","); }
+    e = e | _raasta_buf_cstr(&out, "\"") | _raasta_buf_int(&out, id);
+    e = e | _raasta_buf_cstr(&out, "\":[[[0,[[0,0],[5,0],[5,5]],[],");
+    return e | _raasta_buf_int(&out, cost) | _raasta_buf_cstr(&out, ",0]]]");
+}
+
+# Writes the document of 25 layers in that order, whose ground costs their number and 7. With `twice` most stand there
+# before, too, with other ground: some directly before, and some with others between.
+fn scatter(order, twice): i64 {
+    out.len = 0;
+    var e = _raasta_buf_cstr(&out, "[{");
+    for (var k = 0; k < 25; k += 1) {
+        if (twice == 1 && k + 3 < 25) { e = e | list_layer(3 * nth(order, k + 3), 1); }
+        if (twice == 1 && k % 4 == 0) { e = e | list_layer(3 * nth(order, k), 1); }
+        e = e | list_layer(3 * nth(order, k), 3 * nth(order, k) + 7);
+    }
+    e = e | _raasta_buf_cstr(&out, "},[[[0,0],[72,0],1,true],[[9,0],[3,0],1,false]]]");
+    return assert_eq(e, RAASTA_ERR_NONE, "a document");
+}
+
+# The layers of a document may stand there in any order: it is one mesh, for which as much is asked, and as much kept.
+fn scattered() {
+    test_group("documents in any order");
+    var a = allocator_new(&count_alloc, 0, &count_free, 0, 0);
+    var first: RaastaMultiLayerNavMesh;
+    raasta_multi_layer_nav_mesh_init(&first, a);
+    scatter(0, 0);
+    given = 0;
+    var live = fl_live_count();
+    assert_eq(raasta_multi_layer_nav_mesh_from_json(&first, out.ptr, out.len, 0), RAASTA_ERR_NONE, "layers in order");
+    var asked = given;
+    var held = fl_live_count() - live;
+    for (var k = 1; k < 8; k += 1) {
+        scatter(k % 4, k / 4);
+        var m: RaastaMultiLayerNavMesh;
+        raasta_multi_layer_nav_mesh_init(&m, a);
+        given = 0;
+        live = fl_live_count();
+        var e = raasta_multi_layer_nav_mesh_from_json(&m, out.ptr, out.len, 0);
+        assert(e == RAASTA_ERR_NONE && m.layers.len == 25 && m.connections.len == 2, "layers out of order");
+        assert(given == asked || k >= 4, "... for which no more memory is asked");
+        assert_eq(fl_live_count() - live, held, "... of which as many blocks are kept");
+        var good = 1;
+        for (var i = 0; i < 25; i += 1) {
+            var l: *RaastaLayer = _raasta_layered_layer(&m, i);
+            var cost: f64 = l.mesh.min_cost;
+            good = good && l.id == 3 * i && l.first == i && cost == f64_from(3 * i + 7);
+        }
+        assert(good == 1 && same_house(&first, &m) == 1, "... are the same, and of one number the last counts");
+        raasta_multi_layer_nav_mesh_drop(&m);
+    }
+    raasta_multi_layer_nav_mesh_drop(&first);
+    return 0;
+}
+
 # Layers that are the mesh's own, and what follows from what comes and goes.
 fn places() {
     test_group("layers and connections that come and go");
@@ -563,6 +629,10 @@ fn try(k, allowed, code): i64 {
     var e = raasta_multi_layer_nav_mesh_clone(&m, house);
     out.len = 0;
     if (k == 4) { e = e | raasta_multi_layer_nav_mesh_to_json(house, &out); }
+    if (k == 9) {                              # layers in disorder, one of them twice
+        e = e | _raasta_buf_cstr(&out, "[{\"3\":[[[0,[[0,0]],[1],1,0]]],\"2\":[[[0,[[0,0]],[1],1,0]]],\"2\":[[]],");
+        e = e | _raasta_buf_cstr(&out, "\"1\":[[[0,[[0,0]],[1],1,0]]]},[]]");
+    }
     if (k == 6) { e = e | _raasta_buf_append(&text, &a, 2, 8); }
     else {                                     # a block that has room for the first two bytes, and no more
         e = e | _raasta_buf_cstr(&text, "[");
@@ -575,7 +645,7 @@ fn try(k, allowed, code): i64 {
     if (k == 0) { e = raasta_multi_layer_nav_mesh_clone(&m2, &m); }
     if (k == 1 || k == 2) { e = raasta_multi_layer_nav_mesh_add_layer(&m, 2 * k - 1, floor, &err); }
     if (k == 3) { e = raasta_multi_layer_nav_mesh_add_connection(&m, &c, &err); }
-    if (k == 4) { e = raasta_multi_layer_nav_mesh_from_json(&m2, out.ptr, out.len, &err); }
+    if (k == 4 || k == 9) { e = raasta_multi_layer_nav_mesh_from_json(&m2, out.ptr, out.len, &err); }
     if (k == 5) { e = raasta_multi_layer_nav_mesh_to_json(&m, &text); }
     if (k == 6) { e = raasta_multi_layer_nav_mesh_find_path(&m, 0, &a, 1, &b, &text, &err); }
     if (k == 7) { e = raasta_layer_connection_to_json(&c, &text); }
@@ -587,13 +657,14 @@ fn try(k, allowed, code): i64 {
         good = good && m2.count == 0 && m2.least == 1.0;
         if (k == 6) { good = good && text.len == 1 && load64(text.ptr) == load64(&a); }
         else { good = good && text.len == had; }
-        if ((k > 0 && k < 5) || k == 6) { good = good && err.code == e && err.msg.len > 0; }
+        if ((k > 0 && k < 5) || k == 6 || k == 9) { good = good && err.code == e && err.msg.len > 0; }
     } else {
         if (k == 0 || k == 4) { good = same_house(house, &m2); }
         if (k == 1) { good = m.layers.len == 2 && m.count == 3 && m.connections.len == 1; }
         if (k == 2) { good = m.layers.len == 3 && m.count == 5 && m.connections.len == 1; }
         if (k == 3) { good = m.connections.len == 2 && m.least == 1.0; }
-        if (k == 5 || k > 6) { good = text.len > had; }
+        if (k == 5 || k == 7 || k == 8) { good = text.len > had; }
+        if (k == 9) { good = m2.layers.len == 3 && m2.count == 2; }
         if (k == 6) { good = text.len == 4; }
     }
     store64(code, e);
@@ -651,7 +722,7 @@ fn memory() {
     e = e | _raasta_buf_reserve(&out, 8192, 1);
     assert_eq(e, RAASTA_ERR_NONE, "a house, and room for its document");
     var live = fl_live_count();
-    for (var k = 0; k < 9; k += 1) {
+    for (var k = 0; k < 10; k += 1) {
         var good = 1;
         var refusals = 0;
         for (var allowed = 0; allowed < 90; allowed += 1) {
@@ -695,6 +766,7 @@ fn main(): i64 {
     near_first();
     refusals();
     documents();
+    scattered();
     places();
     chained();
     most();

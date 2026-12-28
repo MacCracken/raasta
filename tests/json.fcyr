@@ -1,30 +1,20 @@
-# json.fcyr — damaged JSON through the codecs of 1.1.0's types, under `cyrius fuzz --poison=ab --bounds`.
+# json.fcyr — damaged documents of every type through its JSON reader, under `cyrius fuzz --poison=ab --bounds`.
 #
-# Each input is a document with a few bytes changed, cut short, or random bytes. A document that is read is written
-# back and read again to the same bytes, unless it holds a number past the f32s, which is written as `null` and which
-# only a grid's costs may be; a refused one gives a reason and leaves the output as it was; and neither leaves a block
-# behind. One input in four is read with memory that runs out. Values are parity.tcyr's.
+# Each input is a document of the table in tests/documents.cyr. Some of its tokens, values and fields are taken out,
+# doubled or changed, an object is given by position, a few bytes are changed, or it is cut short; and some inputs are
+# random bytes. One in three is read with memory that runs out, or with one block refused. doc_judge there says what a
+# reader is held to, and the writer of what was read. Values are parity.tcyr's.
 
-include "src/constants.cyr"
-include "src/mathx.cyr"
-include "src/owned.cyr"
-include "src/heap.cyr"
-include "src/error.cyr"
-include "src/json.cyr"
-include "src/path.cyr"
-include "src/logging.cyr"
-include "src/grid.cyr"
-include "src/influence.cyr"
+include "tests/documents.cyr"
 
-const ROUNDS = 105000;
-const ROOM = 400;
-const FORMS = 7;
+const ROUNDS = 45000;              # 600 of each form
+const ROOM = 4096;
 
 var state = 0x2545F4914F6CDD1D;
+var buf: i64[512];                 # an input, of ROOM bytes at most
+var reads: i64[DOC_ROWS];          # how many inputs of each row were read
+var refusals: i64[DOC_ROWS];       # and how many were refused
 var bad = 0;
-var read = 0;
-var short_of = 0;
-var endless = 0;
 
 # The next pseudo-random integer in 0 to n - 1 (xorshift64*).
 fn below(n): i64 {
@@ -34,179 +24,172 @@ fn below(n): i64 {
     return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
 }
 
-# Counts a broken promise, and says which the first few times.
-fn expect(held, what: cstring): i64 {
-    if (held == 1) { return 0; }
-    bad = bad + 1;
-    if (bad <= 10) { println(what); }
+# One of doc_strange's tokens, one time in two of the first six.
+fn strange(): cstring {
+    if (below(2) == 0) { return doc_strange(below(6)); }
+    return doc_strange(below(DOC_STRANGE));
+}
+
+# The byte that token k begins with, or 0 for none.
+fn first(k): i64 {
+    if (k < 0 || k >= doc_tokens) { return 0; }
+    if (doc_len[k] == 0) { return 0; }
+    return load8(doc_at[k]);
+}
+
+# Makes room for `by` tokens before token k, copies of what comes behind them; or takes out -by tokens from there on.
+fn shift(k, by): i64 {
+    if (doc_tokens + by > DOC_TOKENS) { return 0; }
+    var bytes = 8 * (doc_tokens - k);
+    if (by < 0) { bytes = bytes + 8 * by; }
+    var from = 8 * k;
+    var to = from;
+    if (by > 0) { to = to + 8 * by; } else { from = from - 8 * by; }
+    memmove(&doc_at + to, &doc_at + from, bytes);
+    memmove(&doc_len + to, &doc_len + from, bytes);
+    doc_tokens = doc_tokens + by;
+    return 1;
+}
+
+# The token behind the value that begins at token k, or k when none begins there.
+fn past(k): i64 {
+    var depth = 0;
+    for (var i = k; i < doc_tokens; i += 1) {
+        var c = first(i);
+        if (c == 123 || c == 91) { depth = depth + 1; }
+        if (c == 125 || c == 93) { depth = depth - 1; }
+        if (depth < 0 || (depth == 0 && (c == 44 || c == 58))) { return k; }
+        if (depth == 0) { return i + 1; }
+    }
+    return k;
+}
+
+# Gives the object that begins at token k by position: brackets for its braces, and no names.
+fn by_position(k): i64 {
+    if (first(k) != 123) { return 0; }
+    var end = past(k) - 1;
+    if (end <= k) { return 0; }
+    doc_put(k, "[");
+    doc_put(end, "]");
+    var i = k + 1;
+    while (first(i + 1) == 58) {
+        shift(i, -2);
+        i = past(i) + 1;
+    }
     return 0;
 }
 
-# The documents of each form to start from, three each.
-fn seed(k): cstring {
-    match k {
-        0 => { return "{\"GridOverflow\":{\"width\":5,\"height\":9223372036854775807}}"; }
-        1 => { return " {\"InvalidCellSize\" : [ -1.5e-3 ] } "; }
-        2 => { return "\"EmptyMesh\""; }
-        3 => { return "\"NotFound\""; }
-        4 => { return " {\"Pending\" : null} "; }
-        5 => { return "\"Found\""; }
-        6 => { return "{\"start\":[1.5,-2.25],\"x\":[{\"a\":[]},{\"\":1,\"\":2},1e999],\"goal\":[1e-45,3e38]}"; }
-        7 => { return "[[1,2],[3,4]]"; }
-        8 => { return "{\"start\":[0,-0],\"goal\":[0.1,16777217]}"; }
-        9 => { return "{\"status\":\"Found\",\"waypoints\":[[0.0,0.0],[1.0,1.0]],\"length\":1.4142135}"; }
-        10 => { return "[\"Partial\",[[1,2],[3,4],[5,6]],5.656854]"; }
-        11 => { return "{\"status\":{\"Invalid\":null},\"waypoints\":[],\"length\":0.0}"; }
-        12 => { return "{\"x\":-2147483648,\"y\":2147483647}"; }
-        13 => { return " [ 7 , -7 ] "; }
-        14 => { return "{\"y\":1,\"x\":0}"; }
-        15 => { return "[2,2,0.5,[18446744073709551615],[1.0,null,1e39,0],false]"; }
-        16 => { return "{\"width\":0,\"height\":3,\"cell_size\":1,\"walkable\":[],\"costs\":[]," +
-                "\"allow_diagonal\":true}"; }
-        18 => { return "{\"width\":2,\"height\":1,\"cell_size\":0.5,\"values\":[1.5,-0.0]}"; }
-        19 => { return "[1,3,1e39,[-1e39,1e-45,7]]"; }
-        20 => { return "{\"values\":[],\"cell_size\":1,\"height\":0,\"width\":9223372036854775807}"; }
-        _ => { return "[7,10,1,[1,9223372036854775808],[1,1,1,1,1,1,1,2,2,2,2,2,2,2,1,1,1,1,1,1,1,3,3,3,3,3,3,3,1,1,1" +
-                ",1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],true]"; }
+# Damages the tokens in hand in one place.
+fn hurt(): i64 {
+    if (doc_tokens == 0) { return 0; }
+    var k = below(doc_tokens);
+    var from = k;
+    if (first(k + 1) == 58) { k = k + 2; }     # from a name on, the value is the field's
+    var end = past(k);
+    match below(8) {
+        0 => { shift(from, -1); }
+        1 => { doc_put(from, strange()); }
+        2 => {
+            var other = below(doc_tokens);
+            doc_at[from] = doc_at[other];
+            doc_len[from] = doc_len[other];
+        }
+        3 => {                                 # something else for a whole value
+            if (end > k) {
+                shift(k + 1, k + 1 - end);
+                doc_put(k, strange());
+            }
+        }
+        4 => {                                 # an element or a field twice
+            if (end > k && shift(end, end - from + 1) == 1) {
+                doc_put(end, ",");
+                for (var i = from; i < end; i += 1) {
+                    doc_at[end + 1 + i - from] = doc_at[i];
+                    doc_len[end + 1 + i - from] = doc_len[i];
+                }
+            }
+        }
+        5 => {                                 # an element or a field less
+            if (end > k) {
+                if (first(end) == 44) { end = end + 1; } elif (first(from - 1) == 44) { from = from - 1; }
+                shift(from, from - end);
+            }
+        }
+        6 => { by_position(k); }
+        _ => { if (shift(from, 1) == 1) { doc_put(from, doc_strange(DOC_STRANGE - 1)); } }
     }
-    return "";
+    return 0;
 }
 
-# Fills `buf`, of `cap` bytes, with an input for `form`: one of its seeds under up to four edits, or one time in eight
-# random bytes. Returns its length.
-fn input(buf, cap, form): i64 {
-    var n = 0;
-    if (below(8) == 0) {
-        n = below(40);
-        for (var i = 0; i < n; i += 1) { store8(buf + i, below(256)); }
-        return n;
-    }
-    var s = seed(3 * form + below(3));
-    n = strlen(s);
-    memcpy(buf, s, n);
-    for (var edits = below(5); edits > 0; edits -= 1) {
-        var at = below(n + 1);
-        var what = below(4);
-        var c = below(256);
-        if (below(4) > 0) { c = load8("{}[]:,\"\\0123456789.eE+-ntua= \t" + below(31)); }
-        if (what == 0 && at < n) { store8(buf + at, c); }
-        if (what == 1 && at < n) {
-            memmove(buf + at, buf + at + 1, n - at - 1);
-            n = n - 1;
+# Changes, takes out or adds one of the `n` bytes in `buf`, or cuts them short. Returns how many there are then.
+fn scratch(n): i64 {
+    var at = below(n + 1);
+    var c = below(256);
+    if (below(4) > 0) { c = load8("{}[]:,\"\\0123456789.eE+-ntua= \t" + below(31)); }
+    match below(4) {
+        0 => { if (at < n) { store8(&buf + at, c); } }
+        1 => {
+            if (at < n) {
+                memmove(&buf + at, &buf + at + 1, n - at - 1);
+                return n - 1;
+            }
         }
-        if (what == 2 && n < cap) {
-            memmove(buf + at + 1, buf + at, n - at);
-            store8(buf + at, c);
-            n = n + 1;
+        2 => {
+            if (n < ROOM) {
+                memmove(&buf + at + 1, &buf + at, n - at);
+                store8(&buf + at, c);
+                return n + 1;
+            }
         }
-        if (what == 3 && below(4) == 0) { n = at; }
+        _ => { if (below(4) == 0) { return at; } }
     }
     return n;
 }
 
-# 1 when none of the `n` f32s at `p` is an infinity.
-fn finite(p, n): i64 {
-    for (var i = 0; i < n; i += 1) {
-        if ((load32(p + 4 * i) & 0x7FFFFFFF) == 0x7F800000) { return 0; }
+# Fills `buf` with an input for row `d`. Returns its length.
+fn input(d: *DocRow): i64 {
+    var n = 0;
+    if (below(16) == 0) {
+        n = below(40);
+        for (var i = 0; i < n; i += 1) { store8(&buf + i, below(256)); }
+        return n;
     }
-    return 1;
+    doc_cut(d);
+    for (var edits = below(4); edits > 0; edits -= 1) { hurt(); }
+    n = doc_join(&buf, ROOM);
+    if (below(3) == 0) {
+        for (var edits = 1 + below(4); edits > 0; edits -= 1) { n = scratch(n); }
+    }
+    return n;
 }
 
-# Reads the `n` bytes at `p` as `form` and, when they are read, writes the value to `out`. Returns the code, or -1 for a
-# value with an infinity.
-fn through(form, p, n, err: *RaastaError, out: *RaastaBuf): i64 {
-    var e = RAASTA_ERR_NONE;
-    var whole = 1;
-    if (form == 0) {
-        var x: RaastaError;
-        raasta_error_init(&x, 0);
-        e = raasta_error_from_json(&x, p, n, err);
-        expect(e == RAASTA_ERR_NONE || x.code == RAASTA_ERR_NONE, "a refused error is as it was");
-        var value: f32 = x.value;
-        whole = finite(&value, 1);
-        if (e == RAASTA_ERR_NONE) { e = raasta_error_to_json(&x, out); }
-        raasta_error_drop(&x);
-    } elif (form == 1) {
-        var k = 77;
-        e = raasta_path_status_from_json(&k, p, n, err);
-        expect(e == RAASTA_ERR_NONE || k == 77, "a refused status leaves the word");
-        if (e == RAASTA_ERR_NONE) { e = raasta_path_status_to_json(k, out); }
-    } elif (form == 2) {
-        var q: RaastaPathRequest;
-        memset(&q, 7, sizeof(RaastaPathRequest));
-        e = raasta_path_request_from_json(&q, p, n, err);
-        expect(e == RAASTA_ERR_NONE || load64(&q) == 0x0707070707070707, "a refused request is as it was");
-        whole = finite(&q, 4);
-        if (e == RAASTA_ERR_NONE) { e = raasta_path_request_to_json(&q, out); }
-    } elif (form == 4) {
-        var c: RaastaGridPos;
-        memset(&c, 7, sizeof(RaastaGridPos));
-        e = raasta_grid_pos_from_json(&c, p, n, err);
-        expect(e == RAASTA_ERR_NONE || load64(&c) == 0x0707070707070707, "a refused cell is as it was");
-        if (e == RAASTA_ERR_NONE) { e = raasta_grid_pos_to_json(&c, out); }
-    } elif (form == 5) {
-        var g: RaastaNavGrid;
-        raasta_nav_grid_init(&g, 0);
-        e = raasta_nav_grid_from_json(&g, p, n, err);
-        expect(e == RAASTA_ERR_NONE || (g.costs.ptr == 0 && g.width == 0), "a refused grid is as it was");
-        expect(g.costs.len == g.width * g.height, "a grid has a cost for each cell");
-        if (e == RAASTA_ERR_NONE) { e = raasta_nav_grid_to_json(&g, out); }
-        raasta_nav_grid_drop(&g);
-    } elif (form == 6) {
-        var m: RaastaInfluenceMap;
-        raasta_influence_map_init(&m, 0);
-        e = raasta_influence_map_from_json(&m, p, n, err);
-        expect(e == RAASTA_ERR_NONE || (m.values.ptr == 0 && m.width == 0), "a refused map is as it was");
-        expect(m.values.len == m.width * m.height, "a map has a value for each cell");
-        whole = finite(m.values.ptr, m.values.len);
-        if (e == RAASTA_ERR_NONE) { e = raasta_influence_map_to_json(&m, out); }
-        raasta_influence_map_drop(&m);
-    } else {
-        var r: RaastaPathResult;
-        raasta_path_result_init(&r, 0);
-        e = raasta_path_result_from_json(&r, p, n, err);
-        expect(e == RAASTA_ERR_NONE || r.waypoints.ptr == 0, "a refused result is as it was");
-        var length: f32 = r.length;
-        whole = finite(&length, 1) & finite(r.waypoints.ptr, 2 * r.waypoints.len);
-        if (e == RAASTA_ERR_NONE) { e = raasta_path_result_to_json(&r, out); }
-        raasta_path_result_drop(&r);
-    }
-    if (e == RAASTA_ERR_NONE && whole == 0) { return 0 - 1; }
-    return e;
+# Counts a promise that was broken with the `n` bytes in `buf`, unless `said` is "", and shows the first few.
+fn tell(d: *DocRow, n, said: cstring): i64 {
+    if (load8(said) == 0) { return 0; }
+    bad = bad + 1;
+    if (bad > 10) { return 0; }
+    print(said, strlen(said));
+    print(": ", 2);
+    print(d.name, strlen(d.name));
+    print(" ", 1);
+    print(&buf, n);
+    println("");
+    return 0;
 }
 
-# One input: read, written, read again and written again.
-fn round(form, p, n, starve): i64 {
-    var err: RaastaError;
-    var first: RaastaBuf;
-    var second: RaastaBuf;
-    var live = fl_live_count();
-    raasta_error_init(&err, 0);
-    raasta_buf_init(&first, 0);
-    raasta_buf_init(&second, 0);
-    if (starve >= 0) { fl_fail_after(starve); }
-    var e = through(form, p, n, &err, &first);
-    fl_fail_after(0 - 1);
-    if (e == 0 - 1) {
-        endless = endless + 1;
-        e = through(form, first.ptr, first.len, 0, &second);
-        expect(e == RAASTA_ERR_DESERIALIZE, "an infinity is written as what no number is");
-    } elif (e == RAASTA_ERR_NONE) {
-        read = read + 1;
-        expect(err.code == RAASTA_ERR_NONE, "a document that is read gives no reason");
-        expect(through(form, first.ptr, first.len, 0, &second) == RAASTA_ERR_NONE, "what is written is read");
-        expect(first.len == second.len && memeq(first.ptr, second.ptr, first.len) == 1, "... to the same bytes");
-    } elif (starve >= 0 && e == RAASTA_ERR_OUT_OF_MEMORY) {
-        short_of = short_of + 1;
-        expect(first.len == 0, "a refused write wrote nothing");
-    } else {
-        expect(e == RAASTA_ERR_DESERIALIZE && err.code == e, "a refusal is one of the document");
-        expect(starve >= 0 || err.msg.len > 0, "... and gives its reason");
+# Gives each document by position. A struct is read so too, but for a span, whose `top` 1.x has not and which has a name
+# alone; a variant, whose name has a capital, is no struct.
+fn positions(): i64 {
+    for (var row = 0; row < doc_rows; row += 1) {
+        var d: *DocRow = doc_row(row);
+        doc_cut(d);
+        by_position(0);
+        var n = doc_join(&buf, ROOM);
+        tell(d, n, doc_judge(d, &buf, n, -1));
+        var named = load8(d.text) == 123 && load8(d.text + 2) < 97;
+        if (d.read == &raasta_height_span_from_json) { named = 1; }
+        tell(d, n, doc_first("", (doc_code == RAASTA_ERR_NONE) != named, "a struct alone is read by position"));
     }
-    raasta_error_drop(&err);
-    raasta_buf_drop(&first);
-    raasta_buf_drop(&second);
-    expect(fl_live_count() == live, "no block is left behind");
     return 0;
 }
 
@@ -214,19 +197,55 @@ fn round(form, p, n, starve): i64 {
 fn main(): i64 {
     alloc_init();
     fl_poison_enable();
-    var buf[ROOM];
+    doc_fill();
+    positions();
+    var read = 0;
+    var endless = 0;
+    var short_of = 0;
     for (var k = 0; k < ROUNDS; k += 1) {
-        var form = k % FORMS;
-        var n = input(&buf, ROOM, form);
-        var starve = 0 - 1;
-        if (below(4) == 0) { starve = below(12); }
-        round(form, &buf, n, starve);
+        var row = k % doc_rows;
+        var d: *DocRow = doc_row(row);
+        var n = input(d);
+        var p = fl_alloc(n + (n == 0));        # a block that ends with them: a read past them meets the poison
+        memcpy(p, &buf, n);
+        var spare = -1;
+        if (below(3) == 0) {
+            spare = below(12);
+            doc_once = below(2);
+        }
+        var said: cstring = doc_judge(d, p, n, spare);
+        fl_free(p);
+        if (doc_code == RAASTA_ERR_NONE) {
+            read = read + 1;
+            endless = endless + doc_null;
+            reads[row] = reads[row] + 1;
+        } else {
+            short_of = short_of + (doc_code == RAASTA_ERR_OUT_OF_MEMORY);
+            refusals[row] = refusals[row] + 1;
+        }
+        tell(d, n, said);
     }
-    expect(read > ROUNDS / 10 && short_of > ROUNDS / 100 && endless > 10, "every way through was taken");
-    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    for (var row = 0; row < doc_rows; row += 1) {
+        if (reads[row] < 50 || refusals[row] < 50) {
+            var d: *DocRow = doc_row(row);
+            print("too few were read, or refused, of ", 34);
+            println(d.name);
+            bad = bad + 1;
+        }
+    }
+    if (short_of < 300 || endless < 20) {      # both well below what comes, since a new row changes every input
+        println("too few ran out of memory, or held a number without end");
+        bad = bad + 1;
+    }
+    if (fl_poison_violations() != 0) {
+        println("something was written outside a block or after its free");
+        bad = bad + 1;
+    }
     print("fuzz: ", 6);
     print_num(ROUNDS);
-    print(" documents, ", 12);
+    print(" documents of ", 14);
+    print_num(doc_rows);
+    print(" forms, ", 8);
     print_num(read);
     print(" read, ", 7);
     print_num(endless);

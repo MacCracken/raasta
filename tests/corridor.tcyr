@@ -27,6 +27,8 @@ var mesh: *RaastaNavMesh = 0;
 var way: *RaastaPathCorridor = 0;
 var kept: f32 = 0.0;                                       # the clearance that the last string told
 var path: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
+var corners: i64[8];                                       # HVec2f records of the polygon that is next
+var many = 0;                                              # how many of them there are
 
 # Puts (x, y) at p.
 fn put(p: *HVec2f, x: f64, y: f64): i64 {
@@ -271,6 +273,23 @@ fn ported_ways() {
     return 0;
 }
 
+# A string over what erosion leaves of two rooms and a sliver between them, which is seven steps of f32 wide.
+fn past_sliver() {
+    test_group("over a sliver that was too thin to keep");
+    var far: f64 = 1000.0 + 7.0 * 0.00006103515625;
+    raasta_nav_mesh_new(mesh);
+    box(990.0, 0.0, 1000.0, 4.0, "1");
+    box(1000.0, 0.0, far, 4.0, "02");
+    box(far, 0.0, 1010.0, 4.0, "1");
+    var r: f32 = 0.25;
+    assert_eq(raasta_erode_navmesh(mesh, r, mesh, 0), RAASTA_ERR_NONE, "eroded");
+    assert_eq(mesh.polys.len, 2, "the rooms are left");
+    assert_eq(find(999.0, 0.5, 1001.0, 0.5), 1, "a way from one to the other");
+    assert(string(0.0) == 2 && is(1, 1001.0, 0.5) == 1, "... with a string straight on");
+    assert(string(0.125) == 2 && is(1, 1001.0, 0.5) == 1 && clear(0.0) == 1, "with a radius it is that of a point");
+    return 0;
+}
+
 # What a new way keeps of the old one.
 fn mended() {
     test_group("ways that are mended");
@@ -319,6 +338,34 @@ fn mended() {
     assert(find(0.5, 0.5, 9.0, 9.0) == 0 && runs("012587") == 1, "... and a corridor to there");
     assert(aim(F64_NAN, 1.0) == 0 && aims(1.5, 2.5) == 1, "one that is nowhere");
 
+    # The door ahead shuts, and the new way leads back through what lies behind.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 4.0, 4.0, "14");
+    box(4.0, 0.0, 8.0, 4.0, "02");
+    box(8.0, 0.0, 12.0, 4.0, "1");
+    box(12.0, 0.0, 16.0, 4.0, "7");
+    box(0.0, 4.0, 4.0, 8.0, "05");
+    box(4.0, 4.0, 8.0, 8.0, "46");
+    box(8.0, 4.0, 12.0, 8.0, "57");
+    box(12.0, 4.0, 16.0, 8.0, "63");
+    lay("0123", 2.0, 2.0, 14.0, 1.0);
+    move(10.0, 2.0);
+    assert(replan(3) == 1 && runs("21045673") == 1, "back the way that the agent came");
+    assert(raasta_path_corridor_current_index(way) == 0 && move(3.9, 2.0) == 2, "... none of it is there twice");
+    assert(move(4.1, 2.0) == 1, "an agent pushed back over a border is on the new way,");
+    assert(string(0.0) == 4 && is(1, 4.0, 4.0) == 1 && is(2, 12.0, 4.0) == 1, "... and not on the old one");
+
+    # A corridor that was laid through one polygon twice, with the agent in it for the second time.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 4.0, 4.0, "1");
+    box(4.0, 0.0, 8.0, 4.0, "02");
+    box(8.0, 0.0, 12.0, 4.0, "13");
+    box(12.0, 0.0, 16.0, 4.0, "2");
+    lay("2123", 10.0, 2.0, 14.0, 1.0);
+    move(6.0, 2.0);
+    assert_eq(move(10.0, 2.0), 2, "where the way comes through once more");
+    assert(replan(3) == 1 && runs("23") == 1, "the polygon in which the new way begins is not there twice");
+
     # Two floors: the middle of a room on the upper one is in the room below it too, which a search finds first.
     raasta_nav_mesh_new(mesh);
     box(0.0, 0.0, 1.0, 1.0, "1");
@@ -333,6 +380,106 @@ fn mended() {
         var gap = load64(p + 8 * k) - load64(p + 8 * k - 8);
         assert(gap == 1 || gap == -1, "polygons that follow each other are neighbours");
     }
+    return 0;
+}
+
+# Turns the mesh, the agent and the goal by an angle about the origin.
+fn turn(angle: f64): i64 {
+    var up, right = _raasta_sin_cos(angle);
+    turn_points(_raasta_corridor_position(way), 1, up, right);
+    turn_points(_raasta_corridor_goal(way), 1, up, right);
+    for (var i = 0; i < mesh.polys.len; i += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, i);
+        turn_points(p.vertices.ptr, p.vertices.len, up, right);
+    }
+    return 0;
+}
+
+# Turns the n points at `points` by the angle that has this sine and this cosine.
+fn turn_points(points, n, up: f64, right: f64): i64 {
+    for (var k = 0; k < n; k += 1) {
+        var p: *HVec2f = _raasta_vec2_at(points + 8 * k);
+        var x: f64 = p.x;
+        var y: f64 = p.y;
+        put(p, x * right - y * up, x * up + y * right);
+    }
+    return 0;
+}
+
+# Moves the mesh, the agent and the goal by (x, y).
+fn shift(x: f64, y: f64): i64 {
+    shift_points(_raasta_corridor_position(way), 1, x, y);
+    shift_points(_raasta_corridor_goal(way), 1, x, y);
+    for (var i = 0; i < mesh.polys.len; i += 1) {
+        var p: *RaastaNavPoly = _raasta_mesh_poly(mesh, i);
+        shift_points(p.vertices.ptr, p.vertices.len, x, y);
+    }
+    return 0;
+}
+
+# Moves the n points at `points` by (x, y).
+fn shift_points(points, n, x: f64, y: f64): i64 {
+    for (var k = 0; k < n; k += 1) {
+        var p: *HVec2f = _raasta_vec2_at(points + 8 * k);
+        var u: f64 = p.x;
+        var v: f64 = p.y;
+        put(p, u + x, v + y);
+    }
+    return 0;
+}
+
+# Whether the string is no longer than it was over the same rooms before they were turned, where it went by (2, 1) and
+# (1, 1).
+fn short(): i64 { return f64_abs(long() - 2.414213562373095) < 0.00001; }
+
+# Adds a polygon with the corners at the radii r and u and the angles a and b round (90000, 0), beside the polygons
+# `before` and `after`, or none for one below 0.
+fn bent(r: f64, u: f64, a: f64, b: f64, before, after): i64 {
+    var ring: i64[4];
+    var beside: i64[2];
+    var up, right = _raasta_sin_cos(a);
+    put(&ring, 90000.0 + r * right, r * up);
+    put(&ring + 8, 90000.0 + u * right, u * up);
+    up, right = _raasta_sin_cos(b);
+    put(&ring + 16, 90000.0 + u * right, u * up);
+    put(&ring + 24, 90000.0 + r * right, r * up);
+    var n = 0;
+    if (before >= 0) {
+        beside[n] = before;
+        n = n + 1;
+    }
+    if (after >= 0) {
+        beside[n] = after;
+        n = n + 1;
+    }
+    var p: RaastaNavPoly;
+    raasta_nav_poly_init(&p, 0);
+    p.id = mesh.polys.len;
+    var e = raasta_nav_poly_set(&p, &ring, 4, &beside, n);
+    if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_add_poly(mesh, &p, 0); }
+    raasta_nav_poly_drop(&p);
+    return e;
+}
+
+# The string along a road 4 wide, in 1000 pieces round a bend of the radius 10000, into a hall behind its end and back
+# through a door in the line of that end. Only rounding, by up to 0.004, moves the corners.
+fn long_road() {
+    test_group("a long road");
+    raasta_nav_mesh_new(mesh);
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < 1000; k += 1) {
+        var a: f64 = 0.0001 * f64_from(k);
+        e = e | bent(10000.0, 10004.0, a, 0.0001 * f64_from(k + 1), k - 1, k + 1);
+    }
+    e = e | bent(9988.0, 10004.0, 0.1, 0.1004, 999, 1001) | bent(9988.0, 9996.0, 0.0996, 0.1, 1000, -1);
+    assert_eq(e, RAASTA_ERR_NONE, "a road");
+    var up, right = _raasta_sin_cos(0.0998);
+    assert_eq(find(100002.0, 0.25, 90000.0 + 9992.0 * right, 9992.0 * up), 1, "a way along it");
+    assert_eq(way.polys.len, 1002, "... all of it");
+    string(0.0);
+    # The way out of the hall goes nearer to the middle of the bend, so its last two legs do not count.
+    path.len = path.len - 2;
+    assert(off(90000.0, 0.0) > 9999.976, "a string that does not cut through the wall of the bend");
     return 0;
 }
 
@@ -359,6 +506,52 @@ fn strings() {
     assert(off(10.0, 10.0) >= 0.9999 && off(10.0, 10.0) < 1.0001, "... at its radius");
     string(100.0);
     assert_eq(clear(2.0), 1, "the goal is 2 from a wall, so there is no more room");
+    # An agent that has come to the border itself: straight on is free.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 10.0, 10.0, 20.0, "1");
+    box(10.0, 10.0, 20.0, 20.0, "02");
+    box(10.0, 0.0, 20.0, 10.0, "1");
+    lay("012", 5.0, 11.0, 12.0, 1.0);
+    assert(move(10.0, 11.0) == 0 && string(0.0) == 2, "from a border straight on");
+    # Along a wall and through a door in its line: by the near end of the door, however wide it is.
+    raasta_nav_mesh_new(mesh);
+    box(2.0, 1.0, 3.0, 2.0, "1");
+    box(-19.0, 0.0, 3.0, 1.0, "02");
+    box(-19.0, 1.0, 1.0, 2.0, "13");
+    box(1.0, 1.0, 2.0, 2.0, "2");
+    lay("0123", 2.5, 1.5, 1.5, 1.5);
+    assert(string(0.0) == 4 && is(1, 2.0, 1.0) == 1 && is(2, 1.0, 1.0) == 1, "by the near end of a door");
+    lay("3210", 1.5, 1.5, 2.5, 1.5);
+    assert(string(0.0) == 4 && is(1, 1.0, 1.0) == 1 && is(2, 2.0, 1.0) == 1, "... and back");
+    # The same rooms at any angle, where the doors are on one line only as far as f32 can tell.
+    var held = 0;
+    for (var k = 0; k < 72; k += 1) {
+        raasta_nav_mesh_new(mesh);
+        box(2.0, 1.0, 3.0, 2.0, "1");
+        box(-19.0, 0.0, 3.0, 1.0, "02");
+        box(-19.0, 1.0, 1.0, 2.0, "13");
+        box(1.0, 1.0, 2.0, 2.0, "2");
+        if (k % 2 == 0) { lay("0123", 2.5, 1.5, 1.5, 1.5); } else { lay("3210", 1.5, 1.5, 2.5, 1.5); }
+        turn(f64_from(k / 2) * 0.17453292519943295);       # by 10 degrees
+        string(0.0);
+        held = held + short();
+    }
+    assert_eq(held, 72, "... whatever the angle of the wall, and back");
+    # An agent in front of that door, by eighths of a hair, some way from the origin.
+    held = 0;
+    for (var j = 0; j < 288; j += 1) {
+        raasta_nav_mesh_new(mesh);
+        box(2.0, 1.0, 3.0, 2.0, "1");
+        box(-19.0, 0.0, 3.0, 1.0, "02");
+        box(-19.0, 1.0, 1.0, 2.0, "13");
+        box(1.0, 1.0, 2.0, 2.0, "2");
+        lay("0123", 2.5, 1.0 + 0.0000125 * f64_from(1 + j % 8), 1.5, 1.5);
+        turn(f64_from(j / 8) * 0.17453292519943295);
+        shift(57.3, 31.5);
+        string(0.0);
+        held = held + (f64_abs(long() - 2.20710678) < 0.0002);
+    }
+    assert_eq(held, 288, "... and from a place in front of the door");
     # A wall that begins behind the open side of the corridor.
     raasta_nav_mesh_new(mesh);
     box(0.0, -2.0, 2.0, 1.0, "13");
@@ -379,6 +572,565 @@ fn strings() {
     assert(string(-1.0) == 2 && clear(0.0) == 1 && string(F64_NAN) == 2, "a radius that is none");
     lay("072", 1.0, 1.0, 29.0, 9.0);
     assert(string(0.5) == 4 && is(1, 5.0, 5.0) == 1 && is(2, 25.0, 5.0) == 1, "past a polygon that there is not");
+    return 0;
+}
+
+# Adds the corner (x, y) to the polygon that is next.
+fn at(x: f64, y: f64): i64 {
+    put(&corners + 8 * many, x, y);
+    many = many + 1;
+    return 0;
+}
+
+# Adds the polygon of those corners to the mesh, beside the polygons that the digits of `beside` are.
+fn add(beside: cstring): i64 {
+    var words: i64[8];
+    var p: RaastaNavPoly;
+    raasta_nav_poly_init(&p, 0);
+    p.id = mesh.polys.len;
+    var n = strlen(beside);
+    for (var k = 0; k < n; k += 1) { words[k] = load8(beside + k) - 48; }
+    var e = raasta_nav_poly_set(&p, &corners, many, &words, n);
+    if (e == RAASTA_ERR_NONE) { e = raasta_nav_mesh_add_poly(mesh, &p, 0); }
+    raasta_nav_poly_drop(&p);
+    many = 0;
+    assert_eq(e, RAASTA_ERR_NONE, "a polygon");
+    return 0;
+}
+
+# Makes the mesh a row of `n` rooms of 2 by 2, every other one `step` higher, and the corridor the way through all of
+# them, and then back and on again until it has `times` times as many.
+fn row(n, step: f64, times): i64 {
+    raasta_nav_mesh_new(mesh);
+    var words: i64[128];
+    for (var k = 0; k < n; k += 1) {
+        var corners: i64[4];
+        var beside: i64[2];
+        var many = 0;
+        var p: RaastaNavPoly;
+        var x: f64 = 2.0 * f64_from(k);
+        var y: f64 = step * f64_from(k % 2);
+        put(&corners, x, y);
+        put(&corners + 8, x + 2.0, y);
+        put(&corners + 16, x + 2.0, y + 2.0);
+        put(&corners + 24, x, y + 2.0);
+        if (k > 0) {
+            beside[many] = k - 1;
+            many = many + 1;
+        }
+        if (k + 1 < n) {
+            beside[many] = k + 1;
+            many = many + 1;
+        }
+        raasta_nav_poly_init(&p, 0);
+        p.id = k;
+        var e = raasta_nav_poly_set(&p, &corners, 4, &beside, many) | raasta_nav_mesh_add_poly(mesh, &p, 0);
+        raasta_nav_poly_drop(&p);
+        assert_eq(e, RAASTA_ERR_NONE, "a room");
+    }
+    for (var i = 0; i < n * times; i += 1) {
+        words[i] = i % (2 * n - 2);
+        if (words[i] >= n) { words[i] = 2 * n - 2 - words[i]; }
+    }
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, 1.0, 1.0);
+    put(&b, 2.0 * f64_from(words[n * times - 1]) + 1.0, 1.5);
+    assert_eq(raasta_path_corridor_new(way, &words, n * times, &a, &b, 0), RAASTA_ERR_NONE, "a corridor");
+    return 0;
+}
+
+# Adds a room of `u` by `v` to the mesh whose lower left corner is (x, y), beside the `n` polygons at `beside`.
+fn room(x: f64, y: f64, u: f64, v: f64, beside, n): i64 {
+    var corners: i64[4];
+    var p: RaastaNavPoly;
+    put(&corners, x, y);
+    put(&corners + 8, x + u, y);
+    put(&corners + 16, x + u, y + v);
+    put(&corners + 24, x, y + v);
+    raasta_nav_poly_init(&p, 0);
+    p.id = mesh.polys.len;
+    var e = raasta_nav_poly_set(&p, &corners, 4, beside, n) | raasta_nav_mesh_add_poly(mesh, &p, 0);
+    raasta_nav_poly_drop(&p);
+    if (e != RAASTA_ERR_NONE) { assert_eq(e, RAASTA_ERR_NONE, "a room"); }
+    return 0;
+}
+
+# Makes the mesh a hall of 2 * `n` slabs, each an eighth wide and 10 high, and the corridor the way through the `n` in
+# the middle.
+fn slabs(n): i64 {
+    raasta_nav_mesh_new(mesh);
+    var words: i64[128];
+    for (var k = 0; k < 2 * n; k += 1) {
+        var beside: i64[2];
+        beside[0] = k - 1;
+        beside[1] = k + 1;
+        room(0.125 * f64_from(k), 0.0, 0.125, 10.0, &beside + 8 * (k == 0), 2 - (k == 0) - (k == 2 * n - 1));
+    }
+    for (var i = 0; i < n; i += 1) { words[i] = n / 2 + i; }
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, 0.125 * f64_from(n / 2) + 0.0625, 5.0);
+    put(&b, 0.125 * f64_from(n / 2 + n) - 0.0625, 5.0);
+    assert_eq(raasta_path_corridor_new(way, &words, n, &a, &b, 0), RAASTA_ERR_NONE, "a corridor");
+    return 0;
+}
+
+# Makes the mesh `n` by `n` rooms with a door of three eighths in the middle of each side, rooms of their own, and the
+# corridor a staircase of `steps` doors up through them.
+fn plan(n, steps): i64 {
+    raasta_nav_mesh_new(mesh);
+    var many = n * n;                                      # the doors of a room, to its right and above it, come behind
+    for (var i = 0; i < many; i += 1) {
+        var beside: i64[4];
+        var k = 2;
+        beside[0] = many + 2 * i;
+        beside[1] = many + 2 * i + 1;
+        if (i % n > 0) {
+            beside[k] = many + 2 * i - 2;
+            k = k + 1;
+        }
+        if (i >= n) {
+            beside[k] = many + 2 * (i - n) + 1;
+            k = k + 1;
+        }
+        room(f64_from(i % n), f64_from(i / n), 0.875, 0.875, &beside, k);
+    }
+    for (var j = 0; j < many; j += 1) {
+        var ends: i64[2];
+        ends[0] = j;
+        ends[1] = j + 1;
+        room(f64_from(j % n) + 0.875, f64_from(j / n) + 0.25, 0.125, 0.375, &ends, 1 + (j % n < n - 1));
+        ends[1] = j + n;
+        room(f64_from(j % n) + 0.25, f64_from(j / n) + 0.875, 0.375, 0.125, &ends, 1 + (j + n < many));
+    }
+    var words: i64[64];
+    var at = 0;
+    words[0] = 0;
+    for (var s = 0; s < steps; s += 1) {
+        words[2 * s + 1] = many + 2 * at + s % 2;
+        at = at + 1;
+        if (s % 2 == 1) { at = at + n - 1; }
+        words[2 * s + 2] = at;
+    }
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, 0.4375, 0.4375);
+    put(&b, f64_from(at % n) + 0.4375, f64_from(at / n) + 0.4375);
+    assert_eq(raasta_path_corridor_new(way, &words, 2 * steps + 1, &a, &b, 0), RAASTA_ERR_NONE, "a corridor");
+    return 0;
+}
+
+# The length of the path.
+fn long(): f64 {
+    var sum: f64 = 0.0;
+    for (var k = 1; k < path.len; k += 1) {
+        var a: *HVec2f = _raasta_vec2_at(path.ptr + 8 * k - 8);
+        sum = sum + f64_sqrt(_raasta_vec2_gap2(a, _raasta_vec2_at(path.ptr + 8 * k)));
+    }
+    return sum;
+}
+
+# The clearance that the last string told.
+fn told(): f64 {
+    var wide: f64 = kept;
+    return wide;
+}
+
+# Ways on which it is hard to tell which side of a corner the string is on, and very long ones.
+fn hard_ways() {
+    test_group("strings round corners that are hard to follow");
+    # Round the end of a wall without a thickness, from above it to below: no gate ends there for more than half a turn.
+    raasta_nav_mesh_new(mesh);
+    at(-20.0, 0.0);
+    at(0.0, 0.0);
+    at(-4.0, 8.0);
+    at(-20.0, 8.0);
+    add("1");
+    at(0.0, 0.0);
+    at(1.0, -1.0);
+    at(20.0, -1.0);
+    at(20.0, 8.0);
+    at(-4.0, 8.0);
+    add("023");
+    box(-20.0, -10.0, 20.0, -1.0, "13");
+    at(-20.0, -1.0);
+    at(1.0, -1.0);
+    at(0.0, 0.0);
+    at(-20.0, 0.0);
+    add("12");
+    lay("012", -10.0, 4.0, -10.0, -5.0);
+    for (var r = 1; r < 4; r += 1) {
+        var radius: f64 = f64_from(r);
+        string(radius);
+        # Two lines to the circle, and between 2.6 and 3.4 of the radius for the arc.
+        var least: f64 = f64_sqrt(116.0 - radius * radius) + f64_sqrt(125.0 - radius * radius);
+        assert(clear(radius) == 1 && off(0.0, 0.0) >= radius - 0.0001, "round the end of a thin wall");
+        assert(long() > least + 2.6 * radius && long() < least + 3.4 * radius, "... and not through it");
+    }
+    # A wider agent is led no nearer to a wall than a narrower one.
+    raasta_nav_mesh_new(mesh);
+    at(2.0, 0.0);
+    at(6.0, 0.0);
+    at(6.0, 9.0);
+    at(-2.0, 9.0);
+    add("14");
+    box(0.0, -7.0, 6.0, 0.0, "024");
+    box(-7.0, -7.0, 0.0, 0.0, "13");
+    at(-7.0, 0.0);
+    at(1.5, 0.0);
+    at(-2.0, 9.0);
+    at(-7.0, 9.0);
+    add("2");
+    at(1.5, 0.0);
+    at(2.0, 0.0);
+    at(-2.0, 9.0);
+    add("01");
+    lay("0123", 2.5, 3.0, -3.125, 3.375);
+    for (var w = 0; w < 9; w += 1) {
+        string(2.0 + 0.25 * f64_from(w));
+        assert(told() >= 2.0 && told() < 2.02 && (w == 0 || told() > 2.019), "the middle, for every radius");
+    }
+    # The end of the last gate, (5, 8), is rounded before that of an earlier one, (7, 7), which stays on its side.
+    raasta_nav_mesh_new(mesh);
+    at(2.0, 4.0);
+    at(9.0, 6.0);
+    at(2.0, 9.0);
+    add("1");
+    at(9.0, 6.0);
+    at(7.0, 7.0);
+    at(2.0, 9.0);
+    add("02");
+    at(7.0, 7.0);
+    at(10.0, 6.0);
+    at(2.0, 9.0);
+    add("13");
+    at(10.0, 6.0);
+    at(5.0, 8.0);
+    at(2.0, 9.0);
+    add("24");
+    at(10.0, 6.0);
+    at(3.0, 12.0);
+    at(5.0, 8.0);
+    add("3");
+    lay("01234", 3.25, 8.0, 8.75, 6.75);
+    for (var q = 1; q < 9; q += 1) {
+        string(0.25 * f64_from(q));
+        assert(told() > 0.2440 && told() < 0.2441 && off(7.0, 7.0) > 0.2440, "above the corner, not below it");
+    }
+    # Over a box 2 high and one that is a quarter lower, and up behind a wall that hangs. From above the end of the
+    # first, (12, 2), the string goes down through the border of the two slabs over them, which ends far from there.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.5, 2.0, "1");
+    box(0.0, 2.0, 24.0, 2.25, "023");
+    box(0.0, 2.25, 24.0, 2.5, "156");
+    box(12.0, 1.75, 24.0, 2.0, "147");
+    box(12.0, 0.0, 16.5, 1.75, "3");
+    box(0.0, 2.5, 18.75, 8.0, "2");
+    box(19.25, 2.5, 24.0, 8.0, "2");
+    box(17.5, 0.0, 24.0, 1.75, "3");
+    for (var u = 0; u < 5; u += 1) {
+        lay("0126", 1.0, 0.75, 20.0, 2.75 + f64_from(u));
+        string(0.4375);
+        assert(clear(0.4375) == 1 && off(12.0, 2.0) > 0.4374, "round the end of the first of two boxes");
+        lay("6210", 20.0, 2.75 + f64_from(u), 1.0, 0.75);
+        string(0.4375);
+        assert(clear(0.4375) == 1 && off(12.0, 2.0) > 0.4374, "... and on the way back");
+    }
+    # Along walls that go straight on through corners of the rooms: what lies opposite is their nearest point, not that.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 4.0, 1.0, "1");
+    box(4.0, 0.0, 9.0, 1.0, "02");
+    box(9.0, 0.0, 12.0, 1.0, "1");
+    lay("012", 0.5, 0.5, 11.5, 0.5);
+    string(3.0);
+    assert(clear(0.5) == 1 && f64_abs(long() - 11.0) < 0.000001, "straight through three rooms");
+
+    # An agent that a wall has come between it and its polygon, and a goal behind one: the string goes through the wall.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 4.0, 4.0, "1");
+    box(4.0, 0.0, 8.0, 4.0, "02");
+    box(8.0, 0.0, 12.0, 4.0, "13");
+    box(12.0, 0.0, 16.0, 4.0, "2");
+    box(16.0, 0.0, 20.0, 4.0, "");
+    lay("10", 6.0, 2.0, 2.0, 2.0);
+    string(0.5);
+    assert_eq(clear(0.5), 1, "in its polygon it has its radius");
+    lay("10", 18.0, 2.0, 2.0, 2.0);
+    string(0.5);
+    assert(clear(0.0) == 1 && path.len == 2, "from behind a wall it keeps none");
+    lay("01", 2.0, 2.0, 18.0, 2.0);
+    string(0.5);
+    assert_eq(clear(0.0), 1, "... nor to behind one");
+    lay("10", 14.0, 2.0, 2.0, 2.0);
+    string(0.5);
+    assert_eq(clear(0.5), 1, "outside its polygon, but with no wall between");
+    # A bridge over the way, on which nobody is: its walls count only when nothing tells that the string is below it.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 4.0, 4.0, "1");
+    box(4.0, 0.0, 8.0, 4.0, "02");
+    box(8.0, 0.0, 12.0, 4.0, "13");
+    box(12.0, 0.0, 16.0, 4.0, "2");
+    box(5.0, -1.0, 7.0, 5.0, "");
+    lay("012", 2.0, 2.0, 11.5, 2.0);
+    string(0.5);
+    assert_eq(clear(0.5), 1, "below a bridge");
+    lay("012", 2.0, 2.0, 12.5, 2.0);
+    string(0.5);
+    assert_eq(clear(0.0), 1, "... but not to a goal outside the last polygon");
+
+    # As narrow as it is, a long way asks for no more than its walls: each of these took minutes for an agent this wide.
+    row(60, 0.5, 1);
+    string(1.0);
+    var narrow: f64 = long();
+    var points = path.len;
+    assert(clear(0.75) == 1 && narrow > 118.0 && narrow < 119.0, "through 60 rooms, up and down");
+    for (var k = 0; k < 3; k += 1) {
+        string(3.0 + 500.0 * f64_from(k));
+        assert(clear(0.75) == 1 && path.len == points && long() == narrow, "... the same for all that are too wide");
+    }
+    # Of many walls within the radius only a few matter: those that lie on the string's own side, or behind others.
+    slabs(100);
+    string(4.0);
+    assert(clear(4.0) == 1 && path.len == 2 && f64_abs(long() - 12.375) < 0.000001, "straight through 100 slabs");
+    string(6.0);
+    assert(clear(5.0) == 1 && f64_abs(long() - 12.375) < 0.000001, "... and in the middle, when it is too wide");
+    plan(12, 12);
+    string(0.125);
+    assert(clear(0.125) == 1 && long() < 9.0, "up a staircase of rooms");
+    string(0.25);
+    narrow = long();
+    points = path.len;
+    assert(clear(0.1875) == 1 && narrow > 9.0 && narrow < 10.0, "... by the middles of the doors");
+    for (var i = 0; i < 4; i += 1) {
+        string(0.5 + 333.0 * f64_from(i));
+        assert(clear(0.1875) == 1 && path.len == points && long() == narrow, "... the same for all that are wider");
+    }
+    row(2, 0.0, 60);
+    string(0.5);
+    assert(clear(0.5) == 1 && path.len > 1, "to and fro through one door");
+    return 0;
+}
+
+# Makes the mesh what is left of the outline of the corners put down before, baked, for an agent of the radius `radius`.
+fn worn(radius: f64): i64 {
+    var whole: RaastaNavMesh;
+    var r: f32 = radius;
+    raasta_nav_mesh_init(&whole, 0);
+    var e = raasta_nav_mesh_bake(&whole, &corners, many, 0);
+    many = 0;
+    if (e == RAASTA_ERR_NONE) { e = raasta_erode_navmesh(&whole, r, mesh, 0); }
+    assert_eq(e, RAASTA_ERR_NONE, "a floor, baked and eroded");
+    raasta_nav_mesh_drop(&whole);
+    return mesh.polys.len;
+}
+
+# Adds the rectangle from (x, y) to (u, v) to the mesh, turned about (0, 0) by the angle whose sine and cosine are `up`
+# and `right`, beside the polygons that the digits of `beside` are.
+fn turned_box(x: f64, y: f64, u: f64, v: f64, up: f64, right: f64, beside: cstring): i64 {
+    at(x * right - y * up, x * up + y * right);
+    at(u * right - y * up, u * up + y * right);
+    at(u * right - v * up, u * up + v * right);
+    at(x * right - v * up, x * up + v * right);
+    return add(beside);
+}
+
+# Makes the mesh rooms cut by slanted lines, and the corridor a way through seven of them that goes round the sharp end
+# of an eighth: for an agent 2.75 wide the circles about corners there lie over each other, and no string is taut.
+fn slanted(): i64 {
+    raasta_nav_mesh_new(mesh);
+    at(5.01587296, 16.0);
+    at(0.0, 16.0);
+    at(0.0, 7.11111116);
+    at(1.46031749, 7.11111116);
+    add("");
+    at(9.64590931, 10.148962);
+    at(12.5714283, 16.0);
+    at(5.7452178, 16.0);
+    add("24");
+    at(8.1269846, 7.11111116);
+    at(9.64590931, 10.148962);
+    at(5.7452178, 16.0);
+    at(5.01587296, 16.0);
+    at(1.46031749, 7.11111116);
+    add("1345");
+    at(0.0, 0.0);
+    at(4.57142878, 0.0);
+    at(8.1269846, 7.11111116);
+    at(0.0, 7.11111116);
+    add("25");
+    at(12.6984129, 10.0);
+    at(12.6984129, 16.0);
+    at(12.5714283, 16.0);
+    at(9.5714283, 10.0);
+    add("1267");
+    at(4.57142878, 0.0);
+    at(8.04100513, 0.0);
+    at(10.0410051, 10.0);
+    at(9.5714283, 10.0);
+    add("23");
+    at(8.04100513, 0.0);
+    at(12.6984129, 0.0);
+    at(12.6984129, 10.0);
+    at(10.0410051, 10.0);
+    add("47");
+    box(12.6984129, 0.0, 16.0, 16.0, "46");
+    return lay("6741235", 10.395992279052734, 4.568483352661133, 7.860307693481445, 6.0979743003845215);
+}
+
+# Strings for agents wider than the way over floors as raasta makes them: many ends of walls lie close together there,
+# and corners are a rounding beside the walls on which they belong.
+fn worn_floors() {
+    test_group("strings over baked, eroded and turned floors");
+    # A hall 1 high and a room above it, both a twentieth less all round: three tenths of room between the two corners,
+    # which erosion has made round, and the sides opposite.
+    at(0.0, 0.0);
+    at(6.0, 0.0);
+    at(6.0, 1.0);
+    at(5.5, 1.0);
+    at(5.5, 2.0);
+    at(1.0, 2.0);
+    at(1.0, 1.0);
+    at(0.0, 1.0);
+    assert_eq(worn(0.05), 9, "a hall and a room, with small pieces round two corners");
+    assert_eq(find(5.7, 0.8, 1.25, 1.5), 1, "a way from the one to the other");
+    string(0.125);
+    assert(clear(0.125) == 1 && long() < 4.6, "for a narrow agent");
+    for (var k = 1; k < 24; k += 1) {
+        string(0.125 * f64_from(k) + 0.125);
+        assert(told() > 0.1499 && told() < 0.1501, "a wider one is told what the start leaves");
+        assert(long() < 4.6, "... and goes there straight");
+    }
+
+    # K over the end of the hall H, which is 1 high, and A behind it; over that V, from which W goes back over the hall.
+    # W's corner (9, 1) stands on the hall's upper wall, or a rounding inside of it, and is nothing to the hall.
+    var least: f64 = 1.0;
+    var most: f64 = 0.0;
+    for (var d = 1; d < 90; d += 1) {
+        var up, right = _raasta_sin_cos(f64_from(d) * 0.069813170079773183);                  # 4 degrees
+        raasta_nav_mesh_new(mesh);
+        turned_box(2.0, 0.0, 6.0, 1.0, up, right, "13");
+        turned_box(6.0, 0.0, 12.0, 1.0, up, right, "02");
+        turned_box(11.0, 1.0, 14.0, 2.0, up, right, "1");
+        turned_box(2.0, 1.0, 4.0, 2.0, up, right, "04");
+        turned_box(4.0, 1.0, 9.0, 2.0, up, right, "3");
+        lay("210", 13.0 * right - 1.5 * up, 13.0 * up + 1.5 * right, 3.0 * right - 0.5 * up, 3.0 * up + 0.5 * right);
+        for (var w = 5; w < 16; w += 5) {
+            string(0.1 * f64_from(w) + 0.1);
+            least = f64_min(least, told());
+            most = f64_max(most, long());
+        }
+    }
+    assert(least > 0.49999 && most < 10.7, "by the middle of the hall, below a room behind its wall, at every angle");
+
+    # Where no string is taut for the agent, it is given that of a narrower one, and is told what that keeps.
+    slanted();
+    string(1.25);
+    assert(clear(1.25) == 1, "round the sharp end of a room");
+    string(2.75);
+    assert(told() > 1.373 && told() < 1.374 && long() < 25.0, "... for one more than twice as wide as the way");
+
+    # A hall and two rooms on one side of it, whose corners between the two doors are a few steps apart.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 4.0, 2.0, "12");
+    box(0.0, 2.0, 2.0, 4.0, "0");
+    at(2.0000152587890625, 2.0000152587890625);
+    at(4.0, 2.0);
+    at(4.0, 4.0);
+    at(2.0000152587890625, 4.0);
+    add("0");
+    lay("102", 1.0, 3.0, 3.0, 3.0);
+    for (var q = 1; q < 9; q += 1) {
+        string(0.125 * f64_from(q));
+        assert(told() > 0.1249 * f64_from(q), "round the end between two doors");
+    }
+
+    # A hall, a lobby, and two rooms with a wall between them, each with a door 1 wide on one line into a third: half a
+    # turn round the wall's end, of which each of the two rooms has its own copy, two steps apart.
+    raasta_nav_mesh_new(mesh);
+    at(1.4173702, 1.41104889);
+    at(4.96079493, 4.9386754);
+    at(2.84422064, 7.06472921);
+    at(-0.699203908, 3.53710437);
+    add("1");
+    at(2.13553572, 6.35920429);
+    at(2.84422135, 7.06472921);
+    at(2.13869548, 7.77341413);
+    at(1.43001127, 7.06788969);
+    add("02");
+    at(0.0126407482, 5.65683985);
+    at(2.13869572, 7.77341604);
+    at(1.4331708, 8.48210049);
+    at(-0.692883849, 6.36552572);
+    add("13");
+    at(0.724485159, 7.77657413);
+    at(2.14185548, 9.18762493);
+    at(0.730805159, 10.6049957);
+    at(-0.686563551, 9.19394493);
+    add("24");
+    at(2.13869572, 7.77341604);
+    at(4.26475143, 9.88999081);
+    at(3.55922627, 10.5986738);
+    at(1.43316972, 8.48209953);
+    add("3");
+    lay("01234", 1.70748031, 4.6631012, 2.84896088, 9.18604469);
+    for (var o = 5; o < 10; o += 1) {
+        string(0.05 * f64_from(o) + 0.0001);
+        assert(told() > 0.05 * f64_from(o), "from door to door round the end of a wall");
+    }
+
+    # Four rooms whose tips cross by a few steps of f32, far from the origin: no wall stands there.
+    raasta_nav_mesh_new(mesh);
+    at(-812.706299, 400.56662);
+    at(-812.569214, 398.760864);
+    at(-812.359863, 404.757141);
+    at(-812.559753, 404.76413);
+    add("123");
+    at(-812.797241, 401.765381);
+    at(-812.706299, 400.56662);
+    at(-812.662659, 401.815704);
+    add("023");
+    at(-812.569214, 398.760864);
+    at(-812.706299, 400.567169);
+    at(-812.810974, 397.568542);
+    at(-812.611084, 397.561554);
+    add("301");
+    at(-812.742981, 399.517578);
+    at(-812.706299, 400.567169);
+    at(-812.797668, 401.77063);
+    at(-812.814331, 401.77121);
+    at(-812.890625, 399.584869);
+    add("201");
+    lay("03", -812.585022, 401.666382, -812.78, 401.0);
+    string(0.01);
+    assert(told() > 0.0099, "past the tips of four rooms");
+
+    # From beside a room to beside it, by a door: here none is taut, and it is that of a point.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 2.0, 2.0, "1");
+    box(2.0, 0.0, 4.0, 1.0, "0");
+    lay("01", 3.0, -1.0, 3.0, 3.0);
+    string(20.0);
+    assert(clear(0.0) == 1 && path.len == 3 && is(1, 2.0, 0.0) == 1, "to the end of the door and on");
+
+    # Three rooms round (0, 0); the first has that corner twice, a step apart, and the others one of the two each.
+    raasta_nav_mesh_new(mesh);
+    at(-1.0, -1.0);
+    at(0.0, -1.0);
+    at(0.0, -0.0000152587890625);
+    at(0.0, 0.0);
+    at(0.0, 1.0);
+    at(-1.0, 1.0);
+    add("12");
+    at(0.0, -1.0);
+    at(1.0, -1.0);
+    at(1.0, 0.0);
+    at(0.0, -0.0000152587890625);
+    add("02");
+    box(0.0, 0.0, 1.0, 1.0, "01");
+    assert_eq(find(-0.5, 0.0, 0.5, 0.0), 1, "over open ground");
+    string(0.5);
+    assert(clear(0.5) == 1 && path.len == 2, "a side of a step is no wall there");
     return 0;
 }
 
@@ -458,6 +1210,79 @@ fn try(what, room): i64 {
     return e;
 }
 
+# Makes the mesh a hall of ten rooms with two more on its upper side, whose doors lie anywhere on that, and the corridor
+# the way through the hall close to that side. `:` and `;` are the digits behind 9.
+fn hall(): i64 {
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 2.0, 3.0, "1");
+    box(2.0, 0.0, 4.0, 3.0, "02:");
+    box(4.0, 0.0, 6.0, 3.0, "13:");
+    box(6.0, 0.0, 8.0, 3.0, "24");
+    box(8.0, 0.0, 10.0, 3.0, "35");
+    box(10.0, 0.0, 12.0, 3.0, "46");
+    box(12.0, 0.0, 14.0, 3.0, "57;");
+    box(14.0, 0.0, 16.0, 3.0, "68");
+    box(16.0, 0.0, 18.0, 3.0, "79");
+    box(18.0, 0.0, 20.0, 3.0, "8");
+    box(3.0, 3.0, 5.0, 6.0, "12");
+    box(11.0, 3.0, 13.5, 6.0, "6");
+    return lay("0123456789", 1.0, 2.75, 19.0, 2.75);
+}
+
+# The string for a radius after `room` blocks: the code, or -1 when a refusal has changed what was there.
+fn try_string(radius: f64, room): i64 {
+    var out: RaastaBuf;
+    var told: f32 = 7.0;
+    var r: f32 = radius;
+    raasta_buf_init(&out, 0);
+    if (_raasta_buf_reserve(&out, 1, sizeof(HVec2f)) != RAASTA_ERR_NONE) { return -1; }
+    var held = out.ptr;
+    fl_fail_after(room);
+    var e = raasta_path_corridor_smooth_path(way, mesh, r, &out, &told, 0);
+    fl_fail_after(0 - 1);
+    var wide: f64 = told;
+    var same = out.ptr == held && out.len == 0 && wide == 7.0;
+    if (e == RAASTA_ERR_NONE) { same = out.len == path.len && load32(&told) == load32(&kept); }
+    raasta_buf_drop(&out);
+    if (same == 0) { return -1; }
+    return e;
+}
+
+# Strings that use all that there is to use, and every allocation of each refused in turn: past the ends of walls beside
+# the way, by a wall that goes straight on past the end of another, through twelve rooms with agents too wide, and where
+# a string is asked for again.
+fn long_memory() {
+    for (var what = 0; what < 5; what += 1) {
+        var radius: f64 = 3.0;
+        if (what == 0) { row(12, 0.5, 1); } else { hall(); }
+        if (what == 2) { radius = 0.5; }
+        if (what == 3) {
+            raasta_nav_mesh_new(mesh);
+            box(0.0, 0.0, 6.0, 3.0, "2");
+            box(1.0, 3.0, 4.0, 4.0, "2");                  # over the wall of the first, and behind the third
+            box(4.0, 3.0, 6.0, 4.0, "01");
+            lay("0", 0.5, 2.75, 3.5, 2.5);
+        }
+        if (what == 4) {
+            slanted();
+            radius = 2.75;
+        }
+        assert(string(radius) > 1 && told() > 0.0, "a string");
+        var live = fl_live_count();
+        var room = 0;
+        var e = RAASTA_ERR_NONE;
+        while (room < 400) {
+            e = try_string(radius, room);
+            if (e != RAASTA_ERR_OUT_OF_MEMORY) { break; }
+            room = room + 1;
+        }
+        assert_eq(e, RAASTA_ERR_NONE, "a string without memory changes nothing, and is the same when there is some");
+        assert(room > 10 && room < 400, "... which took many blocks");
+        assert_eq(fl_live_count(), live, "... that are all given back");
+    }
+    return 0;
+}
+
 # Refusals, every allocation refused in turn, and copies.
 fn memory() {
     test_group("refusals, memory that runs out, and whose it is");
@@ -501,6 +1326,12 @@ fn memory() {
         assert_eq(fl_live_count(), live, "every block is given back");
     }
 
+    long_memory();
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 10.0, 10.0, "1");
+    box(10.0, 0.0, 20.0, 10.0, "02");
+    box(10.0, 10.0, 20.0, 20.0, "1");
+
     var copy: RaastaPathCorridor;
     memset(&copy, 0xFF, sizeof(RaastaPathCorridor));
     raasta_path_corridor_init(&copy, 0);
@@ -519,6 +1350,13 @@ fn memory() {
     raasta_path_corridor_drop(way);
     var p, n = raasta_path_corridor_polys(way);
     assert(p == 0 && n == 0 && aims(0.0, 0.0) == 1, "a corridor that was dropped is empty");
+    lay("012", 5.0, 5.0, 12.0, 18.0);
+    fl_fail_after(0);
+    e = raasta_path_corridor_replan(way, mesh, 0, &err);
+    fl_fail_after(-1);
+    assert(e == RAASTA_ERR_OUT_OF_MEMORY && err.code == e, "a way that cannot be planned is an error");
+    raasta_error_drop(&err);
+    raasta_path_corridor_drop(way);
     return 0;
 }
 
@@ -535,8 +1373,12 @@ fn main(): i64 {
     raasta_path_corridor_init(way, 0);
     ported_places();
     ported_ways();
+    past_sliver();
     mended();
     strings();
+    hard_ways();
+    worn_floors();
+    long_road();
     memory();
     raasta_nav_mesh_drop(mesh);
     raasta_path_corridor_drop(way);

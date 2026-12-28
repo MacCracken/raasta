@@ -2,6 +2,10 @@
 # its variants, connected components, jump points, a query that is kept, the paths at any angle, and flow fields. A
 # call starts from an empty path and frees it, as Rust's does.
 #
+# Four that are no twins stand beside them: A* and jump points between 40 pairs of cells taken at random, over open
+# ground and with one cell in a hundred closed. The twins of jump points ask from corner to corner alone, and over open
+# ground A* goes straight there.
+#
 # The other half of a time in docs/benchmarks-rust-v-cyrius.md is the floor, a loop with nothing in it, which is printed
 # last. A search that fails to end fails the harness, and so does a call that finds more or fewer paths than there are.
 
@@ -37,6 +41,7 @@ enum What {
 
 const REQUESTS = 100;
 
+var state = 0x2545F4914F6CDD1D;
 var bad = 0;
 var kept: *RaastaGridPathQuery = 0;
 var asked = 0;                     # how many of the requests below a call makes
@@ -48,6 +53,14 @@ var goals: RaastaGridPos[REQUESTS];
 fn cell(p: *RaastaGridPos, x, y): i64 {
     if (raasta_grid_pos_new(p, x, y) != RAASTA_ERR_NONE) { bad = bad + 1; }
     return 0;
+}
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
 }
 
 # Makes request k the way from (x, y) to (to_x, to_y).
@@ -178,6 +191,20 @@ fn main(): i64 {
 
     # rust benches/benchmarks.rs: jps_100x100
     time_calls("jps_100x100", JUMPS, &g, 60, 5, 1);
+
+    open_grid(&g, 400);
+    for (var i = 0; i < 40; i += 1) { request(i, below(400), below(400), below(400), below(400)); }
+    time_calls("own: grid_astar_400x400_pairs40", ASTAR, &g, 5, 1, 40);
+    time_calls("own: jps_400x400_pairs40", JUMPS, &g, 5, 1, 40);
+    for (var i = 0; i < 1600; i += 1) { raasta_nav_grid_set_walkable(&g, below(400), below(400), 0); }
+    for (var i = 0; i < 40; i += 1) {
+        var a: *RaastaGridPos = _raasta_grid_pos_at(&starts + i * sizeof(RaastaGridPos));
+        var b: *RaastaGridPos = _raasta_grid_pos_at(&goals + i * sizeof(RaastaGridPos));
+        raasta_nav_grid_set_walkable(&g, a.x, a.y, 1);
+        raasta_nav_grid_set_walkable(&g, b.x, b.y, 1);
+    }
+    time_calls("own: grid_astar_400x400_pairs40_closed", ASTAR, &g, 5, 1, 40);
+    time_calls("own: jps_400x400_pairs40_closed", JUMPS, &g, 5, 1, 40);
 
     # rust benches/benchmarks.rs: astar_200x200_batch20
     open_grid(&g, 200);

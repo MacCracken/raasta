@@ -275,6 +275,10 @@ fn _raasta_voxel_cost(cost: f32): f32 {
 
 # Sets what a step into the voxel (x, y, z) costs, for each unit of its length: less than 0 counts as 0, a NaN is
 # ignored, and infinity makes it one that no path enters.
+#
+# A call takes as long in a large volume as in a small one but for one case: when the least cost is below 1, and the
+# last voxel that has it gets a higher one, every voxel is read to find the next least. A loop over many voxels of
+# different costs below 1 can do that at each of them, above all when they rise in the order of the loop.
 fn raasta_nav_volume_set_cost(v: *RaastaNavVolume, x, y, z, cost: f32): i64 {
     var i = _raasta_nav_volume_index(v, x, y, z);
     var asked: f64 = cost;

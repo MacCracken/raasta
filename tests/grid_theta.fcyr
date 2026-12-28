@@ -3,7 +3,8 @@
 #
 # Sight and cost are those of tests/legs.cyr, both ways between a cell and every other. A path is there exactly when a
 # way is; each of its cells sees the next, no leg crosses a cell of infinite cost, and the search's own cost is the sum
-# of its legs. Memory that runs out leaves a path as it was. Values are parity.tcyr's.
+# of its legs. Where all is open between two cells and costs the same, and nothing on the map costs less, one leg is the
+# path. Memory that runs out leaves a path as it was. Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -131,6 +132,56 @@ fn searches(g: *RaastaNavGrid, q: *RaastaSearch, starve): i64 {
     return 0;
 }
 
+# A larger map, where all is open and costs the same between two cells, and elsewhere a cell in four is closed or costs
+# more: one leg leads from the one to the other, by both searches. Half of the pairs lie on a diagonal, where the leg
+# costs exactly what the steps do.
+fn one_leg(): i64 {
+    var g: RaastaNavGrid;
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    var path: RaastaBuf;
+    var w = 1 + below(40);
+    var h = 1 + below(40);
+    raasta_nav_grid_init(&g, 0);
+    if (raasta_nav_grid_try_new(&g, w, h, 1.0, 0) != RAASTA_ERR_NONE) { return expect(0, "a small grid"); }
+    var least: f64 = f64_from(1 + below(1000)) / 128.0;
+    if (below(2) == 0) { least = 1.0; }
+    a.x = below(w);
+    a.y = below(h);
+    b.x = below(w);
+    b.y = below(h);
+    if (below(2) == 0) {
+        while (b.x < w - 1 && b.y < h - 1) {
+            b.x = b.x + 1;
+            b.y = b.y + 1;
+        }
+        a.x = b.x - below(b.x + 1);
+        a.y = b.y - (b.x - a.x);
+        if (a.y < 0) {
+            a.x = a.x - a.y;
+            a.y = 0;
+        }
+    }
+    for (var i = 0; i < w * h; i += 1) {
+        var x = i % w;
+        var y = i / w;
+        raasta_nav_grid_set_cost(&g, x, y, least);
+        var beside = (x < a.x && x < b.x) || (x > a.x && x > b.x) || (y < a.y && y < b.y) || (y > a.y && y > b.y);
+        if (beside == 0 || below(4) > 0) { continue; }
+        if (below(2) == 0) { raasta_nav_grid_set_walkable(&g, x, y, 0); }
+        raasta_nav_grid_set_cost(&g, x, y, least * f64_from(100 + below(900)) / 100.0);
+    }
+    raasta_buf_init(&path, 0);
+    var cells = 2 - raasta_grid_pos_eq(&a, &b);
+    var e = raasta_nav_grid_find_path_theta(&g, &a, &b, &path, 0);
+    expect(e == RAASTA_ERR_NONE && path.len == cells, "one leg over open ground");
+    e = raasta_nav_grid_find_path_lazy_theta(&g, &a, &b, &path, 0);
+    expect(e == RAASTA_ERR_NONE && path.len == cells, "... by the lazy search too");
+    raasta_buf_drop(&path);
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
 # Runs the rounds; a promise that was broken fails the harness.
 fn main(): i64 {
     alloc_init();
@@ -144,6 +195,7 @@ fn main(): i64 {
         searches(&g, &q, i & 1);
         lines(&g);
         raasta_nav_grid_drop(&g);
+        if (i % 4 == 0) { one_leg(); }
     }
     _raasta_search_drop(&q);
     expect(fl_live_count() == live, "every block is given back");

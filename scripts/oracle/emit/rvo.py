@@ -10,7 +10,7 @@ import golden as G
 import mpfr_ref as M
 from model import rvo as V
 from model.rules import EPSILON, F32_MAX
-from sweeps.motion import near, pair, scene, some_planes
+from sweeps.motion import near, pair, scene, some_planes, some_walls
 
 from . import json as JSON
 from .steer import INF, NAN, ODD, STILL, hs, number_of, structs
@@ -79,6 +79,53 @@ def velocities(m, rng):
         planes = some_planes(rng)
         limit = rng.choice((2, 2, 1, rng.uniform(.1, 9), 0, 1e3, 1e9, F32_MAX, INF))
         solved(m, planes, rng.choice((near(rng, STILL, 3), near(rng, STILL, 3), STILL, (1e20, 1.0), (min(limit, 9.0), 0.0))), limit)
+    away = random.Random(70071)                                 # beside one that is far away, and must not loosen the others
+    for far in (1e3, 1e6, 1e8, 1e10, 1e30):
+        for limit in (5, 1e9, INF):
+            solved(m, [(right, right), ((0, -far), up), (left, left)], (5, 0), limit, f"squeezed, and a plane {far:g} away, a limit of {limit:g}")
+    for _ in range(120):
+        planes, turn, far = some_planes(away), away.uniform(0, math.tau), 10 ** away.uniform(3, 12)
+        n = math.cos(turn), math.sin(turn)
+        planes.insert(away.randint(0, len(planes)), (tuple(-far * c for c in n), n))
+        solved(m, planes, away.choice((near(away, STILL, 3), STILL)), away.choice((2, 1e6, 1e14, INF)))
+    walls = [((-3, 1), (1, 1)), ((0, -3), (-2, 3)), ((1, -3), (-2, -3))]
+    rest = [(STILL, (1, -5)), (right, right), ((-3, 0), (-1, 4))]
+    alike = [((-1, 0), (-7997575, -1032188)), ((-1, 0), (-2628321, -339218))]
+    for limit in (10, 50, 1e6, INF):
+        for k in (1, 3, 7, 11):
+            solved(m, [*walls, ((-3, 1), (k, k))], up, limit, f"squeezed, and a wall again with a normal {k} times as long, a limit of {limit:g}")
+            solved(m, [*rest, (STILL, (k, -5 * k))], (-1, 1), limit, f"the same with one that goes through rest, {k} times as long, a limit of {limit:g}")
+            solved(m, [((0, 1), (2, -5)), ((0, 1), (-2 * k, 5 * k))], right, limit, f"back to back, the one normal {k} times as long, a limit of {limit:g}")
+            solved(m, [((0, 1), (2, -5)), ((0, 2), (-2 * k, 5 * k))], right, limit, f"back to back with nothing between, the one normal {k} times as long, a limit of {limit:g}")
+        solved(m, alike, (1.1138850450515747, 1.2467279434204102), limit, f"almost alike, and not parallel, a limit of {limit:g}")
+    # Three walls each: two back to back through rest, or so near that they overlap by a hair, and one across them.
+    for planes, want in (([((-4, 10), (-10, -4)), ((2, -5), (15, 6)), ((2, -3), (2, 2))], (1, -4)), ([((10, 4), (-4, 10)), ((-25, -10), (6, -15)), ((-35, 45), (12, 9))], (-4, 1)),
+                         ([((75, 30), (-8, 20)), ((75, 30), (6, -15)), ((-9, -1), (0, 4))], (-4, 1)), *(([((-2.0 ** -k, -2.0 ** -k), (-1, -1)), (STILL, (9, 9)), ((-2, 1), (2, -9))], (0, 3)) for k in range(24, 60, 3))):
+        for limit in (5, 50, INF):
+            solved(m, planes, want, limit, f"back to back near rest, and one across, a limit of {limit:g}")
+    # One line, given again by points along it; and points as far along as they go.
+    for planes, want in (([((-58, 60), (6, 6)), ((194, -192), (4, 4)), ((-136, 138), (-12, -12)), ((-244, 246), (12, 12))], (1, 0)), ([((909, 308), (-33, 99)), ((-3, 4), (-3, 9)), ((1200, 405), (6, -18)), ((-3, 4), (-63, 189))], (4, 4)),
+                         ([((0, -1), (-45, -35)), ((-105, 134), (-27, -21)), ((0, -1), (9, 7)), ((91, -118), (-36, -28))], (-3, -2)), ([((-180, -543), (-9, 3)), ((-102, -309), (-54, 18)), ((-36, -111), (18, -6)), ((0, -3), (-45, 15)), ((246, 735), (-18, 6))], (-2, -3)),
+                         ([((-397, -633), (-40, 25)), ((18, 31), (-72, 45)), ((-1127, -1801), (56, -35)), ((-2, -1), (-48, 30)), ((-537, -857), (-40, 25))], (3, 3)), *(([((4 * 2.0 ** k, -3 * 2.0 ** k), (3, 4))], (-1, -2)) for k in (20, 30, 40, 60, 100))):
+        for limit in (10, 50, INF):
+            solved(m, planes, want, limit, f"one line, by points along it, a limit of {limit:g}")
+    # Through one point, and one that cuts it off: they leave a narrow wedge.
+    for planes, want in (([((2, -5), (19, -58)), ((2, -5), (-19, 59)), ((2, -5), (54, -60)), ((1.984375, -4.984375), (-16, 50))], (-3, -1)), ([((-2, -4), (-53, -37)), ((-2, -4), (54, 37)), ((-2, -4), (-47, -69)), ((-1.984375, -4.015625), (51, 35))], (-4, 4)),
+                         ([((0, -4), (339, 333)), ((0, -4), (-371, -375)), ((0, -4), (6, -10)), ((.03125, -4.03125), (-293, -297))], (0, -3)), ([((0, 1), (831, 3307)), ((0, 1), (-6580, -26371)), ((0, 1), (31, 22)), ((.25, .9375), (-8009, -32053)), ((0, 1), (11, -24))], (-3, 3))):
+        for limit in (5, 10, 1e6, INF):
+            solved(m, planes, want, limit, f"a narrow wedge whose point is cut off, a limit of {limit:g}")
+    # Out of reach by so much that f64 cannot tell which is broken most.
+    for planes, want in (([((0, -2), up), ((0, -1e8), down), ((1e8, 0), right), ((0, -1e8), down)], (-2, 0)), ([((5e11, 12e11), (5, 12)), ((-12e11, 5e11), (-12, 5)), ((5e11, 12e11), (5, 12))], (-1, -3)), ([((0, -1e11), down), ((-1e11, 0), left), ((0, -1e11), down), ((3, 4), (3, 4))], up)):
+        for limit in (1, 5):
+            solved(m, planes, want, limit, f"far out of reach, a limit of {limit:g}")
+    again = random.Random(70073)
+    for kind in ("often", "across", "corner"):                  # the replay takes rows of 128 numbers at the most
+        for _ in range(60):
+            solved(m, some_walls(again, kind)[:30], (again.randint(-4, 4), again.randint(-4, 4)), again.choice((10, 50, 1e6, INF)), f"walls {kind}")
+    twice = random.Random(70072)
+    for kind in ("again", "back", "close"):
+        for _ in range(60):
+            solved(m, some_walls(twice, kind), (twice.randint(-4, 4), twice.randint(-4, 4)), twice.choice((10, 50, 1e6, INF)), f"walls {kind}")
 
 
 # ── groups ──────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -146,6 +193,35 @@ def odd_groups():
     yield [agent((1e18 * k, -1e18), want=(1, 0)) for k in (-9, 9, 0)], "past the last cell"
 
 
+def shut_in():
+    """One without a speed limit who wants to go to the right, in a ring of six that touch it; and one more who is far away, or soon will be."""
+    ring_ = [agent((.99 * math.cos(a), .99 * math.sin(a)), most=0) for a in ((k + .3) * math.tau / 6 for k in range(6))]
+    for other, note in ((None, "nobody else"), (agent((0, 1e6), most=0), "one 10⁶ away"), (agent((0, 1e9), most=0), "one 10⁹ away"), (agent((0, 1e11), most=0), "one 10¹¹ away"), (agent((0, 10), (0, 1e11), most=0), "one that flies off")):
+        yield [agent(STILL, want=(5, 0), most=INF), *ring_, *([other] if other else [])], f"shut in, and {note}"
+
+
+def between(rng):
+    """One at rest between two that touch it from opposite sides, and a third ahead that it reaches if it slides out."""
+    turn, (left, right) = rng.uniform(0, math.tau), (rng.choice((.5, 1.0, 2.0)) for _ in "ab")
+    (x, y), ahead, aside, fast = (math.cos(turn), math.sin(turn)), rng.uniform(1.5, 3), rng.uniform(-.5, .5), rng.uniform(1, 2)
+    who = agent(STILL, want=(-y * fast, x * fast)), agent(STILL, r=left), agent(STILL, r=right), agent(STILL)
+    for a, at in zip(who[1:], (((.5 + left) * x, (.5 + left) * y), (-(.5 + right) * x, -(.5 + right) * y), (-y * ahead + x * aside, x * ahead + y * aside))):
+        a.position = at
+    return list(who)
+
+
+def pressed(rng):
+    """One at rest that is pressed from three sides, each by some on one spot but for the last bit of an f64."""
+    turn, out = rng.uniform(0, math.tau), [agent((rng.uniform(-1, 1), rng.uniform(-1, 1)), want=near(rng, STILL, 3))]
+    for a in (turn, turn + rng.uniform(1.7, 2.5), turn - rng.uniform(1.7, 2.5)):
+        r, v, spot = rng.choice((.5, 1.5)), rng.choice((STILL, near(rng, STILL, 1))), rng.uniform(.99, 1)
+        for _ in range(rng.randint(1, 5)):
+            one = agent(STILL, v, v, r)
+            one.position = tuple((at := c + (.5 + r) * spot * d) + rng.randint(-1, 1) * math.ulp(at) for c, d in zip(out[0].position, (math.cos(a), math.sin(a))))
+            out.append(one)
+    return out[:1] + rng.sample(out[1:], len(out) - 1)          # in any order
+
+
 def groups():
     m, rng = G.Module("rvo"), random.Random(7007)
     number = number_of(rng)
@@ -155,6 +231,12 @@ def groups():
         for ticks in (1, 5):
             moved(m, group, 2, 20, .05, ticks, note)
         moved(m, group, 2, 2, .05, 2, f"{note}, seen from near")
+    for group, note in shut_in():
+        moved(m, group, 1, INF, .05, 1, note)
+    for seed in (178, 270, 466, 525, *range(40)):               # in the first ones two lines back to back cross where a third does
+        moved(m, between(random.Random(seed)), 2, 10, TICK, 1, "between two that touch it, and a third ahead")
+    for seed in (21291, 5434, 21639, *range(20)):               # in these the last bits tell which line is broken most
+        moved(m, pressed(random.Random(seed)), 2, 10, TICK, 1, "pressed by some on one spot")
     head = [agent(STILL, want=(1, 0)), agent((1.5, 0), want=(-1, 0))]
     for x in ODD:
         moved(m, head, x, 5, .05, 2, f"a horizon of {x}")

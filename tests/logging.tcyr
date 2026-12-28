@@ -151,6 +151,40 @@ fn calls_traced() {
     return 0;
 }
 
+# The level is sakshi's, and the program may set another after the first call: a later one tells the level in force, and
+# leaves it.
+fn another_level() {
+    test_group("a level that the program sets");
+    for (var level = SK_FATAL; level <= SK_TRACE; level += 1) {
+        _raasta_log_level = SK_WARN;            # as after a first call
+        forget(level);
+        assert_eq(raasta_log_init(), level, "raasta_log_init tells it");
+        assert_eq(raasta_log_init_with_level("warn"), level, "... and so does the other function");
+        assert_eq(sakshi_get_level(), level, "... and neither changes it");
+    }
+    return assert_eq(sakshi_span_depth(), 0, "every span was closed");
+}
+
+# A RAASTA_LOG that is refused leaves the default, and is told of at that level: at error and at off nothing is written.
+# One that is understood is not told of. The value is given here, whatever this process's own says.
+fn refused_values() {
+    test_group("a value that is refused");
+    for (var level = SK_FATAL; level <= SK_TRACE; level += 1) {
+        _raasta_log_level = -1;
+        forget(SK_TRACE);
+        assert_eq(_raasta_log_start("raasta::grid=debug", _raasta_log_name(level)), level, _raasta_log_name(level));
+        assert_eq(sakshi_get_level(), level, "... is the level in force");
+        var want = "";
+        if (level >= SK_WARN) { want = "2:raasta::logging: RAASTA_LOG not understood, using the default "; }
+        assert_streq(&trail, want, "... and it is told of where warnings are shown");
+    }
+    _raasta_log_level = -1;
+    forget(SK_ERROR);
+    assert_eq(_raasta_log_start("info", "warn"), SK_INFO, "one that is understood");
+    assert_eq(seen, 0, "... is taken without a word");
+    return 0;
+}
+
 # The two C strings joined, in memory that stays.
 fn want_of(a: cstring, b: cstring): i64 {
     var p = alloc(strlen(a) + strlen(b) + 1);
@@ -358,6 +392,8 @@ fn main(): i64 {
     assert_eq(sakshi_set_emit_hook(&on_event), 0, "the suite's own hook");
     first_call_decides();
     calls_traced();
+    another_level();
+    refused_values();
     spans();
     spans_balance();
     turned();

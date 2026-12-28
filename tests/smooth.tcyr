@@ -394,7 +394,6 @@ fn rounds() {
     point(0.0, 0.0);
     point(3.0, 1.0);
     assert(string(1000000.0) == 2 && clear(1000000.0) == 1, "nothing in the way");
-    # On through a portal without a width: the string touches it.
     # Round the end of the second portal before that of the first: both circles touch where the way is narrowest.
     many = 0;
     point(6.0, -1.0);
@@ -412,11 +411,646 @@ fn rounds() {
     string(2.375);
     var told: f64 = kept;
     assert(f64_abs(told - 2.1213203) < 0.000001, "the goal's distance from a wall counts");
+    # On through a portal without a width: the string touches it, and it is no wall to keep away from.
     many = 0;
     point(0.0, 0.0);
     point(3.0, 1.0);
     point(3.0, 4.0);
-    assert(string(0.5) == 3 && is(1, 3.0, 1.0) == 1, "through a point");
+    assert(string(0.5) == 3 && is(1, 3.0, 1.0) == 1 && clear(0.5) == 1, "through a point");
+    return 0;
+}
+
+# The length of the path.
+fn long(): f64 {
+    var sum: f64 = 0.0;
+    for (var k = 1; k < path.len; k += 1) {
+        var dx: f64 = part(2 * k) - part(2 * k - 2);
+        var dy: f64 = part(2 * k + 1) - part(2 * k - 1);
+        sum = sum + f64_sqrt(dx * dx + dy * dy);
+    }
+    return sum;
+}
+
+# Turns the way round that is given: from the goal to the start.
+fn back(): i64 {
+    for (var i = 0; i < many / 2; i += 1) {
+        var held = load64(&given + 8 * i);
+        store64(&given + 8 * i, load64(&given + 8 * (many - 1 - i)));
+        store64(&given + 8 * (many - 1 - i), held);
+    }
+    return 0;
+}
+
+# Whether the string tells that it keeps all of the radius that was asked for.
+fn whole(radius: f64): i64 {
+    var asked: f32 = radius;
+    return load32(&kept) == load32(&asked);
+}
+
+# Whether x is no less than `least`, and no more than a hundredth above it: a line round a circle is that much longer.
+fn about(x: f64, least: f64): i64 { return x >= least - 0.00001 && x <= 1.01 * least; }
+
+# Ways on which it is hard to tell how far the string has turned, or what it has yet to go round.
+fn hard_ways() {
+    test_group("ends out of order, and more than half a turn");
+    # The end of the third portal is rounded first; that of the second, (7, 4), has to be kept from as well.
+    many = 0;
+    point(0.0, 0.0);
+    gate(0.0, 2.0, 7.0, 4.0);
+    gate(0.0, 2.0, 10.0, 5.0);
+    gate(3.0, 3.0, 10.0, 5.0);
+    point(8.0, 6.0);
+    for (var i = 0; i < 2; i += 1) {
+        string(1.0);
+        assert(clear(1.0) == 1 && off(7.0, 4.0) > 0.9999, "an earlier end behind a later one");
+        back();
+    }
+    many = 0;
+    point(-5.5, -3.5);
+    gate(0.5, 2.0, 0.0, -4.5);
+    gate(0.5, 2.0, 5.0, -4.5);
+    gate(0.5, 2.0, 6.5, 3.5);
+    gate(0.5, 2.0, 9.5, 5.5);
+    gate(4.5, 4.0, 9.5, 5.5);
+    point(11.0, 8.5);
+    string(1.0);
+    assert(clear(1.0) == 1 && off(6.5, 3.5) > 0.9999 && off(4.5, 4.0) > 0.9999, "... two portals earlier");
+
+    # The string bends at the first portal and at the third, and turns by more than half a turn between. A point needs
+    # 17.1406; the numbers are those of circles about (-1, 4) and (3, 1), and lines between.
+    many = 0;
+    point(0.0, -1.0);
+    gate(-1.0, 3.0, -1.0, 4.0);
+    gate(-3.0, 8.0, -1.0, 4.0);
+    gate(3.0, 1.0, -1.0, 4.0);
+    point(8.0, -4.0);
+    for (var j = 0; j < 2; j += 1) {
+        string(0.01);
+        assert(about(long(), 17.16558) == 1 && whole(0.01) == 1 && off(-1.0, 4.0) > 0.0099, "past all four portals");
+        string(0.05);
+        assert(about(long(), 17.2657) == 1 && whole(0.05) == 1 && off(-1.0, 4.0) > 0.0499, "... for a wider one");
+        back();
+    }
+    # Two circles of radius 2 touch, which is all the room there is, however wide the agent: no turn between them.
+    many = 0;
+    point(-3.0, 4.0);
+    gate(-1.0, 4.0, -5.0, -2.0);
+    gate(2.0, 3.0, -5.0, -2.0);
+    gate(2.0, 3.0, 0.0, -3.0);
+    point(7.0, -2.0);
+    for (var r = 0; r < 4; r += 1) {
+        string(2.0 + 0.5 * f64_from(r));
+        assert(clear(2.0) == 1 && long() < 12.4, "between two circles that touch");
+    }
+    # Steps beside the way, small to an agent as wide as this: their circles lie nearly in each other, and the string
+    # goes round some of them before it crosses the portals that end in them.
+    many = 0;
+    point(0.0, 0.0);
+    gate(1.875, -1.625, -4.5, -1.625);
+    gate(1.875, -1.875, -4.75, -1.875);
+    gate(2.125, -2.125, -5.0, -2.125);
+    gate(2.75, -2.5, -5.375, -2.5);
+    point(-5.375, -2.875);
+    for (var w = 0; w < 4; w += 1) {
+        string(0.375);
+        var fits: f64 = long();
+        string(1.5 + 2.0 * f64_from(w));
+        assert(clear(0.375) == 1 && long() < fits + 1.0, "past steps beside the goal, for any that is too wide");
+        back();
+    }
+    many = 0;
+    point(0.0, 0.0);
+    gate(-11.75, 3.0, -0.5, 3.0);
+    gate(-11.75, 3.25, -0.75, 3.25);
+    gate(-11.5, 3.5, -1.25, 3.5);
+    gate(-11.5, 3.75, -1.5, 3.75);
+    point(-6.0, 4.0);
+    string(2.5);
+    assert(clear(2.5) == 1, "round steps with room for the agent");
+    string(4.0);
+    var most: f64 = kept;
+    assert(most >= 2.5, "... no less for a wider one");
+    # Most of a turn, by cells that lie over each other: the string goes round (3, -10), and through every portal.
+    many = 0;
+    point(-10.0, 7.0);
+    gate(0.0, 11.0, 0.0, -9.0);
+    gate(0.0, 11.0, 3.0, -10.0);
+    gate(9.0, 6.0, 3.0, -10.0);
+    gate(16.0, -12.0, 3.0, -10.0);
+    gate(-3.0, -16.0, 3.0, -10.0);
+    gate(-3.0, -16.0, 7.0, -4.0);
+    gate(-3.0, -16.0, 9.0, 1.0);
+    gate(-3.0, -16.0, -6.0, -10.0);
+    gate(-12.0, -6.0, -6.0, -10.0);
+    point(-9.0, 4.0);
+    string(5.0);
+    var there: f64 = long();
+    var told: f64 = kept;
+    assert(there > 45.0 && told > 0.8 && told < 0.9, "nearly a whole turn");
+    back();
+    string(5.0);
+    var again: f64 = long();
+    assert(f64_abs(again - there) < 0.001, "... and back");
+    # Two whole turns and more round one corner: from there out, a line, an arc and a line.
+    for (var side = 0; side < 2; side += 1) {
+        many = 0;
+        point(1.0, 0.0);
+        for (var k = 1; k < 28; k += 1) {
+            var turn: f64 = f64_from(k) * 0.5235987755982988;                 # a twelfth of a turn
+            var x: f64 = f64_cos(turn);
+            var y: f64 = f64_sin(turn);
+            if (side == 0) { gate(0.0, 0.0, x, y); } else { gate(x, -y, 0.0, 0.0); }
+        }
+        point(-0.5, 0.8660254037844386);                                      # a third of a turn on: 28 twelfths
+        if (side == 1) { put(&given + 8 * many - 16, -0.5, -0.8660254037844386); }
+        if (side == 1) { put(&given + 8 * many - 8, -0.5, -0.8660254037844386); }
+        assert_eq(many, 58, "29 portals");
+        string(0.25);
+        # 2 sqrt(1 - r r) + r (28 / 12 turns - 2 acos(r))
+        assert(clear(0.25) == 1 && about(long(), 4.9426) == 1, "round and round one corner");
+    }
+    return 0;
+}
+
+# The string of a point where ends of portals lie on one line with it.
+fn walls() {
+    test_group("along walls");
+    # Out of one room into a hall and up into the next one, which is 1, 4 or 20 wide, and through its side.
+    var far: f64 = 0.0;
+    for (var k = 0; k < 3; k += 1) {
+        many = 0;
+        point(2.5, 1.5);
+        gate(3.0, 1.0, 2.0, 1.0);
+        gate(far, 1.0, 1.0, 1.0);
+        gate(1.0, 2.0, 1.0, 1.0);
+        point(1.5, 1.5);
+        assert(string(0.0) == 4 && is(1, 2.0, 1.0) == 1 && is(2, 1.0, 1.0) == 1, "by the near end of a door");
+        far = far * 4.0 - 3.0;
+    }
+    many = 0;
+    point(-2.5, 1.5);                                      # in a mirror
+    gate(-2.0, 1.0, -3.0, 1.0);
+    gate(-1.0, 1.0, 19.0, 1.0);
+    gate(-1.0, 1.0, -1.0, 2.0);
+    point(-1.5, 1.5);
+    assert(string(0.0) == 4 && is(1, -2.0, 1.0) == 1 && is(2, -1.0, 1.0) == 1, "... on the right as on the left");
+    many = 0;
+    point(1.5, 1.5);                                       # and back
+    gate(1.0, 1.0, 1.0, 2.0);
+    gate(1.0, 1.0, -19.0, 1.0);
+    gate(2.0, 1.0, 3.0, 1.0);
+    point(2.5, 1.5);
+    assert(string(0.0) == 4 && is(1, 1.0, 1.0) == 1 && is(2, 2.0, 1.0) == 1, "... and back");
+
+    # From between the ends of a door every way along it is open.
+    many = 0;
+    point(10.0, 11.0);
+    gate(10.0, 20.0, 10.0, 10.0);
+    gate(20.0, 10.0, 10.0, 10.0);
+    point(12.0, 1.0);
+    assert_eq(string(0.0), 2, "from the border itself straight on");
+    many = 0;
+    point(0.0, 0.0);
+    gate(0.0, -2.0, 0.0, 1.0);
+    gate(-1.0, 3.0, 0.0, 1.0);
+    point(1.0, 4.0);
+    assert(string(0.0) == 3 && is(1, 0.0, 1.0) == 1, "... and along it to one end");
+    many = 0;
+    point(0.0, -1.0);
+    gate(0.0, 1.0, 0.0, -2.0);
+    point(0.0, 0.0);
+    assert_eq(string(0.0), 2, "... and to a goal on it");
+    put(&given, 0.0, 0.0);
+    put(&given + 8, 0.0, 0.0);
+    assert_eq(string(0.0), 1, "... and to where it is");
+
+    # With all on one line the string is no longer than the way from the start to the goal.
+    many = 0;
+    point(0.0, 0.0);
+    gate(2.0, 0.0, 1.0, 0.0);
+    gate(3.0, 0.0, 4.0, 0.0);
+    point(5.0, 0.0);
+    string(0.0);
+    var long: f64 = 0.0;
+    for (var i = 1; i < path.len; i += 1) { long = long + f64_abs(part(2 * i) - part(2 * i - 2)); }
+    assert(long == 5.0 && is(path.len - 1, 5.0, 0.0) == 1, "never back along the line");
+
+    # A wall without a thickness is gone round by its end: half a turn is right there.
+    many = 0;
+    point(0.0, 0.0);
+    gate(4.0, 3.0, 4.0, 0.0);
+    gate(4.0, -3.0, 4.0, 0.0);
+    point(0.0, 0.0);
+    assert(string(0.0) == 3 && is(1, 4.0, 0.0) == 1 && is(2, 0.0, 0.0) == 1, "round the end of a wall and back");
+
+    # The most points that there can be: both ends of the first portal, and a bend at each other one, the last too.
+    raasta_buf_drop(&path);
+    many = 0;
+    gate(-1.0, -1.0, 0.0, 0.0);
+    gate(1.0, 1.0, 1.0, 0.0);
+    gate(1.0, -3.0, 1.0, -2.0);
+    assert(string(0.0) == 5 && is(1, 0.0, 0.0) == 1 && is(3, 1.0, -2.0) == 1, "a bend at each of three portals");
+    assert(path.cap >= path.len * sizeof(HVec2f), "... in a new buffer, which has room for them");
+    raasta_buf_drop(&path);
+    assert_eq(fl_poison_violations(), 0, "... and nothing is written past it");
+    return 0;
+}
+
+# Turns the portals that are given by an angle about the origin.
+fn turn(angle: f64): i64 {
+    var up, right = _raasta_sin_cos(angle);
+    for (var k = 0; k < many; k += 1) {
+        var p: *HVec2f = _raasta_vec2_at(&given + 8 * k);
+        var x: f64 = p.x;
+        var y: f64 = p.y;
+        put(p, x * right - y * up, x * up + y * right);
+    }
+    return 0;
+}
+
+# Makes the portals the way of `walls` out of one room into a hall and up into the next one, which is 20 wide and begins
+# at a height of `high`, and through its side; the other way round with `back`.
+fn house(high: f64, back): i64 {
+    many = 0;
+    point(2.5, 1.5);
+    gate(3.0, 1.0, 2.0, 1.0);
+    gate(-19.0, high, 1.0, high);
+    gate(1.0, 2.0, 1.0, 1.0);
+    point(1.5, 1.5);
+    if (back == 1) { _raasta_vec2_reverse(&given, many); }
+    return 0;
+}
+
+# The string along walls whose corners are on one line only as far as f32 can tell, or but for a gap.
+fn hairs() {
+    test_group("along walls, but for a hair");
+    var wrong = 0;
+    var bends = 0;
+    for (var k = 0; k < 144; k += 1) {
+        house(1.0, k % 2);
+        turn(f64_from(k / 2) * 0.08726646259971647);       # by 5 degrees
+        string(0.0);
+        wrong = wrong + (f64_abs(long() - 2.414213562373095) > 0.00001);
+        bends = bends + (off(0.0, 0.0) > 0.0);
+    }
+    assert_eq(wrong, 0, "by the near end of a door in a wall that stands at any angle");
+    assert_eq(bends, 144, "... each time");
+    house(1.00005, 0);
+    assert(string(0.0) == 4 && is(1, 2.0, 1.0) == 1, "with a gap between two rooms too");
+    assert(f64_abs(long() - 2.4142) < 0.0001, "... by the near end of the door behind it");
+    house(1.00005, 1);
+    string(0.0);
+    assert(f64_abs(long() - 2.4142) < 0.0001, "... and back");
+    many = 0;
+    point(-1.0, 0.0);
+    gate(3.0, 0.00001, 9.0, 0.0);
+    gate(3.0, 0.0, 9.0, 0.0);
+    point(2.0, 1.0);
+    string(0.0);
+    assert(f64_abs(long() - 5.414213562373095) < 0.0001, "the near end of two doors, one a hair before the other");
+    # Far out a hair is a quarter wide, but on a way that does not turn back every sign is exact.
+    many = 0;
+    point(1048576.0, 1048576.0);
+    gate(1048580.0, 1048579.0, 1048580.0, 1048576.125);
+    point(1048584.0, 1048576.0);
+    assert(string(0.0) == 3 && is(1, 1048580.0, 1048576.125) == 1, "round a corner that is less than a hair off");
+    return 0;
+}
+
+# The string of an agent that stands in front of a door, a hair or so from it: the door is almost half a turn wide.
+fn before_a_door() {
+    test_group("in front of a door, but for a hair");
+    many = 0;
+    point(0.0, 0.00012);
+    gate(20.0, 0.0, -0.25, 0.0);
+    gate(20.0, 0.0, -0.25, 0.00005);
+    gate(20.0, 0.0, -0.25, -0.002);
+    point(18.0, -0.01);
+    string(0.0);
+    assert(f64_abs(long() - 18.0) < 0.0001, "straight on beside a door whose one end is there twice");
+    # Through a door, along the wall and up by the next one, into a room with two doors one behind the other.
+    var wrong = 0;
+    for (var k = 0; k < 12; k += 1) {
+        var high: f64 = 0.00001 * f64_from(k);
+        many = 0;
+        point(0.0, high);
+        gate(1.0, 0.0, -1.0, 0.0);
+        gate(-20.0, 0.0, -3.0, 0.0);
+        gate(-3.0, 1.0, -3.0, 0.0);
+        gate(-2.0, 1.0, -2.0, 0.0);
+        gate(-2.00001, 1.0, -2.0, 0.0);
+        point(-1.5, 0.5);
+        string(0.0);
+        wrong = wrong + (f64_abs(long() - 4.58113883) > 0.0002);
+    }
+    assert_eq(wrong, 0, "along a straight wall, to the near end of the next door");
+    # The house of `hairs` at any angle, some way from the origin. The agent stands by eighths of a hair above the door.
+    for (var j = 0; j < 576; j += 1) {
+        house(1.0, 0);
+        var y: f64 = 1.0 + 0.0000125 * f64_from(1 + j % 8);
+        put(&given, 2.5, y);
+        put(&given + 8, 2.5, y);
+        turn(f64_from(j / 8) * 0.08726646259971647);       # by 5 degrees
+        for (var i = 0; i < many; i += 1) {
+            var p: *HVec2f = _raasta_vec2_at(&given + 8 * i);
+            var u: f64 = p.x;
+            var v: f64 = p.y;
+            put(p, u + 57.3, v + 31.5);
+        }
+        string(0.0);
+        wrong = wrong + (f64_abs(long() - 2.20710678) > 0.0002);
+    }
+    assert_eq(wrong, 0, "along a wall at any angle");
+    return 0;
+}
+
+# Makes `path` the string through the `n` portals at `at`. Returns how many points it has.
+fn string_of(at, n): i64 {
+    var point: f32 = 0.0;
+    assert_eq(raasta_funnel_portals(at, n, point, &path, 0, 0), RAASTA_ERR_NONE, "a string through many portals");
+    return path.len;
+}
+
+# Puts the portal k of those at `at`: from (x, y) on the left to (u, v) on the right.
+fn gate_at(at, k, x: f64, y: f64, u: f64, v: f64): i64 {
+    put(at + 16 * k, x, y);
+    return put(at + 16 * k + 8, u, v);
+}
+
+# The strings through hundreds of portals, one of which turns the way back by a hair: the hairs must not add up.
+fn long_ways() {
+    test_group("many portals, and a hair");
+    var gates = alloc(16 * 1003);
+    # A road that is 4 wide, round a bend of the radius 10000. What rounding moves a corner by is up to 0.004 there.
+    for (var side = 0; side < 2; side += 1) {
+        for (var k = 0; k < 601; k += 1) {
+            var up, right = _raasta_sin_cos(0.0001 * f64_from(k));
+            var back: f64 = 0.0;
+            if (k == 600) {                                # the one before it once more, 0.01 back
+                up, right = _raasta_sin_cos(0.0599);
+                back = 0.01;
+            }
+            var x: f64 = 90000.0 + 10000.0 * right + back * up;
+            var y: f64 = 10000.0 * up - back * right;
+            var u: f64 = 90000.0 + 10004.0 * right;
+            var v: f64 = 10004.0 * up;
+            if (side == 0) { gate_at(gates, k + 1, x, y, u, v); } else { gate_at(gates, k + 1, u, -v, x, -y); }
+        }
+        var turned: f64 = 1.0;
+        if (side == 1) { turned = -1.0; }
+        gate_at(gates, 0, 100002.0, -turned, 100002.0, -turned);
+        gate_at(gates, 602, 99984.0, 600.67 * turned, 99984.0, 600.67 * turned);
+        string_of(gates, 603);
+        assert(off(90000.0, 0.0) > 9999.976, "round a long bend, and not through its wall");
+        assert(f64_abs(long() - 601.9625) < 0.024, "... no farther than need be");
+    }
+    # From one corner of a hall to the one across it, through strips that are narrower than a hair.
+    for (var k = 1; k < 1001; k += 1) {
+        var x: f64 = 100000.0 + 0.02 * f64_from(k);
+        gate_at(gates, k, x, 20.0, x, 0.0);
+    }
+    put(gates + 16 * 999, 100019.95, 20.0);
+    gate_at(gates, 0, 100000.0, 20.0, 100000.0, 20.0);
+    gate_at(gates, 1000, 100020.0, 0.0, 100020.0, 0.0);
+    assert_eq(string_of(gates, 1001), 2, "straight across a hall of narrow strips");
+    return 0;
+}
+
+# The string of a point to the left end of a last portal that has a width: it bends on its last leg too.
+fn wide_last() {
+    test_group("a last portal with a width");
+    many = 0;
+    point(0.0, 0.0);
+    gate(1.0, 1.0, 1.0, 0.0);
+    gate(2.0, 5.0, 2.0, 0.0);
+    assert(string(0.0) == 3 && is(1, 1.0, 1.0) == 1 && is(2, 2.0, 5.0) == 1, "through the door, not the wall over it");
+    many = 0;
+    point(0.0, 0.0);
+    gate(1.0, 0.0, 1.0, -1.0);
+    gate(2.0, -5.0, 2.0, -9.0);
+    assert(string(0.0) == 3 && is(1, 1.0, -1.0) == 1 && is(2, 2.0, -5.0) == 1, "... nor the wall under it");
+    many = 0;
+    gate(0.0, 0.0, 0.0, -4.0);
+    gate(1.0, -1.0, 1.0, -2.0);
+    gate(2.0, 1.0, 2.0, -3.0);
+    gate(3.0, 5.0, 3.0, 0.0);
+    assert(string(0.0) == 4 && is(1, 1.0, -1.0) == 1 && is(2, 2.0, 1.0) == 1, "two bends, from a portal with a width");
+    assert_eq(is(3, 3.0, 5.0), 1, "... to its left end");
+    many = 0;
+    point(0.0, 0.0);
+    gate(1.0, 2.0, 1.0, -2.0);
+    gate(2.0, 1.0, 2.0, -5.0);
+    assert(string(0.0) == 2 && is(1, 2.0, 1.0) == 1, "straight to what is in sight");
+    many = 0;
+    gate(1.0, 2.0, 3.0, 4.0);
+    assert(string(0.0) == 1 && is(0, 1.0, 2.0) == 1, "one portal alone is its left end");
+    # Where the way turns back, the string comes to these portals all the same.
+    many = 0;
+    point(-1.0, 0.0);
+    gate(2.0, -2.0, -1.0, 2.0);
+    point(1.0, -1.0);
+    assert(string(0.0) == 3 && is(1, 2.0, -2.0) == 1, "to a goal without a width, beside the funnel");
+    many = 0;
+    gate(-1.0, 1.0, 0.0, 0.0);
+    gate(-1.0, -1.0, 0.0, -1.0);
+    gate(2.0, 2.0, 0.0, -1.0);
+    assert(string(0.0) == 3 && is(1, -1.0, -1.0) == 1, "the funnel begins anew at the bend, on both sides");
+    return 0;
+}
+
+# The string of a point through `portals`. Returns how many points it has.
+fn through(): i64 {
+    many = 2 * portals.len;
+    memcpy(&given, portals.ptr, portals.len * sizeof(RaastaPortal));
+    return string(0.0);
+}
+
+const HAIR = 0.0000002384185791015625;                     # 2^-22: from one f32 to the next between 2 and 4
+
+# Slivers of ground between two rooms: a border is on the side where two polygons lie beside each other, and runs as
+# its longest part does.
+fn slivers() {
+    test_group("slivers between two rooms");
+    # Two side by side, a hair apart: their outer sides are as near to each other as borders may be apart.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 2.0, 4.0, "1", 0);
+    at(2.0, 0.0);
+    at(2.00003, 0.0);
+    at(2.0000295, 4.0);
+    at(2.0, 4.0);
+    add("02", 0);
+    at(2.00003, 0.001);
+    at(2.00006, 0.0);
+    at(2.00006, 4.0);
+    at(2.00003, 4.0);
+    add("13", 0);
+    box(2.00006, 0.0, 4.0, 4.0, "2", 0);
+    first(4);
+    assert_eq(cross(1.0, 1.0, 3.0, 1.0), 5, "two slivers side by side");
+    var p: *RaastaPortal = _raasta_portal_at(portals.ptr + 2 * sizeof(RaastaPortal));
+    var left: f64 = p.left.y;
+    var right: f64 = p.right.y;
+    assert(left == 4.0 && right < 0.01, "... have a border with its left end on the left");
+    assert(through() == 2 && is(1, 3.0, 1.0) == 1, "... so the string goes straight on");
+
+    # One whose short end leans over the room's side, and counts as a part of the border.
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 2.0, 4.0, "1", 0);
+    at(2.0 + 2.0 * HAIR, 4.0);
+    at(2.0 - 3.0 * HAIR, 4.0 - 3.0 * HAIR);
+    at(2.0, 0.0);
+    at(2.0 + 4.0 * HAIR, 0.0);
+    add("02", 0);
+    box(2.0 + 4.0 * HAIR, 0.0, 4.0, 4.0, "1", 0);
+    first(3);
+    assert_eq(cross(1.0, 1.0, 3.0, 1.0), 4, "a sliver with a leaning end");
+    p = _raasta_portal_at(portals.ptr + sizeof(RaastaPortal));
+    left = p.left.y;
+    right = p.right.y;
+    assert(left > 3.99 && right == 0.0, "... has a border as long as its side");
+    assert(through() == 2 && is(1, 3.0, 1.0) == 1, "... and the string goes straight on");
+
+    # A wedge whose lowest corner lies a few steps beyond its tip, so that it crosses itself there.
+    raasta_nav_mesh_new(mesh);
+    at(0.0, 0.0);
+    at(8.0, 0.0);
+    at(8.0, 4.0);
+    at(-4.0 * HAIR, -12.0 * HAIR);
+    add("1", 0);
+    box(8.0, 0.0, 12.0, 4.0, "0", 0);
+    first(2);
+    assert_eq(cross(6.0, 1.0, 10.0, 1.0), 3, "a wedge that crosses itself at its tip");
+    assert(is_gate(1, 8.0, 4.0, 8.0, 0.0) == 1 && through() == 2, "... has its border on the right side");
+    return 0;
+}
+
+# Two rooms that are `gap` apart, the second one from `low` to `high`: how many portals there are from the first to the
+# second, when each lists those of its digits. The first room's far side is at `x`, and its near one 8 before that.
+fn apart(x: f64, gap: f64, low: f64, high: f64, one: cstring, two: cstring): i64 {
+    raasta_nav_mesh_new(mesh);
+    box(x - 8.0, 0.0, x, 8.0, one, 0);
+    box(x + gap, low, x + 8.0, high, two, 1);
+    first(2);
+    return cross(x - 4.0, 1.0, x + 4.0, 1.0);
+}
+
+# Two rooms near the origin of a mesh that reaches out to 4000, 0.001 apart along the lower half of the first one's
+# side; from there the second one's side leans away, up to `off`. How many portals there are between them.
+fn leaning(off: f64): i64 {
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 8.0, 8.0, "1", 0);
+    many = 0;
+    at(8.001, 0.0);
+    at(16.0, 0.0);
+    at(16.0, 8.0);
+    at(8.0 + off, 8.0);
+    at(8.001, 4.0);
+    add("0", 0);
+    box(3990.0, 0.0, 4000.0, 8.0, "", 0);
+    first(2);
+    return cross(4.0, 1.0, 12.0, 1.0);
+}
+
+const NEXT = 0.0001220703125;                              # 2^-13: from one f32 to the next between 1024 and 2048
+
+# Pieces that erosion joins over slivers can be farther apart than borders may be, by three hairs: 0.0003, or 3 * 2^-21
+# of the largest coordinate. At 1032 a hair is 4.03 steps of f32.
+fn past_slivers() {
+    test_group("over slivers that were too thin to keep");
+    assert_eq(apart(8.0, 0.00029, 0.0, 8.0, "1", "0"), 3, "the first one lists the second, less than 0.0003 away");
+    assert(is_gate(1, 8.0, 8.0, 8.0, 0.0) == 1 && through() == 2, "... with a door from corner to corner");
+    assert_eq(apart(8.0, 0.00031, 0.0, 8.0, "1", "0"), 0, "farther away than that there is none");
+    assert_eq(apart(8.0, 0.00029, 0.0, 8.0, "", "0"), 0, "nor where the first does not list the second");
+    assert_eq(apart(8.0, 0.00009, 0.0, 8.0, "", ""), 3, "a border needs no list");
+    ids[0] = 1;
+    ids[1] = 0;
+    assert_eq(cross(12.0, 1.0, 4.0, 1.0), 3, "... either way");
+    assert_eq(apart(1024.0, 12.0 * NEXT, 0.0, 8.0, "1", "0"), 3, "three hairs far out");
+    assert_eq(apart(1024.0, 13.0 * NEXT, 0.0, 8.0, "1", "0"), 0, "and more than three");
+    # A border is longer than the two are apart, wherever that is between nothing and three hairs.
+    assert_eq(apart(1024.0, 4.0 * NEXT, 1.0, 1.0006, "1", "0"), 3, "one hair, and a door hardly longer");
+    assert_eq(apart(1024.0, 4.0 * NEXT, 1.0, 1.00048, "1", "0"), 0, "... or not as long");
+    assert_eq(apart(1024.0, 5.0 * NEXT, 1.0, 1.0007, "1", "0"), 3, "a hair and a quarter");
+    assert_eq(apart(1024.0, 5.0 * NEXT, 1.0, 1.0006, "1", "0"), 0, "... and a door that is shorter");
+    assert_eq(apart(1024.0, 8.0 * NEXT, 1.0, 1.0011, "1", "0"), 3, "two hairs");
+    assert_eq(apart(1024.0, 8.0 * NEXT, 1.0, 1.0009, "1", "0"), 0, "... and a door that is shorter");
+    assert_eq(apart(1024.0, 9.0 * NEXT, 1.0, 1.0012, "1", "0"), 3, "more than two hairs");
+    assert_eq(apart(1024.0, 12.0 * NEXT, 1.0, 1.0016, "1", "0"), 3, "three hairs");
+    assert_eq(apart(1024.0, 12.0 * NEXT, 1.0, 1.0013, "1", "0"), 0, "... and a door that is shorter");
+    assert_eq(apart(8.0, 0.00012, 1.0, 1.00013, "1", "0"), 3, "near the origin too");
+    assert_eq(apart(8.0, 0.0000057220458984375, 1.0, 1.000008, "1", "0"), 3, "... for a door of 0.000008");
+    # The one that reaches farther out tells how wide a hair is.
+    raasta_nav_mesh_new(mesh);
+    box(1016.0, 0.0, 1024.0, 8.0, "1", 0);
+    box(1024.0 + 17.0 * NEXT, 0.0, 1536.0, 8.0, "0", 0);
+    first(2);
+    assert_eq(cross(1020.0, 1.0, 1030.0, 1.0), 3, "into a room that reaches farther out");
+    ids[0] = 1;
+    ids[1] = 0;
+    assert_eq(cross(1030.0, 1.0, 1020.0, 1.0), 3, "... and out of it");
+    # A sliver that reaches far out is dropped by its farthest corner, so all of the mesh tells how far two may be
+    # apart. At 4000 three hairs are 0.0057.
+    assert_eq(apart(8.0, 0.005, 0.0, 8.0, "1", "0"), 0, "farther apart than what the two allow");
+    many = 0;
+    at(4000.0, 0.0);
+    at(4001.0, 0.0);
+    at(F64_NAN, 1.0);
+    add("", 0);
+    assert_eq(cross(4.0, 1.0, 12.0, 1.0), 0, "... in a mesh with a corner that is nowhere");
+    box(3990.0, 0.0, 4000.0, 8.0, "", 0);
+    assert_eq(cross(4.0, 1.0, 12.0, 1.0), 3, "... in one that reaches far out");
+    assert(is_gate(1, 8.0, 8.0, 8.0, 0.0) == 1 && through() == 2, "... with the whole door");
+    assert_eq(apart(8.0, 0.0059, 0.0, 8.0, "1", "0"), 0, "farther than that");
+    box(3990.0, 0.0, 4000.0, 8.0, "", 0);
+    assert_eq(cross(4.0, 1.0, 12.0, 1.0), 0, "... there is none in that either");
+    assert_eq(apart(8.0, 0.005, 1.0, 1.0055, "1", "0"), 0, "a short door");
+    box(3990.0, 0.0, 4000.0, 8.0, "", 0);
+    assert_eq(cross(4.0, 1.0, 12.0, 1.0), 3, "... in a mesh that reaches far out");
+    raasta_nav_mesh_new(mesh);
+    box(0.0, 0.0, 8.0, 8.0, "1", 0);
+    box(8.005, 0.0, 16.0, 8.0, "02", 0);
+    box(16.005, 0.0, 24.0, 8.0, "13", 0);
+    box(24.006, 0.0, 32.0, 8.0, "2", 0);
+    box(3990.0, 0.0, 4000.0, 8.0, "", 0);
+    first(3);
+    assert_eq(cross(4.0, 1.0, 20.0, 1.0), 4, "two such doors on one way");
+    first(4);
+    assert_eq(cross(4.0, 1.0, 28.0, 1.0), 0, "... and a third that is too far apart");
+    # There the sides count that are at most three times as far apart as the nearest ones.
+    assert_eq(leaning(0.0025), 3, "a side that leans away by two and a half times the gap");
+    assert(is_gate(1, 8.0, 8.0, 8.0, 0.0) == 1, "... is of the door");
+    assert_eq(leaning(0.0035), 3, "a side that leans away farther");
+    var p: *RaastaPortal = _raasta_portal_at(portals.ptr + sizeof(RaastaPortal));
+    var top: f64 = p.left.y;
+    var foot: f64 = p.right.y;
+    assert(top == 4.0 && foot == 0.0, "... is not");
+
+    # A tower and a low room, with a sliver of four steps between them that has a hall below it, for a radius of 0.3.
+    raasta_nav_mesh_new(mesh);
+    box(1480.0, 700.0, 1500.0, 740.0, "13", 0);
+    box(1500.0, 700.0, 1500.0 + 4.0 * NEXT, 704.0, "023", 0);
+    box(1500.0 + 4.0 * NEXT, 700.0, 1520.0, 704.0, "13", 0);
+    many = 0;
+    at(1480.0, 680.0);
+    at(1520.0, 680.0);
+    at(1520.0, 700.0);
+    at(1500.0 + 4.0 * NEXT, 700.0);
+    at(1500.0, 700.0);
+    at(1480.0, 700.0);
+    add("012", 0);
+    var radius: f32 = 0.3;
+    assert_eq(raasta_erode_navmesh(mesh, radius, mesh, 0), RAASTA_ERR_NONE, "a floor with a sliver, eroded");
+    var a: HVec2f;
+    var b: HVec2f;
+    put(&a, 1499.0, 701.0);
+    put(&b, 1501.5, 701.0);
+    var way: RaastaBuf;
+    raasta_buf_init(&way, 0);
+    assert_eq(raasta_nav_mesh_find_path(mesh, &a, &b, &way, 0), RAASTA_ERR_NONE, "a search");
+    assert(way.len == 3, "past the tower's corner");
+    assert_eq(raasta_extract_portals(mesh, way.ptr, way.len, &a, &b, &portals, 0), RAASTA_ERR_NONE, "its portals");
+    raasta_buf_drop(&way);
+    assert(portals.len == 4 && through() == 2 && is(1, 1501.5, 701.0) == 1, "... and straight on");
     return 0;
 }
 
@@ -523,6 +1157,16 @@ fn try(what, room): i64 {
     return e;
 }
 
+# How many blocks the portals of the path take that `ids` holds; -1 when memory that runs out before leaves something
+# behind.
+fn blocks(): i64 {
+    var held = fl_live_count();
+    var blocked = 0;
+    while (blocked < 100 && try(1, blocked) == RAASTA_ERR_OUT_OF_MEMORY) { blocked += 1; }
+    if (try(1, blocked) != RAASTA_ERR_NONE || fl_live_count() != held) { return -1; }
+    return blocked;
+}
+
 var blocks = 0;                    # that the Allocator below handed out
 
 # Hands out a block of the freelist, and counts it.
@@ -590,6 +1234,17 @@ fn memory() {
         assert(e == RAASTA_ERR_NONE && blocks > 0 && own.owner == allocator && own.len > 2, "with the buffer's memory");
         raasta_buf_drop(&own);
     }
+
+    apart(8.0, 0.00029, 0.0, 8.0, "1", "0");               # whose border is looked for a second time
+    assert_eq(blocks(), 2, "a border over a sliver takes memory too");
+    apart(8.0, 0.00012, 1.0, 1.00013, "1", "0");
+    assert_eq(blocks(), 2, "... and that of a short door");
+    apart(8.0, 0.005, 0.0, 8.0, "1", "0");
+    box(3990.0, 0.0, 4000.0, 8.0, "", 0);
+    assert_eq(blocks(), 2, "... and one in a mesh that reaches far out");
+    apart(8.0, 0.005, 1.0, 1.0055, "1", "0");
+    box(3990.0, 0.0, 4000.0, 8.0, "", 0);
+    assert_eq(blocks(), 2, "... and a short door there");
     return 0;
 }
 
@@ -606,6 +1261,14 @@ fn main(): i64 {
     ported_portals();
     turns();
     rounds();
+    hard_ways();
+    walls();
+    hairs();
+    before_a_door();
+    long_ways();
+    wide_last();
+    slivers();
+    past_slivers();
     odd();
     memory();
     raasta_nav_mesh_drop(mesh);

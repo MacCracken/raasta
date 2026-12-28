@@ -1,12 +1,15 @@
 """The golden module `mesh`: polygons, what holds a point, the point nearest to one, rays and random points; baking; costs, factors and filters;
 and a mesh's bytes and documents (mesh.rs). Its searches, erosion and carving join with their parts.
 
-The answers are the model's (model/mesh.py, model/plane.py), which `sweep.py --only mesh/` holds to the truth: `spots`, `far_beside` and `scales` for
-points and rays, `chances` for random points, `middles` for centroids, `outlines` for baking, `odd_inputs` for what is no polygon. The bytes are
+The answers are the model's (model/mesh.py, model/plane.py), which `sweep.py --only mesh/` holds to the truth: `spots`, `far_beside`, `far_square`, `as_near` and
+`scales` for points and rays, `chances` for random points, `middles` for centroids, `outlines` for baking, `odd_inputs` for what is no polygon. The bytes are
 model/navbytes.py's and the documents model/jsonread.py's, both written from 1.1.0's source.
 
 A mesh is a text: its bytes as `to_bytes` writes them, two hexadecimal digits for each. Points are a text as in `triangulate`, 16 digits for
 each; the answers to several questions about a mesh are one text, in which `-` stands for None.
+
+Three more sweeps hold rows here: `beside_walls` the rays of `beside_walls`, `along_walls` those of `along_walls`, and `folded_flat` the random
+points of `folded`.
 """
 import math
 import random
@@ -18,7 +21,8 @@ import mpfr_ref as M
 from model import jsontext as J
 from model import mesh as model
 from model import navbytes as N
-from model.plane import centroid, gap2, holds, nearest_on_polygon, next32
+from model.plane import centroid, gap2, holds, nearest_on_polygon, next32, orient_sign
+from model.rules import without
 
 from sweeps import mesh as S
 
@@ -327,6 +331,112 @@ def at_minus_zero(m):
     m.row("NavMesh::random_point", "A", [token(mesh), points_token3(chances)], [points_text([mesh.random_point(*r) for r in chances])], "a corner at -0")
 
 
+def nearest(m, rng):
+    """The nearest point to one far off, square to a side; and to one that is as near to several polygons as to each other, of which the first counts."""
+    fixed = [(made(([(0, 0), (4, 0), (0, 4)],)), [(M.f32(2.0 ** k),) * 2 for k in (3, 20, 30, 46, 53, 54, 55, 60, 90, 127)]),
+             (made((square(0, 0, 3, 1),), ([(1, 1), (2, 1), (2, 2), (1, 2)],)), [(M.f32(10.0 ** k),) * 2 for k in (1, 8, 16, 20, 38)])]
+    for x, y in ((-0.21684104204177856, -0.3899846076965332), (-0.5463556051254272, -0.8034638166427612)):         # a side that runs as 3 to 4
+        fixed.append((made(([(x, y), (x + .75, y + 1), (x - 1, y + 1)],)), [(4 * 2.0 ** k, -3 * 2.0 ** k) for k in (20, 30, 36, 40, 46, 60, 120)]))
+    tips = S.TIPS                                               # the second's bounds seem to be farther off than the first, by less than f64 has digits for
+    fixed += [(made(*((tip,) for tip in some)), [(2.0 ** k,) * 2 for k in range(52, 60)]) for some in (tips, tips[::-1])]
+    widest = [[(s * HUGE, s * LEAST), (s * LEAST, s * HUGE), (s * HUGE, s * HUGE)] for s in (1, -1)]                 # the longest numbers that there can be
+    fixed += [(made(*((ring,) for ring in some)), [(0.0, 0.0), (LEAST, 0.0), (0.0, -LEAST)]) for some in (widest, widest[::-1])]
+    for some, note in ((((mesh, p) for mesh, points in fixed for p in points), "from far away"), (S.square_to_a_side(rng, model.PORT, 160), "square to a side"),
+                       (S.as_near_as_each_other(rng, model.PORT, 220), "as near as each other")):
+        for mesh, p in some:
+            m.row("NavMesh::closest_point", "A", [token(mesh), points_token([p])], [points_text([mesh.closest_point(p)])], note)
+
+
+def beside_walls(m, rng):
+    """Rays from the walls of rooms that were turned in f32, and of rooms on a slope. In half of the rows f64 puts the point where a ray meets the
+    wall that it starts before at the start or behind it."""
+    plain = model.NavMesh(without("near_walls"))
+    for make, many in ((S.turned, 30), (S.slanted, 12)):
+        rooms = {True: many, False: many}
+        while any(rooms.values()):
+            mesh = make(rng, model.PORT)
+            rays, plain.polys = [S.from_a_wall(rng, mesh) for _ in range(12)], mesh.polys
+            lost = any(mesh.raycast(*r) != plain.raycast(*r) for r in rays)
+            if rooms[lost]:
+                rooms[lost] -= 1
+                m.row("NavMesh::raycast", "A", [token(mesh), points_token([p for r in rays for p in r])], [points_text([mesh.raycast(*r) for r in rays])],
+                      "beside a wall, nearer than f64 can tell" if lost else "beside a wall")
+
+
+def crossings(mesh, o, d):
+    """The edges that f64 has a ray cross and whose start lies on the hand that they are crossed from: for each whether the ray leads towards it,
+    and how far along d f64 puts the point."""
+    for poly in mesh.polys:
+        v = poly.vertices
+        sides = [d[0] * (y - o[1]) - d[1] * (x - o[0]) for x, y in v]
+        for a, b, s, t in zip(v, v[1:] + v[:1], sides, sides[1:] + sides[:1]):
+            if s * t < 0.0 < orient_sign(a, b, o) * (t - s):
+                x, y = (p + s / (s - t) * (r - p) for p, r in zip(a, b))
+                yield (d[0] * (b[1] - a[1]) - d[1] * (b[0] - a[0])) * (t - s) > 0.0, ((x - o[0]) * d[0] + (y - o[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1])
+
+
+def crossed(mesh, o, d):
+    """Whether f64 has a ray cross an edge that it leads away from: it runs along that edge, and only rounding puts the edge's ends on both sides."""
+    return any(not towards for towards, _ in crossings(mesh, o, d))
+
+
+def set_back(mesh, o, d):
+    """Whether f64 puts the point where a ray crosses an edge that it leads towards well behind the start."""
+    return any(towards and along < -.001 for towards, along in crossings(mesh, o, d))
+
+
+def along_walls(m, rng):
+    """Rays along the walls of rooms that were turned in f32, and of rooms of whole numbers beside zero. In half of the rows f64 has some ray cross
+    a wall that it only runs along. And three rays, each from where the last one ended, of which the third runs along two walls behind it. Then
+    rays along the walls and diagonals of squares that were turned by right angles and cut in two: in half of the rows f64 has one cross such a
+    diagonal behind its start. The last row has four rays from the middle of a square of 1 by 1, of which one does."""
+    for make, many in ((S.on_a_board, 6), (S.past_zero, 24)):
+        rooms = {True: many, False: many}
+        while any(rooms.values()):
+            mesh, _, rays = make(rng, model.PORT)
+            odd = any(crossed(mesh, *r) for r in rays)
+            if rooms[odd]:
+                rooms[odd] -= 1
+                m.row("NavMesh::raycast", "A", [token(mesh), points_token([p for r in rays for p in r])], [points_text([mesh.raycast(*r) for r in rays])],
+                      "along a wall, which f64 has it cross" if odd else "along a wall")
+    c, s = 50.0, 100 * math.sin(math.pi / 3)
+    mesh, p, rays = made(*(([(c * u - s * v, s * u + c * v) for u, v in ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))],) for i in (-3, 0, 3) for j in (-1, 0))), None, []
+    for d in ((158.92678833007812, 251.88206481933594), (86.6025390625, -50.0), (50.0, 86.6025390625)):
+        rays.append((p or (-108.92678833007812, -165.27952575683594), d))
+        p = mesh.raycast(*rays[-1])
+    m.row("NavMesh::raycast", "A", [token(mesh), points_token([p for r in rays for p in r])], [points_text([mesh.raycast(*r) for r in rays])], "from hit to hit")
+    rooms = {True: 6, False: 6}
+    while any(rooms.values()):
+        mesh, _, rays = S.cut_across(rng, model.PORT)
+        back = any(set_back(mesh, *r) for r in rays)
+        if rooms[back]:
+            rooms[back] -= 1
+            m.row("NavMesh::raycast", "A", [token(mesh), points_token([p for r in rays for p in r])], [points_text([mesh.raycast(*r) for r in rays])],
+                  "along a cut, which f64 has it cross behind its start" if back else "along a cut")
+    c, s = math.cos(math.pi / 2), math.sin(math.pi / 2)
+    a, b, p, r = ((c * u - s * v, s * u + c * v) for u, v in ((0, 0), (1, 0), (1, 1), (0, 1)))
+    mesh, rays = made(([a, b, r],), ([b, p, r],)), [((-.5, .5), d) for d in ((1.0, 1.0), (-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0))]
+    m.row("NavMesh::raycast", "A", [token(mesh), points_token([p for r in rays for p in r])], [points_text([mesh.raycast(*r) for r in rays])], "from the middle of a cut")
+
+
+def folded(m, rng):
+    """Random points of polygons that are folded up, by themselves and beside a square: those without area get none. In half of the rows rounding
+    leaves a rest of the area."""
+    rings, plain = {True: 20, False: 20}, model.NavMesh(without("folds_empty"))
+    while any(rings.values()):
+        ring, mesh = S.folded_ring(rng), model.NavMesh()
+        mesh.add_poly(model.NavPoly(0, ring))
+        chances, plain.polys = [tuple(M.f32(rng.random()) for _ in range(3)) for _ in range(8)], mesh.polys
+        rest = mesh.random_point(*chances[0]) != plain.random_point(*chances[0])
+        if rings[rest]:
+            rings[rest] -= 1
+            for _ in range(2):
+                m.row("NavMesh::random_point", "A", [token(mesh), points_token3(chances)], [points_text([mesh.random_point(*r) for r in chances])],
+                      "folded up, with a rest" if rest else "folded up")
+                x, y = ring[0]
+                mesh.add_poly(model.NavPoly(1, f32s(square(x, y, 8, 8))))
+
+
 def emit():
     m = G.Module("mesh")
     polygons(m, random.Random(2201))
@@ -336,8 +446,12 @@ def emit():
     factors(m, random.Random(2205))
     filters(m, random.Random(2206))
     files(m, random.Random(2207))
+    beside_walls(m, random.Random(2211))
+    along_walls(m, random.Random(2213))
+    folded(m, random.Random(2212))
     documents(m, random.Random(2208))
     hairs(m, random.Random(2209))
     at_zero(m, random.Random(2210))
     at_minus_zero(m)
+    nearest(m, random.Random(2211))
     return m

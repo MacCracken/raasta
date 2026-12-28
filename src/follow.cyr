@@ -103,9 +103,13 @@ fn raasta_path_follower_current_target(f: *RaastaPathFollower, out: *HVec2f): i6
     return 1;
 }
 
-# The index of that waypoint, from 0; the number of waypoints when the path is finished.
+# The index of that waypoint, from 0; the number of waypoints when the path is finished. A document may hold a `current`
+# past that, which the follower keeps and writes back.
 #must_use
-fn raasta_path_follower_current_index(f: *RaastaPathFollower): i64 { return f.current; }
+fn raasta_path_follower_current_index(f: *RaastaPathFollower): i64 {
+    if (f.current > f.waypoints.len) { return f.waypoints.len; }
+    return f.current;
+}
 
 # How many waypoints the path has.
 #must_use

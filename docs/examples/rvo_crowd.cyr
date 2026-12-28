@@ -42,7 +42,7 @@ fn main(): i64 {
         put(&at, ganita_f64_cos_cr(angle) * 10.0, ganita_f64_sin_cr(angle) * 10.0);
         var a: RaastaRvoAgent;
         var idx = 0;
-        raasta_rvo_agent_new(&a, &at, 0.5, 2.0);           # half a metre across, two metres a second
+        raasta_rvo_agent_new(&a, &at, 0.5, 2.0);           # a metre across, two metres a second
         e = raasta_rvo_simulation_add_agent(&sim, &a, &idx);
         if (e != RAASTA_ERR_NONE) { return e; }
         var x: f64 = at.x;

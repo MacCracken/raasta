@@ -27,6 +27,7 @@ RIGHT, TOP = 0, 1                                               # the border bet
 class TiledNavMesh:
     def __init__(self, size, rules=PORT):
         self.size, self.tiles, self.joins, self.rules = size, {}, [], rules
+        self.said = {}                                          # {tile: where a document says that its corner is}, until another mesh is put there
 
     # ── places ──
 
@@ -41,6 +42,8 @@ class TiledNavMesh:
 
     def origin(self, tile):
         """The corner of a tile in the world, as it is stored."""
+        if tile in self.said:
+            return self.said[tile]
         if not self.rules.tile_frames:
             return tuple(self.rules.e(M.f32(float(k)) * self.size) for k in tile)
         return tuple(product32(k, self.size) for k in tile)
@@ -80,14 +83,17 @@ class TiledNavMesh:
     # ── tiles ──
 
     def load_tile(self, tile, mesh):
-        """Puts a mesh in a place. What was joined to the one it takes the place of is let go; nothing is joined to the new one yet."""
-        if tile in self.tiles:
+        """Puts a mesh in a place. What was joined to the one it takes the place of is let go; nothing is joined to the new one yet. Where
+        there was none, a document's joins may lead to the place all the same: 1.1.0 keeps them, for whatever polygons come."""
+        if tile in self.tiles or self.rules.joined_when_asked:
             self._let_go(tile)
         self.tiles[tile] = mesh
+        self.said.pop(tile, None)
 
     def unload_tile(self, tile):
         if self.tiles.pop(tile, None) is None:
             return False
+        self.said.pop(tile, None)
         self._let_go(tile)
         return True
 

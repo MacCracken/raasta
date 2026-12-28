@@ -392,6 +392,101 @@ fn order() {
     return 0;
 }
 
+# Whether the outline as points in `into` gives the same triangles, when `into` is where it lies itself, as apart.
+fn in_its_place(into: *RaastaBuf): i64 {
+    var apart: RaastaBuf;
+    raasta_buf_init(&apart, 0);
+    var e = raasta_triangulate_points(&outline, corners, &apart, 0);
+    into.len = 0;
+    e = e | _raasta_buf_append(into, &outline, corners, sizeof(HVec2f));
+    e = e | raasta_triangulate_points(into.ptr, corners, into, 0);
+    var many = 3 * (corners - 2);
+    var good = e == RAASTA_ERR_NONE && apart.len == many && into.len == many;
+    if (good == 1) { good = memeq(into.ptr, apart.ptr, 8 * many); }
+    raasta_buf_drop(&apart);
+    return good;
+}
+
+# The outline in the buffer that gets the answer, which has room for that, or has to grow and frees the outline then.
+fn in_place() {
+    test_group("an outline that lies in its own answer");
+    var points: RaastaBuf;
+    raasta_buf_init(&points, 0);
+    var roomy = _raasta_buf_reserve(&points, MOST * 3, sizeof(HVec2f)) == RAASTA_ERR_NONE;
+    var tight = 1;
+    for (var n = 3; n <= 20; n += 1) {
+        round(n, 10.0);
+        roomy = roomy && in_its_place(&points) == 1;
+        var few: RaastaBuf;
+        raasta_buf_init(&few, 0);
+        tight = tight && in_its_place(&few) == 1;
+        raasta_buf_drop(&few);
+    }
+    assert_eq(roomy, 1, "points where there is room for them");
+    assert_eq(tight, 1, "points where the buffer has to grow");
+    ell();
+    assert(in_its_place(&points) == 1 && points.len == 12, "an L's");
+    box(0.0, 0.0, 2.0, 2.0);
+    points.len = 0;
+    var e = _raasta_buf_append(&points, &outline, 2, sizeof(HVec2f));
+    e = e | raasta_triangulate_points(points.ptr, 2, &points, 0);
+    assert(e == RAASTA_ERR_NONE && points.len == 0, "two corners have none there either");
+    raasta_buf_drop(&points);
+    # The same of the triangles, and of the parts.
+    ell();
+    cut();
+    var had: i64[12];
+    memcpy(&had, tris.ptr, 96);
+    e = _raasta_buf_reserve(&tris, 4, sizeof(RaastaTriangle));
+    memcpy(tris.ptr, &outline, 8 * corners);
+    e = e | raasta_triangulate(tris.ptr, corners, &tris, 0);
+    assert(e == RAASTA_ERR_NONE && tris.len == 4 && memeq(tris.ptr, &had, 96) == 1, "triangles");
+    var parts = join();
+    var were: i64[12];
+    var many = polys.len;
+    memcpy(&were, polys.ptr, 8 * many);
+    raasta_buf_drop(&polys);
+    e = _raasta_buf_append(&polys, tris.ptr, 12, 8);
+    e = e | raasta_merge_convex(&outline, corners, polys.ptr, 4, &polys, &ends, 0);
+    var same = e == RAASTA_ERR_NONE && ends.len == parts && polys.len == many;
+    assert(same == 1 && memeq(polys.ptr, &were, 8 * many) == 1, "parts");
+    return 0;
+}
+
+# Makes the outline a hall with a wall of n pointed bays: the wall's own corners lie on one line.
+fn bays(n): i64 {
+    corners = 0;
+    at(0.0, -2.0);
+    at(f64_from(4 * n), -2.0);
+    for (var k = n; k > 0; k -= 1) {
+        at(f64_from(4 * k), 0.0);
+        at(f64_from(4 * k - 2), 50.0);
+    }
+    return at(0.0, 0.0);
+}
+
+# A polygon with many corners, along whose one side all its neighbours refuse to be joined to it: either way round the
+# hall is one part and each bay another.
+fn walls() {
+    test_group("a long wall with many corners");
+    var good = 1;
+    for (var way = 0; way < 2; way += 1) {
+        bays(28);
+        if (way == 1) { reverse(); }
+        good = good && cut() == corners - 2 && area() == 224.0 + 28.0 * 100.0;
+        good = good && join() == 29 && polys.len == 28 * 3 + 31 && convex() == 1;
+    }
+    assert_eq(good, 1, "a hall and 28 bays are 29 parts, whichever way they run");
+    # A flat triangle beside them changes nothing: it is joined to nothing.
+    var flat: i64[3];
+    flat[0] = 0;
+    flat[1] = 1;
+    flat[2] = 0;
+    assert_eq(_raasta_buf_append(&tris, &flat, 1, sizeof(RaastaTriangle)), RAASTA_ERR_NONE, "one without area");
+    assert(join() == 30 && size(29) == 3, "... stays by itself");
+    return 0;
+}
+
 var given = 0;                     # blocks that the Allocator below handed out
 
 # Hands out a block of the freelist, and counts it.
@@ -533,6 +628,8 @@ fn main(): i64 {
     far_and_small();
     refusals();
     order();
+    in_place();
+    walls();
     memory();
     owners();
     raasta_buf_drop(&tris);

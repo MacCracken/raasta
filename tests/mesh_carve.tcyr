@@ -329,6 +329,21 @@ fn overlaps() {
     block(4.9375, 5.0, 10.0, 10.0);
     assert_eq(shut(0), 1, "... too");
 
+    # A needle whose lowest corner lies a step beyond its tip, so that it crosses itself there.
+    anew();
+    corners = 0;
+    at(263.350555419921875, -277.228057861328125);
+    at(263.34954833984375, -277.228302001953125);
+    at(265.289642333984375, -276.734619140625);
+    at(265.29931640625, -276.73193359375);
+    at(265.284149169921875, -276.71539306640625);
+    add(0, "", 1.0);
+    id = block(264.5, -277.0, 264.75, -276.75);
+    assert_eq(shut(0), 1, "a rectangle over a needle that crosses itself at its tip");
+    take(id);
+    block(264.5, -276.75, 264.75, -276.5);
+    assert_eq(shut(0), 0, "... and one beside it");
+
     # What has no area is blocked where it lies inside; what has no corners, or one that is nowhere, never is.
     anew();
     corners = 0;
@@ -354,6 +369,134 @@ fn overlaps() {
     take(id);
     disc(1.5, 1.5, 0.75);
     assert(shut(0) == 1 && shut(1) == 1, "a line and a point in a disc");
+    return 0;
+}
+
+# Discs beside a slanted side, of which none that only touches it blocks the polygon.
+fn touches() {
+    test_group("discs that touch a slanted side");
+    anew();
+    corners = 0;
+    at(-2.0, 1.0);
+    at(1.0, -3.0);
+    at(-3.0, -3.0);
+    add(0, "", 1.0);
+    corners = 0;
+    at(-190.0, -72.0);
+    at(-52.0, 112.0);
+    at(-250.0, 90.0);
+    add(1, "", 1.0);
+    var id = disc(0.0, 0.0, 1.0);                              # the side is on 4x + 3y = -5
+    assert_eq(shut(0), 0, "a disc about the origin that ends there");
+    take(id);
+    id = disc(0.0, 0.0, 1.0000001);
+    assert_eq(shut(0), 1, "... and one that reaches over it");
+    take(id);
+    id = disc(-93.0, 24.0, 20.0);
+    assert_eq(shut(1), 0, "a disc that f64 finds nearer than it is");
+    take(id);
+    id = disc(-93.0, 24.0, 20.000002);
+    assert_eq(shut(1), 1, "... and one that is over the side");
+    take(id);
+
+    # A disc of size 1 whose middle is less than 1 from the polygon, but by no more than f64 can hold beside 1.
+    anew();
+    box(1.0, 0.0, 3.0, 1.0);
+    add(0, "", 1.0);
+    var hair: f64 = 1.0;
+    for (var k = 0; k < 60; k += 1) { hair = 0.5 * hair; }
+    id = disc(0.0, 0.5, 1.0);
+    assert_eq(shut(0), 0, "a disc that touches an upright side");
+    take(id);
+    disc(hair, 0.5, 1.0);
+    assert_eq(shut(0), 1, "... and one that is 2^-60 over it");
+
+    # As large as an f32 can be, and as small: numbers of all the digits that there can be.
+    var top = 0x47EFFFFFE0000000;
+    var low = 0x36A0000000000000;
+    var less = 0x47EFFFFFC0000000;
+    var big: f64 = load64(&top);
+    var small: f64 = load64(&low);
+    var under: f64 = load64(&less);
+    anew();
+    corners = 0;
+    at(big / 2.0, -big);
+    at(big / 2.0, big);
+    at(big, small);
+    add(0, "", 1.0);
+    id = disc(-big / 2.0, small, big);
+    assert_eq(shut(0), 0, "the largest disc, beside the longest side");
+    take(id);
+    disc(-under / 2.0, small, big);
+    assert_eq(shut(0), 1, "... and a step nearer");
+    return 0;
+}
+
+# A rectangle that is made from points that it holds itself.
+fn own_points() {
+    test_group("a shape made from its own points");
+    var s: RaastaCarveShape;
+    var a: HVec2f;
+    var b: HVec2f;
+    var one: f32 = 1.0;
+    put(&a, 6.0, 7.0);
+    put(&b, 2.0, 3.0);
+    raasta_carve_shape_rect(&s, &a, &b);
+    var p = &s;
+    raasta_carve_shape_rect(&s, p + offsetof(RaastaCarveShape, max), p + offsetof(RaastaCarveShape, min));
+    assert(load64(p + offsetof(RaastaCarveShape, min)) == load64(&b), "a rectangle turned round, its least corner");
+    assert(load64(p + offsetof(RaastaCarveShape, max)) == load64(&a), "... and its greatest");
+    raasta_carve_shape_circle(&s, p + offsetof(RaastaCarveShape, max), one);
+    assert(load64(p + offsetof(RaastaCarveShape, center)) == load64(&a), "a disc about its corner");
+    raasta_carve_shape_rect(&s, p + offsetof(RaastaCarveShape, center), p + offsetof(RaastaCarveShape, center));
+    assert(load64(p + offsetof(RaastaCarveShape, min)) == load64(&a), "a rectangle from the disc's middle");
+    assert(load64(p + offsetof(RaastaCarveShape, max)) == load64(&a) && s.kind == RAASTA_CARVE_SHAPE_RECT, "... to it");
+    return 0;
+}
+
+# Many obstacles block what each of them does by itself, and no more: small ones in all places, some of them at one, a
+# wall along the board, one without end, and some that are nowhere.
+fn crowd() {
+    test_group("many obstacles");
+    anew();
+    for (var k = 0; k < 196; k += 1) {
+        var x: f64 = f64_from(k % 14);
+        var y: f64 = f64_from(k / 14);
+        box(x, y, x + 1.0, y + 1.0);
+        add(k, "", 1.0);
+    }
+    var alone: RaastaObstacleCarver;
+    raasta_obstacle_carver_init(&alone, 0);
+    var many: *RaastaObstacleCarver = carver;
+    var want: i64[196];
+    for (var k = 0; k < 196; k += 1) { want[k] = 0; }
+    var good = 1;
+    var count = 0;
+    for (var i = 0; i < 90; i += 1) {
+        var x: f64 = f64_from(i * 37 % 141) * 0.125 - 1.5;
+        var y: f64 = f64_from(i * 53 % 139) * 0.125 - 1.5;
+        for (var both = 0; both < 2; both += 1) {
+            carver = many;
+            if (both == 1) { carver = &alone; }
+            if (i % 9 == 4) { block(x, y, x + 0.75, y + 0.25); }
+            elif (i == 20) { block(-3.0, 2.125, 40.0, 2.25); }
+            elif (i == 50) { block(5.5, -F64_INFINITY, 5.625, F64_INFINITY); }
+            elif (i % 9 == 7) { disc(F64_NAN, y, 1.0); }
+            elif (i % 9 == 8) { block(x, y, x, y + 1.0); }
+            elif (i % 9 == 6) { disc(3.5, 11.25, 0.125 * f64_from(i % 4)); }
+            else { disc(x, y, 0.375); }
+        }
+        for (var k = 0; k < 196; k += 1) {
+            want[k] = want[k] | raasta_obstacle_carver_is_blocked(&alone, k);
+            good = good && raasta_obstacle_carver_is_blocked(many, k) == want[k];
+            count = count + want[k];
+        }
+        raasta_obstacle_carver_clear(&alone);
+    }
+    carver = many;
+    raasta_obstacle_carver_drop(&alone);
+    assert(good, "a polygon is blocked when one obstacle would block it");
+    assert(count > 2000 && count < 15000, "... which some are and some are not");
     return 0;
 }
 
@@ -470,6 +613,17 @@ fn refusals() {
     var e2 = raasta_obstacle_carver_from_json(carver, bad, strlen(bad), &err);
     assert(refused(&err, e2, RAASTA_ERR_DESERIALIZE, "next_id: expected a 32-bit count"), "a next id below 0");
     assert(carver.obstacles.len == 1 && shut(0) == 1, "... leaves the carver as it was");
+    disc(5.0, 5.0, 2.0);
+    raasta_buf_drop(&path);
+    fl_fail_after(0);
+    e2 = raasta_obstacle_carver_remove_obstacle(carver, mesh, 0, 0, &err);
+    assert(e2 == RAASTA_ERR_OUT_OF_MEMORY && err.code == e2, "an obstacle that cannot be taken out is an error");
+    raasta_error_drop(&err);
+    raasta_obstacle_carver_clear(carver);
+    e2 = raasta_nav_mesh_find_path_carved(mesh, &c, &c, carver, &path, &err);
+    fl_fail_after(-1);
+    assert(e2 == RAASTA_ERR_OUT_OF_MEMORY && err.code == e2, "... and so is a way that cannot be written");
+    raasta_error_drop(&err);
     return 0;
 }
 
@@ -514,6 +668,7 @@ fn try(task, room): i64 {
     var count = carver.obstacles.len;
     var closed = carver.blocked.len;
     var next = carver.next_id;
+    var blocks = fl_live_count();
     fl_fail_after(room);
     match task {
         ADD => { e = raasta_obstacle_carver_add_obstacle(carver, mesh, &shape, &word, &err); }
@@ -525,6 +680,7 @@ fn try(task, room): i64 {
         _ => { e = -1; }
     }
     fl_fail_after(0 - 1);
+    if (task <= REMOVE && e != RAASTA_ERR_NONE && fl_live_count() != blocks) { return -1; }
     var kept = carver.obstacles.len == count && carver.blocked.len == closed && carver.next_id == next && word == 77;
     kept = kept == 1 && other.obstacles.len == 0 && other.blocked.len == 0 && out.len == 0 && path.len == 0;
     if (e == RAASTA_ERR_NONE) { kept = (task != COPY && task != READ) || other.obstacles.len == count; }
@@ -618,6 +774,9 @@ fn main(): i64 {
     ported_obstacles();
     ported_paths();
     overlaps();
+    touches();
+    own_points();
+    crowd();
     lists();
     refusals();
     memory();

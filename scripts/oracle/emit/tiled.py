@@ -13,7 +13,7 @@ import mpfr_ref as M
 from model import jsontext as J
 from model.mesh import NavMesh, NavPoly
 from model.rules import PORT
-from model.tiled import TiledNavMesh
+from model.tiled import TiledNavMesh, product32
 from sweeps import families as S
 
 from . import json as JSON
@@ -46,8 +46,8 @@ def read(doc):
     """The world of a document that was written with jsontext's values."""
     size, tiles, joins = doc
     world = TiledNavMesh(size)
-    for at, (mesh, _) in tiles:
-        world.tiles[tuple(at)] = NavMesh()
+    for at, (mesh, corner) in tiles:
+        world.tiles[tuple(at)], world.said[tuple(at)] = NavMesh(), tuple(corner)
         for k, verts, beside, cost, layer in mesh[0]:
             world.tiles[tuple(at)].add_poly(NavPoly(k, [tuple(v) for v in verts], beside, cost, layer))
     world.joins = [((tuple(a[0]), a[1]), (tuple(b[0]), b[1]), c) for a, b, c in joins]
@@ -199,6 +199,47 @@ def foreign(m, rng):
         script(m, 1, [("D", doc), ask, *rng.choice(([("T", k), ask], [("U", k), ask, ("T", other), ask], [("L", k, rooms(FULL)), ask, ("T", k), ask], [("T", (7, 7)), ask], [("A",), ask]))], "joins of a document")
 
 
+def disorder(m, rng):
+    """Documents whose tiles stand there in any order, some more than once, and at corners of their own: of one place the last counts. Some of
+    their joins lead to a place without a tile. Then tiles are loaded, baked and taken out: a new one has the corner of its place, and one that is loaded is joined to nothing."""
+    halves = lambda size: rooms((0, 0, size, M.f32(size / 2), (1,), rng.choice((1, 1, .5, 3))), (0, M.f32(size / 2), size, size, (0,)))  # noqa: E731
+    for case in range(44):
+        size = M.f32(rng.choice((10.0, 10.0, 1.5, .1)))
+        w, h = (12, 10) if case == 0 else (rng.randint(1, 5), rng.randint(1, 5))
+        x0, y0 = (rng.choice((0, 0, -2, -7, LOW, TOP - 12)) for _ in "xy")
+        places = [(x0 + x, y0 + y) for x, y in product(range(w), range(h))]
+        way = case % 5
+        if way == 1:
+            places.reverse()
+        elif way == 2:
+            places.sort(key=lambda k: k[::-1])
+        elif way == 3 or case == 0:
+            rng.shuffle(places)
+        elif way == 4:
+            places.insert(rng.randrange(len(places)), places.pop())
+        for _ in range(rng.choice((0, 1, 2, 5))):               # more than once
+            places.insert(rng.randrange(len(places) + 1), rng.choice(places))
+        listed = [(k, halves(size), rng.choice((tuple(product32(c, size) for c in k), (0.0, 0.0), (M.f32(rng.uniform(-9, 9)), -0.0)))) for k in places]
+        world = TiledNavMesh(size)
+        for k, mesh, _ in listed:
+            world.load_tile(k, mesh)
+        away = [(x0 + w, y0 + rng.randrange(h)), (x0 + rng.randrange(w), y0 + h)]
+        for k in away:                                          # beside the others, and not there
+            world.load_tile(k, halves(size))
+        world.rebuild_connections()
+        joins = [[[list(a[0]), a[1]], [list(b[0]), b[1]], c] for a, b, c in world.joins]
+        for (x, y), i in ((rng.choice(places), rng.randrange(2)) for _ in range(rng.choice((0, 1, 3)))):   # over a tile, where the next one counts as equal
+            if x + 2 <= TOP:
+                joins.insert(rng.randrange(len(joins) + 1), [[[x, y], i], [[x + 2, y], i], 1.0])
+        some = [*away, *rng.sample(places, min(len(places), 3))]
+        look, ask = [("G", k) for k in some], ("P", [(S.somewhere(rng, world), S.somewhere(rng, world)) for _ in range(6)])
+        steps = [("D", [size, [[list(k), [value(mesh), list(corner)]] for k, mesh, corner in listed], joins]), *look, ask]
+        for k in rng.sample(some, rng.randint(1, len(some))):
+            steps += rng.choice(([("L", k, halves(size))], [("L", k, halves(size)), ("T", k)], [("B", k, f32s([(0, 0), (size, 0), (size, size), (0, size)]))], [("U", k), ("L", k, halves(size))], [("U", k)]))
+            steps.append(ask)
+        script(m, 1, [*steps, *look, *rng.choice(([], [("A",), ask]))], "a document in no order")
+
+
 # ── worlds that come and go ─────────────────────────────────────────────────────────────────────────────────────────
 
 def worlds(m, rng):
@@ -307,4 +348,5 @@ def emit():
     worlds(m, random.Random(3003))
     boards(m, random.Random(3004))
     documents(m, random.Random(3005))
+    disorder(m, random.Random(3006))
     return m

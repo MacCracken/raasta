@@ -176,8 +176,16 @@ fn _raasta_search_jps(q: *RaastaSearch, g: *RaastaNavGrid, start: *RaastaGridPos
 
 # raasta_nav_grid_find_path by jump point search, where every cell costs 1 and steps may be diagonal; on any other
 # grid it is raasta_nav_grid_find_path itself, which one look at the grid decides. The path costs as little as that
-# one's, but it may be another. It pays among walls; over open ground it is no faster, and the larger the grid the
-# slower.
+# one's, but it may be another.
+#
+# On grids of 50 to 1,600 cells a side, between cells taken at random, it takes about half of A*'s time or less where
+# walls make rooms or corridors, but half to two thirds in corridors one cell wide; and about half to four fifths where
+# single cells are closed here and there, one in a hundred or more. With fewer closed than that it mostly gains up to
+# some 400 cells a side; on larger grids it takes longer than A* to a far goal, up to five times as long.
+#
+# Where all is open it looks along lines to the edges of the grid wherever the goal lies. So A* is faster to a goal that
+# is near, or that lies about along a row, a column or a diagonal; and this search is faster to one far off all of
+# these, the more so the larger the grid.
 #must_use
 fn raasta_nav_grid_find_path_jps(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, path: *RaastaBuf,
   err: *RaastaError): i64 {

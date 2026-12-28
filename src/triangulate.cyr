@@ -211,37 +211,41 @@ fn _raasta_outline_refused(triangles: *RaastaBuf, err: *RaastaError, text: cstri
 }
 
 # Makes `corners` the outline's triangles as points, an HVec2f for each corner and so three for each triangle: Rust's
-# `triangulate_points`. The triangles and the refusals are raasta_triangulate's.
+# `triangulate_points`. The triangles and the refusals are raasta_triangulate's. The outline may lie in `corners`.
 #must_use
 fn raasta_triangulate_points(vertices, n, corners: *RaastaBuf, err: *RaastaError): i64 {
-    var triangles: RaastaBuf;
-    raasta_buf_init(&triangles, 0);
-    var e = raasta_triangulate(vertices, n, &triangles, err);
+    var made: RaastaBuf;
+    raasta_buf_init(&made, 0);
+    var e = raasta_triangulate(vertices, n, &made, err);
+    var many = 3 * made.len;                   # a triangle is three indices in a row
     if (e == RAASTA_ERR_NONE) {
-        e = _raasta_buf_reserve(corners, 3 * triangles.len, sizeof(HVec2f));
+        # A point is as long as an index, and takes its place: `corners` is not touched while the outline is read.
+        for (var k = 0; k < many; k += 1) {
+            var at = made.ptr + k * sizeof(HVec2f);
+            store64(at, load64(vertices + load64(at) * sizeof(HVec2f)));
+        }
+        e = _raasta_buf_reserve(corners, many, sizeof(HVec2f));
         if (e != RAASTA_ERR_NONE) { _raasta_fail(err, e, "an outline's triangles"); }
     }
     if (e != RAASTA_ERR_OUT_OF_MEMORY) { corners.len = 0; }
-    if (e == RAASTA_ERR_NONE) {
-        corners.len = 3 * triangles.len;
-        for (var k = 0; k < corners.len; k += 1) {             # a triangle is three indices in a row
-            var i = load64(triangles.ptr + 8 * k);
-            store64(corners.ptr + k * sizeof(HVec2f), load64(vertices + i * sizeof(HVec2f)));
-        }
+    if (e == RAASTA_ERR_NONE && many > 0) {
+        memcpy(corners.ptr, made.ptr, many * sizeof(HVec2f));
+        corners.len = many;
     }
-    raasta_buf_drop(&triangles);
+    raasta_buf_drop(&made);
     return e;
 }
 
 # ── convex parts ────────────────────────────────────────────────────────────────────────────────────────────────────
 
-# A corner of a polygon that is being joined: its vertex, the edge from there to the next corner, and that corner's
-# address. The first corner of each polygon is where its list of vertices begins.
-struct RaastaPart { at; edge; next: *RaastaPart; }
+# A corner of a polygon that is being joined: its vertex, the edge from there to the next corner, and the addresses of
+# that corner and of the one before. The first corner of each polygon is where its list of vertices begins.
+struct RaastaPart { at; edge; next: *RaastaPart; before: *RaastaPart; }
 
 # Two vertices that some polygons have as neighbours, the lower first, and how many polygons do. Their indices are
-# `len` words from the address `owners` on.
-struct RaastaSeam { lo; hi; owners; len; }
+# `len` words from the address `owners` on, and from `corners` on lies for each the address of the corner of it where
+# the edge begins.
+struct RaastaSeam { lo; hi; owners; corners; len; }
 
 # The corner at address p.
 #must_use
@@ -313,7 +317,7 @@ fn _raasta_merge_end(g: *RaastaMerge, k, higher): i64 {
 #must_use
 fn _raasta_merge_begin(g: *RaastaMerge, work: *RaastaBuf, vertices, n, triangles, count): i64 {
     var corners = 3 * count;
-    var words = count + corners * (sizeof(RaastaPart) + sizeof(RaastaSeam) + 16) / 8 + n;
+    var words = count + corners * (sizeof(RaastaPart) + sizeof(RaastaSeam) + 24) / 8 + n;
     var e = _raasta_buf_reserve(work, words, 8);
     if (e != RAASTA_ERR_NONE) { return e; }
     g.vertices = vertices;
@@ -323,13 +327,19 @@ fn _raasta_merge_begin(g: *RaastaMerge, work: *RaastaBuf, vertices, n, triangles
     g.seam_count = 0;
     g.joins = 0;
     var owners = g.seams + corners * sizeof(RaastaSeam);
-    var room = owners + 8 * corners;
+    var begins = owners + 8 * corners;
+    var room = begins + 8 * corners;
     for (var i = 0; i < corners; i += 1) {
         var s: *RaastaPart = _raasta_part_at(g.parts + i * sizeof(RaastaPart));
         s.at = load64(triangles + 8 * i);      # a triangle is three indices in a row
         s.next = _raasta_part_at(g.parts + (i + 1) * sizeof(RaastaPart));
-        if (i % 3 == 0) { store64(g.heads + i / 3 * 8, s); }
-        if (i % 3 == 2) { s.next = _raasta_part_at(g.parts + (i - 2) * sizeof(RaastaPart)); }
+        s.before = _raasta_part_at(g.parts + (i - 1) * sizeof(RaastaPart));
+        var k = i % 3;
+        if (k == 0) {
+            store64(g.heads + i / 3 * 8, s);
+            s.before = _raasta_part_at(g.parts + (i + 2) * sizeof(RaastaPart));
+        }
+        if (k == 2) { s.next = _raasta_part_at(g.parts + (i - 2) * sizeof(RaastaPart)); }
         store64(owners + 8 * i, i);
     }
     _raasta_merge_sort(g, owners, room, corners, 1, room + 8 * corners, n);
@@ -344,32 +354,34 @@ fn _raasta_merge_begin(g: *RaastaMerge, work: *RaastaBuf, vertices, n, triangles
             seam.lo = lo;
             seam.hi = hi;
             seam.owners = owners + 8 * k;
+            seam.corners = begins + 8 * k;
             seam.len = 0;
             g.seam_count = g.seam_count + 1;
         }
-        _raasta_seam_add(seam, j / 3);         # over the number of a corner that has been read
         var own: *RaastaPart = _raasta_part_at(g.parts + j * sizeof(RaastaPart));
+        _raasta_seam_add(seam, j / 3, own);    # over the number of a corner that has been read
         own.edge = g.seam_count - 1;
     }
     return RAASTA_ERR_NONE;
 }
 
-# Adds polygon k to those that have the edge.
-fn _raasta_seam_add(s: *RaastaSeam, k): i64 {
+# Adds polygon k, where the edge begins at `corner`, to those that have the edge.
+fn _raasta_seam_add(s: *RaastaSeam, k, corner: *RaastaPart): i64 {
     store64(s.owners + 8 * s.len, k);
+    store64(s.corners + 8 * s.len, corner);
     s.len = s.len + 1;
     return 0;
 }
 
-# Takes polygon k from those that have the edge, wherever it is among them.
-fn _raasta_seam_drop(s: *RaastaSeam, k): i64 {
+# Takes the polygons j and k from those that have the edge, wherever they are among them.
+fn _raasta_seam_drop(s: *RaastaSeam, j, k): i64 {
     var left = 0;
     for (var i = 0; i < s.len; i += 1) {
         var own = load64(s.owners + 8 * i);
-        if (own != k) {
-            store64(s.owners + 8 * left, own);
-            left = left + 1;
-        }
+        if (own == j || own == k) { continue; }
+        store64(s.owners + 8 * left, own);
+        store64(s.corners + 8 * left, load64(s.corners + 8 * i));
+        left = left + 1;
     }
     s.len = left;
     return 0;
@@ -407,6 +419,12 @@ fn _raasta_merge_convex(g: *RaastaMerge, head: *RaastaPart): i64 {
     return 0;
 }
 
+# _raasta_turn for the points of three corners.
+#must_use
+fn _raasta_merge_turn(g: *RaastaMerge, a: *RaastaPart, b: *RaastaPart, c: *RaastaPart): i64 {
+    return _raasta_turn(_raasta_merge_point(g, a), _raasta_merge_point(g, b), _raasta_merge_point(g, c));
+}
+
 # Whether c lies back towards a from b, of three points on one line.
 #must_use
 fn _raasta_merge_back(a: *HVec2f, b: *HVec2f, c: *HVec2f): i64 {
@@ -434,6 +452,10 @@ fn _raasta_merge_short(g: *RaastaMerge, s: *RaastaSeam): i64 {
 # The result has no edge that is new, so the table that _raasta_merge_begin made is enough. Two that run the same way
 # along the edge lie on one side of it, and only a second that is a triangle, clockwise or without area, can then give a
 # convex result: its two other edges change places.
+#
+# Most tries fail where the two outlines meet, at one end of the edge or the other. These two corners are asked first,
+# so that such a try walks round neither polygon. Along a wall with many corners there is one for each of them again
+# after every join.
 #must_use
 fn _raasta_merge_join(g: *RaastaMerge, k): i64 {
     var seam: *RaastaSeam = _raasta_merge_seam(g, k);
@@ -441,21 +463,22 @@ fn _raasta_merge_join(g: *RaastaMerge, k): i64 {
     var one = load64(seam.owners);
     var two = load64(seam.owners + 8);
     if (one == two || _raasta_merge_short(g, seam) == 1) { return -1; }
-    var a: *RaastaPart = _raasta_merge_head(g, one);
-    while (a.edge != k) { a = a.next; }
+    var a: *RaastaPart = _raasta_part_at(load64(seam.corners));
     var b: *RaastaPart = a.next;
-    var d: *RaastaPart = _raasta_merge_head(g, two);
-    while (d.edge != k) { d = d.next; }
-    var last: *RaastaPart = d;
-    while (last.next != d) { last = last.next; }
+    var d: *RaastaPart = _raasta_part_at(load64(seam.corners + 8));
+    var other: *RaastaPart = d.next.next;
+    var last: *RaastaPart = d.before;
+    if (_raasta_merge_turn(g, a.before, a, other) < 0 || _raasta_merge_turn(g, last, b, b.next) < 0) { return -1; }
     # From a on through the second's corners off the edge, and back to b.
-    a.next = d.next.next;
+    a.next = other;
     last.next = b;
     if (_raasta_merge_convex(g, b.next) == 0) {
         a.next = b;
         last.next = d;
         return -1;
     }
+    other.before = a;
+    b.before = last;
     if (d.at == a.at) {
         a.edge = last.edge;
         last.edge = d.next.edge;
@@ -476,14 +499,13 @@ fn _raasta_merge_owned(g: *RaastaMerge, one, two): i64 {
     var low = g.seam_count;
     var s: *RaastaPart = head;
     while (1) {
-        _raasta_seam_drop(_raasta_merge_seam(g, s.edge), one);
-        _raasta_seam_drop(_raasta_merge_seam(g, s.edge), two);
+        _raasta_seam_drop(_raasta_merge_seam(g, s.edge), one, two);
         if (s.edge < low) { low = s.edge; }
         s = s.next;
         if (s == head) { break; }
     }
     while (1) {
-        _raasta_seam_add(_raasta_merge_seam(g, s.edge), one);
+        _raasta_seam_add(_raasta_merge_seam(g, s.edge), one, s);
         s = s.next;
         if (s == head) { return low; }
     }
@@ -497,7 +519,8 @@ fn _raasta_merge_owned(g: *RaastaMerge, one, two): i64 {
 #
 # The edges are gone through by their lower index and then by the higher, from the start again after each join
 # (ADR 008). So the result is always the same, but not always the fewest polygons there could be. Whatever is joined is
-# convex, and may have corners of 180 degrees; a triangle that is joined to nothing is left as it is.
+# convex, and may have corners of 180 degrees; a triangle that is joined to nothing is left as it is. For triangles that
+# lie side by side the time grows at most with the square of their number.
 #
 # RAASTA_ERR_INVALID_PARAMETER, with `polys` and `ends` empty, for a count below 0, for an index that no vertex has, and
 # for a coordinate that is not finite. RAASTA_ERR_OUT_OF_MEMORY leaves both as they were.

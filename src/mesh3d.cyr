@@ -145,7 +145,8 @@ fn _raasta_vec3_between(v: *RaastaVec3, from: *HVec3f, to: *HVec3f): i64 {
 }
 
 # Makes `t` the direction of the polygon of the `n` corners at `points`, by Newell's method from the first of them: 0
-# for one without area.
+# for one without area. Of a ring that runs there and back rounding may leave a rest of the sum. That counts as 0 too:
+# taken for a direction it would put the foot of nearly every point on the polygon.
 fn _raasta_tilt(t: *RaastaTilt, points, n): i64 {
     t.x = 0.0;
     t.y = 0.0;
@@ -178,8 +179,15 @@ fn _raasta_tilt(t: *RaastaTilt, points, n): i64 {
         t.of_z = t.of_z + (f64_abs(one) + f64_abs(two));
         a = b;
     }
-    var long: f64 = t.x * t.x + t.y * t.y + t.z * t.z;
     var of: f64 = t.of_x + t.of_y + t.of_z;
+    var rest = of < F64_INFINITY && f64_abs(t.x) <= _RAASTA_NOISE * t.of_x;
+    rest = rest && f64_abs(t.y) <= _RAASTA_NOISE * t.of_y && f64_abs(t.z) <= _RAASTA_NOISE * t.of_z;
+    if (rest == 1) {
+        t.x = 0.0;
+        t.y = 0.0;
+        t.z = 0.0;
+    }
+    var long: f64 = t.x * t.x + t.y * t.y + t.z * t.z;
     t.firm = long - 2.0 * _RAASTA_NOISE * (of * of);           # lit: in a square an error counts twice
     t.wide = 2.0 * far * long;                 # lit: that is the square of √2 times the distance
     return 0;
@@ -246,16 +254,18 @@ fn _raasta_solid_middle(out: *RaastaVec3, points, n, t: *RaastaTilt): i64 {
 }
 
 # Writes the middle of the polygon to `out`: the centroid of its area, or the mean of its corners when it has none, and
-# (0, 0, 0) without corners. Returns RAASTA_ERR_NONE.
+# (0, 0, 0) without corners. `out` may be one of the corners. Returns RAASTA_ERR_NONE.
 fn raasta_nav_poly_3d_centroid(p: *RaastaNavPoly3D, out: *HVec3f): i64 {
     #ifdef RAASTA_LOGGING
     _raasta_span(SK_INFO, "raasta::mesh3d::centroid");
     defer { sakshi_span_exit_at(SK_INFO); }
     #endif
-    out.x = 0.0;
-    out.y = 0.0;
-    out.z = 0.0;
-    if (p.vertices.len < 1) { return RAASTA_ERR_NONE; }
+    if (p.vertices.len < 1) {
+        out.x = 0.0;
+        out.y = 0.0;
+        out.z = 0.0;
+        return RAASTA_ERR_NONE;
+    }
     var t: RaastaTilt;
     var d: RaastaVec3;
     _raasta_tilt(&t, p.vertices.ptr, p.vertices.len);
@@ -583,7 +593,8 @@ fn _raasta_solid_join(m: *RaastaNavMesh3D, corner, link, id, cost: f32): i64 {
     return 0;
 }
 
-# Makes `s` the shape of the `n` corners at `points`, behind polygons whose areas, twice each, add up to `upto`.
+# Makes `s` the shape of the `n` corners at `points`, behind polygons whose areas, twice each, add up to `upto`. The
+# area is the length of the direction, so that a polygon that is folded back on itself has none: nothing is on it.
 fn _raasta_solid_shape_of(s: *RaastaSolidShape, points, n, upto: f64): i64 {
     var t: *RaastaTilt = _raasta_solid_tilt(s);
     var p = s;
@@ -609,7 +620,7 @@ fn _raasta_solid_shape_of(s: *RaastaSolidShape, points, n, upto: f64): i64 {
         s.from = *_raasta_vec3_at(points);
         _raasta_tilt(t, points, n);
         _raasta_solid_middle(p + offsetof(RaastaSolidShape, d), points, n, t);
-        s.upto = upto + _raasta_fan3_area(points, n);
+        s.upto = upto + _raasta_long3(t.x, t.y, t.z);
     }
     s.lo_x = lo_x;
     s.lo_z = lo_z;
@@ -629,7 +640,7 @@ fn _raasta_fan3(points, k): f64 {
     return _raasta_long3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
 }
 
-# Twice the area of the polygon of the `n` corners at `points`: that of the triangles from the first of them.
+# Twice the areas of the triangles from the first of the `n` corners at `points`, added up.
 #must_use
 fn _raasta_fan3_area(points, n): f64 {
     var total: f64 = 0.0;
@@ -700,7 +711,9 @@ fn raasta_nav_mesh_3d_add_poly(m: *RaastaNavMesh3D, poly: *RaastaNavPoly3D, err:
 }
 
 # The address of the polygons, a RaastaNavPoly3D each, and how many there are; (0, 0) when there is none. They are the
-# mesh's own, to be read and not changed, and hold until one is added or the mesh is dropped.
+# mesh's own, to be read and not changed. The address holds, and so do those of their corners and neighbours, until an
+# add is tried, whether or not it succeeds: one that is refused memory leaves the polygons as they were, but may have
+# moved them. Reading into the mesh and dropping it end it too.
 #must_use
 fn raasta_nav_mesh_3d_polys(m: *RaastaNavMesh3D): (i64, i64) {
     #ifdef RAASTA_LOGGING

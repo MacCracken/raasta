@@ -398,7 +398,7 @@ fn columns(left, front, under, width, depth): i64 {
             if (f64_abs(s.top - f64_from(top[k]) * 0.5) > 0.0001) { return expect(0, "... with this top"); }
             var on = stands(k);
             if (s.walkable != on) { return expect(0, "... on which one can stand, or not"); }
-            if (on == 1 && k + 1 < n) { on = lo[k + 1] - hi[k] >= need; }
+            if (on == 1 && k + 1 < n) { on = 2 * lo[k + 1] - top[k] >= 2 * need; }
             if (on == 1 && ground[i] == NONE) { ground[i] = top[k]; }
         }
     }
@@ -562,6 +562,9 @@ fn step_by_step(config: *RaastaHeightfieldConfig, left, front, under, right, bac
     b.y = 0.0;
     b.z = f64_from(back) * cell;
     var e = raasta_heightfield_new(field, &a, &b, config.cell_size, config.cell_height);
+    var wide = (right - left + 1) / 2;
+    var deep = (back - front + 1) / 2;
+    expect(e == RAASTA_ERR_NONE && field.width == wide && field.depth == deep, "as many cells as it is long");
     var tries = 0;
     while (tries < 40) {
         if (below(2) == 0) { fl_fail_after(below(4)); }

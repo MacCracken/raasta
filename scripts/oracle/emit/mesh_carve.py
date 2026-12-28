@@ -10,10 +10,12 @@ import golden as G
 import mpfr_ref as M
 from model import jsontext as J
 from model import mesh as model
+from model.plane import nearest_on_polygon
 from sweeps import mesh as S
 
 from . import json as JSON
 from .mesh import LAST, made, token
+from .mesh_erode import door_of_needles
 from .mesh_search import between, lattice, paths_text, wild
 from .triangulate import HUGE, INF, LEAST, NAN, points_token, square
 
@@ -90,6 +92,8 @@ def small(m):
     for lo, hi in (((3.25, 0.0), (4.0, .5)), ((0.0, 3.25), (.5, 4.0)), ((3.0, 0.0), (4.0, 1.0)), ((0.0, 3.0), (1.0, 4.0)), ((3.0, .5), (4.0, 1.5)), ((0.0, 3.0), (1.5, 4.0)), ((1.5, 1.5), (2.5, 2.5)),
                    ((3.0, 3.0), (4.0, 4.0)), ((0.0, 0.0), (1.0, 1.0)), ((0.0, 2.0), (1.0, 3.0)), ((3.5, 1.0), (4.0, 2.0)), ((-1.0, -1.0), (5.0, 5.0))):
         done(m, odd, model.ObstacleCarver(), [("rect", lo, hi)], "over a knot, and a corner that is there twice")
+    for lo, hi in (((264.5, -277.0), (264.75, -276.75)), ((264.5, -276.75), (264.75, -276.5)), ((265.25, -276.75), (265.375, -276.625)), ((263.25, -277.5), (263.5, -277.125))):
+        done(m, door_of_needles(), model.ObstacleCarver(), [("rect", lo, hi)], "over a needle that crosses itself at its tip")
     big, room = ("circle", (h, h), .25), ("rect", (1.25, .25), (1.75, .75))
     for last in (0, 5, LAST - 1, LAST):
         for steps in ([], [big], [big, room], [big, room, 0], [big, room, 1], [big, big, last, last], [big, room, big, last, "~", big], ["~", 3], [LAST, 0, big, LAST, 0], [big, room, big, room, (last + 1) % 2 ** 32]):
@@ -133,7 +137,7 @@ def any_carver(m, rng):
     for case in range(400):                                     # near to touching: a disc about any point that ends about a corner or a side
         ring = [tuple(M.f32(rng.uniform(-2, 2)) for _ in "xy") for _ in range(3)]
         c = tuple(M.f32(rng.uniform(-4, 4)) for _ in "xy")
-        near = model.nearest_on_polygon(c, ring)
+        near = nearest_on_polygon(c, ring)
         r = M.f32(((c[0] - near[0]) ** 2 + (c[1] - near[1]) ** 2) ** .5)
         steps = [("circle", c, M.from_bits32(M.bits32(r) + d)) for d in (-1, 0, 1)] if r > 0 else [("circle", c, LEAST)]
         a, b = ring[0], ring[1]
@@ -141,6 +145,44 @@ def any_carver(m, rng):
         at = tuple(M.f32((p + q) / 2) for p, q in zip(a, b))
         steps += [("rect", tuple(map(min, at, (x, y))), tuple(map(max, at, (x, y))))]
         done(m, made((ring if case % 2 else ring[::-1], [])), model.ObstacleCarver(), steps)
+
+
+def touching(m, rng):
+    """Discs that touch a slanted side, or miss that by a step of f32: only an exact answer tells them apart."""
+    for ring, shape in S.touching_discs(rng, 160):
+        done(m, made((ring, [])), model.ObstacleCarver(), [shape], "beside a side")
+    for ring, c, r in (([(-2.0, 1.0), (1.0, -3.0), (2.0, 3.0)], (0.0, 0.0), 1.0), ([(-190.0, -72.0), (-52.0, 112.0), (-250.0, 90.0)], (-93.0, 24.0), 20.0),
+                       ([(1.0, 0.0), (3.0, 0.0), (1.0, 2.0)], (2.0 ** -60, .5), 1.0), ([(0.0, 1.0), (3.0, 1.0), (1.0, 2.0)], (.5, 2.0 ** -60), 1.0)):
+        done(m, made((ring, []), (ring[::-1], [])), model.ObstacleCarver(), [("circle", c, r)], "it touches, or is over by less than f64 has room for")
+
+
+def crowded(m, rng):
+    """So many obstacles that each polygon is asked about a few of them only: small ones everywhere, some as long as the mesh, some without end, some
+    that are nowhere, and some at one place."""
+    for case in range(24):
+        w, h = rng.randint(5, 9), rng.randint(5, 9)
+        mesh = lattice(rng, w, h, *((1.0, 0.0), (1.0, 0.0), (.1, 1e3), (1e4, 0.0))[case % 4], bent=.2 * (case % 3)) if case % 6 else wild(rng, 12)
+        points = [v for p in mesh.polys for v in p.vertices if all(abs(c) <= 1e30 for c in v)] or [(0.0, 0.0)]
+        (x0, y0), (x1, y1) = (tuple(f(v[k] for v in points) for k in (0, 1)) for f in (min, max))
+        wide = max(x1 - x0, y1 - y0, 1e-3)
+        steps, carver = [], model.ObstacleCarver()
+        for _ in range(rng.choice((9, 40, 90))):
+            c, way = tuple(M.f32(rng.uniform(a - wide / 9, b + wide / 9)) for a, b in ((x0, x1), (y0, y1))), rng.random()
+            size = M.f32(wide * rng.choice((.01, .02, .05)))
+            far = tuple(M.f32(v + size * rng.random()) for v in c)
+            if way < .45:
+                steps.append(("circle", rng.choice((c, c, c, points[0])), size))
+            elif way < .85:
+                steps.append(("rect", c, far))
+            elif way < .9:                                      # a wall along the mesh, flat or upright, and at times without end
+                end, thin = rng.choice((M.f32(wide * 2), INF)), M.f32(c[0] + size * .1)
+                steps.append(rng.choice((("rect", (-end, c[1]), (end, M.f32(c[1] + size * .1))), ("rect", (c[0], -end), (thin, end)))))
+            else:
+                steps.append(rng.choice((("circle", (NAN, c[1]), size), ("circle", (INF, c[1]), INF), ("circle", c, -size), ("circle", c, NAN), ("circle", (HUGE, c[1]), size), ("rect", far, c),
+                                         ("rect", (NAN, c[1]), far), ("rect", c, (far[0], NAN)), ("circle", c, 0.0))))
+            if rng.random() < .1:
+                steps.append(rng.randrange(len(steps)))
+        done(m, mesh, carver, steps, "many obstacles")
 
 
 def documents(m, rng):
@@ -170,4 +212,6 @@ def emit():
     small(m)
     any_carver(m, random.Random(2501))
     documents(m, random.Random(2502))
+    touching(m, random.Random(2503))
+    crowded(m, random.Random(2504))
     return m

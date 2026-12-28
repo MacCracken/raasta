@@ -134,6 +134,8 @@ fn owned() {
     raasta_path_result_drop(&r);
     assert_eq(r.status, RAASTA_PATH_STATUS_NOT_FOUND, "a dropped result is no path");
     assert(r.waypoints.ptr == 0 && r.length == 0.0, "... and empty");
+    e = raasta_path_result_found(&r, &points, -1, &err);
+    assert(e == RAASTA_ERR_INVALID_PARAMETER && err.code == e && err.msg.len > 0, "a path says why it is refused");
     raasta_error_drop(&err);
     return 0;
 }

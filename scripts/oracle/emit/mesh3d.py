@@ -2,7 +2,7 @@
 (mesh3d.rs).
 
 The answers are the model's (model/mesh3d.py), which `sweep.py --only families/` holds to the truth: `in_space`, `space_paths`, `space_middles`,
-`space_chances` and `odd_families`. The bytes are model/navbytes.py's and the documents model/jsonread.py's. As in `mesh`, a mesh is a text, its bytes as
+`space_chances`, `folded` and `odd_families`. The bytes are model/navbytes.py's and the documents model/jsonread.py's. As in `mesh`, a mesh is a text, its bytes as
 `to_bytes` writes them. Points are 24 hexadecimal digits each, and the answers to several questions one text, in which `-` stands for None.
 """
 import math
@@ -74,7 +74,7 @@ def polygons(m, rng):
                        ("a ramp", slab(0, 0, 10, 10, 0, 1)), ("a wall", [(0, 0, 0), (0, 5, 0), (0, 5, 5), (0, 0, 5)]), ("a wall along x", [(0, 0, 0), (5, 0, 0), (5, 5, 0), (0, 5, 0)]), ("a corner in a side first", [(0, 0, 0), (1, 0, 0), (2, 0, 0), (2, 0, 2), (0, 0, 2)]),
                        ("a corner twice", [(0, 0, 0), (0, 0, 0), (0, 0, 4), (4, 4, 4), (4, 4, 4), (4, 4, 0)]), ("not quite flat", [(0, 0, 0), (0, 0, 4), (4, 1, 4), (4, 0, 0)]), ("folded over", [(0, 0, 0), (0, 0, 4), (4, 0, 4), (4, 0, 0), (2, 0, 6)]),
                        ("far away", slab(1e6, -1e6, 1e6 + 1, 1 - 1e6, 1e6, .5)), ("the largest", slab(-HUGE, -HUGE, HUGE, HUGE)), ("the largest, upright", [(0, -HUGE, -HUGE), (0, HUGE, -HUGE), (0, HUGE, HUGE), (0, -HUGE, HUGE)]), ("the least", slab(0, 0, LEAST, LEAST)),
-                       ("zeros of both signs", [(-0.0, -0.0, -0.0)] * 3), ("a zero below 0", [(-0.0, -0.0, -0.0)]), ("its middle at a zero", [(-1, -0.0, -1), (-1, -0.0, 1), (1, -0.0, 1), (1, -0.0, -1)]), ("a NaN", [(0, 0, 0), (0, NAN, 1), (1, 0, 1)]), ("an infinity", [(0, 0, 0), (0, 0, 1), (INF, 0, 1)]), ("an infinity on a slope", [(0, 0, 0), (1, 2, 3), (INF, 5, 6)]),
+                       ("zeros of both signs", [(-0.0, -0.0, -0.0)] * 3), ("a zero below 0", [(-0.0, -0.0, -0.0)]), ("its middle at a zero", [(-1, -0.0, -1), (-1, -0.0, 1), (1, -0.0, 1), (1, -0.0, -1)]), ("a NaN", [(0, 0, 0), (0, NAN, 1), (1, 0, 1)]), ("an infinity", [(0, 0, 0), (0, 0, 1), (INF, 0, 1)]), ("an infinity on a slope", [(0, 0, 0), (1, 2, 3), (INF, 5, 6)]), ("an infinity across", [(1, HUGE, 0), (-1, 2, 1), (-1, 1, INF)]),
                        ("bent", bent), ("a needle", needle), ("by thirds", [(a / 3, b / 3, c / 3) for a, b, c in ((1, 5, 2), (2, 10, 4), (4, 20, 8))])):
         polygon(m, ring, [p for p in ring if all(map(math.isfinite, p))][:6] + far + [(8, 11, 5), (9.5, 10.5, 5), (10, 10.5, 5), (1.4502311944961548, 3.7251155376434326, 2.0), (0.2679264545440674, -0.3123320937156677, 1.183642864227295)], note)
     for case in range(150):                                     # what the sweeps ask of: ground of every kind, needles, corners of any scale
@@ -164,6 +164,22 @@ def meshes(m, rng):
     for _ in range(40):                                         # triangles a few f32 steps wide, whose random points often round to beside them
         mesh = made(*(([[rng.uniform(-9, 9) * 1e-44 for _ in range(3)] for _ in range(3)], []) for _ in range(rng.choice((1, 2)))))
         asked(m, mesh, [], [tuple(chance(rng) for _ in range(3)) for _ in range(24)], "a few steps wide")
+
+
+def folded(m, rng):
+    """Polygons that are folded back on themselves, by themselves and beside others: nothing is on them, and they get no random point. One that is
+    folded in part gets as many as its area along the normal is worth."""
+    quad = [(1000000.0, 0, 0), (1000005.06, 0, 5), (1000010.0, 0, 10), (1000005.04, 0, 5)]
+    spike = [(0, 0, 0), (0, 0, 1), (9, 0, 1), (1, 0, 1), (1, 0, 0)]
+    for k in range(24):
+        ring, note = (quad, "a thin quad far out") if k == 0 else (spike, "a spike") if k < 4 else (S.there_and_back(rng), "folded up")
+        far = [tuple(c + rng.uniform(-90, 90) for c in ring[0]) for _ in range(4)]
+        if k > 3 or k == 0:
+            polygon(m, ring, ring + far, note)
+        x, y, z = ring[0]
+        beside = slab(x + 20, z, x + 20 + rng.choice((1, 3, 9)), z + 1, y)
+        for mesh in (made((ring, [])), made((ring, []), (beside, [])), made((beside, []), (ring, []))):
+            asked(m, mesh, ring + far, [(M.f32((j + .5) / 16), M.f32(rng.random()), M.f32(rng.random())) for j in range(16)], note)
 
 
 def at_zero(m, rng):
@@ -273,4 +289,5 @@ def emit():
     ties(m, random.Random(2903))
     files(m, random.Random(2904))
     documents(m, random.Random(2905))
+    folded(m, random.Random(2907))
     return m

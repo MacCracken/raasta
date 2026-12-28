@@ -480,6 +480,34 @@ fn raasta_nav_grid_find_path_weighted(g: *RaastaNavGrid, start: *RaastaGridPos, 
     return e;
 }
 
+# How far the column or the row x lies outside of `n` of them: 0 for one of them.
+#must_use
+fn _raasta_cells_past(x, n): i64 {
+    if (x < 0) { return -x; }
+    if (x >= n) { return x - (n - 1); }
+    return 0;
+}
+
+# The goal for a partial search towards (x, y): that cell when it is on the grid, and else one near the grid. Beside an
+# estimate as long as the way to a cell 2³¹ off, an f64 has no room for costs that differ by less than 2⁻²⁰, and the
+# dearer of two ways could close a cell first. So the goal comes nearer by whole cells: along both axes while it is off
+# the grid on both, and then along the one that is left while no cell is farther from it along the other. Each such step
+# takes the same length from the way to every cell. So the cells close in the same order, and the same is the nearest.
+#must_use
+fn _raasta_nav_grid_draw_in(g: *RaastaNavGrid, x, y): (i64, i64) {
+    var past_x = _raasta_cells_past(x, g.width);
+    var past_y = _raasta_cells_past(y, g.height);
+    var both = past_x;
+    if (past_y < both) { both = past_y; }
+    var by_x = both;
+    var by_y = both;
+    if (past_x - both > g.height - 1) { by_x = past_x - (g.height - 1); }
+    if (past_y - both > g.width - 1) { by_y = past_y - (g.width - 1); }
+    if (x > 0) { by_x = -by_x; }
+    if (y > 0) { by_y = -by_y; }
+    return (x + by_x, y + by_y);
+}
+
 # Makes `path` a cheapest path from `start` to `goal`, or where that cannot be reached, to the cell nearest to it that
 # can: by the length of a way over open ground, and of cells as near the one that A* closes first. `goal` may be closed
 # or lie off the grid. `path` has no cell only when `start` is closed or off the grid. RAASTA_ERR_OUT_OF_MEMORY leaves
@@ -499,7 +527,8 @@ fn raasta_nav_grid_find_path_partial(g: *RaastaNavGrid, start: *RaastaGridPos, g
     }
     var q: RaastaSearch;
     _raasta_search_init(&q, 0);
-    var e = _raasta_search_towards(&q, g, goal.x, goal.y, 1.0);              # lit: the weight of plain A*
+    var to_x, to_y = _raasta_nav_grid_draw_in(g, goal.x, goal.y);
+    var e = _raasta_search_towards(&q, g, to_x, to_y, 1.0);                  # lit: the weight of plain A*
     if (e == RAASTA_ERR_NONE) { e = _raasta_search_start(&q, g, start.x, start.y); }
     if (e == RAASTA_ERR_NONE) { e = _raasta_search_nearest(&q, g, path); }
     _raasta_search_drop(&q);
@@ -532,8 +561,11 @@ fn _raasta_search_nearest(q: *RaastaSearch, g: *RaastaNavGrid, path: *RaastaBuf)
 }
 
 # raasta_nav_grid_find_path by fringe search: the cells that are open are kept in plain lists and not in a heap, and
-# taken pass by pass, each with a higher limit on cost and estimate together. The path costs as little as A*'s, but the
-# work is more, by far on ground of many costs: A* is the one to use, and this one is here because 1.x has it.
+# taken pass by pass, each with a higher limit on cost and estimate together. The path costs as little as A*'s. Over
+# open ground that costs 1 it takes half to two and a half times as long as A*. Among walls it takes longer, mostly the
+# more so the larger the grid; and where every cell may have another cost, ten times as long and more on 50 cells a
+# side, and about twice that for each doubling of the side. A* is the one to use, and this one is here because 1.x has
+# it.
 #must_use
 fn raasta_nav_grid_find_path_fringe(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos, path: *RaastaBuf,
   err: *RaastaError): i64 {
@@ -598,7 +630,9 @@ fn _raasta_search_deepen(q: *RaastaSearch, g: *RaastaNavGrid, limit: f64, later:
 }
 
 # raasta_nav_grid_find_path by two searches in turn, one from each end, each step charged for the cell that a walk from
-# start to goal enters. They stop as soon as neither can better the cheapest way that joins them.
+# start to goal enters. They stop as soon as neither can better the cheapest way that joins them. That mostly takes
+# longer than A*: up to about three times as long among walls and where costs differ, and over open ground that costs 1
+# too when the grid is large. This one too is here because 1.x has it.
 #must_use
 fn raasta_nav_grid_find_path_bidirectional(g: *RaastaNavGrid, start: *RaastaGridPos, goal: *RaastaGridPos,
   path: *RaastaBuf, err: *RaastaError): i64 {

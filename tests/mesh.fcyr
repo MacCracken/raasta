@@ -2,8 +2,10 @@
 #
 # The polygons are rectangles and stars whose corners are whole numbers, scaled by a power of two, so whole numbers
 # judge the answers exactly: which polygon holds a point, which point is nearest, where a ray ends, and what a bake
-# covers. Bytes and documents that were damaged are refused or read, and what was read is written and read again
-# unchanged. Memory that runs out changes nothing. Values are parity.tcyr's.
+# covers. A room whose walls lean by a hair, beside zero, lets no ray out that starts in it, and a ray along a wall does
+# not end behind its start. A polygon that runs there and back has no random point. Bytes and documents that were
+# damaged are refused or read, and what was read is written and read again unchanged. Memory that runs out changes
+# nothing. Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -27,9 +29,12 @@ var refusals = 0;                  # calls that memory was refused to
 var held = 0;                      # points on a mesh
 var beside = 0;                    # and beside one
 var met = 0;                       # rays that end
+var ties = 0;                      # triangles that are as near to a point as another
 var parts = 0;                     # polygons that were baked
 var read = 0;                      # damaged files that could be read
 var broken = 0;                    # and those that could not
+var inside = 0;                    # rays that start in a room, beside its wall
+var led = 0;                       # and that run along one, and end
 
 var xs: i64[MOST];                 # a rectangle's least x, or a corner's
 var ys: i64[MOST];
@@ -215,6 +220,136 @@ fn points(): i64 {
     return 0;
 }
 
+# The square of the distance from (x, y) to the triangle of the corners from `at` on, as a fraction at `out`; behind it
+# the side that is nearest and how far along it that is, -1 for its beginning. The word behind `out` is 0 at first.
+# Returns 0 when the point is in the triangle.
+fn gap(at, x, y, out): i64 {
+    var left = 0;
+    for (var k = 0; k < 3; k += 1) {
+        var a = at + k;
+        var b = at + (k + 1) % 3;
+        var ux = xs[b] - xs[a];
+        var uy = ys[b] - ys[a];
+        var px = x - xs[a];
+        var py = y - ys[a];
+        var off = ux * py - uy * px;
+        var along = ux * px + uy * py;
+        var under = ux * ux + uy * uy;
+        left = left + (off >= 0);
+        if (along >= under) { continue; }                  # the next side begins there
+        var top = off * off;
+        if (along <= 0) {
+            along = -1;
+            top = px * px + py * py;
+            under = 1;
+        }
+        if (load64(out + 8) > 0 && top * load64(out + 8) >= load64(out) * under) { continue; }
+        store64(out, top);
+        store64(out + 8, under);
+        store64(out + 16, a);
+        store64(out + 24, along);
+    }
+    return left < 3;
+}
+
+# Asks for the nearest point of a few triangles that lie anywhere, some of them another one turned about the point. The
+# nearest is that of the first one that no other is nearer than.
+fn slanted(): i64 {
+    raasta_nav_mesh_new(other);
+    var x = below(41) - 20;
+    var y = below(41) - 20;
+    var many = 0;
+    n = 0;
+    while (many < 4) {
+        for (var k = 0; k < 3; k += 1) { corner(below(49) - 24, below(49) - 24); }
+        if (many > 0 && below(2) == 0) {
+            var one = 3 * below(many);
+            var way = below(3);
+            for (var k = 0; k < 3; k += 1) {
+                var u = xs[one + k] - x;
+                var v = ys[one + k] - y;
+                n = 3 * many + k;
+                if (way == 0) { corner(x - u, y - v); }
+                if (way == 1) { corner(x - v, y + u); }
+                if (way == 2) { corner(x + v, y - u); }
+            }
+        }
+        if (turn(3 * many, 3 * many + 1, 3 * many + 2) <= 0) {
+            n = 3 * many;
+            continue;
+        }
+        var p: RaastaNavPoly;
+        raasta_nav_poly_init(&p, 0);
+        p.id = many;
+        var e = raasta_nav_poly_set(&p, &outline + 24 * many, 3, 0, 0) | raasta_nav_mesh_add_poly(other, &p, 0);
+        expect(e == RAASTA_ERR_NONE, "a triangle");
+        raasta_nav_poly_drop(&p);
+        many = many + 1;
+    }
+    var best: i64[4];
+    var this: i64[4];
+    for (var k = 0; k < many; k += 1) {
+        best[1] = 0;
+        this[1] = 0;
+        if (gap(3 * k, x, y, &this) == 0) { return 0; }    # which `points` asks about
+    }
+    for (var k = 0; k < many; k += 1) {
+        this[1] = 0;
+        gap(3 * k, x, y, &this);
+        if (k > 0 && this[0] * best[1] >= best[0] * this[1]) {
+            ties = ties + (this[0] * best[1] == best[0] * this[1]);
+            continue;
+        }
+        for (var i = 0; i < 4; i += 1) { best[i] = this[i]; }
+    }
+    var a = best[2];
+    var b = a - a % 3 + (a + 1) % 3;
+    var t: f64 = 0.0;
+    if (best[3] >= 0) { t = f64_from(best[3]) / f64_from(best[1]); }
+    var want_x: f64 = f64_from(xs[a]) + f64_from(xs[b] - xs[a]) * t;
+    var want_y: f64 = f64_from(ys[a]) + f64_from(ys[b] - ys[a]) * t;
+    var p2: HVec2f;
+    var near: HVec2f;
+    put(&p2, x, y);
+    expect(raasta_nav_mesh_closest_point(other, &p2, &near) == 1, "a nearest point of slanted sides");
+    var got_x: f64 = near.x;
+    var got_y: f64 = near.y;
+    var off: f64 = f64_abs(got_x - want_x * scale) + f64_abs(got_y - want_y * scale);
+    return expect(off <= 0.00001 * scale, "... is that of the first triangle that is as near as any");
+}
+
+# Asks for the nearest point of a triangle from very far away. One of its sides runs as two small whole numbers do, and
+# its corners have all the digits of an f32. The point is square to it from (0, 0), so the place is the one nearest to
+# that, or the side's end.
+fn far_off(): i64 {
+    raasta_nav_mesh_new(other);
+    n = 0;
+    var u = (1 + below(4)) << 22;
+    var v = (1 + below(4)) << 22;
+    corner(-1 - below(16777216), -1 - below(16777216));
+    corner(xs[0] + u, ys[0] + v);
+    corner(xs[0] - v, ys[0] + u);
+    var p: RaastaNavPoly;
+    raasta_nav_poly_init(&p, 0);
+    var e = raasta_nav_poly_set(&p, &outline, 3, 0, 0) | raasta_nav_mesh_add_poly(other, &p, 0);
+    expect(e == RAASTA_ERR_NONE, "a triangle to be seen from far away");
+    raasta_nav_poly_drop(&p);
+    var far: f64 = 16.0 * scale;
+    for (var k = below(75); k > 0; k -= 1) { far = 2.0 * far; }
+    var there: HVec2f;
+    var near: HVec2f;
+    there.x = f64_from(v) * far;
+    there.y = f64_from(-u) * far;
+    var t: f64 = f64_from(-xs[0] * u - ys[0] * v) / f64_from(u * u + v * v);
+    if (t > 1.0) { t = 1.0; }
+    expect(raasta_nav_mesh_closest_point(other, &there, &near) == 1, "a nearest point from far away");
+    var got_x: f64 = near.x;
+    var got_y: f64 = near.y;
+    var off_x: f64 = got_x - (f64_from(xs[0]) + f64_from(u) * t) * scale;
+    var off_y: f64 = got_y - (f64_from(ys[0]) + f64_from(v) * t) * scale;
+    return expect(f64_abs(off_x) + f64_abs(off_y) <= 8.0 * scale, "... is the place on the side, or its end");
+}
+
 # Casts a ray along an axis and asks where it ends. A side along the ray counts by its ends.
 fn rays(): i64 {
     var o: HVec2f;
@@ -245,6 +380,233 @@ fn rays(): i64 {
     if (hit == 0) { return 0; }
     met = met + 1;
     expect(is(&end, x + level * sign * least, y + (1 - level) * sign * least), "... and where");
+    return 0;
+}
+
+# Changes some costs, and holds the least one and the number of those that have it to what they are.
+fn costs(m: *RaastaNavMesh): i64 {
+    for (var more = below(9); more > 0; more -= 1) {
+        var c: f32 = f64_from(below(5)) * 0.5;
+        if (below(9) == 0) { c = F32_INFINITY; }
+        if (below(9) == 0) { c = F32_NAN; }
+        raasta_nav_mesh_set_poly_cost(m, below(m.polys.len + 1), c);
+        var low: f64 = F64_INFINITY;
+        var many = 0;
+        for (var k = 0; k < m.polys.len; k += 1) {
+            var p: *RaastaNavPoly = _raasta_mesh_poly(m, k);
+            var one: f64 = p.cost;
+            if (one < low) {
+                low = one;
+                many = 0;
+            }
+            many = many + (one == low);
+        }
+        var told: f64 = m.min_cost;
+        expect(told == low && m.min_cost_polys == many, "the least cost and how many have it");
+    }
+    return 0;
+}
+
+# Any few steps of 2^-41, up or down.
+fn hair(): f64 { return f64_from(below(4194304) - 2097152) * 0.000000000000454747350886464118957519531250; }
+
+# Casts rays from beside the walls of a room of which two lie at zero, but for a hair. Whichever way a ray leads that
+# starts inside, it meets a wall. Half of the rooms are squares on a slope of 1 in a power of two, with a hair so small
+# that f64 puts the point met right at the start.
+fn hairs(): i64 {
+    var room: i64[4];
+    var p: RaastaNavPoly;
+    var wide: f64 = f64_from(1 + below(50));
+    var high: f64 = f64_from(1 + below(50));
+    var lean: f64 = 0.0;
+    if (below(2) == 0) {
+        high = wide;
+        lean = wide * f64_from(1 << below(5)) * 0.25;
+        if (below(2) == 0) { lean = -lean; }
+    }
+    for (var k = 0; k < 8; k += 1) {
+        var c: f64 = hair();
+        if (lean != 0.0) { c = c * 0.0000000009313225746154785156250; }
+        if (k == 2 || k == 4) { c = wide; }
+        if (k == 5 || k == 7) { c = high; }
+        if (lean != 0.0) {
+            if (k == 3) { c = lean; }
+            if (k == 4) { c = wide - lean; }
+            if (k == 5) { c = high + lean; }
+            if (k == 6) { c = -lean; }
+        }
+        var once: f32 = c;
+        store32(&room + 4 * k, load32(&once));
+    }
+    raasta_nav_mesh_new(other);
+    raasta_nav_poly_init(&p, 0);
+    var e = raasta_nav_poly_set(&p, &room, 4, 0, 0);
+    e = e | raasta_nav_mesh_add_poly(other, &p, 0);
+    raasta_nav_poly_drop(&p);
+    expect(e == RAASTA_ERR_NONE, "a room");
+    for (var more = 0; more < 40; more += 1) {
+        # A point of one of the walls at zero, but for the rounding to f32.
+        var a: *HVec2f = _raasta_vec2_at(&room);
+        var b: *HVec2f = _raasta_vec2_at(&room + 8 + 16 * below(2));
+        var part: f64 = f64_from(below(1000)) * 0.001;
+        var ax: f64 = a.x;
+        var ay: f64 = a.y;
+        var bx: f64 = b.x;
+        var by: f64 = b.y;
+        var o: HVec2f;
+        var d: HVec2f;
+        var end: HVec2f;
+        o.x = ax + (bx - ax) * part;
+        o.y = ay + (by - ay) * part;
+        d.x = f64_from(below(2001) - 1000) * 0.001;
+        d.y = f64_from(below(2001) - 1000) * 0.001;
+        ax = o.x;
+        ay = o.y;
+        bx = d.x;
+        by = d.y;
+        if (_raasta_poly_where(&room, 4, ax, ay) != 2 || (bx == 0.0 && by == 0.0)) { continue; }
+        inside = inside + 1;
+        expect(raasta_nav_mesh_raycast(other, &o, &d, &end) == 1, "a ray that starts in a room meets a wall");
+    }
+    return 0;
+}
+
+# Casts rays along the wall of a room of whole numbers that lies on a line through zero, each from an f32 point of that
+# line near zero. f64 has the ends of the wall now on one side of such a ray, now on both. Whatever it has the ray meet
+# is not behind the start.
+fn along(): i64 {
+    var room: i64[4];
+    var p: RaastaNavPoly;
+    var x = 1 + below(99);
+    var y = below(199) - 99;
+    var low = below(160) - 99;
+    var high = low + 1 + below(60);
+    var wide = 1 + below(60);
+    put(&room, low * x, low * y);
+    put(&room + 8, high * x, high * y);
+    put(&room + 16, high * x - wide * y, high * y + wide * x);
+    put(&room + 24, low * x - wide * y, low * y + wide * x);
+    raasta_nav_mesh_new(other);
+    raasta_nav_poly_init(&p, 0);
+    var e = raasta_nav_poly_set(&p, &room, 4, 0, 0);
+    e = e | raasta_nav_mesh_add_poly(other, &p, 0);
+    raasta_nav_poly_drop(&p);
+    expect(e == RAASTA_ERR_NONE, "a room on a slope");
+    for (var more = 0; more < 12; more += 1) {
+        var part: f64 = f64_from(below(4194304) - 2097152) / f64_from(1 << (30 + below(31)));
+        var many: f64 = f64_from((1 + below(5)) * (1 - 2 * below(2)));
+        var o: HVec2f;
+        var d: HVec2f;
+        var end: HVec2f;
+        o.x = part * f64_from(x);
+        o.y = part * f64_from(y);
+        d.x = many * f64_from(x);
+        d.y = many * f64_from(y);
+        if (raasta_nav_mesh_raycast(other, &o, &d, &end) == 0) { continue; }
+        led = led + 1;
+        onward(&o, &d, &end);
+    }
+    return 0;
+}
+
+# Casts rays along the diagonal of a square that was turned by right angles about a corner at zero and is cut in two
+# there, both ways, from points of that diagonal. The turn leaves the ends of the diagonal a hair off its line, so f64
+# has such a ray cross it, at any point of it. None ends behind its start.
+fn across(): i64 {
+    var c: f64 = 0.00000000000000006123233995736766;
+    var s: f64 = 1.0;
+    var turn = below(3);
+    if (turn == 1) {
+        s = 2.0 * c;
+        c = -1.0;
+    }
+    if (turn == 2) {
+        c = -3.0 * c;
+        s = -1.0;
+    }
+    var size: f64 = f64_from(1 + below(100)) / f64_from(1 << below(8));
+    c = c * size;
+    s = s * size;
+    var i: f64 = f64_from(below(2) - 1);
+    var j: f64 = f64_from(below(2) - 1);
+    var room: i64[4];
+    for (var k = 0; k < 4; k += 1) {
+        var u: f64 = i + f64_from(k == 1 || k == 2);
+        var v: f64 = j + f64_from(k > 1);
+        var corner: *HVec2f = _raasta_vec2_at(&room + 8 * k);
+        corner.x = c * u - s * v;
+        corner.y = s * u + c * v;
+    }
+    raasta_nav_mesh_new(other);
+    var p: RaastaNavPoly;
+    raasta_nav_poly_init(&p, 0);
+    var e = raasta_nav_poly_set(&p, &room, 3, 0, 0) | raasta_nav_mesh_add_poly(other, &p, 0);
+    store64(&room + 8, load64(&room));
+    p.id = 1;
+    e = e | raasta_nav_poly_set(&p, &room + 8, 3, 0, 0) | raasta_nav_mesh_add_poly(other, &p, 0);
+    raasta_nav_poly_drop(&p);
+    expect(e == RAASTA_ERR_NONE, "the halves of a square");
+    var a: *HVec2f = _raasta_vec2_at(&room);
+    var b: *HVec2f = _raasta_vec2_at(&room + 16);
+    for (var more = 0; more < 12; more += 1) {
+        var part: f64 = f64_from(1 + below(63)) / 64.0;
+        var ax: f64 = a.x;
+        var ay: f64 = a.y;
+        var dx: f64 = b.x;
+        var dy: f64 = b.y;
+        var o: HVec2f;
+        var d: HVec2f;
+        var end: HVec2f;
+        dx = dx - ax;
+        dy = dy - ay;
+        o.x = ax + part * dx;
+        o.y = ay + part * dy;
+        if (below(2) == 0) {
+            dx = -dx;
+            dy = -dy;
+        }
+        d.x = dx;
+        d.y = dy;
+        if (raasta_nav_mesh_raycast(other, &o, &d, &end) == 1) { onward(&o, &d, &end); }
+    }
+    return 0;
+}
+
+# Expects the end of a ray from `o` in the direction `d` not to lie behind `o` by more than a thousandth of `d`.
+fn onward(o: *HVec2f, d: *HVec2f, end: *HVec2f): i64 {
+    var ox: f64 = o.x;
+    var oy: f64 = o.y;
+    var dx: f64 = d.x;
+    var dy: f64 = d.y;
+    var ex: f64 = end.x;
+    var ey: f64 = end.y;
+    var far: f64 = (ex - ox) * dx + (ey - oy) * dy;
+    expect(far > -0.001 * (dx * dx + dy * dy), "a ray along a wall does not end behind its start");
+    return 0;
+}
+
+# Asks for a random point of a polygon that runs from corner to corner and back the same way. There is none, for it has
+# no area, though the sum of its triangles may not be 0.
+fn folded(): i64 {
+    var points: i64[10];
+    var m = 3 + below(4);
+    for (var k = 0; k < m; k += 1) {
+        var c: *HVec2f = _raasta_vec2_at(&points + 8 * k);
+        c.x = f64_from(below(20000) - 10000) * 0.001;
+        c.y = f64_from(below(20000) - 10000) * 0.001;
+    }
+    for (var k = m; k < 2 * m - 2; k += 1) {
+        *_raasta_vec2_at(&points + 8 * k) = *_raasta_vec2_at(&points + 8 * (2 * m - 2 - k));
+    }
+    var p: RaastaNavPoly;
+    raasta_nav_poly_init(&p, 0);
+    raasta_nav_mesh_new(other);
+    var e = raasta_nav_poly_set(&p, &points, 2 * m - 2, 0, 0) | raasta_nav_mesh_add_poly(other, &p, 0);
+    raasta_nav_poly_drop(&p);
+    expect(e == RAASTA_ERR_NONE, "a way there and back");
+    var q: HVec2f;
+    var half: f32 = 0.5;
+    expect(raasta_nav_mesh_random_point(other, half, half, half, &q) == 0, "... has no random point");
     return 0;
 }
 
@@ -448,6 +810,8 @@ fn main(): i64 {
     for (var i = 0; i < ROUNDS; i += 1) {
         resize();
         if (i % 3 == 2) {
+            slanted();
+            far_off();
             bakes();
         } else {
             heap();
@@ -455,16 +819,24 @@ fn main(): i64 {
                 points();
                 rays();
             }
+            costs(mesh);
             files();
+            costs(other);
+            hairs();
+            along();
+            across();
         }
+        folded();
     }
     raasta_nav_mesh_drop(mesh);
     raasta_nav_mesh_drop(other);
+    expect(inside > ROUNDS && led > ROUNDS, "enough rays start beside a wall, and run along one");
     raasta_buf_drop(&bytes);
     raasta_buf_drop(&again_bytes);
     expect(fl_live_count() == live, "every block is given back");
     expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
     expect(held > ROUNDS / 4 && beside > ROUNDS / 2 && met > ROUNDS / 2, "every kind of answer is among them");
+    expect(ties > ROUNDS / 20, "... two that are as near too");
     expect(refusals > ROUNDS / 4 && parts > ROUNDS && read > ROUNDS / 20 && broken > ROUNDS / 20, "... and of file");
     if (bad > 0) { return 1; }
     println("fuzz: ok");

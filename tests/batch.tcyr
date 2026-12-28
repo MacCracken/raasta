@@ -254,6 +254,21 @@ fn order() {
     var g: RaastaNavGrid;
     var b: RaastaPathBatcher;
     grid(&g, 8, 1);
+    # The ends of a request that waits may be asked for again, though the queue moves as it grows.
+    batcher(&b, 1);
+    ask(&b, &g, 1, 0, 6, 0, 0);
+    var id = 0;
+    var same = 1;
+    for (var k = 1; k < 40; k += 1) {
+        var at = b.queued.ptr + offsetof(RaastaBatchWaiting, request);
+        var start: *RaastaGridPos = _raasta_grid_pos_at(at + offsetof(RaastaQueuedRequest, start));
+        var goal: *RaastaGridPos = _raasta_grid_pos_at(at + offsetof(RaastaQueuedRequest, goal));
+        same = same && raasta_path_batcher_enqueue(&b, start, goal, 0, &g, &id, 0) == RAASTA_ERR_NONE;
+        var last: *RaastaBatchWaiting = _raasta_batch_waiting_at(b.queued.ptr + k * sizeof(RaastaBatchWaiting));
+        same = same && last.request.start.x == 1 && last.request.goal.x == 6 && last.request.id == k;
+    }
+    assert_eq(same, 1, "the ends of a request that waits, forty times over");
+    raasta_path_batcher_drop(&b);
     # Requests as urgent as each other are answered as they came, over the end of the ids too: 1.1.0 mixes them.
     batcher(&b, 1);
     b.next_id = ANY - 2;

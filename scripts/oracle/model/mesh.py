@@ -3,12 +3,16 @@
 The searches are one: `cheapest`, which `mesh3d`, `tiled` and `multilayer` share, and here `_search`, with what may be entered, a factor
 on each cost, and links. A heap entry is (f, index), the lower first (ADR 008). A cost replaces another only when it is less. What an
 agent's radius does is in `erode` and `pull`."""
+from fractions import Fraction
 from heapq import heappop, heappush
-from math import inf, isnan, nan
+from math import inf, isnan, nan, prod
 
-from .plane import (area2, as_middle, between, centroid, corner, cross, distance, finite, gap2, holds, middle, nearer,
-                    nearest_on_polygon, orient_sign, placed, turn, winding)
+from .plane import (area2, as_middle, between, centroid, corner, cross, distance, finite, gap2, gap2_exact, holds, middle, nearer,
+                    orient_sign, place_on_polygon, place_on_segment, placed, turn, winding, winding_at_lowest)
 from .rules import EPSILON, M, PORT
+from . import plane
+
+TINY = 2.0 ** -1022                                             # the least normal f64
 
 
 # ── triangulation ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -35,7 +39,7 @@ def triangulate(verts, rules=PORT):
         ring.pop()
     if len(ring) < 3:
         return []
-    way = winding([verts[i] for i in ring], rules)
+    way = winding_at_lowest([verts[i] for i in ring], rules)
     if way < 0:
         ring.reverse()
     elif way == 0 and rules.exact_signs:
@@ -240,6 +244,19 @@ class LinkRegistry:
         return [k for k in self.links if k.enabled and (k.start_poly == id or k.both and k.end_poly == id)]
 
 
+def _size2(verts, rules):
+    """Twice the area of a polygon, by the fan of triangles from its first vertex. Of a ring that runs there and back rounding may leave a rest.
+    So a sum near 0 is an area only when the triangles that have one all turn the same way."""
+    size = abs(area2(verts, rules))
+    if rules.folds_empty:
+        wide, high = (max(c) - min(c) for c in zip(*verts))
+        if 0.0 < size <= plane.ROOM * len(verts) * wide * high:
+            turns = {orient_sign(verts[0], a, b) for a, b in zip(verts[1:], verts[2:])}
+            if (1 in turns) == (-1 in turns):
+                return 0.0
+    return size
+
+
 class NavMesh:
     def __init__(self, rules=PORT):
         self.polys, self.min_cost, self.rules = [], inf, rules
@@ -277,7 +294,7 @@ class NavMesh:
         old, poly.cost = poly.cost, EPSILON if isnan(cost) else max(cost, EPSILON)
         if poly.cost < self.min_cost:
             self.min_cost = poly.cost
-        elif not old > self.min_cost:
+        elif old == self.min_cost and all(p.cost != old for p in self.polys):               # the last that held it has risen
             self.min_cost = min((p.cost for p in self.polys if not isnan(p.cost)), default=inf)
 
     # ── points ──
@@ -299,18 +316,19 @@ class NavMesh:
             return p
         found = None
         for poly in self._whole():
-            near = nearest_on_polygon(p, poly.vertices, rules)
-            if near is None or not rules.finite_only and not distance(p, near, rules.e) < inf:
+            near = place_on_polygon(p, poly.vertices, rules)
+            if near is None or not rules.finite_only and not distance(p, near.at, rules.e) < inf:
                 continue
             if found is None or nearer(p, near, found[0], rules):
                 found = near, poly.vertices
         if found is None:
             return None if rules.finite_only else p
-        return placed(*found, rules, [q.vertices for q in self.polys])
+        return placed(found[0].at, found[1], rules, [q.vertices for q in self.polys])
 
     def raycast(self, o, d):
         """The first point where a ray from o in the direction d meets an edge of a polygon; None when it meets none. An edge along
-        the ray is met at its ends."""
+        the ray is met at its ends. The point is off by some 2^-52 of the edge's length, by more where the ray runs nearly along the edge; one
+        that comes out behind o is o itself. That a ray crosses an edge is a sign in f64; on which hand of the edge o lies is an exact one."""
         if not self.rules.exact_signs:
             return self._raycast_1_1_0(o, d)
         if d == (0.0, 0.0) or not finite(o, d):
@@ -321,20 +339,32 @@ class NavMesh:
             # Which side of the ray a vertex lies on is asked of the vertex, so that both its edges have the same answer.
             sides = [d[0] * (y - o[1]) - d[1] * (x - o[0]) for x, y in v]
             for k in range(len(v)):
-                a, b, s, t = v[k], v[(k + 1) % len(v)], sides[k], sides[(k + 1) % len(v)]
+                a, b, s, t, least = v[k], v[(k + 1) % len(v)], sides[k], sides[(k + 1) % len(v)], 0.0
                 if s == 0.0:
-                    hit = a
+                    hits = [a]
                 elif s < 0.0 < t or t < 0.0 < s:
                     if orient_sign(a, b, o) * (t - s) <= 0.0:
                         continue                                # behind the ray, or it starts on the edge
                     w = s / (s - t)
-                    hit = a[0] + w * (b[0] - a[0]), a[1] + w * (b[1] - a[1])
+                    hits = [(a[0] + w * (b[0] - a[0]), a[1] + w * (b[1] - a[1]))]
+                    if self.rules.near_walls:
+                        if (d[0] * (b[1] - a[1]) - d[1] * (b[0] - a[0])) * (t - s) > 0.0:
+                            least = TINY                        # the edge is ahead, though maybe by less than f64 can tell
+                        elif self._along(o, d, hits[0]) <= 0.0:
+                            hits = [a, b]                       # the ray leads away from the edge: s and t are rounding, and it runs along it
                 else:
                     continue
-                along = (hit[0] - o[0]) * d[0] + (hit[1] - o[1]) * d[1]
-                if 0.0 < along < best:
-                    best, found = along, hit
+                for hit in hits:
+                    along = self._along(o, d, hit)
+                    if along <= 0.0:
+                        along, hit = least, o                   # nearer to an edge that is ahead than a point behind o is
+                    if 0.0 < along < best:
+                        best, found = along, hit
         return found and (M.f32(found[0]), M.f32(found[1]))
+
+    @staticmethod
+    def _along(o, d, p):
+        return (p[0] - o[0]) * d[0] + (p[1] - o[1]) * d[1]
 
     def _raycast_1_1_0(self, o, d):
         e, least = self.rules.e, 0.0 if self.rules.zero_tests else EPSILON
@@ -362,7 +392,7 @@ class NavMesh:
         if rules.chances_held:
             pick, u, v = (chance(r) for r in (pick, u, v))
         e, least = rules.e, 0.0 if rules.zero_tests else EPSILON
-        areas = [e(abs(area2(p.vertices, rules)) * 0.5) if len(p.vertices) > 2 and p in whole else 0.0 for p in self.polys]
+        areas = [e(_size2(p.vertices, rules) * 0.5) if len(p.vertices) > 2 and p in whole else 0.0 for p in self.polys]
         total = 0.0
         for a in areas:
             total = e(total + a)
@@ -396,8 +426,12 @@ class NavMesh:
     # ── searches ──
 
     def _weight(self, i, factor):
-        """What a unit of distance in polygon i costs: ∞ where it cannot be entered."""
-        cost = self.rules.e(self.polys[i].cost * factor(i)) if factor else self.polys[i].cost
+        """What a unit of distance in polygon i costs: ∞ where it cannot be entered. Its own cost and the agent's factor count as 0 each when
+        they are less, and one that is ∞ closes it whatever the other is."""
+        cost = self.polys[i].cost
+        if factor:
+            own = (inf if isnan(c) else max(c, 0.0) for c in (cost, factor(i))) if self.rules.costs_apart else (cost, factor(i))
+            cost = self.rules.e(prod(own))
         if self.rules.cost_checked:
             return inf if isnan(cost) else max(cost, 0.0)
         return max(0.0, cost) if factor else cost               # Rust's max takes a NaN for 0
@@ -517,9 +551,9 @@ class NavMesh:
         return self._search(start, goal, lambda p: p.layer in layers)
 
     def find_path_partial(self, start, goal):
-        """`find_path`, or else the cheapest path to the polygon nearest the goal: of equals the cheapest to reach, then the lower
-        index. A goal that is not finite is near to nothing: then the path stays where it starts. None only when no polygon holds the
-        start."""
+        """`find_path`, or else the cheapest path to the polygon nearest the goal: of equals the cheapest to reach, and of those
+        the one that the search closes first: the lower index, unless it is reached only from the other by a step that costs nothing. A goal
+        that is not finite is near to nothing: then the path stays where it starts. None only when no polygon holds the start."""
         rules, e = self.rules, self.rules.e
         first = self._ends(start, None, None)
         if not first:
@@ -544,7 +578,8 @@ class NavMesh:
             if i in done:
                 continue
             done.add(i)
-            far[i] = nearest_on_polygon(goal, self.polys[i].vertices, rules) if rules.nearest_end else h(i)
+            if aimed:
+                far[i] = place_on_polygon(goal, self.polys[i].vertices, rules) if rules.nearest_end else h(i)
             if len(done) == 1 or aimed and (nearer(goal, far[i], far[end], rules) if rules.nearest_end else far[i] < far[end]):
                 end = i
             for j in self.polys[i].neighbors:
@@ -614,8 +649,13 @@ class ObstacleCarver:
         if not verts or not finite(*verts):
             return False
         if kind == "circle":
-            near = all(min(v[k] for v in verts) - a[k] < b and a[k] - max(v[k] for v in verts) < b for k in (0, 1))
-            return b > 0.0 and near and gap2(a, nearest_on_polygon(a, verts, rules), e) < e(b * b)
+            if not (b > 0.0 and finite(a)):
+                return False
+            if holds(verts, a, rules) or b == inf:
+                return True
+            if not rules.exact_places:
+                return gap2(a, place_on_polygon(a, verts, rules).at, e) < e(b * b)
+            return any(gap2_exact(a, place_on_segment(a, u, v)) < Fraction(b) ** 2 for u, v in zip(verts, verts[1:] + verts[:1]))
         return _box_blocks(a, b, verts, rules)
 
 

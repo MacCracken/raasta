@@ -48,7 +48,7 @@ One bundle, `dist/raasta.cyr`; and `dist/raasta-parallel.cyr`, the same with `pa
 | `crowd` | Crowd simulation — density-aware movement on top of RVO |
 | `agent` | Navigation agent — position, velocity, path following, obstacle avoidance |
 | `follow` | Path follower — waypoint progression with seek/arrive |
-| `hpa` | Hierarchical pathfinding — HPA* with cluster graph + cached intra-cluster paths; every grid search confined to one cluster |
+| `hpa` | Hierarchical pathfinding — HPA* with cluster graph + cached intra-cluster paths; every grid search confined to one cluster while the graph is up to date |
 | `incremental` | Time-sliced A* — spread pathfinding across frames |
 | `batch` | Request batching — priority queue with per-frame budget |
 | `dstar` | D* Lite — incremental replanning for dynamic environments |

@@ -4,8 +4,8 @@
 # The ground is one or two floors, one over the other, that go up and down along one axis and are level along the other,
 # in lanes: level tiles, ramps and walls, whose corners are whole numbers, scaled by a power of two. So whole numbers
 # judge exactly what a point is on, how far from it, and how high the ground is; the cheapest way to every tile is
-# worked out by going over all of them until nothing changes. What was damaged is refused or read, and memory that runs
-# out changes nothing. Values are parity.tcyr's.
+# worked out by going over all of them until nothing changes. A polygon that runs there and back has nothing on it. What
+# was damaged is refused or read, and memory that runs out changes nothing. Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -416,6 +416,43 @@ fn random(): i64 {
     return expect(0, "a random point is on a tile");
 }
 
+# Makes the other mesh a polygon that runs from corner to corner and back the same way, and asks for what is on it:
+# nothing is, for it has no area, though the areas of its triangles have a sum.
+fn folded(): i64 {
+    var points: i64[32];
+    var m = 3 + below(4);
+    for (var k = 0; k < m; k += 1) {
+        var c: *HVec3f = _raasta_vec3_at(&points + 12 * k);
+        c.x = f64_from(below(20000) - 10000) * 0.001;
+        c.y = f64_from(below(20000) - 10000) * 0.001;
+        c.z = f64_from(below(20000) - 10000) * 0.001;
+    }
+    for (var k = m; k < 2 * m - 2; k += 1) {
+        *_raasta_vec3_at(&points + 12 * k) = *_raasta_vec3_at(&points + 12 * (2 * m - 2 - k));
+    }
+    var p: RaastaNavPoly3D;
+    raasta_nav_poly_3d_init(&p, 0);
+    raasta_nav_mesh_3d_new(other);
+    var e = raasta_nav_poly_3d_set(&p, &points, 2 * m - 2, 0, 0) | raasta_nav_mesh_3d_add_poly(other, &p, 0);
+    expect(e == RAASTA_ERR_NONE, "a way there and back");
+    var q: HVec3f;
+    raasta_nav_poly_3d_normal(&p, &q);
+    var x: f64 = q.x;
+    var y: f64 = q.y;
+    var z: f64 = q.z;
+    expect(x == 0.0 && y == 0.0 && z == 0.0, "... has no direction");
+    var half: f32 = 0.5;
+    expect(raasta_nav_mesh_3d_random_point(other, half, half, half, &q) == 0, "... and no random point");
+    for (var k = 0; k < 3; k += 1) {
+        q = *_raasta_vec3_at(&points + 12 * k);
+        if (k == 2) { put(&q, below(99) - 49, below(99) - 49, below(99) - 49); }
+        var some = raasta_nav_mesh_3d_find_poly_at(other, &q) + 1;
+        expect(some + raasta_nav_poly_3d_contains_point_projected(&p, &q) == 0, "... and nothing on it");
+    }
+    raasta_nav_poly_3d_drop(&p);
+    return 0;
+}
+
 # How far (x, y, z), counted in halves, is from the middle of the tile k.
 fn far(k, x, y, z): f64 {
     var a: f64 = f64_from(x - x0[k] - x1[k]) * scale * 0.5;
@@ -676,6 +713,7 @@ fn main(): i64 {
             search();
         }
         files();
+        folded();
     }
     raasta_nav_mesh_3d_drop(mesh);
     raasta_nav_mesh_3d_drop(other);

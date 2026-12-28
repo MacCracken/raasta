@@ -5,7 +5,9 @@
 # Everything is reckoned from the agent, never by way of the world: a target is where it is from the agent. So an answer
 # does not depend on where the map lies (ADR 005 row 84). Formulas run in f64, and each answer is rounded once.
 #
-# A speed or a force that is a NaN gives a NaN. What is not finite otherwise has no direction, and gives no velocity.
+# A place or a velocity that is not finite has no direction, and gives no velocity. Only raasta_wander does not ask for
+# the place, and takes a velocity that is a NaN for standing still. A greatest speed and a force have to be finite: with
+# one that is not, each part of the answer may be infinite, a NaN or 0.
 
 # ── records ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 

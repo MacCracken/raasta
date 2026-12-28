@@ -13,12 +13,15 @@
 # One search. For each cell, by the grid's index, `cost` has what the way to the goal costs, an f64, or infinity where
 # none is known, and `ahead` the same as its neighbours have it now: the least of a step to one of them and that one's
 # `cost`. Where the two differ the cell has an entry in `queue`, a heap of RaastaDStarNode; an entry whose cell has been
-# settled since is passed over. `moved` grows with the way the start has made, so that entries from before still are
-# in order, and `least` is the grid's least cost that they were made with.
+# settled since is passed over. A cell can have several, and an early stop leaves those that lie past the start: when a
+# change finds more than two for each cell of the grid and 64 besides, the queue is made anew with one for each cell
+# that needs it. `moved` grows with the way the start has made, so that entries from before still are in order. `least`
+# is the grid's least cost as the estimates have it: no entry was made with a higher one. It falls with the grid's,
+# and rises again with it when there is something to gain by that (_raasta_dstar_rescale).
 #
 # `by_grid` is 1 once the search has given up: a step was so short beside the cost of the way that the sum did not grow,
-# and cells can then hold each other's costs up where no way leads to the goal. The grid's A* answers from there on
-# (E14).
+# or that its cells came out of order and were settled over and over. Cells can then hold each other's costs up where no
+# way leads to the goal. The grid's A* answers from there on (E14).
 #
 # Call raasta_dstar_lite_init on a new record before anything else, and raasta_dstar_lite_drop when done with it.
 struct RaastaDStarLite {
@@ -39,8 +42,16 @@ struct RaastaDStarLite {
 struct RaastaDStarNode { key: f64; cost: f64; idx: i64; }
 
 # The early stop looks at entries up to this much past the start's own: far more than the rounding of a key can come to,
-# and far less than any step that matters (G1). An entry that ties with the start's has to be looked at.
+# and far less than any step that matters (G1). An entry that ties with the start's has to be looked at. It is what
+# holds where a way costs more than the next constant allows for.
 const _RAASTA_DSTAR_MARGIN = 1.000000001;                               # lit: 1 + 10⁻⁹
+
+# The part of the estimate that goes into a key. With all of it the key of a cell ties with that of the cell it hangs
+# on, wherever the way there leads towards the start over the cheapest ground. Rounding then puts the one or the other
+# first, and cells that lose their way to the goal are settled over and over. An estimate this much shorter parts the
+# two by 2⁻¹² of the step between them. That is more than rounding can move a cost, as long as no way to the goal costs
+# more than 2⁴¹ times the cheapest step, some 2·10¹². An early stop settles somewhat more cells for it.
+const _RAASTA_DSTAR_SHORT = 0.999755859375;                             # lit: 1 - 2⁻¹²
 
 # How many entries the change of one cell can bring: its own and one for each cell round it.
 const _RAASTA_DSTAR_ENTRIES = 9;
@@ -237,13 +248,13 @@ fn raasta_dstar_lite_new(d: *RaastaDStarLite, g: *RaastaNavGrid, start: *RaastaG
 
 # ── the search ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-# What is left to walk at the least between the cells with index i and j.
+# What is left to walk at the least between the cells with index i and j, and a hair less.
 #must_use
 #inline
 fn _raasta_dstar_estimate(d: *RaastaDStarLite, i, j): f64 {
     var w = d.width;
     var far: f64 = _raasta_octile(_raasta_apart(i % w, j % w), _raasta_apart(i / w, j / w));
-    return far * d.least;
+    return far * d.least * _RAASTA_DSTAR_SHORT;
 }
 
 # Writes the entry that the cell with index i has now to `out`.
@@ -327,10 +338,16 @@ fn _raasta_dstar_room(d: *RaastaDStarLite): i64 {
     return _raasta_buf_reserve(queue, queue.len + _RAASTA_DSTAR_ENTRIES, sizeof(RaastaDStarNode));
 }
 
-# Makes every entry anew when `g` has cheaper ground than they were made for: an estimate must not be too long. Those of
-# settled cells are left out, so there are no more than before.
+# Takes over the least cost of `g`. When it is lower than what the entries were made for, every entry is made anew: an
+# estimate must not be too long. Those of settled cells are left out, so there are no more than before.
+#
+# When it is higher no entry has to change: one that was made with a shorter estimate comes up too early, and is put
+# back then. But without the longer estimate every early stop would go through cells far off the way. Where the start is
+# settled already there is nothing to gain by it, and the lower cost stays: to raise it would only mean that the next
+# fall makes every entry anew.
 fn _raasta_dstar_rescale(d: *RaastaDStarLite, g: *RaastaNavGrid): i64 {
     var now: f64 = g.min_cost;
+    if (now > d.least && (d.queue.len == 0 || _raasta_dstar_arrived(d) == 0)) { d.least = now; }
     if (now >= d.least) { return 0; }
     d.least = now;
     var queue: *RaastaBuf = _raasta_dstar_buf(d, offsetof(RaastaDStarLite, queue));
@@ -346,7 +363,26 @@ fn _raasta_dstar_rescale(d: *RaastaDStarLite, g: *RaastaNavGrid): i64 {
     return 0;
 }
 
-# 1 when the start's cost can no longer change: it is settled, and every entry comes after its own.
+# Makes the queue anew when it has more than two entries for each cell and 64 besides, with one for each cell that is
+# not settled. That needs no memory, and is paid for: more entries came in since the last time than there are cells. It
+# is asked for at each change, which alone unsettles cells. Computing brings entries too, but how many depends on the
+# grid and not on how long the search has been in use: eight for each cell are the most that were seen.
+fn _raasta_dstar_tidy(d: *RaastaDStarLite): i64 {
+    var queue: *RaastaBuf = _raasta_dstar_buf(d, offsetof(RaastaDStarLite, queue));
+    var n = d.cost.len;
+    if (queue.len <= 2 * n + 64) { return 0; }
+    queue.len = 0;
+    for (var i = 0; i < n; i += 1) {
+        if (_raasta_dstar_settled(d, i) == 1) { continue; }
+        var own: RaastaDStarNode;
+        _raasta_dstar_entry(d, i, &own);
+        _raasta_dstar_push(queue, &own);
+    }
+    return 0;
+}
+
+# 1 when the start's cost can no longer change: it is settled, and every entry comes after its own. The queue must have
+# an entry.
 #must_use
 fn _raasta_dstar_arrived(d: *RaastaDStarLite): i64 {
     if (_raasta_dstar_settled(d, d.start) == 0) { return 0; }
@@ -367,8 +403,8 @@ fn _raasta_dstar_run(d: *RaastaDStarLite, g: *RaastaNavGrid, lazy, err: *RaastaE
     _raasta_nav_grid_all(&view, &all);
     var queue: *RaastaBuf = _raasta_dstar_buf(d, offsetof(RaastaDStarLite, queue));
     _raasta_dstar_rescale(d, &view);
-    # A cell is settled twice at the most, once dearer and once cheaper. The limit is far past that: a net for rounding
-    # that no search has been seen to need, and the grid's A* is under it.
+    # A cell is settled twice at the most, once dearer and once cheaper, while the keys are in order. The limit is far
+    # past that: a net for ways that cost more than _RAASTA_DSTAR_SHORT allows for, and the grid's A* is under it.
     var left = 4 * d.cost.len + 64;
     while (queue.len > 0 && d.by_grid == 0) {
         if (lazy == 1 && _raasta_dstar_arrived(d) == 1) { break; }
@@ -441,6 +477,7 @@ fn raasta_dstar_lite_update_cell(d: *RaastaDStarLite, g: *RaastaNavGrid, pos: *R
     var e = _raasta_dstar_ground(d, g, &view, err);
     var i = _raasta_dstar_index(d, pos);
     if (e != RAASTA_ERR_NONE || i < 0 || d.by_grid == 1) { return e; }
+    _raasta_dstar_tidy(d);
     e = _raasta_dstar_room(d);
     if (e != RAASTA_ERR_NONE) { return _raasta_dstar_end(e, err); }
     var all: RaastaCells;
@@ -517,8 +554,9 @@ fn _raasta_dstar_by_grid(d: *RaastaDStarLite, g: *RaastaNavGrid, path: *RaastaBu
 # a cheapest path.
 #
 # RAASTA_ERR_INVALID_PARAMETER when `g` has other sides than the grid that `d` was made for. It needs memory only once
-# `d` has given up because of a cell whose cost is some 10¹⁵ times another's; then it searches the grid at each call.
-# After any error `out` and `found` are as they were.
+# `d` has given up; then it searches the grid at each call. That takes a way to the goal which costs more than some
+# 2·10¹² times the cheapest step, such as one over a hundred cells of cost 10¹¹ beside ground of 1. After any error
+# `out` and `found` are as they were.
 #must_use
 fn raasta_dstar_lite_next_step(d: *RaastaDStarLite, g: *RaastaNavGrid, out: *RaastaGridPos, found,
   err: *RaastaError): i64 {

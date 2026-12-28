@@ -27,7 +27,7 @@ const _RAASTA_SNAP = 0.0001;
 # The greatest f32.
 const _RAASTA_F32_MAX = 340282346638528860000000000000000000000.0;
 
-# 2⁻⁴⁸ of a velocity: what a half-plane may seem to be broken by.
+# 2⁻⁴⁸ of a velocity: what a half-plane may seem to be broken by, and equal normals to differ by.
 const _RAASTA_SPEED_NOISE = 0.000000000000003552713678800501;
 
 # 2⁻³⁰ of a velocity: a least violation is not told from one this near.

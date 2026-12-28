@@ -1,10 +1,11 @@
 # mesh_carve.fcyr — random obstacles over random meshes, under `cyrius fuzz --poison=ab --bounds`.
 #
-# A mesh is a board of squares, some of them cut to a triangle, with whole numbers for corners, scaled by a power of
-# two. Obstacles have whole numbers too, so the harness judges in whole numbers, exactly: a rectangle overlaps a polygon
-# when no side of either has them on its two sides, and a disc when its middle is inside or a side is nearer to it than
-# its radius. A path round the obstacles is the one that a filter without the blocked polygons finds, and there is one
-# when a walk from square to square gets there. Memory that runs out changes nothing. Values are parity.tcyr's.
+# A mesh is a board of squares, some of them cut to a triangle or to a slanted one inside them, with whole numbers for
+# corners, scaled by a power of two. Obstacles have whole numbers too, so the harness judges in whole numbers, exactly:
+# a rectangle overlaps a polygon when no side of either has them on its two sides, and a disc when its middle is inside
+# or a side is nearer to it than its radius. A path round the obstacles is the one that a filter without the blocked
+# polygons finds, and there is one when a walk from square to square gets there. Memory that runs out changes nothing.
+# Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -115,6 +116,15 @@ fn board(): i64 {
             c = c + 1;
         }
         sides[k] = c;
+        if (below(3) == 0) {                               # a corner somewhere on each side of the square
+            for (var i = 0; i < 4; i += 1) {
+                var on = 1 + below(7);
+                xs[4 * k + i] = x + 8 * (i == 1) + on * (i % 2 == 0);
+                ys[4 * k + i] = y + 8 * (i == 2) + on * (i % 2 == 1);
+            }
+            sides[k] = 4;
+            c = 4;
+        }
         var turn = below(4) == 0;
         for (var i = 0; i < c; i += 1) {
             var at = i;
@@ -214,6 +224,21 @@ fn covered(k): i64 {
     return 0;
 }
 
+# The radius of a disc about (x, y) that touches the line of a side of some polygon, or 0 when it is no whole number.
+fn touching(x, y): i64 {
+    var k = below(n);
+    var i = below(sides[k]);
+    var a = 4 * k + i;
+    var b = 4 * k + (i + 1) % sides[k];
+    var dx = xs[b] - xs[a];
+    var dy = ys[b] - ys[a];
+    var off = side(k, i, x, y);
+    for (var r = 1; r < 60; r += 1) {
+        if (r * r * (dx * dx + dy * dy) == off * off) { return r; }
+    }
+    return 0;
+}
+
 # Adds an obstacle, at times with too little memory at first.
 fn add(): i64 {
     if (there == THINGS) { return 0; }
@@ -228,6 +253,7 @@ fn add(): i64 {
     put(&lo, a1[t], b1[t]);
     if (disc[t] == 1) {
         a2[t] = below(12) - 1;
+        if (below(2) == 0) { a2[t] = touching(a1[t], b1[t]); }
         var r: f32 = f64_from(a2[t]) * scale;
         raasta_carve_shape_circle(&s, &lo, r);
     } else {
@@ -236,7 +262,7 @@ fn add(): i64 {
         put(&hi, a2[t], b2[t]);
         raasta_carve_shape_rect(&s, &lo, &hi);
     }
-    if (below(4) == 0) { fl_fail_after(below(3)); }
+    if (below(4) == 0) { fl_fail_after(below(5)); }
     var e = raasta_obstacle_carver_add_obstacle(carver, mesh, &s, &id, 0);
     fl_fail_after(0 - 1);
     if (e == RAASTA_ERR_OUT_OF_MEMORY) {
@@ -259,7 +285,7 @@ fn take(): i64 {
     var id = 1000000 + below(9);
     var t = below(there + 1);
     if (t < there) { id = ids[t]; }
-    if (below(4) == 0) { fl_fail_after(below(2)); }
+    if (below(4) == 0) { fl_fail_after(below(4)); }
     var e = raasta_obstacle_carver_remove_obstacle(carver, mesh, id, &removed, 0);
     fl_fail_after(0 - 1);
     if (e == RAASTA_ERR_OUT_OF_MEMORY) {
@@ -330,24 +356,27 @@ fn walk(i, j): i64 {
     return seen[j];
 }
 
+# Puts the middle of the first three corners of the polygon k at p, which is inside it.
+fn inside(p: *HVec2f, k): i64 {
+    var x = 0;
+    var y = 0;
+    for (var i = 0; i < 3; i += 1) {
+        x = x + xs[4 * k + i];
+        y = y + ys[4 * k + i];
+    }
+    p.x = f64_from(x) / 3.0 * scale;
+    p.y = f64_from(y) / 3.0 * scale;
+    return 0;
+}
+
 # Looks for a path from the inside of a polygon to that of another.
 fn search(): i64 {
     var a: HVec2f;
     var b: HVec2f;
     var i = below(n);
     var j = below(n);
-    var x = 0;
-    var y = 0;
-    var u = 0;
-    var v = 0;
-    for (var k = 0; k < 3; k += 1) {                       # the middle of three corners is inside
-        x = x + xs[4 * i + k];
-        y = y + ys[4 * i + k];
-        u = u + xs[4 * j + k];
-        v = v + ys[4 * j + k];
-    }
-    put(&a, x / 3, y / 3);
-    put(&b, u / 3, v / 3);
+    inside(&a, i);
+    inside(&b, j);
     if (below(4) == 0) { fl_fail_after(below(4)); }
     var e = raasta_nav_mesh_find_path_carved(mesh, &a, &b, carver, &path, 0);
     fl_fail_after(0 - 1);
@@ -416,7 +445,7 @@ fn main(): i64 {
         board();
         raasta_obstacle_carver_new(carver);
         there = 0;
-        for (var k = 2 + below(6); k > 0; k -= 1) {
+        for (var k = 2 + below(6 + 30 * (i % 16 == 0)); k > 0; k -= 1) {               # now and then many obstacles
             if (below(3) == 0) { take(); } else { add(); }
             judge(carver);
             search();

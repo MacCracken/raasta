@@ -6,6 +6,10 @@
 # however thin it is, and an agent of that radius can stand anywhere on the mesh. A square is taken smaller by a 10⁻⁴th
 # of a cell on every side, so that what only touches it does not count, though its f32s are off by a hair (row 93).
 #
+# A wall that is no thicker than that and lies along a line of the grid reaches into neither of the two rows beside it.
+# Where the cells on both sides of it are clear otherwise it closes the two, so that no path goes through it. Where one
+# of them is not, as along the boundary or beside a box, the wall takes nothing from the other.
+#
 # All is reckoned in f64 from that least corner, where the numbers are small.
 
 # ── colliders ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -24,7 +28,8 @@ const _RAASTA_COLLIDER_SHAPE_COUNT = 3;
 
 # The shape of a collider. `kind` is a RAASTA_COLLIDER_SHAPE_*: a circle has `center` and `radius`; a box its least
 # corner `min` and its greatest `max`; and a polygon `vertices`, an HVec2f for each corner, in order and of either
-# winding. Two corners are a wall, and one is a post.
+# winding. Two corners are a wall, and one is a post, which for an agent without a radius blocks the cell that it stands
+# in, and none when it stands on a side of one: there is a way round it on either hand.
 #
 # Call raasta_collider_shape_init on a new record before anything else, and raasta_collider_shape_drop when done with
 # it. raasta_collider_shape_circle, raasta_collider_shape_aabb and raasta_collider_shape_convex_poly make it a shape.
@@ -146,9 +151,14 @@ fn raasta_collider_nav_config_default(c: *RaastaColliderNavConfig): i64 {
 
 # ── cells clear of colliders ────────────────────────────────────────────────────────────────────────────────────────
 
-# The cells that are being closed: a u32 for each of `width` by `height` at `ids`, _RAASTA_CELL_OPEN or 0. A cell's
-# square, as it is asked about, is smaller than `size` by `off` on every side.
-struct RaastaClearing { ids; width; height; size: f64; off: f64; }
+# What is held for a cell that is clear but for a wall between it and the one beside it, until all colliders were asked.
+const _RAASTA_CELL_WALLED = 4294967294;
+
+# The cells that are being closed: a u32 for each of `width` by `height` at `ids`, _RAASTA_CELL_OPEN, 0 or
+# _RAASTA_CELL_WALLED. A cell's square, as it is asked about, is smaller than `size` by `off` on every side. With
+# `between` at 1 no cell is closed: colliders are asked for the walls between two cells, and `walled` is 1 when there
+# was one.
+struct RaastaClearing { ids; width; height; size: f64; off: f64; between; walled; }
 
 # A point, from the grid's least corner on.
 struct RaastaClearPoint { x: f64; y: f64; }
@@ -183,9 +193,72 @@ fn _raasta_clear_span(low: f64, high: f64, size: f64, count): (i64, i64) {
     return (first, end);
 }
 
+# The end of the run that begins at the place `from` of the `n` f64s at `list`: of numbers that do not fall, or of ones
+# that do, which are turned round first.
+fn _raasta_clear_run(list, n, from): i64 {
+    var end = from + 1;
+    if (end >= n) { return n; }
+    var last: f64 = load64(list + 8 * from);
+    var next: f64 = load64(list + 8 * end);
+    var falls = next < last;
+    while ((next < last) == falls) {
+        last = next;
+        end = end + 1;
+        if (end == n) { break; }
+        next = load64(list + 8 * end);
+    }
+    if (falls == 0) { return end; }
+    var j = end - 1;
+    for (var i = from; i < j; i += 1) {
+        var held = load64(list + 8 * i);
+        store64(list + 8 * i, load64(list + 8 * j));
+        store64(list + 8 * j, held);
+        j = j - 1;
+    }
+    return end;
+}
+
+# Puts the `n` f64s at `list` in order, the least first, with room for as many at `spare`. It merges what is in order
+# already, two runs at a time, so an outline takes as long from right to left as from left to right. Returns which of
+# the two blocks holds them then.
+fn _raasta_clear_sort(list, n, spare): i64 {
+    while (n > 0) {
+        var out = spare;
+        var i = 0;
+        while (i < n) {
+            var i_end = _raasta_clear_run(list, n, i);
+            if (i_end - i == n) { return list; }
+            var j = i_end;
+            var j_end = j;
+            if (j < n) { j_end = _raasta_clear_run(list, n, j); }
+            while (i < i_end || j < j_end) {
+                var second = i == i_end;
+                if (i < i_end && j < j_end) {
+                    var a: f64 = load64(list + 8 * i);
+                    var b: f64 = load64(list + 8 * j);
+                    second = b < a;
+                }
+                if (second == 1) {
+                    store64(out, load64(list + 8 * j));
+                    j = j + 1;
+                } else {
+                    store64(out, load64(list + 8 * i));
+                    i = i + 1;
+                }
+                out = out + 8;
+            }
+            i = j_end;
+        }
+        var held = list;
+        list = spare;
+        spare = held;
+    }
+    return list;
+}
+
 # Opens the cells whose middles are inside the outline of the `n` RaastaClearPoint records at `points`, and closes the
-# rest. `cuts` is the address of room for an f64 for each corner: where the sides cross the middle of a row, in order.
-fn _raasta_clear_inside(c: *RaastaClearing, points, n, cuts): i64 {
+# rest. `room` is the address of room for two f64s for each corner: where the sides cross the middle of a row, in order.
+fn _raasta_clear_inside(c: *RaastaClearing, points, n, room): i64 {
     for (var y = 0; y < c.height; y += 1) {
         var low: f64 = _raasta_clear_low(c, y);
         var high: f64 = _raasta_clear_high(c, y);
@@ -196,18 +269,12 @@ fn _raasta_clear_inside(c: *RaastaClearing, points, n, cuts): i64 {
             var a: *RaastaClearPoint = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
             if ((a.y > at) != (before.y > at)) {
                 var cut: f64 = (before.x - a.x) * (at - a.y) / (before.y - a.y) + a.x;
-                var i = many;
-                while (i > 0) {
-                    var held: f64 = load64(cuts + 8 * i - 8);
-                    if (held <= cut) { break; }
-                    store64(cuts + 8 * i, load64(cuts + 8 * i - 8));
-                    i = i - 1;
-                }
-                store64(cuts + 8 * i, load64(&cut));
+                store64(room + 8 * many, load64(&cut));
                 many = many + 1;
             }
             before = a;
         }
+        var cuts = _raasta_clear_sort(room, many, room + 8 * n);
         var row = c.ids + 4 * y * c.width;
         var passed = 0;                        # the sides that lie to the left
         for (var x = 0; x < c.width; x += 1) {
@@ -324,9 +391,78 @@ fn _raasta_clear_near(points, n, lx: f64, ly: f64, hx: f64, hy: f64, reach2: f64
     return 0;
 }
 
-# Closes the cells that come nearer than `reach` to a collider of the kind `kind`. Its `n` points are at `points`: a
-# circle's middle, a box's least and greatest corner, or the corners of a polygon.
+# Marks the pairs of clear cells between which a segment runs: a part of it is in the gap that their two squares leave
+# between them. The lines of the grid are those between two rows, or with `turned` at 1 between two columns, and the
+# segment goes from `from` to `to` along them, and from `low` to `high` across them.
+fn _raasta_clear_gaps(c: *RaastaClearing, from: f64, low: f64, to: f64, high: f64, turned): i64 {
+    if (low > high) {                          # it is followed from its lower end
+        var end: f64 = from;
+        from = to;
+        to = end;
+        end = low;
+        low = high;
+        high = end;
+    }
+    var along = c.width;
+    var across = c.height;
+    var step = 4;                              # from a cell to the next one along the line, and to the one beyond it
+    var over = 4 * c.width;
+    if (turned == 1) {
+        along = c.height;
+        across = c.width;
+        step = over;
+        over = 4;
+    }
+    var y0, y1 = _raasta_clear_span(low, high, c.size, across);
+    for (var y = y0; y < y1 && y + 1 < across; y += 1) {
+        var under: f64 = _raasta_clear_high(c, y);
+        var above: f64 = _raasta_clear_low(c, y + 1);
+        if (high < under || low > above) { continue; }
+        var p: f64 = from;
+        var q: f64 = to;
+        if (low < under) { p = from + (to - from) * ((under - low) / (high - low)); }
+        if (high > above) { q = from + (to - from) * ((above - low) / (high - low)); }
+        var first: f64 = _raasta_min(p, q);
+        var last: f64 = _raasta_max(p, q);
+        var x0, x1 = _raasta_clear_span(first, last, c.size, along);
+        for (var x = x0; x < x1; x += 1) {
+            if (last < _raasta_clear_low(c, x) || first > _raasta_clear_high(c, x)) { continue; }
+            var cell = c.ids + y * over + x * step;
+            if (load32(cell) == 0 || load32(cell + over) == 0) { continue; }
+            store32(cell, _RAASTA_CELL_WALLED);
+            store32(cell + over, _RAASTA_CELL_WALLED);
+            c.walled = 1;
+        }
+    }
+    return 0;
+}
+
+# Marks the pairs of clear cells between which a collider lies, given as to _raasta_clear_shape. A polygon is looked at
+# side by side, and of a box that is thin enough to lie in a gap the segment from corner to corner does for all of it.
+# What has no length, as a circle's middle, is a post and no wall.
+fn _raasta_clear_walls(c: *RaastaClearing, kind, points, n): i64 {
+    var gap: f64 = 2.0 * c.off;                # lit: from one square to the next
+    var b: *RaastaClearPoint = _raasta_clear_at(points + (n - 1) * sizeof(RaastaClearPoint));
+    for (var k = 0; k < n; k += 1) {
+        var a: *RaastaClearPoint = b;
+        b = _raasta_clear_at(points + k * sizeof(RaastaClearPoint));
+        if (a.x == b.x && a.y == b.y) { continue; }
+        var flat = 1;
+        var upright = 1;
+        if (kind == RAASTA_COLLIDER_SHAPE_AABB) {
+            flat = f64_abs(b.y - a.y) <= gap;
+            upright = f64_abs(b.x - a.x) <= gap;
+        }
+        if (flat == 1) { _raasta_clear_gaps(c, a.x, a.y, b.x, b.y, 0); }
+        if (upright == 1) { _raasta_clear_gaps(c, a.y, a.x, b.y, b.x, 1); }
+    }
+    return 0;
+}
+
+# Closes the cells that come nearer than `reach` to a collider of the kind `kind`, or marks those that it lies between.
+# Its `n` points are at `points`: a circle's middle, a box's least and greatest corner, or the corners of a polygon.
 fn _raasta_clear_shape(c: *RaastaClearing, kind, points, n, reach: f64): i64 {
+    if (c.between == 1) { return _raasta_clear_walls(c, kind, points, n); }
     var low: RaastaClearPoint = *_raasta_clear_at(points);
     var high: RaastaClearPoint = low;
     for (var k = 1; k < n; k += 1) {
@@ -446,7 +582,7 @@ fn _raasta_colliders_bake(m: *RaastaNavMesh, boundary, n, colliders, many, confi
     var height = _raasta_cells_across(high_y - low_y, size);
     if (width == 0 || height == 0 || _raasta_cells_fit(width, height) == 0) { return RAASTA_ERR_NONE; }
     var cells = width * height;
-    var e = _raasta_buf_reserve(points, corners, sizeof(RaastaClearPoint) + 8);
+    var e = _raasta_buf_reserve(points, corners, sizeof(RaastaClearPoint) + 16);
     if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(ids, cells, 4); }
     if (e == RAASTA_ERR_NONE) { e = _raasta_buf_reserve(list, cells, 4); }
     if (e != RAASTA_ERR_NONE) { return e; }
@@ -456,6 +592,8 @@ fn _raasta_colliders_bake(m: *RaastaNavMesh, boundary, n, colliders, many, confi
     c.height = height;
     c.size = size;
     c.off = _RAASTA_SNAP * size;
+    c.between = 0;
+    c.walled = 0;
     for (var k = 0; k < n; k += 1) {
         _raasta_clear_point(points.ptr, k, _raasta_vec2_at(boundary + k * sizeof(HVec2f)), low_x, low_y);
     }
@@ -464,6 +602,14 @@ fn _raasta_colliders_bake(m: *RaastaNavMesh, boundary, n, colliders, many, confi
     for (var k = 0; k < many; k += 1) {
         var s: *RaastaColliderShape = _raasta_collider_at(colliders + k * sizeof(RaastaColliderShape));
         _raasta_clear_collider(&c, s, padding, low_x, low_y, points.ptr);
+    }
+    c.between = 1;
+    for (var k = 0; k < many && padding < c.off; k += 1) {                  # what is grown by more is in a square
+        var s: *RaastaColliderShape = _raasta_collider_at(colliders + k * sizeof(RaastaColliderShape));
+        _raasta_clear_collider(&c, s, padding, low_x, low_y, points.ptr);
+    }
+    for (var i = 0; i < cells && c.walled == 1; i += 1) {
+        if (load32(c.ids + 4 * i) == _RAASTA_CELL_WALLED) { store32(c.ids + 4 * i, 0); }
     }
     var map: RaastaCellMap;
     map.width = width;

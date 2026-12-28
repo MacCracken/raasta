@@ -37,10 +37,12 @@ struct RaastaCellRect { x0: i32; x1: i32; y0: i32; y1: i32; left: i32; right: i3
 #inline
 fn _raasta_cell_rect_at(p): *RaastaCellRect { return p; }
 
-# How many cells of `size` cover `extent`: 0 for one that is a NaN or not above 0, and 2⁶² for more than that.
+# How many cells of `size` cover `extent`, but for less than a 10⁻⁴th of one: 7 are ten cells of 0.7, though the f32 of
+# that is a hair less. It is 0 for a NaN and for no more than that, and 2⁶² for more cells than 2⁶².
 #must_use
 fn _raasta_cells_across(extent: f64, size: f64): i64 {
     var k: f64 = extent / size;
+    k = k - _RAASTA_SNAP;
     if ((k > 0.0) == 0) { return 0; }                                       # lit: above 0
     if (k >= 4611686018427387904.0) { return 4611686018427387904; }         # lit: 2⁶²
     return f64_to(f64_ceil(k));

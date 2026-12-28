@@ -4,7 +4,8 @@
 # Each path starts and ends where it should and makes only steps that may be made. A*, the fringe search, the one
 # from both ends, jump points, a query that is kept and the one in a rectangle cost as little as any way can; the
 # weighted one at most its weight times that; and the partial one ends at the goal, or at the cell in reach nearest
-# to it. There is a path exactly when there is a way, which is what the components say too. Memory that runs out
+# to it, and of cells as near at the cheapest to reach, be the goal as far off as a cell can be and the costs all but
+# the same. There is a path exactly when there is a way, which is what the components say too. Memory that runs out
 # leaves a path as it was. A jump goes where 1.1.0's own words for it say. Values are parity.tcyr's.
 
 include "src/constants.cyr"
@@ -148,6 +149,68 @@ fn searches(g: *RaastaNavGrid, starve): i64 {
     return 0;
 }
 
+# 1 when the cell (x, y) is nearer to `b`, by the distance A* estimates with, than the cell (px, py): the sign of
+# m + n·√2 for two whole numbers, which are small however far `b` is.
+fn is_nearer(g: *RaastaNavGrid, x, y, px, py, b: *RaastaGridPos): i64 {
+    var dx = _raasta_apart(x, b.x);
+    var dy = _raasta_apart(y, b.y);
+    var ex = _raasta_apart(px, b.x);
+    var ey = _raasta_apart(py, b.y);
+    if (g.allow_diagonal == 0) { return dx + dy < ex + ey; }
+    var least = dx;
+    if (dy < dx) { least = dy; }
+    var other = ex;
+    if (ey < ex) { other = ey; }
+    var n = least - other;                                  # diagonal steps, and what is left of the longer way
+    var m = dx + dy - ex - ey - 2 * n;
+    if (m <= 0 && n <= 0) { return m < 0 || n < 0; }
+    if (m >= 0 && n >= 0) { return 0; }
+    if (m < 0) { return m * m > 2 * n * n; }
+    return m * m < 2 * n * n;
+}
+
+# The partial path to a goal off the grid, near it or as far as a cell can be, over costs that differ by some 10⁻⁷.
+fn far_goal(g: *RaastaNavGrid): i64 {
+    var a: RaastaGridPos;
+    var b: RaastaGridPos;
+    var path: RaastaBuf;
+    var most = 1 + below(40);
+    for (var i = 0; i < g.width * g.height; i += 1) {
+        raasta_nav_grid_set_cost(g, i % g.width, i / g.width, 1.0 + f64_from(below(most)) / 8388608.0);
+    }
+    a.x = below(g.width);
+    a.y = below(g.height);
+    if (raasta_nav_grid_is_walkable(g, a.x, a.y) == 0) { return 0; }
+    var off = 1 + below(30);
+    if (below(3) > 0) { off = 2147483600 + below(20); }
+    b.x = below(2) * (g.width - 1 + 2 * off) - off;
+    b.y = below(2) * (g.height - 1 + 2 * off) - off;
+    var beside = below(4);
+    if (beside == 0) { b.x = below(g.width); }
+    if (beside == 1) { b.y = below(g.height); }
+    raasta_buf_init(&path, 0);
+    expect(raasta_nav_grid_find_path_partial(g, &a, &b, &path, 0) == RAASTA_ERR_NONE && path.len > 0, "a partial path");
+    walk_costs(g, a.x, a.y, 0, 0, g.width - 1, g.height - 1);
+    var end: RaastaGridPos = *walk_at(&path, path.len - 1);
+    var its: f64 = walk_cost[end.y * g.width + end.x];
+    var nearer = 0;
+    var first = 0;
+    for (var i = 0; i < g.width * g.height; i += 1) {
+        var c: f64 = walk_cost[i];
+        if (f64_is_finite(c) == 0) { continue; }
+        nearer = nearer + is_nearer(g, i % g.width, i / g.width, end.x, end.y, &b);
+        # Cells as near have the same estimate, so A* closes the cheapest of them first.
+        if (c >= its || walk_same(c, its) == 1) { continue; }
+        if (is_nearer(g, end.x, end.y, i % g.width, i / g.width, &b) == 0) { first = first + 1; }
+    }
+    expect(nearer == 0, "a partial path to a far goal ends as near as one can");
+    expect(first == 0, "... and where that is cheapest to reach");
+    var price: f64 = walk_price(g, &path, &a, &end);
+    expect(walk_same(price, its), "... by a cheapest way");
+    raasta_buf_drop(&path);
+    return 0;
+}
+
 # The numbers of the components: two cells have the same one exactly when a way leads from one to the other, for which
 # one start is tried.
 fn components(g: *RaastaNavGrid): i64 {
@@ -288,6 +351,7 @@ fn main(): i64 {
         components(&g);
         if (i % 4 == 0) { jumps(&g); }
         rectangle(&g, &q, (i >> 1) & 1);
+        far_goal(&g);
         raasta_nav_grid_drop(&g);
     }
     _raasta_search_drop(&q);

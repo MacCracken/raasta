@@ -235,6 +235,10 @@ fn runs() {
 fn limits() {
     test_group("how many cells");
     assert(_raasta_cells_across(10.0, 1.0) == 10 && _raasta_cells_across(10.1, 1.0) == 11, "a part of one is one");
+    var tenths: f32 = 0.7;                     # a hair less than that
+    var size: f64 = tenths;
+    assert(_raasta_cells_across(7.0, size) == 10 && _raasta_cells_across(7.001, size) == 11, "a hair of one is none");
+    assert(_raasta_cells_across(0.00009, 1.0) == 0 && _raasta_cells_across(0.00011, 1.0) == 1, "... also by itself");
     assert(_raasta_cells_across(0.0, 1.0) == 0 && _raasta_cells_across(-3.0, 1.0) == 0, "none of nothing");
     assert_eq(_raasta_cells_across(F64_NAN, 1.0), 0, "... nor of what is no number");
     assert(_raasta_cells_across(F64_INFINITY, 1.0) > _RAASTA_CELLS_MAX, "too many without end");

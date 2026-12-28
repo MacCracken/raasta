@@ -2,7 +2,7 @@
 the search inside a rectangle, and flow fields (grid.rs).
 
 The values are the model's (model/grid.py), which `sweep.py --only grid/` holds to the truth: `least_paths`, `larger_maps`, `long_walks`,
-`degenerate`, `rectangles` for `RectSearch`, `least_paths` and `long_walks` for flow fields, and `sight`, `any_angle` and `weighted_legs` for the any-angle searches. Maps where every cell costs 1 and steps may be diagonal are few among those of the other
+`far_goals`, `far_ties`, `degenerate`, `rectangles` for `RectSearch`, `least_paths` and `long_walks` for flow fields, and `sight`, `any_angle`, `weighted_legs` and `straight_ways` for the any-angle searches. Maps where every cell costs 1 and steps may be diagonal are few among those of the other
 searches, and jump points need them, so they have maps of their own. A row starts with its map: the sides; the cells row by row, `#` closed and `.` open; the
 costs row by row, `.` for 1 and else a letter, or no text at all where every cell costs 1; how many letters there are, and the cost of
 each from `a` on; and whether steps may be diagonal. The ends of the path follow, and what else the search is given.
@@ -243,6 +243,78 @@ def any_angles(m, rng, found):
             m.row(f"NavGrid::{name}", "S", map_tokens(g) + cells(a, b), [path_token(getattr(g, name)(a, b))])
 
 
+def one_legs(m, rng):
+    """Goals in sight over ground as cheap as any: a leg along a row or a diagonal costs what the steps do, and it takes the leg, however
+    either sum is rounded. Beside one dear cell in a corner, where every cell costs the same but not 1, and along rows of any costs."""
+    maps = []
+    for n, price, far in ((12, 1.0, (4, 5, 11)), (40, 1.0, (25, 27, 39)), (20, 3.0, (4, 13, 19)), (20, M.f32(.1), (7, 19))):
+        g = open_map(n, n)
+        g.set_cost_rect(0, 0, n - 1, n - 1, price)
+        g.set_cost(n - 1, 0, 5.0)
+        maps += [(g, (0, 0), (k, k)) for k in far] + [(g, (0, n - 1), (n - 2, n - 2)), (g, (n - 2, 1), (0, n - 1))]
+    for k in range(24):
+        n = rng.randint(9, 40)
+        g = open_map(*((n, 1) if k % 2 else (1, n)))
+        few = [M.f32(rng.uniform(.1, 10)) for _ in range(rng.choice((1, 4, 12)))]
+        for i in range(n):
+            g.set_cost(*g.cell(i), rng.choice(few))
+        maps += [(g, g.cell(0), g.cell(n - 1)), (g, g.cell(n - 1), g.cell(rng.randrange(n - 1)))]
+    # Closed cells beside the way: the goal is in sight, and the path is not always the leg to it. Then dear ground, where a cell is reached
+    # from the one beside the leg's start, and what it cost says nothing of the leg.
+    for rows, a, b in (((".....", "....#", ".....", "..#..", *5 * (".....",)), (0, 8), (2, 0)),
+                       ((".#.......", *5 * (".........",), "....#....", *3 * (".........",), "....#...."), (4, 9), (6, 2)),
+                       (("i#ii", ".#ii", "#i.."), (1, 2), (3, 0)), ((".#i.", "ii.i", "iiii", "i.ii"), (0, 3), (1, 1)),
+                       (("bbee", "ebe#", ".beb"), (3, 0), (2, 2)), (("cc.", "..#", ".cc", "c##"), (2, 0), (2, 2))):
+        maps.append((of_rows(*rows, costs={"b": 2.0, "c": 3.0, "e": 5.0, "i": 9.0}), a, b))
+    for g, a, b in maps:
+        for name in ("find_path_theta", "find_path_lazy_theta"):
+            m.row(f"NavGrid::{name}", "S", map_tokens(g) + cells(a, b), [path_token(getattr(g, name)(a, b))])
+
+
+def turned(rows, points, k):
+    """A map as it is drawn, and cells of it, turned or mirrored in one of eight ways."""
+    w, h = len(rows[0]), len(rows)
+    if k & 1:
+        rows, points = rows[::-1], [(x, h - 1 - y) for x, y in points]
+    if k & 2:
+        rows, points = [row[::-1] for row in rows], [(w - 1 - x, y) for x, y in points]
+    if k & 4:
+        rows, points = ["".join(column) for column in zip(*rows)], [(y, x) for x, y in points]
+    return rows, points
+
+
+def far_off(m, rng):
+    """Partial paths to goals off the grid, on each side of it, near and as far as a cell can be, over costs that differ by some 10⁻⁷ or
+    not at all: ones that vanish beside the estimate of so long a way."""
+    more = []
+    for k in range(8):                                          # the goal beyond each corner, and either way to that corner the dearer
+        g, x, y = open_map(2, 2, False), k & 1, k >> 1 & 1
+        g.set_cost(*((x, 1 - y) if k & 4 else (1 - x, y)), M.f32(1.0000004))
+        more.append((g, (1 - x, 1 - y), ((LOW, HIGH)[x], (LOW, HIGH)[y])))
+    for k in range(120):
+        g = open_map(rng.randint(1, 7), rng.randint(1, 7), rng.random() < .5)
+        few = [1.0] if k % 4 == 0 else [M.f32(1 + j * 2.0 ** -23) for j in range(rng.choice((2, 4, 9)))]
+        for i in range(len(g.costs)):
+            g.set_cost(*g.cell(i), rng.choice(few))
+            g.set_walkable(*g.cell(i), rng.random() > (0, .2)[k % 3 == 0])
+        off = rng.choice((1, 2, 5, 9, 10 ** 6, HIGH - 9, HIGH - 9))
+        goal = [rng.choice((-off, n - 1 + off)) for n in (g.width, g.height)]
+        if k % 5 < 2:                                           # beside the grid, and not past a corner of it
+            goal[k % 5] = rng.randrange((g.width, g.height)[k % 5])
+        elif k % 5 == 2:                                        # farther along one axis than along the other
+            goal[k % 2] = rng.choice((-3, (g.width, g.height)[k % 2] + 4))
+        more.append((g, g.cell(rng.randrange(len(g.costs))), tuple(goal)))
+    for k in range(8):                                          # the goal past one side alone, each side twice
+        for rows, a, goal in (((".a.", "..."), (0, 0), (1, HIGH)), (("...", "a.."), (0, 0), (1, HIGH)),   # one way there costs more
+                              (("...a", "...."), (3, 1), (2, LOW + 2)),
+                              ((".......", ".######", ".######", ".######"), (3, 0), (6, HIGH)),         # the nearest cell is not below it
+                              (("a..", ".#."), (1, 0), (1, HIGH))):                                      # two are, and one is cheaper to reach
+            rows, (a, goal) = turned(rows, (a, goal), k)
+            more.append((of_rows(*rows, costs={"a": 1 + 2.0 ** -23}, diagonal="#" in "".join(rows)), a, goal))
+    for g, a, goal in more:
+        m.row("NavGrid::find_path_partial", "S", map_tokens(g) + cells(a, goal), [path_token(g.find_path_partial(a, goal))])
+
+
 def flows(m, rng, found):
     """Each map with the goal it has, then with others: closed cells, cells off the map and cells of infinite cost among them."""
     from sweeps.grid import some_cell
@@ -268,5 +340,7 @@ def emit():
     sights(m, rng)
     legs(m, rng, found)
     any_angles(m, rng, found)
+    one_legs(m, random.Random(2013))
+    far_off(m, random.Random(2014))
     flows(m, random.Random(2012), found)
     return m

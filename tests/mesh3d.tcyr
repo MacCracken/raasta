@@ -726,6 +726,117 @@ fn places() {
     return 0;
 }
 
+# Makes the outline the corners of a way of four points that runs there and back: a ring without area.
+fn there_and_back(): i64 {
+    corners = 0;
+    at(-4.72, 0.8, -2.34);
+    at(1.87, 2.26, -7.82);
+    at(-8.76, 6.07, -4.33);
+    at(-4.78, 8.92, -0.54);
+    at(-8.76, 6.07, -4.33);
+    return at(1.87, 2.26, -7.82);
+}
+
+# 1 when the outline as a polygon has no direction and no point near it or far from it has its foot there, and the mesh
+# of it alone finds none on it and gives none.
+fn is_nothing(): i64 {
+    only();
+    var good = about(1) == RAASTA_ERR_NONE && there(0.0, 0.0, 0.0) == 1;
+    for (var k = 0; k < corners; k += 1) {
+        var c: *HVec3f = _raasta_vec3_at(&outline + 12 * k);
+        var x: f64 = c.x;
+        var y: f64 = c.y;
+        var z: f64 = c.z;
+        good = good && inside(x, y, z) == 0 && inside(x + 50.0, y + 50.0, z - 50.0) == 0;
+        good = good && holder(x, y, z) == -1 && holder(x + 50.0, y + 50.0, z - 50.0) == -1;
+    }
+    point(7.0, 8.0, 9.0);
+    return good && chance(0.5, 0.25, 0.5) == 0 && there(7.0, 8.0, 9.0) == 1;
+}
+
+# Polygons that are folded back on themselves: the areas of their triangles are not theirs.
+fn folded() {
+    test_group("polygons that are folded up");
+    # A quad 2 cm wide, so far out that f32 has one place for two of its corners.
+    corners = 0;
+    at(1000000.0, 0.0, 0.0);
+    at(1000005.06, 0.0, 5.0);
+    at(1000010.0, 0.0, 10.0);
+    at(1000005.04, 0.0, 5.0);
+    assert_eq(is_nothing(), 1, "a thin quad far out has no area, and no random point");
+    # Here the sum of the triangles is not 0 in f64, and would be a direction in which nearly any point is on it.
+    there_and_back();
+    assert_eq(is_nothing(), 1, "nor has a way there and back");
+    about(0);
+    var x: f64 = spot.x;
+    var y: f64 = spot.y;
+    var z: f64 = spot.z;
+    var near = f64_abs(x + 3.88) < 0.00001 && f64_abs(y - 4.396666666666667) < 0.00001;
+    assert(near == 1 && f64_abs(z + 4.53) < 0.00001, "... and its middle is the mean of its corners");
+    # Beside it the ground has all of the random points.
+    slab(20.0, 20.0, 21.0, 21.0, 0.0);
+    assert_eq(add(1, 0, 1.0), RAASTA_ERR_NONE, "a square beside it");
+    var good = 1;
+    for (var k = 0; k <= 16; k += 1) {
+        good = good && chance(f64_from(k) / 16.0, 0.375, 0.5) == 1;
+        good = good && raasta_nav_mesh_3d_find_poly_at(mesh, spot) == 1;
+    }
+    assert_eq(good, 1, "... gets every random point");
+
+    # A square with a side that runs out to 9 and back counts as a square, and so one of its size has half the points.
+    corners = 0;
+    at(0.0, 0.0, 0.0);
+    at(0.0, 0.0, 1.0);
+    at(9.0, 0.0, 1.0);
+    at(1.0, 0.0, 1.0);
+    at(1.0, 0.0, 0.0);
+    only();
+    slab(20.0, 0.0, 21.0, 1.0, 0.0);
+    assert_eq(add(1, 0, 1.0), RAASTA_ERR_NONE, "two squares, one with a spike");
+    var later = 0;
+    for (var k = 0; k < 64; k += 1) {
+        chance((f64_from(k) + 0.5) / 64.0, 0.5, 0.25);
+        x = spot.x;
+        later = later + (x >= 20.0);
+    }
+    assert_eq(later, 32, "... have as many random points each");
+    return 0;
+}
+
+# A polygon with a corner without end, whose sums are not all without end.
+fn nowhere() {
+    test_group("the middle of a polygon that has none");
+    corners = 0;
+    at(1.0, 340000000000000000000000000000000000000.0, 0.0);
+    at(-1.0, 2.0, 1.0);
+    at(-1.0, 1.0, F64_INFINITY);
+    var e = about(0);
+    var x: f64 = spot.x;
+    var y: f64 = spot.y;
+    var z: f64 = spot.z;
+    assert(e == RAASTA_ERR_NONE && x != x && y != y && z != z, "a corner without end leaves no number of it");
+    return 0;
+}
+
+# The middle of the square from (2, 2) to (6, 6), written over each of its corners.
+fn in_a_corner() {
+    test_group("a middle that is written over a corner");
+    var good = 1;
+    for (var k = 0; k < 4; k += 1) {
+        slab(2.0, 2.0, 6.0, 6.0, 3.0);
+        var p: RaastaNavPoly3D;
+        raasta_nav_poly_3d_init(&p, 0);
+        var e = raasta_nav_poly_3d_set(&p, &outline, corners, &words, 0);
+        var into: *HVec3f = _raasta_vec3_at(p.vertices.ptr + k * sizeof(HVec3f));
+        raasta_nav_poly_3d_centroid(&p, into);
+        *spot = *into;
+        good = good && e == RAASTA_ERR_NONE && there(4.0, 3.0, 4.0) == 1;
+        raasta_nav_poly_3d_drop(&p);
+    }
+    assert_eq(good, 1, "it is that of the polygon as it was");
+    return 0;
+}
+
 var given = 0;                     # blocks that the Allocator below handed out
 
 # Hands out a block of the freelist, and counts it.
@@ -939,6 +1050,9 @@ fn main(): i64 {
     documents();
     torn();
     places();
+    folded();
+    nowhere();
+    in_a_corner();
     most();
     memory();
     raasta_nav_mesh_3d_drop(mesh);

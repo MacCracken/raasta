@@ -241,6 +241,58 @@ fn legs() {
     return 0;
 }
 
+# How many of the cells of `g`, all in sight of the cell (x, y), get a path from there with more than its two ends.
+fn crooked(lazy, g: *RaastaNavGrid, x, y): i64 {
+    var n = 0;
+    cell(&at_start, x, y);
+    for (var i = 0; i < g.width * g.height; i += 1) {
+        at_goal.x = i % g.width;
+        at_goal.y = i / g.width;
+        if (raasta_grid_pos_eq(&at_start, &at_goal) == 1) { continue; }
+        if (search(lazy, g, &at_start, &at_goal, &found, 0) != RAASTA_ERR_NONE || found.len != 2) { n = n + 1; }
+    }
+    return n;
+}
+
+# A leg along a row or a diagonal costs exactly what the steps do, whichever of the two sums is rounded up.
+fn straight(lazy) {
+    var room: f64 = _RAASTA_LEG_ROOM;
+    assert_eq(load64(&room), 0x3FF0000000000010, "a leg may seem dearer than the steps by 2⁻⁴⁸ of them");
+    var g: RaastaNavGrid;
+    grid(&g, 40, 40);
+    raasta_nav_grid_set_cost(&g, 39, 0, 5.0);
+    assert_eq(crooked(lazy, &g, 0, 0), 0, "one leg to every cell of an open map with one dear cell in a corner");
+    remade(&g, 20, 20);
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 19, 19, 3.0);
+    assert_eq(crooked(lazy, &g, 0, 19), 0, "... and of one where every cell costs 3");
+    # Along one row the leg and the steps cost the same over any ground.
+    remade(&g, 40, 1);
+    rolls = 20;
+    for (var x = 0; x < 40; x += 1) { raasta_nav_grid_set_cost(&g, x, 0, f64_from(1 + rolled(1000000)) / 100000.0); }
+    var n = 0;
+    for (var x = 0; x < 40; x += 1) { n = n + crooked(lazy, &g, x, 0); }
+    assert_eq(n, 0, "from each cell of a row to every other, whatever they cost");
+    # With closed cells beside the way, a path may turn although the goal is in sight.
+    remade(&g, 9, 11);
+    raasta_nav_grid_set_walkable(&g, 1, 0, 0);
+    raasta_nav_grid_set_walkable(&g, 4, 6, 0);
+    raasta_nav_grid_set_walkable(&g, 4, 10, 0);
+    assert_eq(sees(&g, 4, 9, 6, 2), 1, "a goal in sight past a closed cell");
+    assert(walk(lazy, &g, 4, 9, 6, 2) == 3 && leads(&g) == 1, "... and two legs to it");
+    # A way that is known to a cell is the leg only when it comes from where the leg does, and not from the cell beside.
+    remade(&g, 4, 3);
+    raasta_nav_grid_set_cost_rect(&g, 0, 0, 3, 1, 9.0);
+    raasta_nav_grid_set_cost(&g, 0, 1, 1.0);
+    raasta_nav_grid_set_cost(&g, 1, 2, 9.0);
+    raasta_nav_grid_set_walkable(&g, 1, 0, 0);
+    raasta_nav_grid_set_walkable(&g, 1, 1, 0);
+    raasta_nav_grid_set_walkable(&g, 0, 2, 0);
+    assert_eq(walk(lazy, &g, 1, 2, 3, 0), 3, "a turn between two legs");
+    assert_eq(turns_at(1, 3, 2), 1, "... and none on the second");
+    raasta_nav_grid_drop(&g);
+    return 0;
+}
+
 # What the golden rows cannot say.
 fn corners(lazy) {
     var g: RaastaNavGrid;
@@ -356,6 +408,9 @@ fn main(): i64 {
     test_group("1.1.0's tests: Lazy Theta*");
     ported_both(1);
     legs();
+    test_group("one leg over open ground");
+    straight(0);
+    straight(1);
     test_group("ends, walls and angles");
     corners(0);
     corners(1);

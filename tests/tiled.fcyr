@@ -582,11 +582,49 @@ fn damage(b: *RaastaBuf): i64 {
     return 0;
 }
 
+# Appends the mesh of the tile at place `of` to `file`, as one at the place of the tile at place `at`.
+fn entry(file: *RaastaBuf, at, of): i64 {
+    var p: *RaastaTilePlace = _raasta_tiled_place(world, at);
+    var c: RaastaTileCoord = p.at;
+    var t: RaastaNavTile = *_raasta_tiled_tile(world, at);     # which stays the world's
+    t.mesh = *_raasta_tiled_mesh(world, of);
+    var e = _raasta_buf_cstr(file, "[") | raasta_tile_coord_to_json(&c, file) | _raasta_buf_cstr(file, ",");
+    return e | raasta_nav_tile_to_json(&t, file) | _raasta_buf_cstr(file, "]");
+}
+
+# Writes the world's document as another may: its tiles in any order, and some before with the mesh of another, too.
+fn scramble(file: *RaastaBuf): i64 {
+    var left: i64[TILES];
+    var n = world.tiles.len;
+    var size: f32 = raasta_tiled_nav_mesh_tile_size(world);
+    for (var k = 0; k < n; k += 1) { left[k] = k; }
+    file.len = 0;
+    var e = _raasta_buf_cstr(file, "[") | _raasta_json_put_f32(file, size) | _raasta_buf_cstr(file, ",[");
+    while (n > 0) {
+        var k = below(n);
+        if (below(4) == 0) {
+            e = e | entry(file, left[k], below(world.tiles.len));
+        } else {
+            e = e | entry(file, left[k], left[k]);
+            n = n - 1;
+            left[k] = left[n];
+        }
+        if (n > 0) { e = e | _raasta_buf_cstr(file, ","); }
+    }
+    e = e | _raasta_buf_cstr(file, "],[");
+    for (var k = 0; k < world.joins.len; k += 1) {
+        if (k > 0) { e = e | _raasta_buf_cstr(file, ","); }
+        e = e | _raasta_tile_join_to_json(_raasta_tiled_join(world, k), file);
+    }
+    return expect((e | _raasta_buf_cstr(file, "]]")) == RAASTA_ERR_NONE, "a document in any order");
+}
+
 # Writes the world, reads it, and reads it once more with bytes that were changed.
 fn documents(): i64 {
     var file: RaastaBuf;
     raasta_buf_init(&file, 0);
     expect(raasta_tiled_nav_mesh_to_json(world, &file) == RAASTA_ERR_NONE, "a document");
+    if (below(2) == 0) { scramble(&file); }
     raasta_tiled_nav_mesh_drop(other);
     if (below(3) == 0) { fl_fail_after(below(12)); }
     var e = raasta_tiled_nav_mesh_from_json(other, file.ptr, file.len, 0);
@@ -597,6 +635,9 @@ fn documents(): i64 {
         e = raasta_tiled_nav_mesh_from_json(other, file.ptr, file.len, 0);
     }
     expect(e == RAASTA_ERR_NONE && same(world, other) == 1, "a document is read as it was written");
+    var cost: f64 = world.least;
+    var there: f64 = other.least;
+    expect(world.count == other.count && cost == there, "... with what follows from it");
     damage(&file);
     e = raasta_tiled_nav_mesh_from_json(other, file.ptr, file.len, 0);
     if (e == RAASTA_ERR_NONE) {

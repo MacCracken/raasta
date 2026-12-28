@@ -1,6 +1,6 @@
 # debug_draw.tcyr — debug drawing: 1.1.0's tests of debug_draw.rs, and what the port adds, which is that a drawing goes
-# on behind what is there, what is refused, and memory that is owned, can run out, and is given back. Values are
-# parity.tcyr's.
+# on behind what is there, in a colour that may be one of its own, what is refused, and memory that is owned, can run
+# out, and is given back. Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -30,6 +30,9 @@ fn drawing_at(p): *RaastaDebugDraw { return p; }
 
 # The address p as a grid.
 fn grid_at(p): *RaastaNavGrid { return p; }
+
+# The address p as a colour.
+fn ink_at(p): *HVec4f { return p; }
 
 # The address p as a mesh.
 fn mesh_at(p): *RaastaNavMesh { return p; }
@@ -209,17 +212,109 @@ fn port_only() {
 
 # One drawing of each kind, by its number.
 #must_use
-fn draw(into: *RaastaDebugDraw, kind): i64 {
+fn draw(into: *RaastaDebugDraw, kind): i64 { return draw_in(into, kind, &red, &blue); }
+
+# The same in the colour `ink`, and a closed cell in `other`.
+#must_use
+fn draw_in(into: *RaastaDebugDraw, kind, ink: *HVec4f, other: *HVec4f): i64 {
     var way: f32[4];
     memset(&way, 0, 16);
     var cells: i64[2];
     cell(&cells, 0, 1, 1);
     cell(&cells, 1, 1, 1);
-    if (kind == 0) { return raasta_debug_draw_draw_navmesh(into, m, &red); }
-    if (kind == 1) { return raasta_debug_draw_draw_path(into, &way, 2, &red); }
-    if (kind == 2) { return raasta_debug_draw_draw_grid_path(into, g, &cells, 2, &red); }
-    if (kind == 3) { return raasta_debug_draw_draw_flow_field(into, g, &cells, 2, &red); }
-    return raasta_debug_draw_draw_grid_walkability(into, g, &red, &blue);
+    if (kind == 0) { return raasta_debug_draw_draw_navmesh(into, m, ink); }
+    if (kind == 1) { return raasta_debug_draw_draw_path(into, &way, 2, ink); }
+    if (kind == 2) { return raasta_debug_draw_draw_grid_path(into, g, &cells, 2, ink); }
+    if (kind == 3) { return raasta_debug_draw_draw_flow_field(into, g, &cells, 2, ink); }
+    return raasta_debug_draw_draw_grid_walkability(into, g, ink, other);
+}
+
+# A colour may be that of a line or a point that is there, though the blocks of both move to make room.
+fn own_colours() {
+    test_group("a colour of the drawing's own");
+    triangle(1);
+    ground(2, 1);
+    raasta_nav_grid_set_walkable(g, 1, 0, 0);
+    for (var kind = 0; kind < 5; kind += 1) {
+        for (var whose = 0; whose < 2; whose += 1) {
+            raasta_debug_draw_drop(d);
+            var e = draw_in(d, 1, &blue, 0) | draw_in(d, 1, &red, 0);
+            var moved = 0;
+            for (var k = 0; k < 12; k += 1) {              # in the first one's blue, and the second one's red
+                var lines = d.lines.ptr;
+                var ink = line(0) + offsetof(RaastaDebugLine, color);
+                var other = line(1) + offsetof(RaastaDebugLine, color);
+                if (whose == 1) {
+                    ink = point(0) + offsetof(RaastaDebugPoint, color);
+                    other = point(2) + offsetof(RaastaDebugPoint, color);
+                }
+                e = e | draw_in(d, kind, ink_at(ink), ink_at(other));
+                moved = moved + (d.lines.ptr != lines);
+            }
+            assert(e == RAASTA_ERR_NONE && moved > 1, "drawn on, while the lines move");
+            var good = 1;
+            for (var k = 2; k < d.lines.len; k += 1) {
+                var want = &blue;
+                if (kind == 4 && (k - 2) / 4 % 2 == 1) { want = &red; }            # a side of the closed cell
+                good = good & memeq(line(k) + offsetof(RaastaDebugLine, color), want, sizeof(HVec4f));
+            }
+            for (var k = 4; k < d.points.len; k += 1) {
+                good = good & memeq(point(k) + offsetof(RaastaDebugPoint, color), &blue, sizeof(HVec4f));
+            }
+            assert_eq(good, 1, "... and all in the colour that was asked for");
+        }
+    }
+    return 0;
+}
+
+# A drawing that is refused memory adds nothing, but may move what is there: a colour of the drawing's own is looked up
+# again for the next.
+fn refused_colours() {
+    test_group("a colour of the drawing's own, after a refusal");
+    var way: f32[40];
+    memset(&way, 0, 160);
+    for (var room = 0; room < 2; room += 1) {              # the lines are refused, and then the points
+        raasta_debug_draw_drop(d);
+        assert_eq(draw_in(d, 1, &blue, 0), RAASTA_ERR_NONE, "a line in blue");
+        fl_fail_after(room);
+        var e = raasta_debug_draw_draw_path(d, &way, 20, ink_at(line(0) + offsetof(RaastaDebugLine, color)));
+        fl_fail_after(-1);
+        assert(e == RAASTA_ERR_OUT_OF_MEMORY && has(1, 2) == 1, "a long path in its colour is refused");
+        e = raasta_debug_draw_draw_path(d, &way, 20, ink_at(line(0) + offsetof(RaastaDebugLine, color)));
+        assert(e == RAASTA_ERR_NONE && has(20, 22) == 1, "... and is drawn when it is asked for again");
+        var good = 1;
+        for (var k = 0; k < d.lines.len; k += 1) {
+            good = good & memeq(line(k) + offsetof(RaastaDebugLine, color), &blue, sizeof(HVec4f));
+        }
+        for (var k = 0; k < d.points.len; k += 1) {
+            good = good & memeq(point(k) + offsetof(RaastaDebugPoint, color), &blue, sizeof(HVec4f));
+        }
+        assert_eq(good, 1, "... all in blue");
+    }
+    return 0;
+}
+
+# A colour that nothing is drawn in may be 0.
+fn unused_colours() {
+    test_group("a colour that nothing is drawn in");
+    var still: i64[2];
+    cell(&still, 0, 0, 0);
+    cell(&still, 1, 0, 0);
+    raasta_debug_draw_drop(d);
+    raasta_nav_mesh_drop(m);
+    ground(2, 1);
+    assert_eq(raasta_debug_draw_draw_navmesh(d, m, ink_at(0)), RAASTA_ERR_NONE, "a mesh without a polygon");
+    assert_eq(raasta_debug_draw_draw_path(d, 0, 0, ink_at(0)), RAASTA_ERR_NONE, "a path of no points");
+    assert_eq(raasta_debug_draw_draw_grid_path(d, g, 0, 0, ink_at(0)), RAASTA_ERR_NONE, "a path of no cells");
+    assert_eq(raasta_debug_draw_draw_flow_field(d, g, &still, 2, ink_at(0)), RAASTA_ERR_NONE, "a field without a step");
+    assert_eq(has(0, 0), 1, "... are nothing");
+    var e = raasta_debug_draw_draw_grid_walkability(d, g, &red, ink_at(0));
+    assert(e == RAASTA_ERR_NONE && has(8, 0) == 1, "open cells alone, and no colour for closed ones");
+    raasta_nav_grid_set_walkable(g, 0, 0, 0);
+    raasta_nav_grid_set_walkable(g, 1, 0, 0);
+    e = raasta_debug_draw_draw_grid_walkability(d, g, ink_at(0), &red);
+    assert(e == RAASTA_ERR_NONE && has(16, 0) == 1, "closed cells alone, and no colour for open ones");
+    return 0;
 }
 
 # Memory that runs out, and whose it is.
@@ -325,6 +420,9 @@ fn main(): i64 {
     raasta_nav_mesh_init(m, 0);
     ported();
     port_only();
+    own_colours();
+    refused_colours();
+    unused_colours();
     memory();
     raasta_debug_draw_drop(d);
     raasta_nav_grid_drop(g);

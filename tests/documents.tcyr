@@ -1,0 +1,123 @@
+# documents.tcyr — the JSON readers and writers of all types alike: a document that is refused says why, and leaves the
+# caller's record, what that owns and the blocks of memory as they were; and a value that cannot be written for want of
+# memory leaves the text. The types, their documents and the judge are documents.cyr's; values are parity.tcyr's.
+
+include "tests/documents.cyr"
+
+const STRANGE = 6;                 # tokens of doc_strange that are put in the place of one
+const MOST = 200;                  # blocks, more than any of the documents takes to read or to write
+const ROWS = 75;                   # of the table
+
+var text: i64[128];                # a damaged document
+var asked = 0;
+var refused = 0;
+var short_of = 0;
+
+# Judges what row `d`'s reader does with the `n` bytes at `p`: 1, with a line about it, for a broken promise.
+fn breaks(d: *DocRow, p, n, spare): i64 {
+    var said: cstring = doc_judge(d, p, n, spare);
+    asked = asked + 1;
+    refused = refused + (doc_code != RAASTA_ERR_NONE);
+    short_of = short_of + (doc_code == RAASTA_ERR_OUT_OF_MEMORY);
+    if (load8(said) == 0) { return 0; }
+    print(said, strlen(said));
+    print(": ", 2);
+    print(p, n);
+    println("");
+    return 1;
+}
+
+# Judges the reading of what the tokens in hand make.
+fn joined(d: *DocRow, spare): i64 { return breaks(d, &text, doc_join(&text, 1024), spare); }
+
+# Judges the reading of row `d`'s document, of each of its beginnings, and of what it is without each of its tokens,
+# also with little memory, or with another in the place of a name or value. Returns how often a promise was broken.
+fn damaged(d: *DocRow): i64 {
+    var bad = breaks(d, d.text, d.len, -1);
+    assert_eq(doc_code, RAASTA_ERR_NONE, "a document of the type is read");
+    for (var n = 0; n < d.len; n += 1) {
+        bad = bad + breaks(d, d.text, n, -1);
+        bad = bad + (doc_code != RAASTA_ERR_DESERIALIZE);
+    }
+    var tokens = doc_cut(d);
+    for (var k = 0; k < tokens; k += 1) {
+        var p = doc_at[k];
+        var n = doc_len[k];
+        doc_len[k] = 0;
+        bad = bad + joined(d, -1) + joined(d, k % 8);
+        for (var s = 0; s < STRANGE && doc_mark(load8(p)) == 0; s += 1) {
+            doc_put(k, doc_strange(s));
+            bad = bad + joined(d, -1);
+        }
+        doc_at[k] = p;
+        doc_len[k] = n;
+    }
+    return bad;
+}
+
+# Reads row `d`'s document with memory refused after each number of blocks, until there are enough: all that follow, or
+# only one of the record's. Returns how often a promise was broken.
+fn starved(d: *DocRow): i64 {
+    var bad = 0;
+    for (var once = 0; once < 2; once += 1) {
+        var spare = 0;
+        doc_once = once;
+        doc_code = RAASTA_ERR_OUT_OF_MEMORY;
+        while (spare < MOST && doc_code == RAASTA_ERR_OUT_OF_MEMORY) {
+            bad = bad + breaks(d, d.text, d.len, spare);
+            spare = spare + 1;
+        }
+        bad = bad + (doc_code != RAASTA_ERR_NONE);
+    }
+    doc_once = 0;
+    return bad;
+}
+
+# Writes row `d`'s value where there is room for each number of its bytes and no memory, and with one byte of room where
+# memory is refused after each number of blocks, until there are enough. Returns how often it was not the row's document
+# or, for want of memory, nothing.
+fn written(d: *DocRow): i64 {
+    var rec[DOC_ROOM];
+    var whole: RaastaBuf;
+    var blocks = fl_live_count();
+    raasta_buf_init(&whole, 0);
+    doc_blank(d, &rec);
+    var ready = fncall4(d.read, &rec, d.text, d.len, 0) | doc_write(d, &rec, &whole);
+    if (ready != RAASTA_ERR_NONE || whole.len != d.len) { return 1; }
+    var bad = memeq(whole.ptr, d.text, d.len) == 0;
+    for (var room = 0; room <= d.len; room += 1) { bad = bad + (load8(doc_tight(d, &rec, &whole, room, 0)) != 0); }
+    var spare = 0;
+    doc_code = RAASTA_ERR_OUT_OF_MEMORY;
+    while (spare < MOST && doc_code == RAASTA_ERR_OUT_OF_MEMORY) {
+        bad = bad + (load8(doc_tight(d, &rec, &whole, 1, spare)) != 0);
+        spare = spare + 1;
+    }
+    bad = bad + (doc_code != RAASTA_ERR_NONE);
+    if (d.drop != 0) { fncall1(d.drop, &rec); }
+    raasta_buf_drop(&whole);
+    return bad + (fl_live_count() != blocks);
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    assert_eq(doc_fill(), ROWS, "every row is in the table");
+    test_group("a refused document leaves everything as it was");
+    for (var k = 0; k < doc_rows; k += 1) {
+        var d: *DocRow = doc_row(k);
+        assert_eq(damaged(d) + starved(d), 0, d.name);
+    }
+    assert(asked > 10000 && refused > 5000 && short_of > 300, "every way was taken");
+    test_group("a refused text is not begun");
+    for (var k = 0; k < doc_rows; k += 1) {
+        var w: *DocRow = doc_row(k);
+        assert_eq(written(w), 0, w.name);
+    }
+    assert_eq(fl_poison_violations(), 0, "nothing is written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

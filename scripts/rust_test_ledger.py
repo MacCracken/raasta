@@ -13,6 +13,7 @@ way where they are replayed, and a bench names its twin:
     # rust <file under rust-old/>: <test>, <test>, ...
     # rust benches/benchmarks.rs: <bench>, <bench>, ...
 
+The comment stands over a function or in it, and one that the program never calls is an error: a test that does not run ports nothing.
 An example's counterpart is docs/examples/<its name>.cyr. The table in docs/benchmarks-rust-v-cyrius.md lists the spec's benches,
 name for name, with the Rust time as it was recorded. An item is due when the modules it needs have landed
 (scripts/oracle/milestones.py). Due and unported is an error; so is a marker that names nothing of the spec. The bridge's tests are
@@ -33,6 +34,9 @@ RECORD = Path("docs/benchmarks-rust-v-cyrius.md")
 BENCHES = "benches/benchmarks.rs"
 NOT_CARRIED = {}
 MARK = re.compile(r"^\s*# rust (\S+): (.+)$")
+FUNCTION = re.compile(r"^fn (\w+)\(")
+CALL = re.compile(r"\b(\w+)\s*\(|&(\w+)")
+INCLUDE = re.compile(r'(?m)^include "(tests/[^"]+)"')
 KINDS = ("tests", "benches", "examples")
 
 
@@ -60,6 +64,52 @@ def markers(texts):
                 else:
                     found.setdefault((m[1], f"{name} (marked in the wrong kind of file)"), f"{suite}:{n}")
     return found
+
+
+def calls_of(text):
+    """({function: the names that it calls or takes the address of}, those of the code outside the functions, [the function that a line
+    belongs to, from line 1 on]). A comment over a function is the function's, and "" stands for the code outside."""
+    calls, owner, fn, waiting = {"": set()}, [""], "", 0
+    for line in text.split("\n"):
+        if m := FUNCTION.match(line):
+            fn = m[1]
+            calls[fn] = set()
+            owner[len(owner) - waiting:] = [fn] * waiting
+        owner.append(fn)
+        code = FUNCTION.sub("", re.sub(r'"(?:[^"\\]|\\.)*"', '""', line)).split("#")[0]
+        calls[fn] |= {a or b for a, b in CALL.findall(code)}
+        waiting = waiting + 1 if not fn and line.startswith("#") else 0
+        if fn and (line == "}" or FUNCTION.match(line) and line.endswith("}")):
+            fn = ""
+    return calls, calls.pop(""), owner
+
+
+def never_run(texts):
+    """What is wrong with the markers of {suite: text} whose functions no program calls, however indirectly. A shared .cyr file runs with the
+    programs that include it."""
+    parsed = {suite: calls_of(text) for suite, text in texts.items()}
+    runs = {suite: set() for suite in texts}
+    for program in texts:
+        if program.endswith(".cyr"):
+            continue
+        files, todo = [], [program]
+        while todo:
+            f = todo.pop()
+            if f in parsed and f not in files:
+                files.append(f)
+                todo += INCLUDE.findall(texts[f])
+        calls = {fn: names for f in files for fn, names in parsed[f][0].items()}
+        reached, todo = set(), [name for f in files for name in parsed[f][1]]
+        while todo:
+            name = todo.pop()
+            if name in calls and name not in reached:
+                reached.add(name)
+                todo += calls[name]
+        for f in files:
+            runs[f] |= reached
+    return [f"{suite}:{n} ports {m[1]}: {m[2]}, and nothing calls {parsed[suite][2][n] or 'what it stands over'}"
+            for suite, text in sorted(texts.items()) for n, line in enumerate(text.split("\n"), 1)
+            if (m := MARK.match(line)) and parsed[suite][2][n] not in runs[suite]]
 
 
 def as_shown(ns):
@@ -135,6 +185,14 @@ def self_test():
     for bad in (table.replace("1,235", "1,234"), table.replace("`g`", "`k`"), table + "| `h` | 8.2 | 3 |\n", table.replace("folded", "0.3"),
                 table.replace("| `h` | 8.2 | — |\n", "")):
         assert record_problems(bad, record), bad
+    suite = "# rust src/a.rs: one\n#must_use\nfn a(x) {\n    return x;\n}\n\nfn b() {\n    # rust src/a.rs: two\n    return c(&a);\n}\n"
+    suite += "fn main() { return b(); }\nmain();\n"
+    shared = '# rust src/b.rs: three\nfn c(f) { return 0; }\n'
+    both = {"tests/a.tcyr": 'include "tests/b.cyr"\n' + suite, "tests/b.cyr": shared}
+    assert never_run(both) == [], never_run(both)
+    for bad, lost in ((both | {"tests/a.tcyr": both["tests/a.tcyr"].replace("return b();", "return 0; # b()")}, 3),
+                      (both | {"tests/a.tcyr": both["tests/a.tcyr"].replace("(&a)", '("a()")')}, 1), (both | {"tests/a.tcyr": suite}, 1)):
+        assert len(never_run(bad)) == lost, never_run(bad)
     real = spec_items()
     count = {k: sum(kind(f) == k for f, *_ in real) for k in KINDS}
     assert count == {"tests": 744, "benches": 55, "examples": 4}, count
@@ -142,7 +200,7 @@ def self_test():
     units = {m: sum(f.startswith("src/") and not t.startswith("doc ") and ms == m for f, t, ms, _ in real) for m in MS.ORDER}
     assert units == {"M1": 14, "M2": 156, "M3": 77, "M4": 160, "M5": 62, "M6": 72, "M7": 145, "M8": 32, "M9": 0, "held": 14}, units  # plan §4.1
     assert not any(due for *_, due in real) or MS.LANDED, "nothing is due before a module lands"
-    print("rust_test_ledger --self-test: ok (15 cases)")
+    print("rust_test_ledger --self-test: ok (19 cases)")
     return 0
 
 
@@ -155,11 +213,13 @@ def main(argv):
     root = Path(argv[1])
     suites = [p for p in sorted((root / "tests").rglob("*")) if p.suffix in (".tcyr", ".cyr", ".fcyr", ".bcyr")]
     items = spec_items()
-    marks = markers({str(p.relative_to(root)): p.read_text(encoding="utf-8") for p in suites})
+    texts = {str(p.relative_to(root)): p.read_text(encoding="utf-8") for p in suites}
+    marks = markers(texts)
     marks |= {(f"examples/{p.stem}.rs", "main"): str(p.relative_to(root)) for p in (root / "docs" / "examples").glob("*.cyr")
               if p.stem in R.examples()}
     marks |= {k: f"not carried: {row}" for k, row in NOT_CARRIED.items() if k not in marks}
     problems, text = account(items, marks, complete=argv[2:] == ["--complete"])
+    problems += never_run(texts)
     problems += record_problems((root / RECORD).read_text(encoding="utf-8"), R.bench_record())
     if argv[2:]:
         if not (root / LEDGER).exists() or (root / LEDGER).read_text(encoding="utf-8") != text:

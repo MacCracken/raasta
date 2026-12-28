@@ -4,8 +4,9 @@
 # "Reciprocal n-body collision avoidance" (van den Berg, Guy, Lin, Manocha, 2011). Each neighbour rules out the
 # velocities on one side of a line, and an agent takes the one nearest to what it prefers that is left. The search is
 # the published library's, RVO2's: the lines in their order, each tried where it is just kept. But no two lines are
-# "almost parallel": where f64 cannot tell, either answer breaks them by no more than f64 is off (ADR 005 rows 75 and
-# 76).
+# "almost parallel". They are parallel when their normals agree, or are opposite, to within 2⁻⁴⁸, for rounding may leave
+# as much between equal ones. Any others cross, and where f64 cannot tell, either answer breaks them by no more than f64
+# is off (ADR 005 rows 75 and 76).
 
 # A rule for a velocity: all v with (v − point)·normal ≥ 0. The normal may have any length but 0.
 struct RaastaHalfPlane { point: HVec2f; normal: HVec2f; }
@@ -253,14 +254,14 @@ fn _raasta_orca_on_line(lines, k, limit: f64, wx: f64, wy: f64, along, v: *HVec2
         var my: f64 = m.y;
         var slope: f64 = dx * mx + dy * my;
         var short: f64 = m.c - (mx * x + my * y);
-        if (slope > 0.0) {
+        if (slope > _RAASTA_SPEED_NOISE) {
             var t: f64 = short / slope;
             if (t > lo) { lo = t; }
-        } elif (slope < 0.0) {
+        } elif (slope < -_RAASTA_SPEED_NOISE) {
             var t: f64 = short / slope;
             if (t < hi) { hi = t; }
-        } elif (short > 0.0) {
-            return 0;
+        } elif (short > _RAASTA_SPEED_NOISE * f64_abs(c)) {
+            return 0;                          # parallel, and it forbids the whole line
         }
         if (lo > hi) { return 0; }
     }
@@ -281,11 +282,27 @@ fn _raasta_orca_on_line(lines, k, limit: f64, wx: f64, wy: f64, along, v: *HVec2
     return 1;
 }
 
+# Puts into `out` the place where the way from `v` to `w` crosses a line that `v` is `a` from, on the one side, and `w`
+# is `b` from, on the other.
+fn _raasta_orca_crossing(v: *HVec2d, w: *HVec2d, a: f64, b: f64, out: *HVec2d): i64 {
+    var part: f64 = 0.0;
+    if (a > 0.0) { part = a / (a + b); }
+    var x: f64 = v.x + (w.x - v.x) * part;
+    var y: f64 = v.y + (w.y - v.y) * part;
+    out.x = x;
+    out.y = y;
+    return 0;
+}
+
 # Puts into `v` the velocity nearest to (wx, wy) that is within `limit` and keeps to the `n` lines at `lines`, or with
 # `along` 1 the farthest in that direction. Returns n; or the first line that leaves none, with `v` the best for those
 # before it.
+#
+# `known`, which may be 0, is another velocity, and keeps to all of them. Then every line leaves some, and only rounding
+# can say that one does not: where two others meet on it, back to back, or it is all but one of them. What it leaves is
+# where the way from `known` crosses it, and the answer is n.
 #must_use
-fn _raasta_orca_nearest(lines, n, limit: f64, wx: f64, wy: f64, along, v: *HVec2d): i64 {
+fn _raasta_orca_nearest(lines, n, limit: f64, wx: f64, wy: f64, along, known: *HVec2d, v: *HVec2d): i64 {
     var size: f64 = f64_sqrt(wx * wx + wy * wy);
     v.x = wx;
     v.y = wy;
@@ -299,7 +316,10 @@ fn _raasta_orca_nearest(lines, n, limit: f64, wx: f64, wy: f64, along, v: *HVec2
         var broken: f64 = c - (m.x * v.x + m.y * v.y);
         if (broken > 0.0) {
             if (broken > _RAASTA_SPEED_NOISE * (f64_abs(c) + f64_abs(v.x) + f64_abs(v.y))) {
-                if (_raasta_orca_on_line(lines, k, limit, wx, wy, along, v) == 0) { return k; }
+                if (_raasta_orca_on_line(lines, k, limit, wx, wy, along, v) == 0) {
+                    if (known == 0) { return k; }
+                    _raasta_orca_crossing(known, v, -(c - (m.x * known.x + m.y * known.y)), broken, v);
+                }
             }
         }
     }
@@ -307,9 +327,12 @@ fn _raasta_orca_nearest(lines, n, limit: f64, wx: f64, wy: f64, along, v: *HVec2
 }
 
 # Puts into `v`, the best velocity for the lines before `first`, the one whose greatest violation of the `n` lines at
-# `lines` is least. Where a line is broken by more than those before it, the best is where it is broken least while no
-# other is broken by more: a problem of the same kind, whose lines are the bisectors. There is room for n of them at
-# `between`.
+# `lines` is least, but no less than 0. Where a line is broken by more than all before it, the best is where it is
+# broken least while no other is broken by more: a problem of the same kind, whose lines are the bisectors, and `v`
+# keeps to them. By more than rounding makes it, that is: else `v` may lie on the wrong side of the bisector with a line
+# that is almost the same, and the best is lost. Where that keeps to the line by more than just, something keeps to all
+# of them, and only rounding has said that nothing does: then the way there ends on the line, for it may lead to any
+# speed. There is room for n bisectors at `between`.
 fn _raasta_orca_least_broken(lines, n, first, limit: f64, between, v: *HVec2d): i64 {
     var worst: f64 = 0.0;
     for (var i = first; i < n; i += 1) {
@@ -318,10 +341,14 @@ fn _raasta_orca_least_broken(lines, n, first, limit: f64, between, v: *HVec2d): 
         var b: f64 = own.y;
         var c: f64 = own.c;
         var broken: f64 = c - (a * v.x + b * v.y);
-        if ((broken > worst) == 0) { continue; }
+        var room: f64 = _RAASTA_SPEED_NOISE * (f64_abs(c) + f64_abs(v.x) + f64_abs(v.y));
+        if ((broken > worst + room) == 0) { continue; }
+        var most: f64 = 0.0;
         var many = 0;
         for (var k = 0; k < i; k += 1) {
             var m: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
+            var other: f64 = m.c - (m.x * v.x + m.y * v.y);
+            if (other > most) { most = other; }
             var x: f64 = m.x - a;
             var y: f64 = m.y - b;
             var size: f64 = f64_sqrt(x * x + y * y);
@@ -333,9 +360,15 @@ fn _raasta_orca_least_broken(lines, n, first, limit: f64, between, v: *HVec2d): 
                 many = many + 1;
             }
         }
+        if ((broken > most + room) == 0) { continue; }
         var best: HVec2d;
-        if (_raasta_orca_nearest(between, many, limit, a, b, 1, &best) == many) { *v = best; }
-        worst = c - (a * v.x + b * v.y);
+        if (_raasta_orca_nearest(between, many, limit, a, b, 1, v, &best) < many) { continue; }
+        worst = c - (a * best.x + b * best.y);
+        if (worst < 0.0) {
+            _raasta_orca_crossing(v, &best, broken, -worst, &best);
+            worst = 0.0;
+        }
+        *v = best;
     }
     return 0;
 }
@@ -350,25 +383,23 @@ fn _raasta_orca_best(lines, n, limit: f64, wx: f64, wy: f64, between, v: *HVec2d
         wx = 0.0;
         wy = 0.0;
     }
-    var first = _raasta_orca_nearest(lines, n, limit, wx, wy, 0, v);
+    var first = _raasta_orca_nearest(lines, n, limit, wx, wy, 0, 0, v);
     if (first == n) { return 0; }
     _raasta_orca_least_broken(lines, n, first, limit, between, v);
-    var most: f64 = 0.0;
     var give: f64 = -F64_INFINITY;
     for (var k = 0; k < n; k += 1) {
         var m: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
-        var c: f64 = m.c;
-        give = _raasta_max(give, c - (m.x * v.x + m.y * v.y));
-        most = _raasta_max(most, f64_abs(c));
+        give = _raasta_max(give, m.c - (m.x * v.x + m.y * v.y));
     }
-    var size: f64 = f64_abs(v.x) + f64_abs(v.y) + most;
-    give = give + _RAASTA_SPEED_SLACK * _raasta_min(limit, size);
+    # What rounding may have done to a line goes by its own numbers: one far away has no part in the others'.
+    var size: f64 = f64_abs(v.x) + f64_abs(v.y);
     for (var k = 0; k < n; k += 1) {
         var m: *RaastaOrcaLine = _raasta_orca_at(lines + k * sizeof(RaastaOrcaLine));
-        m.c = m.c - give;
+        var c: f64 = m.c;
+        m.c = c - (give + _RAASTA_SPEED_SLACK * _raasta_min(limit, size + f64_abs(c)));
     }
     var near: HVec2d;
-    if (_raasta_orca_nearest(lines, n, limit, wx, wy, 0, &near) == n) { *v = near; }
+    if (_raasta_orca_nearest(lines, n, limit, wx, wy, 0, v, &near) == n) { *v = near; }
     return 0;
 }
 
@@ -400,7 +431,7 @@ fn raasta_solve_velocity(constraints, n, preferred: *HVec2f, max_speed: f32, out
         var nx: f64 = h.normal.x;
         var ny: f64 = h.normal.y;
         var size: f64 = f64_sqrt(nx * nx + ny * ny);
-        var c: f64 = nx / size * px + ny / size * py;
+        var c: f64 = (nx * px + ny * py) / size;           # divided last, it is off by its own last digits only
         if ((size > 0.0) == 0 || f64_is_finite(c) == 0) { continue; }  # lit: any length will do
         var line: *RaastaOrcaLine = _raasta_orca_at(lines.ptr + many * sizeof(RaastaOrcaLine));
         line.x = nx / size;
@@ -714,7 +745,8 @@ fn _raasta_rvo_room(s: *RaastaRvoSimulation): i64 {
 # within the step. One squeezed so that no velocity keeps clear takes the one that comes closest to it.
 #
 # Two that come head on along an axis, each other's mirror image to the last bit, stop face to face: neither has a side
-# to choose. That lies in the method. A hundredth of a degree is enough for them to pass.
+# to choose. That lies in the method. The least difference lets them pass, such as a hundredth of a degree for one of
+# them.
 #
 # Without a step, a `dt` of 2⁻²³ or less, an overlap is resolved over half the horizon. A `dt` that is not finite counts
 # as none: velocities are set, and nobody moves. An agent whose position is not finite is nobody's neighbour, and has

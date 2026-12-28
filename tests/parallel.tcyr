@@ -335,8 +335,43 @@ fn port_only() {
     why = "a count of workers below 0";
     assert(e == RAASTA_ERR_INVALID_PARAMETER && made.len == 64, "a count of workers below 0");
     assert(err.msg.len == strlen(why) && memeq(err.msg.ptr, why, err.msg.len) == 1, "... and it says so");
+    for (var kind = 1; kind < 5; kind += 1) {
+        raasta_error_drop(&err);
+        if (kind == 1) { e = raasta_find_path_results_parallel(g, &cells, 1, -1, &made, &err); }
+        if (kind == 2) { e = raasta_find_paths_jps_parallel(g, &cells, 1, -1, &made, &err); }
+        if (kind == 3) { e = raasta_find_paths_theta_parallel(g, &cells, 1, -1, &made, &err); }
+        if (kind == 4) { e = raasta_flow_fields_parallel(g, &cells, 1, -1, &made, &err); }
+        assert(e == RAASTA_ERR_INVALID_PARAMETER && err.code == e && err.msg.len > 0, "... whatever is searched for");
+    }
     raasta_error_drop(&err);
     done(0);
+    return 0;
+}
+
+# Any number but 0 in a grid's `allow_diagonal` allows diagonal steps, in a batch as in a search by itself.
+fn diagonal() {
+    test_group("steps that may be diagonal");
+    rough();
+    raasta_nav_grid_set_cost_rect(g, 0, 0, 36, 28, 1.0);
+    var flags: i64[5];
+    flags[0] = 0;
+    flags[1] = 1;
+    flags[2] = 2;
+    flags[3] = -1;
+    flags[4] = 256;
+    for (var j = 0; j < 5; j += 1) {
+        g.allow_diagonal = flags[j];
+        assert_eq(batch(2, 64, 3), RAASTA_ERR_NONE, "a batch by jump points");
+        var good = made.len == 64;
+        var others = 0;
+        for (var k = 0; k < made.len; k += 1) {
+            good = good & same(2, k);
+            others = others + (same(0, k) == 0);
+        }
+        assert_eq(good, 1, "each answer is its search's");
+        assert_eq(others > 0, j > 0, "... and some are not A*'s, but where jump points do not apply");
+    }
+    done(2);
     return 0;
 }
 
@@ -423,6 +458,7 @@ fn main(): i64 {
     square(1, 10.0, 0);
     ported();
     port_only();
+    diagonal();
     memory();
     raasta_nav_grid_drop(g);
     raasta_nav_mesh_drop(m);

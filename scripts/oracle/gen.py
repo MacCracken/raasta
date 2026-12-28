@@ -1,7 +1,7 @@
 """Writes the golden corpus and the generated Cyrius files, from the spec's facts and the references (ADR 006).
 
     python3 -I -B scripts/oracle/gen.py --write .      # tests/golden/ (never committed) and the committed generated files
-    python3 -I -B scripts/oracle/gen.py --check .      # regenerate in memory: every file on disk is byte-identical
+    python3 -I -B scripts/oracle/gen.py --check .      # regenerate in memory: every file on disk is byte-identical, and README.md's table true
     python3 -I -B scripts/oracle/gen.py --committed .  # the same for the committed files alone (before --write)
     python3 -I -B scripts/oracle/gen.py --digests .    # tests/golden/ against scripts/oracle/digests.txt
     python3 -I -B scripts/oracle/gen.py --record .     # record the digests (after --write, and a review of what changed)
@@ -25,6 +25,7 @@ import hashlib
 import math
 import os
 import random
+import re
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from decimal import Decimal
@@ -80,7 +81,7 @@ CONSTANTS = (
     ("raasta::mesh", "NEAR", "_RAASTA_BORDER_NEAR", BORDER_NEAR, "10⁻⁴: how far apart, in world units, the borders of two polygons may be and still count as one."),
     ("raasta::heightfield", "CLIP_EPS", "_RAASTA_SNAP", SNAP, "10⁻⁴ of a cell or a voxel: what is nearer than this to a side of one is on it."),
     ("std::f32", "MAX", "_RAASTA_F32_MAX", F32_MAX, "The greatest f32."),
-    ("raasta::rvo", "NOISE", "_RAASTA_SPEED_NOISE", NOISE, "2⁻⁴⁸ of a velocity: what a half-plane may seem to be broken by."),
+    ("raasta::rvo", "NOISE", "_RAASTA_SPEED_NOISE", NOISE, "2⁻⁴⁸ of a velocity: what a half-plane may seem to be broken by, and equal normals to differ by."),
     ("raasta::rvo", "SLACK", "_RAASTA_SPEED_SLACK", SLACK, "2⁻³⁰ of a velocity: a least violation is not told from one this near."),
     ("raasta::rvo", "LEAST_SPAN", "_RAASTA_LEAST_SPAN", LEAST_SPAN, "The f32 nearest a millisecond: the least time in which an overlap is resolved without a time step."),
     ("raasta::mesh", "COS_STEP", "_RAASTA_COS_STEP", COS_STEP, "The cosine of 22.5° less 2⁻⁴⁰: the most of an arc that one segment stands for."),
@@ -277,6 +278,19 @@ def compare(root, files, what):
     return 1 if bad else 0
 
 
+def table_problems(text, files):
+    """What the table of the corpus in scripts/oracle/README.md says of a module's rows and classes that is not so in `files`."""
+    said = {m[1]: (m[2], m[3]) for m in re.finditer(r"(?m)^\| `(\w+)` \| ([\d,]+) \| ([A-Z, ]+) \|", text)}
+    out = [f"{name}: the table has it, and the corpus has not" for name in said if f"tests/golden/{name}.tsv" not in files]
+    for path, module in files.items():
+        if path.endswith(".tsv"):
+            classes = [row.split("\t")[1] for row in module.split("\n") if row and not row.startswith("#")]
+            name, holds = Path(path).stem, (f"{len(classes):,}", ", ".join(sorted(set(classes))))
+            if said.get(name) != holds:
+                out.append(f"{name}: {' | '.join(holds)} in the corpus, and {' | '.join(said.get(name, ['nothing']))} in the table")
+    return out
+
+
 def main(argv):
     if len(argv) != 3 or argv[1] not in ("--write", "--check", "--committed", "--digests", "--record"):
         print(__doc__.split("\n\n")[1], file=sys.stderr)
@@ -302,7 +316,10 @@ def main(argv):
         stray = {f"tests/golden/{p.name}" for p in (root / "tests/golden").glob("*")} - files.keys()
         for p in sorted(stray):
             print(f"  stray: {p}")
-        return compare(root, files, what) or (1 if stray else 0)
+        wrong = table_problems((HERE / "README.md").read_text(encoding="utf-8"), files)
+        for w in wrong:
+            print(f"  scripts/oracle/README.md: {w}")
+        return compare(root, files, what) or (1 if stray or wrong else 0)
     for p, text in files.items():
         (root / p).parent.mkdir(parents=True, exist_ok=True)
         (root / p).write_text(text, encoding="utf-8")

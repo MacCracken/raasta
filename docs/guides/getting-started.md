@@ -11,7 +11,7 @@ python3 -I -B scripts/oracle/gen.py --write .   # write the corpus that the suit
 cyrius test                              # run tests/*.tcyr
 ```
 
-With `-D RAASTA_LOGGING`, a build has 1.1.0's spans, and `RAASTA_LOG=info` shows them once the program calls `raasta_log_init`, which starts at `warn`.
+With `-D RAASTA_LOGGING`, a build has 1.1.0's spans, two lines for each on stderr. A program that calls `raasta_log_init` first shows them only when `RAASTA_LOG` asks for `info` or more. One that does not shows them always, but for the two that are at `trace`.
 
 The corpus is generated and never committed, so a fresh checkout has none, and `tests/parity.tcyr` fails until it is written.
 
@@ -45,6 +45,7 @@ Each prints its `.expected` file, which comes from the reference model, and the 
 1. Write its truth from the definition, and its Python model of the port's algorithm, before any Cyrius.
 2. Run the truth gate on the model. A conflict changes the model and gets a row in
    [ADR 005](../adr/005-port-api-divergences.md).
-3. Write `src/<module>.cyr` from the model and append it to `[lib]`, and to `[lib.parallel]` before `src/parallel.cyr`.
+3. Write `src/<module>.cyr` from the model and append it to `[lib]`, and to `[lib.parallel]` before `src/parallel.cyr`. A type with
+   a JSON document gets a row in `tests/documents.cyr`, whose suite and fuzzer then damage it. Hygiene asks for both.
 4. Port its Rust tests and benches, and add its golden rows, format round trips and range edges.
 5. Run the cleanliness check in [CONTRIBUTING.md](../../CONTRIBUTING.md), then update `state.md` and the CHANGELOG.
