@@ -1,0 +1,233 @@
+# bridge.tcyr — what raasta exchanges with impetus, jantu and pavan as plain numbers: 1.1.0's tests of bridge.rs, and
+# what the port adds, which is what is no number, slopes just past 45 degrees, answers that lie over what was asked,
+# and that a ramp can be walked just where a heightfield says so. Values are parity.tcyr's.
+
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh3d.cyr"
+include "src/region_mesh.cyr"
+include "src/heightfield.cyr"
+include "src/steer.cyr"
+include "src/bridge.cyr"
+
+var NOWHERE: f64 = 0.0;                                    # a NaN, once main has begun
+var ENDLESS: f64 = 0.0;                                    # infinity
+
+# The address p as a point in space.
+fn place_at(p): *HVec3f { return p; }
+
+# The point (x, y, z), in memory that stays.
+fn place(x: f64, y: f64, z: f64): *HVec3f {
+    var p: *HVec3f = place_at(alloc(sizeof(HVec3f)));
+    p.x = x;
+    p.y = y;
+    p.z = z;
+    return p;
+}
+
+# The vector (x, z), in memory that stays.
+fn flat(x: f64, z: f64): *HVec2f {
+    var p: *HVec2f = _raasta_vec2_at(alloc(sizeof(HVec2f)));
+    p.x = x;
+    p.y = z;
+    return p;
+}
+
+# Whether the vector p is (x, z), number by number.
+fn is(p: *HVec2f, x: f64, z: f64): i64 {
+    var px: f64 = p.x;
+    var pz: f64 = p.y;
+    return px == x && pz == z;
+}
+
+# How strongly an agent at (x, y, z) is driven from the origin.
+fn driven(x: f64, y: f64, z: f64, reach: f64): f64 {
+    var middle: HVec2f;
+    var s: f64 = raasta_flee_point_to_repulsion(place(0.0, 0.0, 0.0), place(x, y, z), reach, &middle);
+    return s;
+}
+
+# What the wind (wx, wz) makes of the way (dx, dz).
+fn blown(wx: f64, wz: f64, dx: f64, dz: f64): f64 {
+    var c: f64 = raasta_wind_to_movement_cost(flat(wx, wz), flat(dx, dz));
+    return c;
+}
+
+# What a slope leaves of the speed.
+fn climbed(slope: f64): f64 {
+    var s: f64 = raasta_slope_to_speed_scale(slope);
+    return s;
+}
+
+# bridge.rs's tests of what only leaves the height out.
+fn ported_places() {
+    test_group("1.1.0's tests of places");
+    # rust src/bridge.rs: collider_to_obstacle_basic, velocity_drop_y, group_target_drops_y
+    var rock: RaastaObstacle;
+    assert_eq(raasta_collider_to_obstacle(place(1.0, 2.0, 3.0), 0.5, &rock), RAASTA_ERR_NONE, "a collider");
+    var r: f64 = rock.radius;
+    var middle = &rock;                                    # its first field
+    assert(is(middle, 1.0, 3.0) == 1 && r == 0.5, "... is where it is on the ground");
+    var v: HVec2f;
+    assert_eq(raasta_velocity_3d_to_2d(place(1.0, 5.0, 3.0), &v), RAASTA_ERR_NONE, "a velocity");
+    assert_eq(is(&v, 1.0, 3.0), 1, "... over the ground");
+    assert_eq(raasta_group_target_to_destination(place(10.0, 5.0, 20.0), &v), RAASTA_ERR_NONE, "a group's target");
+    assert_eq(is(&v, 10.0, 20.0), 1, "... on the ground");
+    return 0;
+}
+
+# bridge.rs's tests of points to flee from.
+fn ported_flights() {
+    test_group("1.1.0's tests of points to flee from");
+    # rust src/bridge.rs: flee_repulsion_close, flee_repulsion_far, flee_repulsion_returns_center
+    var near: f64 = driven(1.0, 0.0, 0.0, 10.0);
+    assert(near > 0.899999 && near < 0.900001, "close by it is strong");
+    assert(driven(15.0, 0.0, 0.0, 10.0) == 0.0, "out of range it is none");
+    var middle: HVec2f;
+    var s: f64 = raasta_flee_point_to_repulsion(place(3.0, 1.0, 7.0), place(0.0, 0.0, 0.0), 10.0, &middle);
+    assert(is(&middle, 3.0, 7.0) == 1 && s > 0.0, "its middle is the point's own place");
+    return 0;
+}
+
+# bridge.rs's tests of wind.
+fn ported_winds() {
+    test_group("1.1.0's tests of wind");
+    # rust src/bridge.rs: wind_tailwind_cheap, wind_headwind_costly, wind_no_wind, wind_perpendicular_neutral
+    # rust src/bridge.rs: wind_clamps_to_bounds
+    assert(blown(5.0, 0.0, 1.0, 0.0) == 0.5, "from behind it helps");
+    assert(blown(-5.0, 0.0, 1.0, 0.0) == 1.5, "from ahead it costs");
+    assert(blown(0.0, 0.0, 1.0, 0.0) == 1.0, "no wind");
+    assert(blown(0.0, 5.0, 1.0, 0.0) == 1.0, "one across");
+    assert(blown(-100.0, 0.0, 1.0, 0.0) == 2.0, "a storm from ahead costs twice");
+    assert(blown(100.0, 0.0, 1.0, 0.0) == 0.5, "... and from behind a half");
+    return 0;
+}
+
+# bridge.rs's tests of slopes.
+fn ported_slopes() {
+    test_group("1.1.0's tests of slopes");
+    # rust src/bridge.rs: slope_flat, slope_steep_impassable, slope_moderate
+    assert(climbed(0.0) == 1.0, "level ground");
+    assert(climbed(1.5707963267948966) == 0.0, "a wall");
+    var some: f64 = climbed(0.26);
+    assert(some > 0.7517 && some < 0.7518, "15 degrees");
+    return 0;
+}
+
+# What is no number, what has no end, and what only the port promises.
+fn port_only() {
+    test_group("what is no number is no wind, no repulsion and no way");
+    assert(driven(3.0, 100.0, 4.0, 10.0) == 0.5, "the height does not count");
+    assert(driven(3.0, NOWHERE, 4.0, 10.0) == 0.5, "... not even one that is none");
+    assert(driven(3.0, 0.0, 4.0, 5.0) == 0.0 && driven(3.0, 0.0, 4.0, 20.0) == 0.75, "at the end of the range");
+    assert(driven(0.0, 0.0, 0.0, 1.0) == 1.0, "on the spot");
+    assert(driven(0.0, 0.0, 0.0, 0.0) == 0.0 && driven(0.0, 0.0, 0.0, -1.0) == 0.0, "no range");
+    assert(driven(0.0, 0.0, 0.0, NOWHERE) == 0.0, "... or one that is none");
+    assert(driven(9.0, 0.0, 0.0, ENDLESS) == 1.0, "a range without end");
+    assert(driven(NOWHERE, 0.0, 0.0, 5.0) == 0.0 && driven(0.0, 0.0, NOWHERE, 5.0) == 0.0, "an agent who is nowhere");
+    assert(driven(ENDLESS, 0.0, 0.0, 5.0) == 0.0 && driven(ENDLESS, 0.0, 0.0, ENDLESS) == 0.0, "... or infinitely far");
+    var far: f64 = driven(20000000000000000000.0, 0.0, 0.0, 100000000000000000000.0);
+    assert(far > 0.799999 && far < 0.800001, "a distance whose square is no f32");
+    assert(blown(NOWHERE, 0.0, 1.0, 0.0) == 1.0 && blown(-5.0, 0.0, NOWHERE, 0.0) == 1.0, "no wind, or no way");
+    assert(blown(-ENDLESS, 0.0, 1.0, 1.0) == 2.0 && blown(ENDLESS, 0.0, 1.0, 1.0) == 0.5, "one without end");
+    assert(blown(-10.0, 0.0, 1.0, 0.0) == 2.0 && blown(-2.5, 0.0, 2.0, 0.0) == 1.5, "10 m/s, and a way twice as long");
+    assert(climbed(NOWHERE) == 0.0 && climbed(ENDLESS) == 0.0 && climbed(-ENDLESS) == 0.0, "a slope that is none");
+    assert(climbed(-0.26) == climbed(0.26), "down is as up");
+    var just = climbed(_RAASTA_FRAC_PI_4);                 # its f32 is a millionth of a degree more
+    assert(just > 0.2499999 && just < 0.2500001 && climbed(-_RAASTA_FRAC_PI_4) == just, "45 degrees");
+    assert(climbed(_RAASTA_FRAC_PI_4 + 0.000049) > 0.2499, "a hair more");
+    assert(climbed(_RAASTA_FRAC_PI_4 + 0.000051) == 0.0, "and more than that");
+    return 0;
+}
+
+# An answer may be written over what it is of.
+fn laid_over() {
+    test_group("answers over what was asked");
+    var p = place(1.0, 2.0, 3.0);
+    raasta_velocity_3d_to_2d(p, p);
+    assert_eq(is(p, 1.0, 3.0), 1, "a velocity");
+    p = place(1.0, 2.0, 3.0);
+    raasta_group_target_to_destination(p, p);
+    assert_eq(is(p, 1.0, 3.0), 1, "a target");
+    p = place(1.0, 2.0, 3.0);
+    raasta_collider_to_obstacle(p, 4.0, p);
+    var r: f64 = place_at(p).z;
+    assert(is(p, 1.0, 3.0) == 1 && r == 4.0, "an obstacle, which is three numbers too");
+    p = place(3.0, 9.0, 4.0);
+    var s: f64 = raasta_flee_point_to_repulsion(p, place(0.0, 0.0, 0.0), 10.0, p);
+    assert(s == 0.5 && is(p, 3.0, 4.0) == 1, "a point to flee from");
+    p = place(0.0, 9.0, 0.0);
+    s = raasta_flee_point_to_repulsion(place(3.0, 9.0, 4.0), p, 10.0, p);
+    assert(s == 0.5 && is(p, 3.0, 4.0) == 1, "... over the agent");
+    return 0;
+}
+
+# Ramps drawn in tenths about 45 degrees: one has ground, by a heightfield's default settings, just when its slope
+# leaves some speed.
+fn baked_ramps() {
+    test_group("a ramp that was baked can be walked");
+    var config: RaastaHeightfieldConfig;
+    raasta_heightfield_config_default(&config);
+    var most: f64 = config.max_slope;
+    var least: f64 = _raasta_slope_least(most);
+    var differ = 0;
+    var walked = 0;
+    var hair = 0;                                          # walked, and more than 45 degrees
+    for (var run = 20; run <= 60; run += 1) {
+        for (var more = -1; more <= 1; more += 1) {
+            for (var at = -45; at <= 45; at += 1) {
+                var x0: f32 = f64_from(at) / 10.0;
+                var y0: f32 = f64_from(3 * at) / 10.0;
+                var x1: f32 = f64_from(at + run) / 10.0;
+                var y1: f32 = f64_from(3 * at + run + more) / 10.0;
+                var across: f64 = x1;
+                var up: f64 = y1;
+                var from: f64 = x0;
+                var low: f64 = y0;
+                across = across - from;
+                up = up - low;
+                var ground = across >= least * f64_sqrt(across * across + up * up);
+                var speed = climbed(ganita_f64_atan2_cr(up, across)) > 0.0;
+                if (ground != speed) { differ = differ + 1; }
+                walked = walked + speed;
+                hair = hair + (speed == 1 && up > across);
+            }
+        }
+    }
+    assert_eq(differ, 0, "the baker and the slope agree on every ramp");
+    assert_eq(walked, 41 * 91 * 2, "those of 45 degrees and those of less are walked, and no other");
+    assert(hair > 500, "many of them are more than 45 degrees as f32 has them");
+    return 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    ENDLESS = F64_INFINITY;
+    NOWHERE = ENDLESS - ENDLESS;
+    ported_places();
+    ported_flights();
+    ported_winds();
+    ported_slopes();
+    port_only();
+    laid_over();
+    baked_ramps();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

@@ -82,6 +82,7 @@ modules = [
     "src/crowd.cyr",
     "src/debug_draw.cyr",
     "src/soorat.cyr",
+    "src/bridge.cyr",
 ]
 
 # dist/raasta-parallel.cyr: the same modules, and the batches on several threads. A program includes it in place of
@@ -135,6 +136,7 @@ modules = [
     "src/crowd.cyr",
     "src/debug_draw.cyr",
     "src/soorat.cyr",
+    "src/bridge.cyr",
     "src/parallel.cyr",
 ]
 

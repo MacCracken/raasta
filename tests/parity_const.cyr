@@ -14,6 +14,10 @@ fn _par_const(p, n): (i64, i64) {
         x = _RAASTA_TAU;
         return (1, load64(&x));
     }
+    if (_par_eq(p, n, "std::f32::consts::PI") == 1) {
+        x = _RAASTA_PI;
+        return (1, load64(&x));
+    }
     if (_par_eq(p, n, "std::f32::consts::FRAC_PI_4") == 1) {
         x = _RAASTA_FRAC_PI_4;
         return (1, load64(&x));

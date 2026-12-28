@@ -25,7 +25,7 @@ raasta 2.0.0 is a Cyrius library, and **everything ports but the bridges, which 
 - **No Rust in the tooling, from day one.** Oracles, generators, ledgers and probes are Python (standard library, and MPFR
   through ctypes) and C.
 - **Functional parity is gated without running Rust**: surface parity (every public item has a counterpart or an ADR 005
-  row) and the test ledger (730 of 744 at M9, and the bridge's 14 marked *held*).
+  row) and the test ledger (730 of 744 at M9, with the bridge's 14 held; 744 of 744 since 2026-12-28, for 2.1.0).
 
 The decisions, in short. The full text, and what was not chosen, are in plan §0.2.
 

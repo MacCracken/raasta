@@ -9,6 +9,9 @@ const _RAASTA_F32_EPSILON = 0.00000011920928955078125;
 # 2π, Rust's TAU.
 const _RAASTA_TAU = 6.283185307179586;
 
+# π, Rust's PI: 180 degrees.
+const _RAASTA_PI = 3.141592653589793;
+
 # π/4, Rust's FRAC_PI_4: 45 degrees.
 const _RAASTA_FRAC_PI_4 = 0.7853981633974483;
 

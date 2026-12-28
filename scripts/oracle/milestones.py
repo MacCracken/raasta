@@ -14,15 +14,14 @@ LANDED = ["error.rs", "logging.rs", "path.rs", "lib.rs", "grid.rs", "query.rs", 
           "corridor.rs", "mesh3d.rs", "tiled.rs", "multilayer.rs",
           "region_mesh.rs", "collider_nav.rs", "heightfield.rs", "voxel.rs",
           "steer.rs", "steer3d.rs", "blend.rs", "follow.rs", "agent.rs", "formation.rs", "rvo.rs", "crowd.rs",
-          "parallel.rs", "debug_draw.rs", "integration/soorat.rs", "integration/mod.rs", "M9"]
+          "parallel.rs", "debug_draw.rs", "integration/soorat.rs", "integration/mod.rs", "M9", "bridge.rs"]
 
-ORDER = ["M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "held"]
+ORDER = ["M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "2.1.0"]
 OF = {"M1": "error logging path lib", "M2": "grid query influence", "M3": "dstar incremental hpa batch",
       "M4": "triangulate offmesh mesh smooth corridor", "M5": "mesh3d tiled multilayer",
       "M6": "region_mesh collider_nav heightfield voxel", "M7": "steer steer3d blend follow agent formation rvo crowd",
-      "M8": "parallel debug_draw integration/soorat integration/mod", "held": "bridge"}      # D19: bridge lands in 2.1.0
+      "M8": "parallel debug_draw integration/soorat integration/mod", "2.1.0": "bridge"}     # D19: held until after 2.0.x
 FILES = {f"{name}.rs": ms for ms, names in OF.items() for name in names.split()}
-HELD = "held until 2.1.0: ADR 005 row 16"
 test_names, bench_names = functools.cache(R.test_names_used), functools.cache(R.bench_names_used)
 
 
@@ -50,7 +49,7 @@ def of_test(file, test):
     if not file.startswith("src/") or test.startswith("doc "):
         return "M9", "M9" in LANDED
     own = file.removeprefix("src/")
-    files = {own} | (needs(test_names()[file][test]) if FILES[own] != "held" else set())
+    files = {own} | needs(test_names()[file][test])
     return latest(files), files <= set(LANDED)
 
 

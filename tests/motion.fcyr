@@ -2,8 +2,9 @@
 #
 # The numbers are whole, and distances come from right triangles with whole sides, so that whole numbers say what a
 # push, a blend or a place has to be. A walk has to keep to its limits and to arrive in time, and it is the same in
-# units of another size. Under limits that are no numbers nobody gets lost. Documents that were damaged are refused, or
-# read and written the same again; and memory that runs out changes nothing. Values are parity.tcyr's.
+# units of another size. Under limits that are no numbers nobody gets lost. What goes over a bridge to another library
+# is a number, whatever comes over it. Documents that were damaged are refused, or read and written the same again; and
+# memory that runs out changes nothing. Values are parity.tcyr's.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -13,12 +14,23 @@ include "src/error.cyr"
 include "src/json.cyr"
 include "src/path.cyr"
 include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/mesh3d.cyr"
+include "src/region_mesh.cyr"
+include "src/heightfield.cyr"
 include "src/steer.cyr"
 include "src/steer3d.cyr"
 include "src/blend.cyr"
 include "src/follow.cyr"
 include "src/agent.cyr"
 include "src/formation.cyr"
+include "src/bridge.cyr"
 
 const ROUNDS = 3000;
 const MOST = 12;                   # neighbours, obstacles, entries or waypoints
@@ -26,7 +38,7 @@ const SMALL = 0.00006103515625;    # 2⁻¹⁴
 
 var state = 0x2545F4914F6CDD1D;
 var bad = 0;
-var kinds: i64[11];                # how often each kind of answer came up
+var kinds: i64[14];                # how often each kind of answer came up
 var some: f32[64];
 var text: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
 var spare: RaastaBuf = RaastaBuf { 0, 0, 0, 0 };
@@ -663,6 +675,69 @@ fn spoil(): i64 {
     return 0;
 }
 
+# The conversions for other libraries, on right triangles with whole sides, whole winds and whole degrees.
+fn bridges(): i64 {
+    var radius, aside, half = triangle(below(5));
+    var many = 1 + below(9);
+    var quarter = below(4);
+    var px = about(50);
+    var pz = about(50);
+    var from: HVec3f;
+    var agent: HVec3f;
+    var middle: HVec2f;
+    from.x = f64_from(px);
+    from.y = f64_from(about(99));
+    from.z = f64_from(pz);
+    agent.x = f64_from(px + turned(aside * many, half * many, quarter, 0));
+    agent.y = f64_from(about(99));
+    agent.z = f64_from(pz + turned(aside * many, half * many, quarter, 1));
+    var reach = about(120);
+    var strength: f64 = raasta_flee_point_to_repulsion(&from, &agent, f64_from(reach), &middle);
+    var left = reach - radius * many;
+    if (left > 0) {
+        kinds[11] = kinds[11] + 1;
+        expect(near(strength * f64_from(reach), f64_from(left)), "a share of the reach");
+    } else {
+        expect(strength == 0.0, "no share beyond it");
+    }
+    expect(middle.x == from.x && middle.y == from.z, "about the point's own place");
+    var wx = about(9);
+    var wz = about(9);
+    var wind: HVec2f;
+    var way: HVec2f;
+    put(&wind, wx, wz);
+    put(&way, about(3), about(3));
+    var dx: f64 = way.x;
+    var dz: f64 = way.y;
+    var tenths = 10 - wx * f64_to(dx) - wz * f64_to(dz);
+    if (tenths > 5 && tenths < 20 && tenths != 10) { kinds[12] = kinds[12] + 1; }
+    if (tenths < 5) { tenths = 5; }
+    if (tenths > 20) { tenths = 20; }
+    var cost: f64 = raasta_wind_to_movement_cost(&wind, &way);
+    expect(near(cost * 10.0, f64_from(tenths)), "a cost in tenths");
+    var degrees = about(90);
+    var scale: f64 = raasta_slope_to_speed_scale(f64_from(degrees) * _RAASTA_PI / 180.0);
+    if (degrees < 0) { degrees = -degrees; }
+    if (degrees > 45) { return expect(scale == 0.0, "too steep to walk"); }
+    kinds[13] = kinds[13] + 1;
+    return expect(near(scale * 60.0, f64_from(60 - degrees)), "a speed in sixtieths");
+}
+
+# Any bits at all for the same conversions: what comes out is a number within its limits.
+fn astray(): i64 {
+    for (var k = 0; k < 7; k += 1) { store32(&some + 4 * k, (below(65536) << 16) + below(65536)); }
+    if (below(3) == 0) { store32(&some + 4 * below(7), 0x7F800000); }
+    var p: *HVec3f = _raasta_vec3_at(&some);
+    var middle: HVec2f;
+    var far: f32 = load32(&some + 24);
+    var strength: f64 = raasta_flee_point_to_repulsion(p, _raasta_vec3_at(&some + 12), far, &middle);
+    expect(strength >= 0.0 && strength <= 1.0, "a strength is a share");
+    var cost: f64 = raasta_wind_to_movement_cost(point(0), point(1));
+    expect(cost >= 0.5 && cost <= 2.0, "a cost is within a half and two");
+    var scale: f64 = raasta_slope_to_speed_scale(far);
+    return expect(scale == 0.0 || (scale > 0.2499 && scale <= 1.0), "a speed is none, or at least a quarter");
+}
+
 # Runs the rounds.
 fn main(): i64 {
     alloc_init();
@@ -670,7 +745,7 @@ fn main(): i64 {
     var live = fl_live_count();
     raasta_buf_init(&text, 0);
     raasta_buf_init(&spare, 0);
-    for (var k = 0; k < 11; k += 1) { kinds[k] = 0; }
+    for (var k = 0; k < 14; k += 1) { kinds[k] = 0; }
     expect(sizeof(RaastaAgent) <= 192 && sizeof(RaastaFormation) <= 192, "there is room for every record");
     for (var round = 0; round < ROUNDS; round += 1) {
         flock();
@@ -680,13 +755,15 @@ fn main(): i64 {
         if (round % 3 == 0) { walk(); }
         endless();
         places();
+        bridges();
+        astray();
         for (var k = 0; k < 4; k += 1) { spoil(); }
     }
     raasta_buf_drop(&text);
     raasta_buf_drop(&spare);
     expect(fl_live_count() == live, "every block is given back");
     expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
-    for (var k = 0; k < 11; k += 1) {
+    for (var k = 0; k < 14; k += 1) {
         expect(kinds[k] > ROUNDS / 8, "every kind of answer comes up");
         if (bad > 0) {
             print_num(kinds[k]);

@@ -1,0 +1,125 @@
+# bridge.cyr — what raasta exchanges with impetus, jantu and pavan as plain numbers (ADR 010).
+# spec: bridge.rs
+#
+# It names none of them in its code, and needs none. y is up here, as in impetus, and raasta's plane is x and z: a point
+# (x, y, z) of the world is raasta's (x, z). docs/guides/bridges.md has the recipes, and what to look out for.
+#
+# What is no number is no wind, no repulsion and no way, where 1.1.0 gives a NaN that goes on into an agent's place
+# (ADR 005 row 190). What only leaves a height out keeps the other numbers as they are, whatever they are.
+
+# ── impetus: bodies ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Writes to `out` the round obstacle that a collider is, whose middle is `position` and whose radius over the ground is
+# `radius`: the radius of a ball or of a capsule that stands, and half the diagonal of a box's sides on the ground.
+# `position` is the collider's, which is not its body's when it has an offset. How high up it is does not count: leave
+# out what is above the agents or below them. Returns RAASTA_ERR_NONE.
+fn raasta_collider_to_obstacle(position: *HVec3f, radius: f32, out: *RaastaObstacle): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::bridge::collider_to_obstacle");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var x: f32 = position.x;
+    var z: f32 = position.z;
+    out.center.x = x;
+    out.center.y = z;
+    out.radius = radius;
+    return RAASTA_ERR_NONE;
+}
+
+# Writes to `out` a body's velocity over the ground. `out` may lie over `velocity`. Returns RAASTA_ERR_NONE.
+fn raasta_velocity_3d_to_2d(velocity: *HVec3f, out: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::bridge::velocity_3d_to_2d");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var x: f32 = velocity.x;
+    var z: f32 = velocity.z;
+    out.x = x;
+    out.y = z;
+    return RAASTA_ERR_NONE;
+}
+
+# ── jantu: creatures ────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Writes to `out` the place on the ground that a group makes for. `out` may lie over `target`. Returns RAASTA_ERR_NONE.
+fn raasta_group_target_to_destination(target: *HVec3f, out: *HVec2f): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::bridge::group_target_to_destination");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var x: f32 = target.x;
+    var z: f32 = target.z;
+    out.x = x;
+    out.y = z;
+    return RAASTA_ERR_NONE;
+}
+
+# How strongly an agent at `agent_pos` is driven from a point: 1 at the point, 0 from `max_range` on and in proportion
+# between, by the distance on the ground. It is 0 for a range that is not above 0, and where either place is nowhere on
+# the ground. Writes the point's own place on the ground to `center`, which may lie over either of the two.
+#must_use
+fn raasta_flee_point_to_repulsion(flee_from: *HVec3f, agent_pos: *HVec3f, max_range: f32, center: *HVec2f): f32 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::bridge::flee_point_to_repulsion");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var x: f32 = flee_from.x;
+    var z: f32 = flee_from.z;
+    var ax: f64 = agent_pos.x;
+    var az: f64 = agent_pos.z;
+    var fx: f64 = x;
+    var fz: f64 = z;
+    center.x = x;
+    center.y = z;
+    var dx: f64 = ax - fx;
+    var dz: f64 = az - fz;
+    var range: f64 = max_range;
+    var strength: f32 = 0.0;
+    if (range > 0.0) {
+        var left: f64 = 1.0 - f64_sqrt(dx * dx + dz * dz) / range;
+        if (left > 0.0) { strength = left; }
+    }
+    return strength;
+}
+
+# ── pavan: wind ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# What a wind makes of the cost of going one way: 1 without wind along it, 2 against 10 m/s and no more against a
+# stronger one, 0.5 with 5 m/s and more behind, on one line between. `wind` is in m/s and says where it blows to, x and
+# z of a world with y up: a PavanWindField has z up, and its (x, y, z) is (x, z, −y) here. `movement_direction` is a
+# unit vector; one that is twice as long counts for twice the wind. The answer holds for this one direction. A cell of a
+# grid has one cost for all of them, so do not put it there.
+#must_use
+fn raasta_wind_to_movement_cost(wind: *HVec2f, movement_direction: *HVec2f): f32 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::bridge::wind_to_movement_cost");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var wx: f64 = wind.x;
+    var wz: f64 = wind.y;
+    var dx: f64 = movement_direction.x;
+    var dz: f64 = movement_direction.y;
+    var cost: f64 = 1.0 - (wx * dx + wz * dz) / 10.0;
+    if (cost != cost) { cost = 1.0; }
+    var once: f32 = _raasta_clamp(cost, 0.5, 2.0);
+    return once;
+}
+
+# What a slope of `slope_rad` radians, up or down, leaves of the speed on level ground: 1 on the level, 0.25 at 45
+# degrees and in proportion between; 0 for what is steeper, and for a NaN. Where that begins is where a heightfield with
+# its default settings ends the ground, some 0.003 degrees past 45, so a ramp that was baked can be walked (ADR 005 row
+# 189). The cost of a cell on such a slope is 1 over this, and where this is 0 the cell is closed.
+#must_use
+fn raasta_slope_to_speed_scale(slope_rad: f32): f32 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::bridge::slope_to_speed_scale");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var steep: f64 = slope_rad;
+    steep = f64_abs(steep);
+    var limit: f32 = _RAASTA_FRAC_PI_4;                    # what raasta_heightfield_config_default has
+    var most: f64 = limit;
+    var scale: f32 = 0.0;
+    if (steep <= most + _RAASTA_SLOPE_SNAP) { scale = 1.0 - steep * 180.0 / _RAASTA_PI / 60.0; }
+    return scale;
+}

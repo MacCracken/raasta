@@ -24,13 +24,19 @@ Everything 1.1.0 does but the bridges, accurate by two gates ([ADR 006](../adr/0
 ## After the port
 
 1. **2.0.x** — the post-release audit and the repairs it calls for; then the maintainer deletes `rust-old/`
-2. **2.1.0** — bridges: 1.1.0's conversions for impetus, jantu and pavan
+2. **2.1.0** — bridges ([ADR 010](../adr/010-bridges.md)):
+   - [x] part 1: 1.1.0's six conversions for impetus, jantu and pavan, in the core
+   - [ ] part 2: `dist/raasta-physics.cyr`, on impetus 2.1.0's 3D bundle: the outline that a collider takes from the ground of an agent of some height
+   - [ ] part 3: in the same bundle, agents and crowds that move as impetus's bodies
+   - [ ] the example, the benches and the release
 3. **Consumer corrections** — kiran and joshua once they have a Cyrius repository, and soorat
 
 ## Future
 
 Demand-gated — features added when consumers need them.
 
+- [ ] Paths that count the wind, or anything else that costs more one way than the other: a search whose costs know directions
+- [ ] Colliders of impetus's that are triangle meshes or heightfields, once it makes contacts with them
 - [ ] Tiled navmesh: an index that is changed in place, or made when a search asks for it, so that a tile that is loaded or joined costs what the tile costs and not what the whole world does
 - [ ] A record for a mesh's ground that a caller keeps, so that strings for an agent with a radius do not make it anew each time
 - [ ] A crowd made with its own `neighbor_dist`, and many obstacles, factors or exclusions added in one call

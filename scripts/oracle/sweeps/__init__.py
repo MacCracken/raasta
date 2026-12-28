@@ -1,5 +1,5 @@
-"""Probe P4: `grid`, `mesh`, `radius`, `families` (meshes in space, in tiles and in layers), `motion` and `baking` (voxels too). Each module
-registers its sweeps here, and says which of them shows that a repair is needed (`UNDONE`, `BETTER`); `sweep.py` runs them."""
+"""Probe P4: `grid`, `mesh`, `radius`, `families` (meshes in space, in tiles and in layers), `motion`, `baking` (voxels too)
+and `bridges`. Each module registers its sweeps here, and says which of them shows that a repair is needed (`UNDONE`, `BETTER`); `sweep.py` runs them."""
 import math
 import sys
 from fractions import Fraction as F

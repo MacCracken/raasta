@@ -70,8 +70,7 @@ FAULTS = [
                                                                "'grid_astar_10x10': '1098.8000'")], "spec-facts"),
     ("reference", "an edit to the frozen spec", [("rust-old/src/grid.rs", END, "// edited\n")], "spec-facts"),
     ("reference", "a literal with a zero dropped", module(MODULE.replace("side * side", "side * side * 0.001")), "literals "),
-    # The bridge is held until 2.1.0 (D19): this is a fault only until it has landed.
-    ("reference", "a module said to have landed", [("scripts/oracle/milestones.py", "LANDED = [", 'LANDED = ["bridge.rs", ')], "surface-parity"),
+    ("reference", "a function of the spec's that is gone", [("src/bridge.cyr", "fn raasta_slope_to_speed_scale(", "fn raasta_slope_to_speed(")], "surface-parity"),
     ("reference", "a test that nothing ports", [("tests/parallel.tcyr", "# rust src/parallel.rs: parallel_many_requests", "# parallel_many_requests")], "test-ledger "),
     ("reference", "an example that is gone", [("$", None, "rm docs/examples/steering.cyr")], "test-ledger "),
     ("reference", "a ported test that nothing calls", [("tests/steer.tcyr", "    ported_flocks();\n", "")], "test-ledger "),
@@ -136,7 +135,7 @@ FAULTS = [
     ("hygiene", "a function that calls itself with the bracket on the next line", module(MODULE.replace("    return", "    if (side < 0.0) {\n        return raasta_square_area\n        (-side);\n    }\n    return")), "hygiene"),
     ("hygiene", "two functions that call each other", module(MODULE.replace("side * side", "_raasta_square_of(side)") + "\n# The same.\nfn _raasta_square_of(side: f64): f64 {\n    return raasta_square_area(side);\n}\n"), "hygiene"),
     ("hygiene", "a module that includes another", module('include "src/main.cyr"\n\n' + MODULE), "hygiene"),
-    ("hygiene", "a module that one bundle lacks", [("cyrius.cyml", '    "src/soorat.cyr",\n    "src/parallel.cyr",\n', '    "src/parallel.cyr",\n')], "hygiene"),
+    ("hygiene", "a module that one bundle lacks", [("cyrius.cyml", '    "src/bridge.cyr",\n    "src/parallel.cyr",\n', '    "src/parallel.cyr",\n')], "hygiene"),
     ("hygiene", "a module that neither bundle has", [("src/square.cyr", None, MODULE)], "hygiene"),
     ("hygiene", "a reader that no suite and no fuzzer damages documents for", [("tests/documents.cyr", "&raasta_portal_from_json", "&raasta_half_plane_from_json")], "hygiene"),
     ("hygiene", "a table of documents that is not all filled", [("tests/documents.tcyr", "const ROWS = ", "const ROWS = 1")], "hygiene"),

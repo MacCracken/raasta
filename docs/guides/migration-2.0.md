@@ -1,7 +1,7 @@
 # Migrating from raasta 1.x (Rust) to 2.0.0 (Cyrius)
 
 raasta 2.0.0 is the Cyrius port of the Rust crate 1.1.0. It has all of 1.1.0's public surface, tests, benchmarks and examples, but the `bridge`
-module, which follows in 2.1.0 (row 16). [ADR 005](../adr/005-port-api-divergences.md) lists every deliberate difference, row by row, and the rows
+module, which 2.1.0 adds (row 16). [ADR 005](../adr/005-port-api-divergences.md) lists every deliberate difference, row by row, and the rows
 are cited below. The Rust crate stays on crates.io at 1.1.0 and gets no further releases.
 
 ## Getting the library
@@ -316,6 +316,18 @@ HPA\*, meshes, bakers and motion are still to come. A `RaastaGridPathQuery` keep
 
 **A world in tiles is best loaded first and joined once.** Every change of one tile makes the index of the whole world anew, as in 1.1.0. So load all tiles, then call `raasta_tiled_nav_mesh_rebuild_connections` once: 1,024 tiles of 16 polygons take about 50 ms that way, and 1.3 to 1.4 s when each is joined as it comes. For a world that is streamed, `raasta_tiled_nav_mesh_rebuild_tile_connections` joins the one tile that came.
 
-## Not here yet
+## Bridges (rows 16, 188 to 190)
 
-`bridge`, the conversions for impetus, jantu and pavan, comes in 2.1.0 (row 16).
+`bridge`, the conversions for impetus, jantu and pavan, is there from 2.1.0 on. [The guide](bridges.md) shows each in use.
+
+| Rust | Cyrius |
+|---|---|
+| `collider_to_obstacle(position, radius)` | `raasta_collider_to_obstacle(&position, radius, &obstacle)` |
+| `velocity_3d_to_2d(velocity)` | `raasta_velocity_3d_to_2d(&velocity, &out)` |
+| `group_target_to_destination(target)` | `raasta_group_target_to_destination(&target, &out)` |
+| `let (center, strength) = flee_point_to_repulsion(from, agent, range)` | `var strength: f32 = raasta_flee_point_to_repulsion(&from, &agent, range, &center);` |
+| `wind_to_movement_cost(wind, direction)` | `raasta_wind_to_movement_cost(&wind, &direction)` |
+| `slope_to_speed_scale(slope)` | `raasta_slope_to_speed_scale(slope)` |
+
+An `[f32; 3]` is an `HVec3f`, and an `[f32; 2]` an `HVec2f`. Three answers can differ: a point to flee from works at any distance (row 188), a ramp of 45 degrees is never
+impassable by a rounding (row 189), and what is no number gives a strength of 0, a cost of 1 or a scale of 0 in place of a NaN (row 190).

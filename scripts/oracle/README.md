@@ -38,7 +38,7 @@ side by side.
 | `cr_verify.py` | probe P2: ganita's functions over raasta's arguments, against MPFR |
 | `truth/` | the truth gate's reference solvers, in exact arithmetic; its `__init__.py` lists the modules |
 | `truth_check.py` | a second method for each of them, and the faults that prove the checks can fail |
-| `model/` | the port's own algorithms in Python, for the bits gate: `grid.py`, `dstar.py`, `hpa.py`, `paths.py` (results, the incremental search, the batcher, influence maps), `plane.py` (signs, areas, borders), `mesh.py` (triangulation, the mesh, its searches, links, carving), `smooth.py` (portals, the funnel, corridors), `erode.py` and `pull.py` (what an agent's radius does to a mesh and to a string), `mesh3d.py`, `tiled.py` and `multilayer.py` (meshes in space, in tiles and in layers), `steer.py`, `agent.py` and `rvo.py` (steering and blending; followers, agents and formations; ORCA and crowds), `draw.py` (drawings and overlays), `bake.py` and `voxel.py` (heightfields, meshes round colliders and the mesh made of cells; voxel volumes), `jsontext.py` (the JSON of every serialized type), `jsonread.py` (how serde reads it), `logfilter.py` (how tracing-subscriber reads a filter) and `navbytes.py` (the binary navmeshes). `rules.py` names each repair of 1.1.0, and can take it away |
+| `model/` | the port's own algorithms in Python, for the bits gate: `grid.py`, `dstar.py`, `hpa.py`, `paths.py` (results, the incremental search, the batcher, influence maps), `plane.py` (signs, areas, borders), `mesh.py` (triangulation, the mesh, its searches, links, carving), `smooth.py` (portals, the funnel, corridors), `erode.py` and `pull.py` (what an agent's radius does to a mesh and to a string), `mesh3d.py`, `tiled.py` and `multilayer.py` (meshes in space, in tiles and in layers), `steer.py`, `agent.py` and `rvo.py` (steering and blending; followers, agents and formations; ORCA and crowds), `draw.py` (drawings and overlays), `bridge.py` (the plain numbers of the bridges), `bake.py` and `voxel.py` (heightfields, meshes round colliders and the mesh made of cells; voxel volumes), `jsontext.py` (the JSON of every serialized type), `jsonread.py` (how serde reads it), `logfilter.py` (how tracing-subscriber reads a filter) and `navbytes.py` (the binary navmeshes). `rules.py` names each repair of 1.1.0, and can take it away |
 | `sweep.py`, `sweeps/` | probe P4: the models' answers, judged by `truth/`. `sweeps/` has a file for each family, and names the sweep that needs each repair |
 
 **A solver in `truth/`** answers what a function's documentation asks, never by 1.1.0's formula. It takes `Fraction`s or f32 values,
@@ -57,7 +57,7 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 
 | Module | Rows | Class | What it is |
 |---|---:|---|---|
-| `constants` | 12 | A | `src/constants.cyr`, read back |
+| `constants` | 13 | A | `src/constants.cyr`, read back |
 | `math` | 3,294 | A, B, C | `sin`, `cos` and `hypot` on their specials, the ends of their kernels' branches and raasta's ranges; `max`, `min` and `clamp`, with NaNs, zeros of both signs and ties; 393 roundings of an f64 to an f32; and Rust's `as i32` of an f64 |
 | `text` | 2,278 | A | an f32's `{}` and serde_json text, and an f64's serde_json text |
 | `heap` | 144 | S | the order in which entries leave a search's heap, many of them tied, with pushes and pops mixed |
@@ -99,6 +99,7 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 | `debug_draw` | 813 | A, B | lines and points: meshes, those without corners or with bad ones among them; paths; grids of any size of cell, their open and closed cells, and flow fields that are whole, too short and too long, with steps of any length; and the three types' documents |
 | `soorat` | 1,072 | A, B | the five overlays of the same meshes, paths and fields, of crowds, and of clusters, over their own grid and over others; and their documents |
 | `parallel` | 456 | S | batches by each of the seven functions, on open, walled and dear ground and over meshes, some of whose requests have no path: the answers of the serial model in order, from three threads |
+| `bridge` | 1,441 | A, B | what is exchanged with impetus, jantu and pavan as plain numbers: places and velocities without their height, with every odd number in every part; points to flee from, on the spot, at the end of the range and beyond, on maps of every size; winds along a way, across and against it, that cancel or are none; and slopes, those next to 45 degrees and to where the ground ends one by one |
 
 `tests/parity.tcyr` replays every module that `modules.txt` lists but `logging`, which is `tests/logging.tcyr`'s, and fails on a row it does not know. `gen.py` also writes files that are
 committed: `src/constants.cyr`, `tests/parity_const.cyr`, and what each example prints, `docs/examples/*.expected`, by the model (`emit/examples.py`).

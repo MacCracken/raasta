@@ -1,0 +1,44 @@
+# parity_bridge.cyr — the replay of the golden module `bridge`, for tests/parity.tcyr. scripts/oracle/emit/bridge.py
+# says how a row is written. It uses _par_run and _par_got_v of tests/parity_motion.cyr.
+
+# Runs one row's function: 1, or 0 for a function that is none of the bridge's.
+fn _par_bridge(fp, n): i64 {
+    var one = _par_run(0, 3);
+    if (_par_eq(fp, n, "collider_to_obstacle") == 1) {
+        var rock: RaastaObstacle;
+        raasta_collider_to_obstacle(one, _par_h(3), &rock);
+        _par_got_v(&rock, 3);
+        return 1;
+    }
+    if (_par_eq(fp, n, "velocity_3d_to_2d") == 1) {
+        raasta_velocity_3d_to_2d(one, one);                # over what it reads
+        _par_got_v(one, 2);
+        return 1;
+    }
+    if (_par_eq(fp, n, "group_target_to_destination") == 1) {
+        raasta_group_target_to_destination(one, one);
+        _par_got_v(one, 2);
+        return 1;
+    }
+    if (_par_eq(fp, n, "flee_point_to_repulsion") == 1) {
+        var center: HVec2f;
+        var two = _par_run(3, 3);
+        var apart: f32 = raasta_flee_point_to_repulsion(one, two, _par_h(6), &center);
+        _par_got_v(&center, 2);
+        _par_got_h(apart);
+        var over: f32 = raasta_flee_point_to_repulsion(one, two, _par_h(6), two);
+        var again: f32 = raasta_flee_point_to_repulsion(one, _par_run(3, 3), _par_h(6), one);
+        assert(load32(&over) == load32(&apart) && load32(&again) == load32(&apart), "... laid over a place");
+        assert(memeq(one, &center, 8) == 1 && memeq(two, &center, 8) == 1, "... and it is the same");
+        return 1;
+    }
+    if (_par_eq(fp, n, "wind_to_movement_cost") == 1) {
+        _par_got_h(raasta_wind_to_movement_cost(one, _par_run(2, 2)));
+        return 1;
+    }
+    if (_par_eq(fp, n, "slope_to_speed_scale") == 1) {
+        _par_got_h(raasta_slope_to_speed_scale(_par_h(0)));
+        return 1;
+    }
+    return 0;
+}

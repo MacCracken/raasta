@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+What becomes 2.1.0: raasta beside other libraries ([ADR 010](docs/adr/010-bridges.md), [the guide](docs/guides/bridges.md)). Every function of 2.0.1 is there and gives the same bits.
+
+### Added
+- **bridge** — 1.1.0's six conversions between plain numbers, the last of its functions to be ported. `raasta_collider_to_obstacle` and `raasta_velocity_3d_to_2d` are for impetus's bodies, `raasta_group_target_to_destination` and `raasta_flee_point_to_repulsion` for jantu's groups, `raasta_wind_to_movement_cost` for pavan's wind, and `raasta_slope_to_speed_scale` for any terrain. They are part of both bundles and need none of the three libraries. Three answers differ from 1.1.0's ([ADR 005](docs/adr/005-port-api-divergences.md) rows 188 to 190):
+  - a point to flee from works at any distance. From 1.85·10¹⁹ away it drove nobody
+  - a ramp of 45 degrees is not called impassable for a rounding: of such ramps drawn in tenths 28 % were. A slope ends where the ground of a baked heightfield ends
+  - what is no number gives no repulsion, no wind and no way, where a NaN went on into the agent's place
+- **docs** — [a guide](docs/guides/bridges.md) to raasta beside impetus, jantu and pavan: which axes, which radius, which wind, and what to look out for
+
 ## [2.0.1] — 2026-12-28
 
 An audit of 2.0.0 as it was released, and its repairs. The calls and the documents are the same; answers change where they were wrong. Four changes of meaning stand under *Changed*, three of them for baked meshes. Under *Fixed*, a heightfield can lose a column or row that was too many and gain a floor that lay a hair under its lowest corner, and some eroded meshes change.

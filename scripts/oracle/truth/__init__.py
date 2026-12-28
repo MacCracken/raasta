@@ -15,4 +15,5 @@ the best one. `truth_check.py` checks every solver here against a second method.
 | `motion` | the closed forms of steering, blending, formations, crowds and influence, and an agent's tick |
 | `space` | polygons in 3D: the foot on their plane, membership, centroids, the polygons a point is on, heights at a place |
 | `bake` | cells against colliders, triangles in columns, slopes, erosion and climb |
+| `bridge` | the plain numbers of the bridges: a point to flee from, a wind along a way, a slope |
 """

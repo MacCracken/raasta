@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import mpfr_ref as M  # noqa: E402
-from truth import bake, draw, exact, grid, mesh, motion, orca, plane, space  # noqa: E402
+from truth import bake, bridge, draw, exact, grid, mesh, motion, orca, plane, space  # noqa: E402
 from truth import real as R  # noqa: E402
 from truth.exact import Roots, Steps, Wrong, root  # noqa: E402
 
@@ -1750,6 +1750,48 @@ def pi_wide():
         return R.pi()
 
 
+@check(2)
+def bridges(rng):
+    """The bridges' plain numbers in decimal arithmetic: a share by the square that it has to have, a wind by its size and the angle between, a
+    slope by its degrees; and each line by its two ends and the middle between."""
+    n = 0
+    with localcontext() as c:
+        c.prec = 110
+        degree = dec(pi_wide()) / 180
+        for _ in range(900):
+            size = rng.choice((1, 50, 1e-20, 1e20))
+            p, a = (tuple(f32(rng, -size, size) for _ in range(3)) for _ in range(2))
+            reach = f32(rng, -.2 * size, 3 * size)
+            got = dec(bridge.repulsion(p, a, reach))
+            square = sum((dec(p[k]) - dec(a[k])) ** 2 for k in (0, 2))
+            assert 0 <= got <= 1 and (got > 0) == (reach > 0 and square < dec(reach) ** 2), (p, a, reach)
+            assert got == 0 or close(((1 - got) * dec(reach)) ** 2 / square, Decimal(1)), (p, a, reach)
+
+            speed, turn, blows = f32(rng, 0, 15), f32(rng, -4, 4), f32(rng, -4, 4)
+            way, wind = ([F(R.ratio(x)) for x in (R.cos(R.Real(F(angle))), R.sin(R.Real(F(angle))))] for angle in (turn, blows))
+            got = dec(bridge.wind_cost([x * F(speed) for x in wind], way))
+            against = -dec(speed) * taylor(dec(turn) - dec(blows), False)
+            want = Decimal(2) if against > 10 else Decimal(".5") if against < -5 else 1 + against / 10
+            assert close(got, want), (speed, turn, blows)
+
+            slope = f32(rng, -1, 1)
+            steep = abs(dec(slope)) / degree
+            over = rng.choice((0, .01, .5))
+            got = dec(bridge.slope_speed(slope, over))
+            assert close(got, 1 - steep / 60 if steep <= 45 + dec(over) / degree else Decimal(0)), (slope, over)
+            n += 3
+    ends = [bridge.wind_cost((x, 7.), (1., 0.)) for x in (-1e30, -10., -5., 0., 2.5, 5., 1e30)]
+    assert ends == [2, 2, F(3, 2), 1, F(3, 4), F(1, 2), F(1, 2)], ends
+    away = (3., -7., 4.)
+    assert [float(bridge.repulsion(away, (0., 9., 0.), r)) for r in (0., -1., 4., 5., 10., 20.)] == [0, 0, 0, 0, .5, .75]
+    assert float(bridge.repulsion(away, away, 1.)) == 1 and float(bridge.repulsion(away, away, 0.)) == 0
+    with R.wide_range():
+        quarter = R.ratio(R.pi() / 4)
+    for k, want in ((0, 1), (F(1, 2), .625), (1, .25), (F(8, 7), 1 - 6 / 7), (F(6, 5), 0), (-F(1, 2), .625), (-2, 0)):      # 8/7 is 0.112 more
+        assert abs(float(bridge.slope_speed(quarter * k, F(1, 8))) - want) < 1e-15, k
+    return n
+
+
 def place_by_turns(outline, p):
     """Whether a point is in a convex outline or on it: a line turns about it from corner to corner in one sense, or it is on a side."""
     turns = [cross2(p, a, b) for a, b in zip(outline, [*outline[1:], outline[0]])]
@@ -2369,6 +2411,16 @@ FAULTS = (
     ("draw.py", "(x1 + 1) * s", "x1 * s", "drawings"),
     ("draw.py", "for there in ((x + 1, y), (x, y + 1)):", "for there in ((x + 1, y),):", "drawings"),
     ("draw.py", "open_(x, y) and open_(*there)", "open_(x, y)", "drawings"),
+    ("bridge.py", "return q(place[0]), q(place[2])", "return q(place[0]), q(place[1])", "bridges"),
+    ("bridge.py", "if reach <= 0 or square", "if square", "bridges"),
+    ("bridge.py", "square >= reach ** 2", "square > 2 * reach ** 2", "bridges"),
+    ("bridge.py", "R.sqrt(R.Real(square))) / reach", "R.sqrt(R.Real(square))) / (reach + reach / 2 ** 200)", "bridges"),
+    ("bridge.py", "if along <= -10:", "if along <= -20:", "bridges"),
+    ("bridge.py", "if along >= 5:", "if along >= 10:", "bridges"),
+    ("bridge.py", "return (10 - along) / 10", "return (10 + along) / 10", "bridges"),
+    ("bridge.py", "R.Real(abs(q(slope)))", "R.Real(q(slope))", "bridges"),
+    ("bridge.py", "+ R.Real(q(over))", "", "bridges"),
+    ("bridge.py", "Fraction(3, 4)", "Fraction(2, 3)", "bridges"),
 )
 
 

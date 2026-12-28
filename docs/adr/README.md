@@ -17,6 +17,7 @@ Decisions about raasta: what we chose, the context, and the consequences we acce
 | [007](007-f32-data-f64-evaluation.md) | f32 data, f64 evaluation, on hisab's vectors | Accepted |
 | [008](008-specified-orders.md) | Every order is specified | Accepted |
 | [009](009-formats-compatible-with-1x.md) | JSON and binary formats compatible with 1.x | Accepted |
+| [010](010-bridges.md) | Bridges: plain numbers in the core, a bundle where another library's types are needed | Accepted |
 
 001–003 were written for the Rust crate. The plan of record is the [port plan](../development/raasta-port-plan.md). Why a
 decision was made lives here; what is non-obvious about the code lives in [`../architecture/`](../architecture/); how to do

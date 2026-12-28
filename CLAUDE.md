@@ -24,8 +24,8 @@
 ## Consumers
 
 kiran (game engine: NPC navigation, crowd movement), joshua (simulation: agent pathfinding), impetus (physics:
-collision-aware steering), soorat (visualization structs). The current list and pins are in `state.md`. **Bridge and consumer
-work waits** until the port, its audit and the repairs are done (D19, port plan §12).
+collision-aware steering), soorat (visualization structs). The current list and pins are in `state.md`. **Consumer work waits**
+until the bridges are done (2.1.0, ADR 010, port plan §12).
 
 **Depends on**: the Cyrius stdlib, and hisab for its f32 vector records and its exact orientation sign (D9).
 
@@ -36,7 +36,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the development process, the cleanlin
 
 ## Porting rules
 
-- **Everything ports, except the bridges, which wait** (D19). Every other Rust module, feature, test, benchmark and example
+- **Everything ports**, the bridges since 2.1.0 (D19, ADR 010). Every Rust module, feature, test, benchmark and example
   gets a Cyrius counterpart or an ADR 005 row. Nothing from the roadmap's *Future* list folds into 2.0.0 (D17)
 - **Accuracy wins a conflict** (D4). Where 1.1.0 misses what its documentation promises, has a wrong sign, drifts, or depends
   on where the map lies, the port does it right, and an ADR 005 row records both. A method 1.1.0 documents as approximate

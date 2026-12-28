@@ -1,7 +1,7 @@
 """Surface parity (port plan §6.2): every public item of raasta 1.1.0 has its Cyrius name, or a row of ADR 005.
 
     python3 -I -B scripts/surface_parity.py .             # the gate: every landed module's items
-    python3 -I -B scripts/surface_parity.py . --complete  # M9: a module that has not landed fails too, but for what is held
+    python3 -I -B scripts/surface_parity.py . --complete  # a module that has not landed fails too
     python3 -I -B scripts/surface_parity.py --list        # every item and the name it gets
     python3 -I -B scripts/surface_parity.py --self-test
 
@@ -152,7 +152,7 @@ def check(src, landed, complete=False):
             t[0] += 1
         elif landed(f):
             problems.append(f"MISSING: {what}: no `{want.strip()}` in src/")
-        elif complete and ms != "held":
+        elif complete:
             problems.append(f"NOT LANDED ({ms}): {what}")
     # sakshi holds 16 open spans, so one that is never closed takes a place for good
     for m in re.finditer(r'_raasta_span\((SK_\w+), "([^"]*)"\);(.*\n\s*)(.*)', code):
@@ -221,8 +221,7 @@ def self_test():
     assert check("", lambda f: False)[0] == []
     alone = [w for w in every if w[1] == "rvo.rs" and w[2] is not None]
     assert len(check("", lambda f: f == "rvo.rs")[0]) == len(alone) > 30
-    held = sum(f == "bridge.rs" for _, f, _ in every)
-    assert len(check("", lambda f: False, complete=True)[0]) == sum(w is not None for *_, w in every) - held and held == 12, held
+    assert len(check("", lambda f: False, complete=True)[0]) == sum(w is not None for *_, w in every)
     of = {k: sum(w.startswith(k) for w, *_ in every) for k in ("span ", "event ", "fn ", "derive PartialEq")}
     numbers = sum(w is None for *_, w in every) - len(NOT_CARRIED)
     assert of == {"span ": 144, "event ": 1, "fn ": 39, "derive PartialEq": 26 - numbers} and numbers == 7, (of, numbers)

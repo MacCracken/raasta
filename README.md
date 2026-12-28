@@ -6,7 +6,7 @@ Built on [hisab](https://github.com/MacCracken/hisab) for math. Made for [kiran]
 
 ## Status
 
-**2.0.0 is the port of the Rust crate 1.1.0 to Cyrius.** It has every public item, test, benchmark and example of 1.1.0, but its bridges to impetus, jantu and pavan, which follow in 2.1.0. Where 1.1.0 is not accurate, 2.0.0 is: [ADR 005](docs/adr/005-port-api-divergences.md) lists every difference, with how often it shows where that was measured. Answers are the same to the bit on x86_64, aarch64 and Windows.
+**2.0.0 is the port of the Rust crate 1.1.0 to Cyrius.** It has every public item, test, benchmark and example of 1.1.0, but its conversions for impetus, jantu and pavan: 2.1.0, which is being made, has these too. Where 1.1.0 is not accurate, 2.0.0 is: [ADR 005](docs/adr/005-port-api-divergences.md) lists every difference, with how often it shows where that was measured. Answers are the same to the bit on x86_64, aarch64 and Windows.
 
 2.0.1 repairs what an [audit](docs/audit/2026-12-27-audit-2.0.0.md) of 2.0.0 found; the [changelog](CHANGELOG.md) says which answers change.
 
@@ -29,6 +29,7 @@ modules = ["dist/raasta.cyr"]
 hisab has to come first. `dist/raasta-parallel.cyr` is the same library with batches on several threads, and takes the place of `dist/raasta.cyr`.
 
 - [Using raasta](docs/guides/usage.md), and four runnable [examples](docs/examples/)
+- [Raasta beside other libraries](docs/guides/bridges.md): impetus, jantu and pavan, from 2.1.0 on
 - [Migrating from 1.x](docs/guides/migration-2.0.md), with what each part of the Rust crate became
 
 A function that can fail returns a code, `RAASTA_ERR_NONE` (0) when it did not. A record that owns memory begins with its `_init` and ends with its `_drop`.
@@ -142,6 +143,9 @@ raasta_rvo_simulation_drop(&sim);
 - **3D steering** — seek, flee, arrive in 3D space
 - **Voxel navigation** — 26-connected A\* for flying/swimming agents
 - **Height queries** — ground-snap (x,z) → y
+
+### Beside other libraries (2.1.0)
+- **Bridges** — plain-number conversions for impetus, jantu and pavan: bodies as obstacles, groups and points to flee from, wind and slopes
 
 ### Performance
 - **Incremental pathfinding** — time-sliced A\* across frames
