@@ -1,4 +1,5 @@
 commit	4b40cacf67983dd81f7924e778f89d68f6d5d1ac	hisab	https://github.com/MacCracken/hisab.git	3.6.0
+commit	ba0cbbeb13c512cbe2495c14900eaa900a3a4bdd	impetus	https://github.com/MacCracken/impetus.git	2.1.0
 fa27785c5bd852b58a8194d8270d66595668fb48ef31ed9e5bdca903f6e3e474  lib/alloc.cyr
 f952980af337ed029e5845c133be16e808c8f9c1bdd30314eda097ddc6044649  lib/alloc_agnos.cyr
 4e0c65176fa134a0dcb2d0b84f9047a57f77ec8dd93add6580690550708690c6  lib/alloc_cx.cyr
@@ -20,6 +21,7 @@ ca93499db0defde616415b0d954a7b3e61bf90fa354f1388fd18836712c06e76  lib/chrono.cyr
 08461cf34dbae663933680c27da098dc7fffcdb2979af3c9d9639e03972995e2  lib/ganita.cyr
 fec918f10da3d3614fd0797a6ad35cd00165247f1344826c7c5ea358fb66d65a  lib/hashseed.cyr
 70ebf3fd31abeffa694ef6ea2ba2bf7e6e708eeae968c26ec5ab3f35ee180983  lib/hisab.cyr
+a33051d4981293e53ad57f553ed111039719dd09668db8f8b3a6f3987cbfd2e5  lib/impetus-3d.cyr
 f7a1e1c439d65f16083216151eeea6fb0a69069ef2c1d622dac9a1723e3bc17b  lib/io.cyr
 78511366f70d883cf9b5549813b7dc5d1e6bb80e0af6c2ba5ff39b0d11e19232  lib/math.cyr
 6dd97a24660dddfea031c2910d2b4db65403506430e2d7866894c3136c798ad3  lib/mmap.cyr

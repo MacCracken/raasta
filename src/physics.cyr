@@ -1,0 +1,446 @@
+# physics.cyr — the bridge to impetus's rigid bodies (ADR 010): what a collider takes from the ground of agents.
+# own: ADR 010's; 1.1.0 has nothing of it
+#
+# It is a bundle of its own, dist/raasta-physics.cyr. A program lists impetus's 3D bundle, then dist/raasta.cyr, then
+# this one. y is up, as in impetus's world, and raasta's plane is x and z.
+#
+# All is reckoned in f64 from the collider's own middle, so an outline does not depend on where in the world it is, and
+# is then moved there and rounded once.
+
+# ── what is on the ground ───────────────────────────────────────────────────────────────────────────────────────────
+
+# What an outline is made in: the middle of the collider on the ground, the band's two ends above that middle, and the
+# places on the ground whose hull the outline is, HVec2f records in `found`. Once there are `room` of them, those that
+# are no corners are left out.
+struct RaastaOutline { x: f64; z: f64; low: f64; high: f64; room; found: RaastaBuf; }
+
+# The places that a cut has found.
+#must_use
+#inline
+fn _raasta_outline_found(c: *RaastaOutline): *RaastaBuf {
+    var p = c;
+    return p + offsetof(RaastaOutline, found);
+}
+
+# Rounds x to `out`, with −0 made 0: 1, or 0 when no f32 holds it.
+#must_use
+fn _raasta_outline_f32(x: f64, out: *f32): i64 {
+    var once: f32 = x;
+    var held: f64 = once;
+    if (f64_is_finite(held) == 0) { return 0; }
+    if (held == 0.0) { once = 0.0; }
+    *out = once;
+    return 1;
+}
+
+# Whether `far` is farther than `near` on one line from `at`, on the side where `near` is. No two of the three are one.
+#must_use
+fn _raasta_outline_beyond(at: *HVec2f, near: *HVec2f, far: *HVec2f): i64 {
+    var a: f64 = at.x;
+    var n: f64 = near.x;
+    var f: f64 = far.x;
+    if (a == n) {
+        a = at.y;
+        n = near.y;
+        f = far.y;
+    }
+    if (n > a) { return f > n; }
+    return f < n;
+}
+
+# Brings the corners of the least convex polygon that holds the `n` HVec2f records at `p`, of which there is one at
+# least, to the front of them, and returns how many there are: one when all are the same, two when they lie on a line.
+# The first is the one of least x, and of least y among those; from each the next is the one that has no other on its
+# right, and of those on one line the farthest. So the polygon is wound counter-clockwise, and the order that the
+# records come in does not matter.
+fn _raasta_outline_hull(p, n): i64 {
+    var first = p;
+    for (var k = 1; k < n; k += 1) {
+        var a: *HVec2f = _raasta_vec2_at(p + k * sizeof(HVec2f));
+        var b: *HVec2f = _raasta_vec2_at(first);
+        var ax: f64 = a.x;
+        var bx: f64 = b.x;
+        var ay: f64 = a.y;
+        var by: f64 = b.y;
+        if (ax < bx || (ax == bx && ay < by)) { first = p + k * sizeof(HVec2f); }
+    }
+    _raasta_outline_swap(p, first);
+    var end = p + n * sizeof(HVec2f);
+    var last = p;
+    while (last < end) {
+        var best = 0;
+        for (var q = p; q < end; q += sizeof(HVec2f)) {
+            if (_raasta_vec2_same(q, last) == 1) { continue; }
+            if (best == 0) {
+                best = q;
+                continue;
+            }
+            var side = _raasta_turn(last, best, q);
+            if (side < 0 || (side == 0 && _raasta_outline_beyond(last, best, q) == 1)) { best = q; }
+        }
+        last = last + sizeof(HVec2f);
+        if (best < last) { break; }                        # none other, or round again
+        _raasta_outline_swap(last, best);
+    }
+    return (last - p) / sizeof(HVec2f);
+}
+
+# Changes the places of the two HVec2f records at p and q.
+fn _raasta_outline_swap(p, q): i64 {
+    var held = load64(p);
+    store64(p, load64(q));
+    store64(q, held);
+    return 0;
+}
+
+# Adds the place that is (x, z) from the collider's middle. RAASTA_ERR_INVALID_PARAMETER when no f32 holds it.
+#must_use
+fn _raasta_outline_add(c: *RaastaOutline, x: f64, z: f64): i64 {
+    var at: HVec2f;
+    var px: f32 = 0.0;
+    var pz: f32 = 0.0;
+    var fits = _raasta_outline_f32(c.x + x, &px) & _raasta_outline_f32(c.z + z, &pz);
+    if (fits == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    at.x = px;
+    at.y = pz;
+    if (c.found.len >= c.room) {
+        c.found.len = _raasta_outline_hull(c.found.ptr, c.found.len);
+        if (2 * c.found.len > c.room) { c.room = 2 * c.room; }
+    }
+    return _raasta_buf_append(_raasta_outline_found(c), &at, 1, sizeof(HVec2f));
+}
+
+# Whether what reaches from `bottom` to `top` above the collider's middle is not in the way: it reaches into the band by
+# 10⁻⁴ at the most.
+#must_use
+fn _raasta_outline_misses(c: *RaastaOutline, bottom: f64, top: f64): i64 {
+    return top <= c.low + _RAASTA_BORDER_NEAR || bottom >= c.high - _RAASTA_BORDER_NEAR;
+}
+
+# How far the height y above the collider's middle is outside the band.
+#must_use
+fn _raasta_outline_off(c: *RaastaOutline, y: f64): f64 {
+    return _raasta_max(0.0, _raasta_max(c.low - y, y - c.high));
+}
+
+# ── solids with corners ─────────────────────────────────────────────────────────────────────────────────────────────
+
+# Finds the places whose hull is what the hull of the `n` corners at `p`, three f64s each from the collider's middle,
+# has in the band: the corners in it, and where the line from one above an end of it to one below goes through that end.
+# Nobody knows which of a hull's lines are its edges, so all are taken; those of a box, `box` 1, go between corners
+# whose numbers differ in one bit. Writes 1 or 0 at `blocks`: whether it is in the way.
+#must_use
+fn _raasta_outline_corners(c: *RaastaOutline, p, n, box, blocks): i64 {
+    var top: f64 = -F64_INFINITY;
+    var bottom: f64 = F64_INFINITY;
+    for (var k = 0; k < n; k += 1) {
+        var y: f64 = load64(p + 24 * k + 8);
+        top = _raasta_max(top, y);
+        bottom = _raasta_min(bottom, y);
+    }
+    store64(blocks, 0);
+    if (n < 1 || _raasta_outline_misses(c, bottom, top) == 1) { return RAASTA_ERR_NONE; }
+    store64(blocks, 1);
+    var e = RAASTA_ERR_NONE;
+    for (var i = 0; i < n && e == RAASTA_ERR_NONE; i += 1) {
+        var ax: f64 = load64(p + 24 * i);
+        var ay: f64 = load64(p + 24 * i + 8);
+        var az: f64 = load64(p + 24 * i + 16);
+        if (ay >= c.low && ay <= c.high) { e = _raasta_outline_add(c, ax, az); }
+        for (var j = 0; j < n; j += 1) {
+            var bit = i ^ j;
+            if (box == 1 && bit != 1 && bit != 2 && bit != 4) { continue; }
+            var bx: f64 = load64(p + 24 * j);
+            var by: f64 = load64(p + 24 * j + 8);
+            var bz: f64 = load64(p + 24 * j + 16);
+            var h: f64 = c.low;
+            for (var end = 0; end < 2; end += 1) {
+                if (ay > h && by < h && e == RAASTA_ERR_NONE) {
+                    var t: f64 = (h - by) / (ay - by);
+                    e = _raasta_outline_add(c, bx + t * (ax - bx), bz + t * (az - bz));
+                }
+                h = c.high;
+            }
+        }
+    }
+    return e;
+}
+
+# ── capsules that lean ──────────────────────────────────────────────────────────────────────────────────────────────
+
+# No corner of a capsule's outline is farther off it than this part of the radius, a 64th.
+const _RAASTA_OUTLINE_FINE = 0.015625;
+
+# The most sides of a quarter of it, so that it comes to an end whatever the numbers are. Of 100,000 capsules, with axes
+# up to 10⁹ times the radius, none took more than 29 for two quarters.
+const _RAASTA_OUTLINE_SIDES = 64;
+
+# A capsule that leans: its axis goes from the middle by `long` over the ground and by `up`, which is not below 0, in
+# height, and as far to the other side; about each place of it is a ball of radius `r`.
+struct RaastaPill { long: f64; up: f64; r: f64; }
+
+# The place of the outline that is farthest in the direction (along, across), of length 1 and with `across` not below 0:
+# how far along the axis and how far beside it. `way` says in which half to look, 1 towards the end that is higher and
+# -1 towards the other.
+#
+# The band leaves of the ball at each place of the axis a disc, the smaller the farther the place is outside the band.
+# How far the discs reach in the direction is most where the way that the axis gains is just what the disc loses.
+#must_use
+fn _raasta_pill_farthest(c: *RaastaOutline, v: *RaastaPill, along: f64, across: f64, way: f64): (f64, f64) {
+    var s: f64 = way;
+    if (v.up != 0.0) {
+        var lean: f64 = along * v.long;
+        var y: f64 = c.high;
+        if (way < 0.0) { y = c.low; }
+        y = y + v.r * (lean / f64_sqrt(lean * lean + v.up * v.up));
+        s = _raasta_min(1.0, _raasta_max(-1.0, y / v.up));
+    }
+    var off: f64 = _raasta_outline_off(c, s * v.up);
+    var disc: f64 = f64_sqrt(_raasta_max(0.0, v.r * v.r - off * off));
+    return (s * v.long + disc * along, disc * across);
+}
+
+# Finds the corners of a polygon about the capsule's outline whose sides all touch it: one side across each end of the
+# axis, one along it on either hand, and one more wherever two of them meet farther than _RAASTA_OUTLINE_FINE of the
+# radius from the line between the places that they touch. (ex, ez) is the axis's direction on the ground.
+#must_use
+fn _raasta_outline_pill(c: *RaastaOutline, v: *RaastaPill, ex: f64, ez: f64): i64 {
+    var ahead: f64[256];                                   # the sides to come: a direction, and the place it touches
+    var e = RAASTA_ERR_NONE;
+    var way: f64 = 1.0;
+    for (var half = 0; half < 2; half += 1) {
+        var ux: f64 = way;
+        var uy: f64 = 0.0;
+        var px, py = _raasta_pill_farthest(c, v, ux, uy, way);
+        var qx, qy = _raasta_pill_farthest(c, v, 0.0, 1.0, way);
+        ahead[0] = 0.0;
+        ahead[1] = 1.0;
+        ahead[2] = qx;
+        ahead[3] = qy;
+        var many = 1;
+        var sides = 1;
+        while (many > 0 && e == RAASTA_ERR_NONE) {
+            var at = 4 * (many - 1);
+            var wx: f64 = ahead[at];
+            var wy: f64 = ahead[at + 1];
+            var dx: f64 = ahead[at + 2] - px;
+            var dy: f64 = ahead[at + 3] - py;
+            var turn: f64 = ux * wy - uy * wx;
+            var t: f64 = (dx * wx + dy * wy) / turn;       # from p along its side, to where the two sides meet
+            var x: f64 = px - t * uy;
+            var y: f64 = py + t * ux;
+            var size: f64 = f64_sqrt(dx * dx + dy * dy);
+            var stands: f64 = f64_abs((x - px) * dy - (y - py) * dx);
+            if (stands > _RAASTA_OUTLINE_FINE * v.r * size && sides < _RAASTA_OUTLINE_SIDES) {
+                var nx: f64 = way * dy / size;
+                var ny: f64 = way * -dx / size;
+                qx, qy = _raasta_pill_farthest(c, v, nx, ny, way);
+                at = at + 4;
+                ahead[at] = nx;
+                ahead[at + 1] = ny;
+                ahead[at + 2] = qx;
+                ahead[at + 3] = qy;
+                many = many + 1;
+                sides = sides + 1;
+                continue;
+            }
+            e = _raasta_outline_add(c, x * ex - y * ez, x * ez + y * ex);
+            if (e == RAASTA_ERR_NONE) { e = _raasta_outline_add(c, x * ex + y * ez, x * ez - y * ex); }
+            ux = wx;
+            uy = wy;
+            px = ahead[at + 2];
+            py = ahead[at + 3];
+            many = many - 1;
+        }
+        way = -1.0;
+    }
+    return e;
+}
+
+# ── the outline ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Whether x is a size: finite, and not below 0.
+#must_use
+fn _raasta_outline_size(x: f64): i64 { return x >= 0.0 && x < F64_INFINITY; }
+
+# The k-th of a shape's points, three f64s each.
+#must_use
+fn _raasta_outline_point(p, k): ImVec3 {
+    var x: f64 = load64(p + 24 * k);
+    var y: f64 = load64(p + 24 * k + 8);
+    var z: f64 = load64(p + 24 * k + 16);
+    return ImVec3_new(x, y, z);
+}
+
+# Turns the point `v` with the body and writes it to the k-th place at p: 1, or 0 when it is not finite.
+#must_use
+fn _raasta_outline_turned(p, k, q: ImQuat, v: ImVec3): i64 {
+    var t: ImVec3 = ImQuat_mul_vec3(q, v);
+    var x: f64 = t.x;
+    var y: f64 = t.y;
+    var z: f64 = t.z;
+    store64(p + 24 * k, load64(&x));
+    store64(p + 24 * k + 8, load64(&y));
+    store64(p + 24 * k + 16, load64(&z));
+    return ImVec3_is_finite(t);
+}
+
+# _raasta_outline_corners for the shapes that have them: a box, a convex hull and a segment.
+#must_use
+fn _raasta_outline_solid(c: *RaastaOutline, shape: *ImColliderShape, q: ImQuat, blocks): i64 {
+    var few: f64[24];                                      # a box's corners, or a segment's
+    var many: RaastaBuf;
+    raasta_buf_init(&many, c.found.owner);
+    var p = &few;
+    var n = 8;
+    var fine = 1;
+    var e = RAASTA_ERR_NONE;
+    if (shape.kind == IM_SHAPE_BOX) {
+        var h: ImVec3 = shape.half_extents;
+        fine = _raasta_outline_size(h.x) & _raasta_outline_size(h.y) & _raasta_outline_size(h.z);
+        for (var k = 0; k < 8; k += 1) {
+            var x: f64 = h.x;
+            var y: f64 = h.y;
+            var z: f64 = h.z;
+            if ((k & 1) == 0) { x = -x; }
+            if ((k & 2) == 0) { y = -y; }
+            if ((k & 4) == 0) { z = -z; }
+            fine = fine & _raasta_outline_turned(p, k, q, ImVec3_new(x, y, z));
+        }
+    } elif (shape.kind == IM_SHAPE_SEGMENT) {
+        n = 2;
+        fine = _raasta_outline_turned(p, 0, q, shape.a) & _raasta_outline_turned(p, 1, q, shape.b);
+    } else {
+        n = shape.point_count;
+        e = _raasta_buf_reserve(&many, n, 24);              # which refuses a count below 0
+        if (e != RAASTA_ERR_NONE) { return e; }
+        p = many.ptr;
+        for (var k = 0; k < n; k += 1) {
+            fine = fine & _raasta_outline_turned(p, k, q, _raasta_outline_point(shape.points, k));
+        }
+    }
+    e = RAASTA_ERR_INVALID_PARAMETER;
+    if (fine == 1) { e = _raasta_outline_corners(c, p, n, shape.kind == IM_SHAPE_BOX, blocks); }
+    raasta_buf_drop(&many);
+    return e;
+}
+
+# What a ball or a capsule of radius `r`, whose axis goes from its middle by `axis` and as far to the other side, takes
+# from the ground. One whose axis is upright gives a disc, whose radius is written to `disc`, and any other its corners
+# to `c`; `disc` is left below 0 for these.
+#must_use
+fn _raasta_outline_round(c: *RaastaOutline, axis: *ImVec3, r: f64, disc: *f64, blocks): i64 {
+    var ax: f64 = axis.x;
+    var up: f64 = axis.y;
+    var az: f64 = axis.z;
+    if (ImVec3_is_finite(*axis) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    if (up < 0.0) {
+        ax = -ax;
+        up = -up;
+        az = -az;
+    }
+    var long: f64 = f64_sqrt(ax * ax + az * az);
+    store64(blocks, 0);
+    if (_raasta_outline_misses(c, -up - r, up + r) == 1) { return RAASTA_ERR_NONE; }
+    store64(blocks, 1);
+    if (long == 0.0) {
+        var off: f64 = _raasta_max(0.0, _raasta_max(c.low - up, -up - c.high));
+        *disc = f64_sqrt(_raasta_max(0.0, r * r - off * off));
+        return RAASTA_ERR_NONE;
+    }
+    var v: RaastaPill;
+    v.long = long;
+    v.up = up;
+    v.r = r;
+    return _raasta_outline_pill(c, &v, ax / long, az / long);
+}
+
+# Makes `out` the outline of what a collider of impetus's takes from the ground of agents who are between the heights
+# `low` and `high` of its world, and writes 1 at `blocks`; or, when the collider is not in their way, leaves `out` as it
+# was and writes 0. `collider` is what the program gave to add_collider, and `state` what get_body_state says of its
+# body, of which the place and the rotation count.
+#
+# For `low` take how high an agent steps above the ground that it walks on, and for `high` its head: so the floor is not
+# in its way, nor a curb, nor a lamp above it. What reaches into the band by 10⁻⁴ or less is not in the way either, so
+# the floor is not when its f32s or f64s are off by a hair. Either end may be infinite.
+#
+# `out` is what raasta_navmesh_from_colliders takes, so call raasta_collider_shape_init on it first. It is:
+# - a disc for a ball, and for a capsule whose axis is upright, as large as what the band leaves of it;
+# - the corners of a convex polygon, counter-clockwise as seen with x to the right and z up, for a box, a convex hull
+#   and any other capsule. A box has 4 when it is upright and 10 at the most. A capsule's polygon holds its outline, all
+#   its sides touch it, and no corner is farther off it than a 64th of the radius;
+# - two corners for a segment, or for what is as thin as one, and one corner for a post.
+#
+# Each number is rounded once to f32. The corners of a hull are cut from all lines between its points, since impetus
+# does not say which are its edges. So where the band cuts through one the time grows with the square of their number.
+#
+# A sensor is in nobody's way, and neither is a hull without points. The collider's layers are the caller's to look at.
+# RAASTA_ERR_INVALID_PARAMETER, with `out` and `blocks` as they were, for a triangle mesh and a heightfield, with which
+# impetus makes no contact; for a number that is none, a size below 0, a `low` above `high` and an outline past f32's
+# range. RAASTA_ERR_OUT_OF_MEMORY leaves both as they were too.
+#must_use
+fn raasta_physics_outline(out: *RaastaColliderShape, collider: *ImColliderDesc, state: *ImBodyState, low: f64,
+  high: f64, blocks, err: *RaastaError): i64 {
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    if ((low <= high) == 0) { return _raasta_fail(err, bad, "a band that ends below where it begins, or no number"); }
+    var kind = collider.shape.kind;
+    if (kind == IM_SHAPE_TRI_MESH || kind == IM_SHAPE_HEIGHTFIELD) {
+        return _raasta_fail(err, bad, "a triangle mesh or a heightfield, which no body of impetus's touches");
+    }
+    if (kind < 0 || kind > IM_SHAPE_SEGMENT) { return _raasta_fail(err, bad, "a collider of no known shape"); }
+    var q: ImQuat = state.rotation;
+    var at: ImVec3 = state.position;
+    var aside: ImVec3 = ImQuat_mul_vec3(q, collider.offset);
+    var x: f64 = at.x + aside.x;
+    var y: f64 = at.y + aside.y;
+    var z: f64 = at.z + aside.z;
+    if (ImQuat_is_finite(q) == 0 || ImVec3_is_finite(ImVec3_new(x, y, z)) == 0) {
+        return _raasta_fail(err, bad, "a body or a collider that is nowhere");
+    }
+    if (collider.is_sensor != 0) {
+        store64(blocks, 0);
+        return RAASTA_ERR_NONE;
+    }
+    var c: RaastaOutline;
+    c.x = x;
+    c.z = z;
+    c.low = low - y;
+    c.high = high - y;
+    c.room = 256;
+    raasta_buf_init(_raasta_outline_found(&c), out.vertices.owner);
+    var disc: f64 = -1.0;
+    var there = 0;
+    var e = bad;
+    if (kind == IM_SHAPE_BALL || kind == IM_SHAPE_CAPSULE) {
+        var r: f64 = collider.shape.radius;
+        var half: f64 = 0.0;
+        if (kind == IM_SHAPE_CAPSULE) { half = collider.shape.half_height; }
+        if (_raasta_outline_size(r) == 1 && _raasta_outline_size(half) == 1) {
+            var axis: ImVec3 = ImQuat_mul_vec3(q, ImVec3_new(0.0, half, 0.0));
+            e = _raasta_outline_round(&c, &axis, r, &disc, &there);
+        }
+    } else {
+        var shape: ImColliderShape = collider.shape;
+        e = _raasta_outline_solid(&c, &shape, q, &there);
+    }
+    if (e == RAASTA_ERR_NONE && there == 1) { e = _raasta_outline_give(&c, disc, out); }
+    raasta_buf_drop(_raasta_outline_found(&c));
+    if (e == RAASTA_ERR_OUT_OF_MEMORY) { return _raasta_fail(err, e, "the corners of an outline"); }
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "a size below 0, or a place that no f32 holds"); }
+    store64(blocks, there);
+    return e;
+}
+
+# Makes `out` what the cut has come to: the disc of radius `disc`, or where that is below 0 the hull of what was found.
+#must_use
+fn _raasta_outline_give(c: *RaastaOutline, disc: f64, out: *RaastaColliderShape): i64 {
+    if (disc < 0.0) {
+        c.found.len = _raasta_outline_hull(c.found.ptr, c.found.len);
+        return raasta_collider_shape_convex_poly(out, c.found.ptr, c.found.len);
+    }
+    var r: f32 = 0.0;
+    var e = _raasta_outline_add(c, 0.0, 0.0);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    if (_raasta_outline_f32(disc, &r) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
+    return raasta_collider_shape_circle(out, c.found.ptr, r);
+}

@@ -12,7 +12,8 @@
 # tests/parity_bake.cyr those of `region_mesh`, `collider_nav` and `heightfield`, tests/parity_voxel.cyr that of
 # `voxel`, tests/parity_motion.cyr those of the eight modules from `steer` to `crowd`, tests/parity_draw.cyr those of
 # `debug_draw`, `soorat` and `parallel`, tests/parity_bridge.cyr that of `bridge`, and this file the others. It replays
-# every module that modules.txt lists but `logging`, which needs a build of its own: tests/logging.tcyr.
+# every module that modules.txt lists but two: `logging` needs a build of its own, tests/logging.tcyr, and `outline`
+# impetus, which tests/physics.tcyr has.
 
 include "src/constants.cyr"
 include "src/mathx.cyr"
@@ -237,12 +238,13 @@ fn main(): i64 {
     var at = 0;
     while (list > 0 && at < size) {
         var end = _par_field(list + at, list + size, 10) - list;
-        if (_par_eq(list + at, end - at, "logging") == 0) { _par_replay(list + at, end - at); }
+        var other = _par_eq(list + at, end - at, "logging") + _par_eq(list + at, end - at, "outline");
+        if (other == 0) { _par_replay(list + at, end - at); }
         modules = modules + 1;
         at = end + 1;
     }
-    assert(modules >= 43, "modules.txt lists the golden modules");
-    assert_eq(_par_replayed, modules - 1, "every module but `logging` was replayed");
+    assert(modules >= 44, "modules.txt lists the golden modules");
+    assert_eq(_par_replayed, modules - 2, "every module but `logging` and `outline` was replayed");
     _par_summary();
     assert_eq(_par_failed, 0, "every golden row is bit-identical");
     assert_eq(_par_ok, _par_rows, "every golden row was judged");

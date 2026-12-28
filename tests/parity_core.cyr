@@ -4,7 +4,7 @@
 # `_par_in*`, calls the port, pushes results with `_par_got`, and returns 1, or 0 for a function it does not know.
 # Every class but F is compared at 0 ulp: bit for bit, any NaN matching any NaN.
 
-const PAR_MAX = 128;             # tokens a side
+const PAR_MAX = 256;             # tokens a side
 const PAR_FILE_MAX = 67108864;   # bytes a golden file may have
 
 var _par_in_kind: i64[PAR_MAX];

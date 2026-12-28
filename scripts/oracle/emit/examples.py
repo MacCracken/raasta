@@ -1,4 +1,4 @@
-"""What the examples print (docs/examples/*.expected): 1.1.0's four, rust-old/examples/*.rs, transcribed on the port's model.
+"""What the examples print (docs/examples/*.expected): 1.1.0's four, its examples/*.rs, transcribed on the port's model.
 
 Python's `f` format rounds a double's exact value half to even, as Rust's does. Where 1.1.0 keeps an f32 so does this: a point that goes into
 the library is rounded once. The agents of rvo_crowd keep f64 positions (ADR 005 row 15).

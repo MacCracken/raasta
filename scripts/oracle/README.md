@@ -6,7 +6,7 @@ port and is read as text; nothing here compiles or runs it. Python 3's standard 
 ```sh
 python3 -I -B scripts/oracle/mpfr_ref.py               # the MPFR binding's self-checks
 python3 -I -B scripts/oracle/golden.py                 # the row format's and the float texts' self-checks
-python3 -I -B scripts/oracle/spec_facts.py --check .   # the record equals rust-old/, and rust-old/ is unedited
+python3 -I -B scripts/oracle/spec_facts.py --check .   # the record of 1.1.0 is the one that was frozen
 python3 -I -B scripts/oracle/gen.py --write .          # write tests/golden/ and the generated files
 python3 -I -B scripts/oracle/gen.py --check .          # every generated file is current, and the table below true
 python3 -I -B scripts/oracle/gen.py --digests .        # the corpus matches digests.txt
@@ -30,15 +30,15 @@ side by side.
 |---|---|
 | `mpfr_ref.py` | `sin`, `cos` and `hypot`, which are all the transcendentals 1.1.0 calls, decimal texts and exact rationals, each rounded once; and binary32's rounding |
 | `golden.py` | the golden row format (its docstring is the specification), and Rust's `{}` and serde_json's texts of an f32 and an f64 by exact arithmetic |
-| `rustsrc.py` | the readers of `rust-old/`: a tokenizer and an item parser that raise on any form they do not know |
-| `spec_facts.py`, `spec_facts.txt` | the readers' recorded answers (D15). Every tool reads the record, so deleting `rust-old/` breaks nothing |
+| `rustsrc.py` | what 1.1.0's Rust text says, a function for each kind of question, answered from the record |
+| `spec_facts.py`, `spec_facts.txt` | 1.1.0's facts, recorded from its text (D15) and frozen. They are the spec since `rust-old/` was deleted, in 2.1.0; the text is at the tag `1.1.0`, and the parser that read it at `2.0.1` |
 | `milestones.py` | which milestone each spec file, test, bench and example belongs to, and `LANDED`, the modules that have landed |
 | `gen.py`, `digests.txt` | the golden corpus and the generated Cyrius files; the corpus is never committed, its digests are |
 | `emit/` | the golden modules that need more than a table of arguments, a file for each |
 | `cr_verify.py` | probe P2: ganita's functions over raasta's arguments, against MPFR |
 | `truth/` | the truth gate's reference solvers, in exact arithmetic; its `__init__.py` lists the modules |
 | `truth_check.py` | a second method for each of them, and the faults that prove the checks can fail |
-| `model/` | the port's own algorithms in Python, for the bits gate: `grid.py`, `dstar.py`, `hpa.py`, `paths.py` (results, the incremental search, the batcher, influence maps), `plane.py` (signs, areas, borders), `mesh.py` (triangulation, the mesh, its searches, links, carving), `smooth.py` (portals, the funnel, corridors), `erode.py` and `pull.py` (what an agent's radius does to a mesh and to a string), `mesh3d.py`, `tiled.py` and `multilayer.py` (meshes in space, in tiles and in layers), `steer.py`, `agent.py` and `rvo.py` (steering and blending; followers, agents and formations; ORCA and crowds), `draw.py` (drawings and overlays), `bridge.py` (the plain numbers of the bridges), `bake.py` and `voxel.py` (heightfields, meshes round colliders and the mesh made of cells; voxel volumes), `jsontext.py` (the JSON of every serialized type), `jsonread.py` (how serde reads it), `logfilter.py` (how tracing-subscriber reads a filter) and `navbytes.py` (the binary navmeshes). `rules.py` names each repair of 1.1.0, and can take it away |
+| `model/` | the port's own algorithms in Python, for the bits gate: `grid.py`, `dstar.py`, `hpa.py`, `paths.py` (results, the incremental search, the batcher, influence maps), `plane.py` (signs, areas, borders), `mesh.py` (triangulation, the mesh, its searches, links, carving), `smooth.py` (portals, the funnel, corridors), `erode.py` and `pull.py` (what an agent's radius does to a mesh and to a string), `mesh3d.py`, `tiled.py` and `multilayer.py` (meshes in space, in tiles and in layers), `steer.py`, `agent.py` and `rvo.py` (steering and blending; followers, agents and formations; ORCA and crowds), `draw.py` (drawings and overlays), `bridge.py` (the plain numbers of the bridges), `outline.py` (what colliders of impetus's take from the ground), `bake.py` and `voxel.py` (heightfields, meshes round colliders and the mesh made of cells; voxel volumes), `jsontext.py` (the JSON of every serialized type), `jsonread.py` (how serde reads it), `logfilter.py` (how tracing-subscriber reads a filter) and `navbytes.py` (the binary navmeshes). `rules.py` names each repair of 1.1.0, and can take it away |
 | `sweep.py`, `sweeps/` | probe P4: the models' answers, judged by `truth/`. `sweeps/` has a file for each family, and names the sweep that needs each repair |
 
 **A solver in `truth/`** answers what a function's documentation asks, never by 1.1.0's formula. It takes `Fraction`s or f32 values,
@@ -49,7 +49,7 @@ that shares no code with it, and a planted fault in `FAULTS`.
 departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `sweeps/` names the sweep that shows the rule is needed.
 
 **To change a generated file**, change the generator: `--write`, read the diff, then `--record` and commit `digests.txt`.
-**To read something new from the spec**, add a `@fact` reader to `rustsrc.py`, then `spec_facts.py --freeze .`.
+**To read something new from the spec**, take the text from the tag `1.1.0` and the parser from `2.0.1`. Nothing has needed it since M9.
 
 ## The golden corpus
 
@@ -100,6 +100,7 @@ departs from 1.1.0 it asks a rule of `rules.py`, and `needs(rule, sweeps)` in `s
 | `soorat` | 1,072 | A, B | the five overlays of the same meshes, paths and fields, of crowds, and of clusters, over their own grid and over others; and their documents |
 | `parallel` | 456 | S | batches by each of the seven functions, on open, walled and dear ground and over meshes, some of whose requests have no path: the answers of the serial model in order, from three threads |
 | `bridge` | 1,441 | A, B | what is exchanged with impetus, jantu and pavan as plain numbers: places and velocities without their height, with every odd number in every part; points to flee from, on the spot, at the end of the range and beyond, on maps of every size; winds along a way, across and against it, that cancel or are none; and slopes, those next to 45 degrees and to where the ground ends one by one |
+| `outline` | 1,149 | S | what colliders of impetus's take from the ground between two heights: each shape as it stands, lying, turned and moved with its body, in bands through it, beside it and without an end, with every odd number in every part; shapes without a size or below one, and those that are refused; capsules that lean by 10⁻¹² to 1.57, cut anywhere; a hull that is cut in some 650 places; bands that end just at a solid's end and 10⁻⁴ within it, sizes of 10⁻¹⁷⁰, rotations that are none, corners just past f32's range; and any of them, near and far |
 
-`tests/parity.tcyr` replays every module that `modules.txt` lists but `logging`, which is `tests/logging.tcyr`'s, and fails on a row it does not know. `gen.py` also writes files that are
+`tests/parity.tcyr` replays every module that `modules.txt` lists but `logging`, which is `tests/logging.tcyr`'s, and `outline`, which is `tests/physics.tcyr`'s, and fails on a row it does not know. `gen.py` also writes files that are
 committed: `src/constants.cyr`, `tests/parity_const.cyr`, and what each example prints, `docs/examples/*.expected`, by the model (`emit/examples.py`).

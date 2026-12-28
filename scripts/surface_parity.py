@@ -5,7 +5,7 @@
     python3 -I -B scripts/surface_parity.py --list        # every item and the name it gets
     python3 -I -B scripts/surface_parity.py --self-test
 
-The spec is read from its recorded facts, so this runs without rust-old/. D5's names, and ADR 005's rows 1 to 16:
+The spec is read from its recorded facts (spec_facts.txt). D5's names, and ADR 005's rows 1 to 16:
 
 - `pub fn f`                          -> `fn raasta_f(`
 - `impl T { pub fn m }`               -> `fn raasta_<t>_m(`; `NavMesh3D` gives `nav_mesh_3d`

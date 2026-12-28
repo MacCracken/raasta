@@ -48,7 +48,34 @@ Probes on 2026-12-28, at cyrius 6.7.24, with hisab 3.6.0, raasta 2.0.1, impetus 
   the agent who comes to it ([ADR 005](005-port-api-divergences.md) row 189).
 - **What is no number is no wind, no repulsion and no way**, and never a NaN that goes on into an agent's place (row 190).
 
+### Choices within the outlines
+
+`raasta_physics_outline` takes a collider as the program gave it to impetus, the state of its body, and two heights: the band in which agents are. It gives a
+`RaastaColliderShape`, which is what `raasta_navmesh_from_colliders` takes, or says that the collider is in nobody's way.
+
+- **What counts is the part between the two heights.** The low one is what an agent steps over, and the high one its head. So a floor, a curb and a lamp are no walls,
+  and a pyramid is as wide as it is at knee height.
+- **What reaches into the band by 10⁻⁴ or less is not in the way.** A floor whose top is at 0.1 + 0.2 is 5·10⁻¹⁷ above a band from 0.3 on, and would be one wall. The number is
+  the one that raasta has for borders that count as one.
+- **An outline is exact, and rounded once**, for a box, a hull, a segment, a ball and an upright capsule. Any other capsule has a curved outline, which raasta has no
+  shape for. It gets a polygon that holds it, whose sides all touch it, and that has no corner farther off than a 64th of the radius: 8 mm for a radius of 0.5.
+  Sides at even angles would do for a circle, but they are off by up to 0.7 of the radius where a long capsule that is nearly level is cut by an end of the band. So a side is
+  added where two of them meet too far out, and nowhere else: 32 corners for one that lies.
+- **The corners come in one order**, counter-clockwise from the one of least x, and are told by exact signs. So a hull has the same outline in whatever order its points are.
+- **A box is cut along its edges, a hull along all lines between its points**, since impetus does not say which are edges. Where the band cuts through a hull the time goes
+  with the square of its points.
+- **A sensor is in nobody's way**, for impetus pushes nothing away from it. The layers of a collider are the caller's to look at, who alone knows those of the agents.
+- **The program names the collider.** impetus shows a body's place and rotation, but neither its colliders nor a list of its bodies.
+- **The heights are f64**, as everything that is impetus's. An f32 can be passed as it is.
+
+It was held to impetus itself: in 900 rounds of the fuzzer a plumb line over a place meets a solid between the two heights, by impetus's own rays, just where the outline covers the
+place.
+
 ### What is left out
+
+- **A collider's triangles**, for `raasta_bake_navmesh_from_geometry`, so that ramps and floors above each other could be ground. An outline says where agents cannot be, and not
+  what they can stand on.
+- **A circle about a collider**, for steering and carving. It is five lines over the outline's corners, which the guide has.
 
 - **Paths that count the wind.** A cell of raasta's has one cost, whichever way it is crossed, so a wind fits a way in one direction and not a search. A
   search that knows directions would be a new one, and nobody asks for it.
@@ -60,6 +87,9 @@ Probes on 2026-12-28, at cyrius 6.7.24, with hisab 3.6.0, raasta 2.0.1, impetus 
 
 - **Positive** — a program that uses no bridge changes only its tag, and vendors nothing new.
 - **Positive** — every test of 1.1.0's is ported: 744 of 744.
+- **Negative** — `cyrius distlib --all` ends with status 1: it compiles each bundle by itself, and the bridge's needs the library's and impetus's. `cyrius distlib --check` ends
+  with 0, and is what the gate, CI and the release ask.
+- **Negative** — `lib/` holds impetus's 3D bundle, 0.5 MB, for the suites. A consumer gets it only by naming it.
 - **Negative** — on aarch64 and Windows, whose builds keep what is not called, a program grows by the six functions.
 - **Negative** — a new release of impetus reaches the bundle only when its tag is moved here.
 - **Neutral** — nothing calls the bundle yet. kiran, which has both libraries, is not ported.

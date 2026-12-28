@@ -34,11 +34,11 @@ Each prints its `.expected` file, which comes from the reference model, and the 
 
 - `src/main.cyr` — the scaffold binary; it links no library module.
 - `src/<module>.cyr` — library modules, listed in dependency order in `cyrius.cyml` `[lib]`. No `src/` file includes another.
-- `dist/` — the bundles that a program includes, one of the two: `raasta.cyr`, or `raasta-parallel.cyr`, which is the same with batches on
-  several threads.
+- `dist/` — the bundles that a program includes: `raasta.cyr`, or in its place `raasta-parallel.cyr`, which is the same with batches on
+  several threads; and beside either `raasta-physics.cyr`, the bridge to impetus.
 - `tests/` — suites (`.tcyr`), benchmarks (`.bcyr`) and fuzz harnesses (`.fcyr`).
-- `rust-old/` — the frozen Rust 1.1.0 crate: the functional spec, read as text. It says what to port. It is not the oracle:
-  correct values come from the two gates ([ADR 006](../adr/006-two-gates-truth-and-bits.md)).
+- `scripts/oracle/spec_facts.txt` — what the Rust crate 1.1.0 has, recorded from its text (at the tag `1.1.0`): it said what to port. It is not the
+  oracle: correct values come from the two gates ([ADR 006](../adr/006-two-gates-truth-and-bits.md)).
 
 ## Adding a module
 

@@ -1,0 +1,279 @@
+# physics.fcyr — outlines of impetus's colliders under `cyrius fuzz --poison=ab --bounds`, held to impetus itself: a
+# plumb line over a place meets a solid between two heights just where the solid's outline covers the place. Two rays
+# say from where to where the line is in the solid, one that comes from above and one from below.
+#
+# impetus's rays go through balls, boxes and capsules. A hull of a box's corners has to have the box's outline, and any
+# hull the same one in whatever order its points come. Memory that runs out changes nothing.
+
+include "lib/impetus-3d.cyr"
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/region_mesh.cyr"
+include "src/collider_nav.cyr"
+include "src/physics.cyr"
+
+const ROUNDS = 900;
+const PLACES = 60;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var kinds: i64[7];                 # how often each kind of answer came up
+var first: i64[16];                # an outline
+var second: i64[16];               # another
+var points: f64[60];
+
+# The two outlines.
+fn one(): *RaastaColliderShape { return &first; }
+
+# See one.
+fn two(): *RaastaColliderShape { return &second; }
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# One in -size to size.
+fn about(size: f64): f64 { return size * (f64_from(below(2000001)) / 1000000.0 - 1.0); }
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# A rotation: none, about the vertical, lying, or any.
+fn a_turn(): ImQuat {
+    var k = below(6);
+    if (k == 0) { return ImQuat_identity(); }
+    if (k == 1) { return ImQuat_from_rotation_y(about(4.0)); }
+    if (k == 2) { return ImQuat_from_rotation_z(1.5707963267948966); }
+    return ImQuat_normalize(ImQuat_new(about(1.0), about(1.0), about(1.0), about(1.0) + 0.001));
+}
+
+# How far the point (x, z) is inside the outline: below 0 when it is outside, by how far it is from the nearest side
+# where that can be told by sides alone.
+fn inside(s: *RaastaColliderShape, x: f64, z: f64): f64 {
+    if (s.kind == RAASTA_COLLIDER_SHAPE_CIRCLE) {
+        var cx: f64 = s.center.x;
+        var cz: f64 = s.center.y;
+        var r: f64 = s.radius;
+        return r - f64_sqrt((x - cx) * (x - cx) + (z - cz) * (z - cz));
+    }
+    var least: f64 = F64_INFINITY;
+    var n = s.vertices.len;
+    for (var k = 0; k < n; k += 1) {
+        var a: *HVec2f = _raasta_vec2_at(s.vertices.ptr + 8 * k);
+        var b: *HVec2f = _raasta_vec2_at(s.vertices.ptr + 8 * ((k + 1) % n));
+        var ax: f64 = a.x;
+        var ay: f64 = a.y;
+        var dx: f64 = b.x;
+        var dy: f64 = b.y;
+        dx = dx - ax;
+        dy = dy - ay;
+        var long: f64 = f64_sqrt(dx * dx + dy * dy);
+        if (long > 0.0) { least = _raasta_min(least, (dx * (z - ay) - dy * (x - ax)) / long); }
+    }
+    return least;
+}
+
+# Whether the plumb line over (x, z) is in the world's one solid at some height between `low` and `high`.
+fn plumb(world: *ImPhysicsWorld, x: f64, z: f64, low: f64, high: f64): i64 {
+    var hit: ImRayHit;
+    if (world.raycast(ImVec3_new(x, 500.0, z), ImVec3_new(0.0, -1.0, 0.0), 1000.0, &hit) == 0) { return 0; }
+    var top: f64 = 500.0 - hit.distance;
+    if (world.raycast(ImVec3_new(x, -500.0, z), ImVec3_new(0.0, 1.0, 0.0), 1000.0, &hit) == 0) { return 0; }
+    var bottom: f64 = hit.distance - 500.0;
+    return bottom <= high && top >= low;
+}
+
+# One solid in a world, looked at from many places.
+fn solid(): i64 {
+    var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());
+    var body = world.add_body(ImBodyDesc_default());
+    var kind = below(3);
+    var s: ImColliderShape = ImColliderShape_ball(0.2 + 0.1 * f64_from(below(20)));
+    var room: f64 = 0.00001;                               # how near the border nobody asks
+    if (kind == 1) {
+        var x: f64 = 0.1 + 0.1 * f64_from(below(20));
+        var y: f64 = 0.1 + 0.1 * f64_from(below(20));
+        s = ImColliderShape_box(x, y, 0.1 + 0.1 * f64_from(below(20)));
+    }
+    if (kind == 2) {
+        s = ImColliderShape_capsule(0.1 * f64_from(below(40)), 0.2 + 0.1 * f64_from(below(9)));
+        room = 0.00001 + s.radius * _RAASTA_OUTLINE_FINE;  # its polygon stands off by so much at the most
+    }
+    var c: ImColliderDesc = ImColliderDesc_new(s);
+    c.offset = ImVec3_new(about(1.0), about(1.0), about(1.0));
+    var t, added = world.add_collider(body, c);
+    var b: ImBodyState;
+    var t1, m1 = world.get_body_state(body, &b);
+    b.position = ImVec3_new(about(20.0), about(2.0), about(20.0));
+    b.rotation = a_turn();
+    var t2, m2 = world.set_body_state(body, b);
+    var low: f64 = b.position.y + about(3.0);
+    var high: f64 = low + 3.0 * f64_from(below(1000)) / 1000.0;
+    var blocks = 5;
+    var e = raasta_physics_outline(one(), &c, &b, low, high, &blocks, 0);
+    expect(e == RAASTA_ERR_NONE && is_ok(t) == 1, "a solid has an outline, or is not in the way");
+    kinds[kind] = kinds[kind] + blocks;
+    if (blocks == 0) { kinds[3] = kinds[3] + 1; }
+    var px: f64 = b.position.x;
+    var pz: f64 = b.position.z;
+    if (blocks == 1 && one().kind == RAASTA_COLLIDER_SHAPE_CONVEX_POLY) {          # about the outline, not the body
+        var v: *HVec2f = _raasta_vec2_at(one().vertices.ptr + 8 * below(one().vertices.len));
+        var vx: f64 = v.x;
+        var vz: f64 = v.y;
+        px = (px + vx) / 2.0;
+        pz = (pz + vz) / 2.0;
+    }
+    for (var k = 0; k < PLACES; k += 1) {
+        var x: f64 = px + about(3.0);
+        var z: f64 = pz + about(3.0);
+        if (blocks == 0) {
+            var near: f64 = 0.00011;                       # what reaches in by 10⁻⁴ is not in the way
+            if (low + near < high - near) {
+                expect(plumb(&world, x, z, low + near, high - near) == 0, "what is not in the way is nowhere");
+            }
+            continue;
+        }
+        var deep: f64 = inside(one(), x, z);
+        if (deep > room) {
+            kinds[4] = kinds[4] + 1;
+            expect(plumb(&world, x, z, low, high) == 1, "over the outline there is some of the solid");
+        }
+        if (deep < -0.00001) {
+            kinds[5] = kinds[5] + 1;
+            expect(plumb(&world, x, z, low, high) == 0, "and beside it there is none");
+        }
+    }
+    if (kind == 1 && blocks == 1) { as_hull(&c, &b, low, high); }
+    world.free();
+    return 0;
+}
+
+# A box as the hull of its corners: the same outline, but for what rounding does to it.
+fn as_hull(c: *ImColliderDesc, b: *ImBodyState, low: f64, high: f64): i64 {
+    var h: ImVec3 = c.shape.half_extents;
+    for (var k = 0; k < 8; k += 1) {
+        points[3 * k] = h.x;
+        points[3 * k + 1] = h.y;
+        points[3 * k + 2] = h.z;
+        if ((k & 1) == 1) { points[3 * k] = -h.x; }
+        if ((k & 2) == 2) { points[3 * k + 1] = -h.y; }
+        if ((k & 4) == 4) { points[3 * k + 2] = -h.z; }
+    }
+    var d: ImColliderDesc = *c;
+    d.shape = ImColliderShape_convex_hull(&points, 8);
+    var blocks = 5;
+    var e = raasta_physics_outline(two(), &d, b, low, high, &blocks, 0);
+    expect(e == RAASTA_ERR_NONE && blocks == 1, "a box's corners are in the way too");
+    for (var k = 0; k < two().vertices.len; k += 1) {
+        var v: *HVec2f = _raasta_vec2_at(two().vertices.ptr + 8 * k);
+        expect(inside(one(), v.x, v.y) > -0.00001, "none of the hull's corners is outside the box's");
+    }
+    for (var k = 0; k < one().vertices.len && two().vertices.len > 2; k += 1) {
+        var v: *HVec2f = _raasta_vec2_at(one().vertices.ptr + 8 * k);
+        expect(inside(two(), v.x, v.y) > -0.00001, "nor one of the box's outside the hull's");
+    }
+    d.shape.free();
+    return 0;
+}
+
+# A hull of any points, twice in another order, and with memory that runs out.
+fn hull(): i64 {
+    var n = 1 + below(20);
+    for (var k = 0; k < 3 * n; k += 1) { points[k] = about(2.0); }
+    var s: ImColliderShape = ImColliderShape_convex_hull(&points, n);
+    var c: ImColliderDesc = ImColliderDesc_new(s);
+    var b: ImBodyState;
+    b.position = ImVec3_new(about(9.0), 0.0, about(9.0));
+    b.rotation = a_turn();
+    var low: f64 = about(2.0);
+    var high: f64 = low + 2.0;
+    var blocks = 5;
+    var again = 5;
+    var e = raasta_physics_outline(one(), &c, &b, low, high, &blocks, 0);
+    expect(e == RAASTA_ERR_NONE, "a hull has one");
+    for (var k = 0; k < n; k += 1) {                       # any two change places
+        var p = s.points + 24 * k;
+        var q = s.points + 24 * below(n);
+        for (var j = 0; j < 24; j += 8) {
+            var held = load64(p + j);
+            store64(p + j, load64(q + j));
+            store64(q + j, held);
+        }
+    }
+    fl_fail_after(below(3));
+    e = raasta_physics_outline(two(), &c, &b, low, high, &again, 0);
+    fl_fail_after(-1);
+    if (e != RAASTA_ERR_NONE) {
+        kinds[6] = kinds[6] + 1;
+        expect(e == RAASTA_ERR_OUT_OF_MEMORY && again == 5, "memory ran out, and nothing else is said");
+        e = raasta_physics_outline(two(), &c, &b, low, high, &again, 0);
+    }
+    expect(e == RAASTA_ERR_NONE && again == blocks, "in whatever order its points come");
+    if (blocks == 1) {
+        var same = one().vertices.len == two().vertices.len;
+        if (same == 1) { same = memeq(one().vertices.ptr, two().vertices.ptr, 8 * one().vertices.len); }
+        expect(same, "its outline is the same, to the bit");
+        for (var k = 0; k < n; k += 1) {
+            var v: ImVec3 = ImQuat_mul_vec3(b.rotation, _raasta_outline_point(s.points, k));
+            var y: f64 = v.y;
+            if (y < low || y > high || one().vertices.len < 3) { continue; }
+            var deep: f64 = inside(one(), b.position.x + v.x, b.position.z + v.z);
+            expect(deep > -0.00001, "and holds each point in the band");
+        }
+    }
+    s.free();
+    return 0;
+}
+
+# Runs the rounds.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    raasta_collider_shape_init(one(), 0);
+    raasta_collider_shape_init(two(), 0);
+    for (var k = 0; k < 7; k += 1) { kinds[k] = 0; }
+    for (var round = 0; round < ROUNDS; round += 1) {
+        solid();
+        hull();
+    }
+    raasta_collider_shape_drop(one());
+    raasta_collider_shape_drop(two());
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    for (var k = 0; k < 7; k += 1) {
+        expect(kinds[k] > ROUNDS / 9, "every kind of answer comes up");
+        if (bad > 0) {
+            print_num(kinds[k]);
+            println(" of a kind");
+        }
+    }
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

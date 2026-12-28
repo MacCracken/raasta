@@ -13,7 +13,15 @@ What becomes 2.1.0: raasta beside other libraries ([ADR 010](docs/adr/010-bridge
   - a point to flee from works at any distance. From 1.85·10¹⁹ away it drove nobody
   - a ramp of 45 degrees is not called impassable for a rounding: of such ramps drawn in tenths 28 % were. A slope ends where the ground of a baked heightfield ends
   - what is no number gives no repulsion, no wind and no way, where a NaN went on into the agent's place
-- **docs** — [a guide](docs/guides/bridges.md) to raasta beside impetus, jantu and pavan: which axes, which radius, which wind, and what to look out for
+- **physics**, `dist/raasta-physics.cyr` — a bundle of its own on impetus 2.1.0's 3D bundle, behind the feature `physics`. The library needs neither, and a program that does not name it vendors nothing new
+  - `raasta_physics_outline`: what a collider of impetus's, moved and turned with its body, takes from the ground of agents who are between two heights, as the `RaastaColliderShape` that `raasta_navmesh_from_colliders` takes. A ball and an upright capsule are discs; a box, a convex hull, a segment and any other capsule convex polygons. Floors below the band, lamps above it and sensors are in nobody's way. A crate of 4 by 1 m that is turned by 30 degrees takes 4.3 m² from a floor in cells of 0.05 so, where the circle about it takes 13.8
+- **docs** — [a guide](docs/guides/bridges.md) to raasta beside impetus, jantu and pavan: which axes, which radius, which wind, how to bake a mesh round impetus's bodies, and what to look out for
+
+### Changed
+- **gates, CI, release** — the lock is resolved with the feature `physics`, and the bundles are asked for by `cyrius distlib --check`, for the third does not compile by itself
+
+### Removed
+- **`rust-old/`**, the Rust crate 1.1.0 that raasta was ported from. It is at the tag `1.1.0`. What the tooling needs of it is recorded in `scripts/oracle/spec_facts.txt`, and the parser that read it is gone too. The library is the same
 
 ## [2.0.1] — 2026-12-28
 

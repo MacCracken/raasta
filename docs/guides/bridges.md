@@ -1,12 +1,14 @@
 # Raasta beside other libraries
 
 What a program does with raasta next to impetus, jantu and pavan, from 2.1.0 on. raasta needs none of them for it: what they exchange are plain numbers, and
-the functions are part of both bundles. Why it is built so is in [ADR 010](../adr/010-bridges.md).
+the functions are part of both bundles. Only [a mesh round impetus's bodies](#impetus-a-mesh-round-its-bodies) takes a bundle of its own. Why it is built so is in
+[ADR 010](../adr/010-bridges.md).
 
 | From | Function | Gives |
 |---|---|---|
 | impetus | `raasta_collider_to_obstacle` | a round obstacle, for steering past it |
 | | `raasta_velocity_3d_to_2d` | a body's velocity over the ground |
+| | `raasta_physics_outline`, in `dist/raasta-physics.cyr` | what a collider takes from the ground, for a mesh |
 | jantu | `raasta_group_target_to_destination` | the place on the ground that a group makes for |
 | | `raasta_flee_point_to_repulsion` | how strongly a point drives an agent away, and where it is on the ground |
 | pavan | `raasta_wind_to_movement_cost` | what a wind makes of the cost of going one way |
@@ -53,7 +55,105 @@ if (push.velocity.y >= 0.0) { return 2; }              # aside, away from the ba
 - **A collider with an offset** is not where its body is. Turn the offset by the body's rotation and add it to the body's place first.
 - **The height does not count.** A lamp above the agents' heads becomes an obstacle too, unless you leave it out.
 - **A long box is a poor circle.** A crate of 4 by 1 m takes 4 m² of a floor, and the circle about it 13 m². For a mesh with colliders in it, give
-  `raasta_navmesh_from_colliders` the box's four corners as a convex polygon.
+  `raasta_navmesh_from_colliders` the box's own outline, as below.
+
+## impetus: a mesh round its bodies
+
+`dist/raasta-physics.cyr` works out what a collider of impetus's takes from the ground, with its offset and its body's rotation, for agents who are between two heights. It
+stands on impetus's 3D bundle, so a program names both, impetus before raasta:
+
+```toml
+[deps.hisab]
+git = "https://github.com/MacCracken/hisab.git"
+tag = "3.6.0"
+modules = ["dist/hisab.cyr"]
+
+[deps.impetus]
+git = "https://github.com/MacCracken/impetus.git"
+tag = "2.1.0"
+modules = ["dist/impetus-3d.cyr"]
+
+[deps.raasta]
+git = "https://github.com/MacCracken/raasta.git"
+tag = "2.1.0"
+modules = ["dist/raasta.cyr", "dist/raasta-physics.cyr"]
+```
+
+```cyrius
+var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());
+var place: ImBodyDesc = ImBodyDesc_default();
+place.position = ImVec3_new(5.0, 0.5, 5.0);
+var crate = world.add_body(place);
+var wood: ImColliderDesc = ImColliderDesc_new(ImColliderShape_box(2.0, 0.5, 0.5));
+var added, wooden = world.add_collider(crate, wood);
+
+# What it takes from the ground of somebody 1.8 high who steps over 0.3
+var state: ImBodyState;
+var found, nothing = world.get_body_state(crate, &state);
+var wall: RaastaColliderShape;
+var blocks = 0;
+raasta_collider_shape_init(&wall, 0);
+if (raasta_physics_outline(&wall, &wood, &state, 0.3, 1.8, &blocks, 0) != RAASTA_ERR_NONE) { return 1; }
+if (blocks != 1 || wall.vertices.len != 4) { return 2; }
+
+# The mesh of a yard of 10 by 10 m with the crate in it
+var mesh: RaastaNavMesh;
+var config: RaastaColliderNavConfig;
+var low: HVec2f;
+var high: HVec2f;
+low.x = 0.0;
+low.y = 0.0;
+high.x = 10.0;
+high.y = 10.0;
+raasta_nav_mesh_init(&mesh, 0);
+raasta_collider_nav_config_default(&config);
+if (raasta_navmesh_from_colliders_rect(&mesh, &low, &high, &wall, blocks, &config, 0) != RAASTA_ERR_NONE) { return 3; }
+low.x = 5.0;
+low.y = 5.0;
+if (raasta_nav_mesh_find_poly_at(&mesh, &low) >= 0) { return 4; }      # no ground under the crate
+raasta_nav_mesh_drop(&mesh);
+raasta_collider_shape_drop(&wall);
+world.free();
+```
+
+With several bodies, keep a list of `RaastaColliderShape` records and go on to the next one only where `blocks` is 1.
+
+- **Keep what you give to `add_collider`.** impetus shows a body's place and rotation, but not its colliders.
+- **The low height keeps the floor out.** A floor is a collider like any other, and is in the way of nobody when it ends at `low` or below. With `low` at the height of the
+  ground itself that still holds, by a hair of 10⁻⁴; but every pebble is then a wall.
+- **It is a flat mesh.** Ramps and floors above each other need `raasta_bake_navmesh_from_geometry` or a mesh for each floor, with a band about each.
+- **A mesh is for what stays.** Bake it round the static bodies. For those that move, steer round a circle about the outline:
+
+```cyrius
+var state: ImBodyState;
+var cart: ImColliderDesc = ImColliderDesc_new(ImColliderShape_box(1.5, 0.5, 2.0));
+state.position = ImVec3_new(3.0, 0.5, 0.0);
+state.rotation = ImQuat_from_rotation_y(0.5);
+var edge: RaastaColliderShape;
+var blocks = 0;
+raasta_collider_shape_init(&edge, 0);
+if (raasta_physics_outline(&edge, &cart, &state, 0.3, 1.8, &blocks, 0) != RAASTA_ERR_NONE) { return 1; }
+
+var rock: RaastaObstacle;                  # about the body's own place, as far as the farthest corner
+var wide: f64 = 0.0;
+rock.center.x = state.position.x;
+rock.center.y = state.position.z;
+for (var k = 0; k < edge.vertices.len; k += 1) {
+    var x: f32 = load32(edge.vertices.ptr + 8 * k);
+    var z: f32 = load32(edge.vertices.ptr + 8 * k + 4);
+    var dx: f64 = x;
+    var dz: f64 = z;
+    dx = dx - state.position.x;
+    dz = dz - state.position.z;
+    var far: f64 = f64_sqrt(dx * dx + dz * dz);
+    if (far > wide) { wide = far; }
+}
+rock.radius = wide;
+if (wide < 2.499 || wide > 2.501) { return 2; }
+raasta_collider_shape_drop(&edge);
+```
+
+  A ball or an upright capsule has a disc for its outline, `edge.center` and `edge.radius`, and needs none of this.
 
 ## jantu: groups and flight
 

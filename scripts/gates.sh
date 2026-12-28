@@ -164,7 +164,7 @@ fi
 # ── The lock ────────────────────────────────────────────────────────────────────────────────────────────────────────
 LIB0=$(lib_digest)
 STAGED0=$(staged)
-run deps-locked '^--locked: lib/ and cyrius\.lock are exactly what the tags resolve$' cyrius deps --locked
+run deps-locked '^--locked: lib/ and cyrius\.lock are exactly what the tags resolve$' cyrius deps --locked --features physics
 stop_if_failed "lib/ or cyrius.lock is not what the pin resolves, and a build would write over it"
 
 # ── truth, sweeps: the solvers held to a second method, and the model held to the solvers (plan §3.1) ───────────────
@@ -200,7 +200,7 @@ if group reference; then
     beside mpfr-self '^mpfr_ref: self-checks pass' $PY scripts/oracle/mpfr_ref.py
     beside mpfr-ref '^mpfr_ref --check: [1-9][0-9]* .* 0 failed' $PY scripts/oracle/mpfr_ref.py --check .
     beside golden-self '^golden: self-checks pass' $PY scripts/oracle/golden.py
-    beside spec-facts '^spec_facts --check: [1-9][0-9]* facts .* 0 differ from the record$' $PY scripts/oracle/spec_facts.py --check .
+    beside spec-facts '^spec_facts --check: [1-9][0-9]* facts, as they were frozen$' $PY scripts/oracle/spec_facts.py --check .
     beside literals-self-test 'cases pass$' $PY scripts/literals.py --self-test
     beside literals '^literals --check: .* 0 problems$' $PY scripts/literals.py --check .
     beside surface-self-test 'ok \(' $PY scripts/surface_parity.py --self-test
@@ -239,10 +239,13 @@ if group build; then
         skip "the bundle and its consumer (no module has landed: src/ holds the entry alone)"
     else
         if on elf; then
-            run distlib-check 'current: dist/raasta-parallel\.cyr' cyrius distlib --all --check
-            grep -aq 'current: dist/raasta\.cyr' "$OUT/steps/distlib-check.out" || fail "distlib-check (it did not look at both)" "$OUT/steps/distlib-check.out"
-            # It only warns of a name that nothing defines, and a consumer would meet it at a call.
-            ! grep -aq 'undefined' "$OUT/steps/distlib-check.out" || fail "distlib-check (the bundle uses a name nothing defines)" "$OUT/steps/distlib-check.out"
+            run distlib-check '^ +3 bundle\(s\) checked' cyrius distlib --check
+            for b in raasta raasta-parallel raasta-physics; do
+                grep -aq "current: dist/$b\.cyr" "$OUT/steps/distlib-check.out" || fail "distlib-check (dist/$b.cyr is not current)" "$OUT/steps/distlib-check.out"
+            done
+            # It only warns of a name that nothing defines, and a consumer would meet it at a call. The two bundles of the library have none. Those of the
+            # bridge, which comes last, are the library's and impetus's, and its consumer is built below without a warning.
+            ! sed '/current: dist\/raasta-parallel\.cyr/q' "$OUT/steps/distlib-check.out" | grep -aq 'undefined' || fail "distlib-check (the bundle uses a name nothing defines)" "$OUT/steps/distlib-check.out"
         fi
         # The bundle as a consumer takes it: included alone, built without a warning, and run, without spans and with them.
         cat > "$OUT/consumer.cyr" << 'EOF'
@@ -285,7 +288,35 @@ fn main() {
 var r = main();
 sys_exit_group(r);
 EOF
+        cat > "$OUT/consumer-physics.cyr" << 'EOF'
+include "lib/impetus-3d.cyr"
+include "dist/raasta.cyr"
+include "dist/raasta-physics.cyr"
+
+fn main() {
+    var out: RaastaColliderShape;
+    var body: ImBodyState;
+    var blocks = 0;
+    alloc_init();
+    raasta_collider_shape_init(&out, 0);
+    body.position = ImVec3_new(0.0, 0.5, 0.0);
+    body.rotation = ImQuat_from_rotation_y(0.5);
+    var crate: ImColliderDesc = ImColliderDesc_new(ImColliderShape_box(2.0, 0.5, 0.5));
+    var e = raasta_physics_outline(&out, &crate, &body, 0.3, 1.8, &blocks, 0);
+    print("a crate:", 8);
+    print_num(blocks * out.vertices.len);
+    println(" corners");
+    return e;
+}
+
+var r = main();
+sys_exit_group(r);
+EOF
         for t in $TARGETS; do
+            for_target $t build/gates/consumer-physics
+            run "physics-$t-build" 'OK \(' cyrius build "${flag[@]}" build/gates/consumer-physics.cyr "$exe"
+            clean "physics-$t-build"
+            run "physics-$t" '^a crate:4 corners.?$' "${how[@]}" "$exe"
             for_target $t build/gates/consumer
             run "consumer-$t-build" 'OK \(' cyrius build "${flag[@]}" build/gates/consumer.cyr "$exe"
             clean "consumer-$t-build"

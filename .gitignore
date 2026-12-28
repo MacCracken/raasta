@@ -7,10 +7,6 @@
 # Python bytecode from the reference tooling
 **/__pycache__/
 
-# The frozen Rust crate (port plan §5 step 1): build output, and the table its bench script writes
-/rust-old/target/
-/rust-old/benchmarks.md
-
 # Debugging (a crash under qemu-aarch64 writes qemu_<name>_<date>_<pid>.core into the working directory)
 core
 core.*

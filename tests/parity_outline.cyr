@@ -1,0 +1,72 @@
+# parity_outline.cyr — the replay of the golden module `outline`, for tests/physics.tcyr, which has impetus's 3D bundle.
+# scripts/oracle/emit/outline.py says how a row is written.
+
+# The input k, an f64.
+#must_use
+fn _par_f(k): f64 { return load64(&_par_in_val + 8 * k); }
+
+# The inputs k to k + 2, a vector of impetus's.
+#must_use
+fn _par_im(k): ImVec3 {
+    var x: f64 = _par_f(k);
+    var y: f64 = _par_f(k + 1);
+    var z: f64 = _par_f(k + 2);
+    return ImVec3_new(x, y, z);
+}
+
+var _par_shape_room: i64[16];
+
+# The last outline: each row's goes over the one before.
+fn _par_shape(): *RaastaColliderShape { return &_par_shape_room; }
+
+# Runs one row: 1, or 0 for a function that is not `outline`.
+fn _par_outline(fp, n): i64 {
+    if (_par_eq(fp, n, "outline") == 0) { return 0; }
+    var kind = _par_i(0);
+    var s: ImColliderShape = ImColliderShape_ball(0.0);
+    var x: f64 = _par_f(14);
+    var y: f64 = _par_f(15);
+    if (kind == IM_SHAPE_BALL) { s.radius = x; }
+    if (kind == IM_SHAPE_BOX) { s.half_extents = _par_im(14); }
+    if (kind == IM_SHAPE_CAPSULE) {
+        s.half_height = x;
+        s.radius = y;
+    }
+    if (kind == IM_SHAPE_SEGMENT) {
+        s.a = _par_im(14);
+        s.b = _par_im(17);
+    }
+    if (kind == IM_SHAPE_CONVEX_HULL) {
+        s.points = &_par_in_val + 8 * 14;
+        s.point_count = (_par_in_n - 14) / 3;
+    }
+    s.kind = kind;
+    var c: ImColliderDesc = ImColliderDesc_new(s);
+    c.is_sensor = _par_i(1);
+    c.offset = _par_im(2);
+    var b: ImBodyState;
+    b.position = _par_im(5);
+    var qx: f64 = _par_f(8);
+    var qy: f64 = _par_f(9);
+    var qz: f64 = _par_f(10);
+    var qw: f64 = _par_f(11);
+    b.rotation = ImQuat_new(qx, qy, qz, qw);
+    var blocks = 5;
+    var e = raasta_physics_outline(_par_shape(), &c, &b, _par_f(12), _par_f(13), &blocks, 0);
+    if (e != RAASTA_ERR_NONE) {
+        assert(e == RAASTA_ERR_INVALID_PARAMETER && blocks == 5, "a refusal says nothing else");
+        return 1 + _par_got(105, -1);
+    }
+    if (blocks == 0) { return 1 + _par_got(105, 0); }
+    if (_par_shape().kind == RAASTA_COLLIDER_SHAPE_CIRCLE) {
+        _par_got(105, 1);
+        _par_got_h(_par_shape().center.x);
+        _par_got_h(_par_shape().center.y);
+        _par_got_h(_par_shape().radius);
+        return 1;
+    }
+    _par_got(105, 2);
+    var corners = _par_shape().vertices.ptr;
+    for (var k = 0; k < 2 * _par_shape().vertices.len; k += 1) { _par_got(104, load32(corners + 4 * k)); }
+    return 1;
+}

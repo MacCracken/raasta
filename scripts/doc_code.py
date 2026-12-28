@@ -6,7 +6,7 @@ did for 1.1.0's documentation.
 
 A block that has a `main` is a program. Of any other, its functions, structures and constants stand by themselves and the rest is
 the body of one. A block runs as it is printed: where it can fail, it returns its code. One that names a batch on several threads is
-built on the parallel bundle. A ```toml block with [deps.raasta] is the manifest of a project that finds a path, with this tree in
+built on the parallel bundle, and one that names the bridge to impetus has that bundle and impetus's too. A ```toml block with [deps.raasta] is the manifest of a project that finds a path, with this tree in
 the place of the tag that it names. (falak 2.1.1's script; the manifests are raasta's.)
 """
 import re
@@ -39,6 +39,8 @@ def blocks(text, kind="cyrius"):
 def program(block):
     """The whole source of a block."""
     head = f'include "dist/raasta{"-parallel" if "_parallel(" in block else ""}.cyr"\n\n'
+    if "raasta_physics_" in block:
+        head = 'include "lib/impetus-3d.cyr"\n' + head.rstrip("\n") + '\ninclude "dist/raasta-physics.cyr"\n\n'
     if "fn main(" in block:
         return head + re.sub(r'(?m)^include "dist/.*\n', "", block) + ("" if "sys_exit_group(" in block else END)
     top, body, inside = [], [], False

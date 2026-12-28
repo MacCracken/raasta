@@ -86,10 +86,10 @@ jobs:
           CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
-      - name: Fetch hisab
+      - name: Fetch hisab and impetus
         # The one step that needs the network after the toolchain, with three tries. The gate checks the lock itself, and then has it here.
         run: |
-          for try in 1 2 3; do cyrius deps --locked && exit 0; sleep $((10 * try)); done
+          for try in 1 2 3; do cyrius deps --locked --features physics && exit 0; sleep $((10 * try)); done
           exit 1
 
       - name: Gates

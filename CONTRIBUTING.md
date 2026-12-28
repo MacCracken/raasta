@@ -1,7 +1,7 @@
 # Contributing to Raasta
 
-Raasta was ported from Rust to Cyrius in 2.0.0 ([port plan](docs/development/raasta-port-plan.md)). The Rust crate 1.1.0 is frozen
-in `rust-old/` as the functional spec: it is read as text, never edited, compiled or run.
+Raasta was ported from Rust to Cyrius in 2.0.0 ([port plan](docs/development/raasta-port-plan.md)). The Rust crate 1.1.0 is the
+functional spec, by the facts recorded of it in `scripts/oracle/spec_facts.txt`. Its text is at the tag `1.1.0`; it is never compiled or run.
 
 ## Getting Started
 
@@ -132,7 +132,7 @@ The suites run on three targets, one at a time: x86_64 ELF, x86_64 PE (`cyrius t
 ## DO NOTs
 
 - Do not add unnecessary dependencies.
-- Do not edit `rust-old/` or `lib/`.
+- Do not edit `lib/` or `scripts/oracle/spec_facts.txt`.
 - Do not add Rust to the tooling.
 - Do not skip benchmarks before claiming performance improvements.
 

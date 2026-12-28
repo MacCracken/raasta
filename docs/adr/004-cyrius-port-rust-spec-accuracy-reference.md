@@ -18,7 +18,7 @@ raasta 2.0.0 is a Cyrius library, and **everything ports but the bridges, which 
 [`raasta-port-plan.md`](../development/raasta-port-plan.md).
 
 - **Rust 1.1.0 is the functional spec.** It moves to `rust-old/` as tagged and is read as text only: never compiled, run,
-  linked or edited. The maintainer deletes it after 2.0.
+  linked or edited. The maintainer deletes it after 2.0. (Deleted on 2026-12-28, by their word, as part of 2.1.0. The record of its facts is the spec now.)
 - **Accuracy is the reference**, by two gates ([ADR 006](006-two-gates-truth-and-bits.md)). A golden value is never what
   Rust printed.
 - **Where the two disagree, accuracy wins.** The port repairs it, and [ADR 005](005-port-api-divergences.md) records it.

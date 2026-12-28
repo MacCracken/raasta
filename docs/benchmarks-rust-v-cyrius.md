@@ -1,7 +1,7 @@
 # Benchmarks: Rust 1.1.0 against the Cyrius port
 
 The Rust column is raasta 1.1.0's own record: 55 criterion benches, recorded 2026-12-15T08:30:51Z and copied as text from
-`rust-old/bench-history.csv`. The record names commit `af87051`, the parent of the code it measured (`8c66325`, the tag). No Rust is
+its `bench-history.csv`. The record names commit `af87051`, the parent of the code it measured (`8c66325`, the tag). No Rust is
 built or run for this file (ADR 004). Each Cyrius twin lands with its module (port plan §4.1). Speed is measured, never gated; a claim of
 a speedup carries its numbers here and in the CHANGELOG.
 

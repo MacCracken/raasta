@@ -25,6 +25,7 @@ MODULE = "# spec: steer.rs\n\n# The area of a square.\nfn raasta_square_area(sid
 CALLS = ('# The new module\'s.\nfn test_module() {\n    test_group("module");\n    var a: f64 = raasta_square_area(3.0);\n'
          '    assert_eq(f64_eq(a, 9.0), 1, "a square of side 3");\n    return 0;\n}\n\n# Runs the suite;')
 LISTS = ("[lib]\nmodules = [\n", "[lib.parallel]\nmodules = [\n")
+BUNDLES = "cyrius distlib --all > /dev/null 2>&1; true"    # it ends with 1, since the bridge's bundle does not compile by itself; the gate looks at what it wrote
 FEW = [("scripts/gates.sh", "truth_check.py --self-test", "truth_check.py --self-test --only orca"),
        ("scripts/gates.sh", "sweep.py --jobs", "sweep.py --only clusters --jobs"),
        ("scripts/gates.sh", "sweep.py --undo --first", "sweep.py --undo hpa_walls --first")]
@@ -59,7 +60,7 @@ FAULTS = [
     ("last", "nothing", [], None),
     ("truth", "nothing", FEW, None),
     ("sweeps", "nothing", FEW, None),
-    ("build", "nothing but a new module", [*module(), ("$", None, "cyrius distlib --all")], None),
+    ("build", "nothing but a new module", [*module(), ("$", None, BUNDLES)], None),
 
     ("hygiene", "a vendored file that was edited", [("lib/string.cyr", END, "# edited\n")], "deps-locked"),
     ("reference", "a golden digest that is not the corpus's", [("scripts/oracle/digests.txt", "  tests/golden/math.tsv", "0  tests/golden/math.tsv")], "gen-digests"),
@@ -68,7 +69,6 @@ FAULTS = [
                                                          "def h(x): return f\"h:{M.bits32(float(x)) ^ 1:08x}\"")], "gen-digests"),
     ("reference", "a recorded fact that is not the spec's", [("scripts/oracle/spec_facts.txt", "'grid_astar_10x10': '1098.9000'",
                                                                "'grid_astar_10x10': '1098.8000'")], "spec-facts"),
-    ("reference", "an edit to the frozen spec", [("rust-old/src/grid.rs", END, "// edited\n")], "spec-facts"),
     ("reference", "a literal with a zero dropped", module(MODULE.replace("side * side", "side * side * 0.001")), "literals "),
     ("reference", "a function of the spec's that is gone", [("src/bridge.cyr", "fn raasta_slope_to_speed_scale(", "fn raasta_slope_to_speed(")], "surface-parity"),
     ("reference", "a test that nothing ports", [("tests/parallel.tcyr", "# rust src/parallel.rs: parallel_many_requests", "# parallel_many_requests")], "test-ledger "),
@@ -88,26 +88,28 @@ FAULTS = [
      "build-elf (1 warnings)"),
     ("build", "a program that does not run on one target", [("src/main.cyr", "    return 0;", "    #ifdef CYRIUS_TARGET_WIN\n    return 3;\n    #endif\n    return 0;")],
      "runs-pe"),
-    ("build", "a bundle that is not the modules'", [*module(), ("$", None, "cyrius distlib --all"), ("src/square.cyr", "side * side;", "side * side + 0.0;")],
+    ("build", "a bundle that is not the modules'", [*module(), ("$", None, BUNDLES), ("src/square.cyr", "side * side;", "side * side + 0.0;")],
      "distlib-check"),
-    ("build", "a bundle that uses what nothing defines", [*module(MODULE.replace("return side", "_raasta_gone();\n    return side")), ("$", None, "cyrius distlib --all")],
+    ("build", "a bundle that uses what nothing defines", [*module(MODULE.replace("return side", "_raasta_gone();\n    return side")), ("$", None, BUNDLES)],
      "distlib-check"),
 
     ("build", "a parallel bundle that was edited", [("dist/raasta-parallel.cyr", END, "# edited\n")], "distlib-check"),
-    ("build", "a batch that leaves out every second request", [("src/parallel.cyr", "atomic_fetch_add(next, 1)", "atomic_fetch_add(next, 2)"), ("$", None, "cyrius distlib --all")],
+    ("build", "a bridge's bundle that was edited", [("dist/raasta-physics.cyr", END, "# edited\n")], "distlib-check"),
+    ("build", "a bridge that calls what nobody has", [("src/physics.cyr", "    var c: RaastaOutline;\n", "    var c: RaastaOutline;\n    _raasta_gone();\n"), ("$", None, BUNDLES)], "physics-elf-build"),
+    ("build", "a batch that leaves out every second request", [("src/parallel.cyr", "atomic_fetch_add(next, 1)", "atomic_fetch_add(next, 2)"), ("$", None, BUNDLES)],
      "parallel-elf "),
     ("build", "an example that prints something else", [("docs/examples/basic.cyr", "Path found! ", "Path found: ")], "example-basic-elf (its output"),
     ("build", "an example that nothing says the output of", [("docs/examples/extra.cyr", None, "# extra.cyr — does not compile.\n\nraasta_gone();\n")],
      "example-extra (no docs/examples/extra.expected"),
     ("build", "code in a guide that does not hold", [("README.md", "if (path.len != 1) { return 1; }", "if (path.len != 2) { return 1; }")], "doc-code "),
     ("build", "a manifest that brings hisab too late", [("README.md", "modules = [\"dist/hisab.cyr\"]\n\n[deps.raasta]", "modules = [\"dist/hisab.cyr\"]\nscope = \"test\"\n\n[deps.raasta]")], "doc-code "),
-    ("build", "a bundle that does not read RAASTA_LOG", [("src/logging.cyr", "getenv(\"RAASTA_LOG\")", "0"), ("$", None, "cyrius distlib --all")], "logging-elf "),
+    ("build", "a bundle that does not read RAASTA_LOG", [("src/logging.cyr", "getenv(\"RAASTA_LOG\")", "0"), ("$", None, BUNDLES)], "logging-elf "),
     ("build", "a span that stays open", [("src/logging.cyr", "    defer { sakshi_span_exit_at(SK_INFO); }\n    return sakshi_get_level();", "    return sakshi_get_level();"),
-                                         ("$", None, "cyrius distlib --all")], "logging-elf (2 spans open and 1 close"),
+                                         ("$", None, BUNDLES)], "logging-elf (2 spans open and 1 close"),
 
     ("reference", "a constant that is not the generator's", [("src/constants.cyr", "6.283185307179586", "6.283185307179587")], "gen-committed"),
     ("suites", "an answer that is not the reference's", [("src/heap.cyr", "return a.idx < b.idx;", "return a.idx > b.idx;")], "test-elf "),
-    ("suites", "a golden module that the replay leaves out", [("tests/parity.tcyr", "\"logging\") == 0)", "\"logging\") == 0 && end - at != 3)")], "test-elf "),
+    ("suites", "a golden module that the replay leaves out", [("tests/parity.tcyr", "if (other == 0)", "if (other == 0 && end - at != 3)")], "test-elf "),
     ("suites", "a reader that writes its record though it refuses", [("src/smooth.cyr", "if (e == RAASTA_ERR_NONE) { *out = read; }", "*out = read;")], "test-elf "),
     ("suites", "a reader that does not say why it refuses", [("src/debug_draw.cyr", "_raasta_json_open(&r, p, n, err)", "_raasta_json_open(&r, p, n, 0)")], "test-elf "),
     ("suites", "a reader that takes half a document for want of memory", [("src/hpa.cyr", "sizeof(RaastaCrossing)) != RAASTA_ERR_NONE) { return _raasta_json_no_room(r); }",

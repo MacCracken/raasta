@@ -16,4 +16,5 @@ the best one. `truth_check.py` checks every solver here against a second method.
 | `space` | polygons in 3D: the foot on their plane, membership, centroids, the polygons a point is on, heights at a place |
 | `bake` | cells against colliders, triangles in columns, slopes, erosion and climb |
 | `bridge` | the plain numbers of the bridges: a point to flee from, a wind along a way, a slope |
+| `outline` | what a box, a hull, a ball or a capsule, moved and turned, covers of the ground between two heights |
 """

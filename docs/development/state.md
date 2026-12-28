@@ -5,7 +5,7 @@
 
 ## Version
 
-**2.0.1** in `VERSION`, tagged and released on 2026-12-28: the CI split, and the audit of 2.0.0 with its repairs. **2.1.0**, the bridges ([ADR 010](../adr/010-bridges.md)), is being made: its first part is done. 2.0.0, of 2026-12-27, is the port of the Rust crate 1.1.0
+**2.0.1** in `VERSION`, tagged and released on 2026-12-28: the CI split, and the audit of 2.0.0 with its repairs. **2.1.0**, the bridges ([ADR 010](../adr/010-bridges.md)), is being made: two of its three parts are done. 2.0.0, of 2026-12-27, is the port of the Rust crate 1.1.0
 (tag `1.1.0`, commit 8c66325, crates.io 2026-12-15), which is the last Rust release and the port's functional spec.
 
 ## Port progress
@@ -51,9 +51,9 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | M9: the integration and doc tests, the examples, the guides and the release files | done 2026-12-27 (b5c16dc). **M9 is complete** |
 | `VERSION` 2.0.0, by the maintainer's word | done 2026-12-27 (a11c20d), tagged and released on the same day |
 | 2.0.1: the audit of 2.0.0 and its repairs | done 2026-12-28 (10ad995, bea8f30), tagged and released on the same day |
-| 2.1.0 part 1: `bridge`, 1.1.0's six conversions for impetus, jantu and pavan | done 2026-12-28 |
-| 2.1.0 part 2: `dist/raasta-physics.cyr`: the outlines of impetus's colliders | next |
-| 2.1.0 part 3: agents and crowds that move as impetus's bodies | open |
+| 2.1.0 part 1: `bridge`, 1.1.0's six conversions for impetus, jantu and pavan | done 2026-12-28 (5bcb757) |
+| 2.1.0 part 2: `rust-old/` deleted; `dist/raasta-physics.cyr`: the outlines of impetus's colliders | done 2026-12-28 |
+| 2.1.0 part 3: agents and crowds that move as impetus's bodies | next |
 
 The split of M0 to M4 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
 written** (plan §5).
@@ -591,13 +591,13 @@ written** (plan §5).
 
 ## Source
 
-- **Rust spec**: 25,768 lines at `rust-old/`, of which 9,719 are library code. Frozen.
-- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch`, `hpa`, `plane`, `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `mesh_erode`, `smooth`, `smooth_round`, `corridor`, `mesh3d`, `tiled`, `multilayer`, `region_mesh`, `collider_nav`, `heightfield`, `voxel`, `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo`, `crowd`, `debug_draw`, `soorat` and `logging`, in `dist/raasta.cyr`; the same and `parallel` in `dist/raasta-parallel.cyr`; and `src/main.cyr`, the scaffold's entry.
+- **Rust spec**: 478 facts in `scripts/oracle/spec_facts.txt`, frozen. The crate had 25,768 lines, of which 9,719 were library code; `rust-old/` was deleted on 2026-12-28, by the maintainer's word, and its text is at the tag `1.1.0`.
+- **Cyrius port**: `constants`, `mathx`, `owned`, `heap`, `error`, `json`, `path`, `grid`, `grid_search`, `grid_jps`, `grid_theta`, `grid_flow`, `query`, `influence`, `dstar`, `incremental`, `batch`, `hpa`, `plane`, `triangulate`, `offmesh`, `mesh`, `mesh_search`, `mesh_carve`, `mesh_erode`, `smooth`, `smooth_round`, `corridor`, `mesh3d`, `tiled`, `multilayer`, `region_mesh`, `collider_nav`, `heightfield`, `voxel`, `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo`, `crowd`, `debug_draw`, `soorat`, `bridge` and `logging`, in `dist/raasta.cyr`; the same and `parallel` in `dist/raasta-parallel.cyr`; `physics` in `dist/raasta-physics.cyr`; and `src/main.cyr`, the scaffold's entry.
 
 ## Tests
 
-Forty-three suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (77,146 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `documents.tcyr` (what every type's JSON reader and writer leave behind when they refuse, 228), `path.tcyr` (66), `grid.tcyr` (193), `grid_search.tcyr` (10,732, jump points among them), `grid_theta.tcyr` (1,989), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (4,272), `incremental.tcyr` (4,328), `batch.tcyr` (525), `hpa.tcyr` (211), `triangulate.tcyr` (120), `mesh.tcyr` (541), `offmesh.tcyr` (207), `mesh_search.tcyr` (394), `mesh_carve.tcyr` (699), `mesh_erode.tcyr` (1,325), `smooth.tcyr` (1,212), `corridor.tcyr` (3,229), `mesh3d.tcyr` (528), `tiled.tcyr` (4,212), `multilayer.tcyr` (505), `region_mesh.tcyr` (106), `collider_nav.tcyr` (276), `heightfield.tcyr` (1,522), `voxel.tcyr` (181), `steer.tcyr` (340), `blend.tcyr` (69), `agent.tcyr` (417), `formation.tcyr` (218), `rvo.tcyr` (9,507), `crowd.tcyr` (171), `debug_draw.tcyr` (111), `soorat.tcyr` (236), `parallel.tcyr` (303), `bridge.tcyr` (44), `integration.tcyr` (35, on the bundle) and `logging.tcyr` (550 golden rows and 108 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+Forty-four suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (77,146 golden rows), `foundation.tcyr` (memory, the
+heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `documents.tcyr` (what every type's JSON reader and writer leave behind when they refuse, 228), `path.tcyr` (66), `grid.tcyr` (193), `grid_search.tcyr` (10,732, jump points among them), `grid_theta.tcyr` (1,989), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (4,272), `incremental.tcyr` (4,328), `batch.tcyr` (525), `hpa.tcyr` (211), `triangulate.tcyr` (120), `mesh.tcyr` (541), `offmesh.tcyr` (207), `mesh_search.tcyr` (394), `mesh_carve.tcyr` (699), `mesh_erode.tcyr` (1,325), `smooth.tcyr` (1,212), `corridor.tcyr` (3,229), `mesh3d.tcyr` (528), `tiled.tcyr` (4,212), `multilayer.tcyr` (505), `region_mesh.tcyr` (106), `collider_nav.tcyr` (276), `heightfield.tcyr` (1,522), `voxel.tcyr` (181), `steer.tcyr` (340), `blend.tcyr` (69), `agent.tcyr` (417), `formation.tcyr` (218), `rvo.tcyr` (9,507), `crowd.tcyr` (171), `debug_draw.tcyr` (111), `soorat.tcyr` (236), `parallel.tcyr` (303), `bridge.tcyr` (44), `physics.tcyr` (1,149 golden rows and 322 assertions, with impetus's bundle), `integration.tcyr` (35, on the bundle) and `logging.tcyr` (550 golden rows and 108 assertions). `raasta.fcyr` fuzzes the foundation with memory that
 runs out, `json.fcyr` damages 45,000 documents of all 61 types, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition. `grid_theta.fcyr` does the same for sight, legs and the paths at any angle over 4,000 more. `grid_flow.fcyr` holds the fields over 6,000 grids to least costs found by trying every step, and `influence.fcyr` keeps 3,000 maps
 beside a plain list of their values. `dstar.fcyr` changes 3,000 grids under an agent that moves, some of them with a door that opens and shuts or a cell that is cheap for a while, and holds each path and step to a plain solver, the queue to some entries a cell, and the early stop to the least cost that the grid has now. `batch.fcyr` runs 900 rounds of searches and batches over maps that change,
 with memory that runs out, and holds each answer to a plain solver. `hpa.fcyr` asks for paths over 1,300 graphs while their maps change, and holds each to what can be walked now. `triangulate.fcyr` cuts 12,000 outlines, simple and tangled, and joins
@@ -609,6 +609,7 @@ that a point's string is the shortest, and that an agent's keeps the distance th
 `mesh3d.fcyr` asks 4,000 grounds of level tiles, ramps and walls, on one floor or two, for points, heights, random points and paths, judges them in whole numbers and by trying every step, and writes, damages and reads each. `tiled.fcyr` changes 700 worlds of nine tiles, with memory that runs out, keeps a table of what is joined beside them, and holds every path to the cheapest. `multilayer.fcyr` does so for 900 meshes of up to five layers, whose connections it keeps in a list of its own.
 `collider_nav.fcyr` bakes 2,500 boundaries with colliders on half cells, and `heightfield.fcyr` 1,500 scenes of floors, ceilings, walls, boxes and ramps, whole and step by step, with memory that runs out: whole numbers say what each column holds and which cell is in which mesh. `voxel.fcyr` changes 700 volumes and holds each path to the cheapest.
 `motion.fcyr` runs 3,000 rounds of pushes, blends, walks, places and bridges on whole numbers, with right triangles for the distances, gives the bridges any bits at all, and damages documents of eight types. `crowd.fcyr` steps 420 groups of up to 25 agents, finds each one's neighbours again by looking at all, and holds each velocity, and 8,400 more for random half-planes, against its rivals.
+`physics.fcyr` puts 900 solids into worlds of impetus's, and asks its rays from 60 places each whether the outline covers the place where a plumb line meets the solid; and gives 900 hulls their points in two orders, with memory that runs out.
 `draw.fcyr` draws on 700 grids and measures each arrow and square, goes on in colours that the drawing holds itself, holds clusters and what joins them to a walk over all cells, and damages 4,200 documents of six types. `parallel.fcyr` works on 2,400 batches of up to 48 requests with 1 to 9 threads, a third of them with memory that runs out, and holds each answer to the search made by itself.
 `raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr`, `hpa.bcyr`, `triangulate.bcyr`, `mesh.bcyr`, `mesh_search.bcyr`, `mesh_carve.bcyr`, `mesh_erode.bcyr`, `smooth.bcyr`, `tiled.bcyr`, `bake.bcyr` and `motion.bcyr` hold the bench twins.
 
@@ -626,9 +627,24 @@ The Rust test ledger stands at 744 of 744 (732 unit, 10 integration, 2 doc), and
   through the whole gate, and 12 more by the one check that has to object to each: all are as they must be. The other 54 were not run again: they are for groups whose scripts did not change. One
   that takes a module out of a bundle had to be written anew, since `bridge` stands where it cut.
 
+### 2.1.0 part 2, 2026-12-28
+
+- **`rust-old/` is deleted**, by the maintainer's word. The record of its facts was compared with its text a last time, 478 facts and 0 different; the corpus that is made from the record is the
+  same to the byte. `spec_facts.txt` is frozen by its sha256, and the parser, 741 lines, went too.
+- **`src/physics.cyr`**, `dist/raasta-physics.cyr`: `raasta_physics_outline`. Its choices are in [ADR 010](../adr/010-bridges.md).
+- **The truth** (`truth/outline.py`) cuts a solid's edges in fractions, and finds a capsule's reach to 200 bits. A second method holds it: 7,578 cases, 16 of 16 planted faults caught.
+- **The sweeps** `solids`, `capsules` and `odd_outlines`: 1,122 cases, 0 wrong, and 2,192 with other seeds.
+- **impetus itself agrees**: 900 solids and 54,000 plumb lines in the fuzzer, with five seeds.
+- **The golden module** `outline`: 1,149 rows, bit-identical on three targets. The digests of all other modules are as they were.
+- **Planted faults**: 804 in the port and the model. 71 went unseen at first; nine kinds of them were gaps in the tests and are closed, two showed code that nothing needed, which is gone, and the
+  rest change no answer. In the gate two are new, and one is written anew.
+- **The gate**: every group passes, on three targets; the sweeps have 932,504 cases, 0 wrong, 100 of 100 repairs are needed, and 170 of 170 faults in the solvers are caught. Of its own planted
+  faults those were run that look at the bundles, the modules' lists and the record, each by the one check that has to object to it.
+
 ## Dependencies
 
 - **hisab** 3.6.0, the whole bundle
+- **impetus** 2.1.0, its 3D bundle: for `dist/raasta-physics.cyr` alone, optional, behind the feature `physics`
 - stdlib: string, fmt, alloc, vec, str, syscalls, fnptr, result, math, ganita, float_text, freelist, bayan; with `-D RAASTA_LOGGING` also sakshi and io; for tests, assert, bench and thread; `dist/raasta-parallel.cyr` alone asks for thread
 
 A program that links hisab and calls none of it is 25,088 bytes on x86_64, 2,228,728 on aarch64 and 2,266,112 on PE: cyrius drops dead
@@ -641,9 +657,7 @@ kiran (1.1.0, still Rust: its port waits for 2.1.0, and `nav.rs` uses none of th
 
 ## Next
 
-**2.1.0 part 2**: the bundle on impetus, and in it the outline that a collider takes from the ground (ADR 010). Then part 3, walking; then the example, the benches, and `VERSION` by the maintainer's word.
-
-Nothing in `rust-old/` is left to port. The scripts read its recorded facts, and `spec-facts` alone reads the crate itself, so it can go when the maintainer says so.
+**2.1.0 part 3**: walking, in the bundle on impetus: one step that moves an agent or a crowd as its bodies (ADR 010). Then the example, the benches, and `VERSION` by the maintainer's word.
 
 Floors above each other are `multilayer`'s: `RaastaPathCorridor` works on one mesh, whose polygons are taken to lie side by side (row 142).
 

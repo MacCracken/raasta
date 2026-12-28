@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import mpfr_ref as M  # noqa: E402
-from truth import bake, bridge, draw, exact, grid, mesh, motion, orca, plane, space  # noqa: E402
+from truth import bake, bridge, draw, exact, grid, mesh, motion, orca, outline, plane, space  # noqa: E402
 from truth import real as R  # noqa: E402
 from truth.exact import Roots, Steps, Wrong, root  # noqa: E402
 
@@ -1792,6 +1792,92 @@ def bridges(rng):
     return n
 
 
+def a_turn(rng):
+    """A quaternion of length 1 but for rounding: none, about an axis of the world, or any."""
+    q = rng.choice(([0, 0, 0, 1], [0, 1, 0, 1], [1, 0, 0, 1], [rng.gauss(0, 1) for _ in range(4)], [rng.gauss(0, 1) for _ in range(4)], [0, rng.gauss(0, 1), 0, rng.gauss(0, 1)]))
+    full = math.sqrt(sum(c * c for c in q))
+    return tuple(c / full for c in q)
+
+
+@check(4)
+def covered_ground(rng):
+    """What a solid covers: every mixture of its points that is in the band is over it, and each of its corners is the middle of something of the
+    solid; a turn by its matrix; and how far a capsule reaches, by looking all along it."""
+    n = 0
+    for _ in range(110):
+        rot = a_turn(rng)
+        v = tuple(rng.uniform(-3, 3) for _ in range(3))
+        x, y, z, w = map(F, rot)
+        rows = ((w * w + x * x - y * y - z * z, 2 * (x * y - w * z), 2 * (x * z + w * y)), (2 * (x * y + w * z), w * w - x * x + y * y - z * z, 2 * (y * z - w * x)),
+                (2 * (x * z - w * y), 2 * (y * z + w * x), w * w - x * x - y * y + z * z))
+        assert outline.turned(rot, v) == tuple(sum(a * F(b) for a, b in zip(row, v)) for row in rows)
+
+        half = tuple(rng.choice((.5, 1., rng.uniform(.1, 3), 0.)) for _ in range(3))
+        points, edges = outline.box_edges(half)
+        assert len(edges) == 12
+        if rng.random() < .5:
+            points = [tuple(F(rng.uniform(-2, 2)) for _ in range(3)) for _ in range(rng.randint(1, 9))]
+            edges = [(a, b) for a in range(len(points)) for b in range(a)]
+        points = outline.placed(points, (0., 0., 0.), v, rot)
+        low, high = sorted(rng.uniform(-3, 3) + v[1] for _ in range(2))
+        low, high = rng.choice(((low, high), (low, high), (None, high), (low, None), (float(points[0][1]), None)))
+        low, high = (h if h is None else F(h) for h in (low, high))
+        got = outline.covered(points, edges, low, high)
+        inside = [p for p in points if (low is None or p[1] >= low) and (high is None or p[1] <= high)]
+        assert got or not inside and (low is None or high is None or max(p[1] for p in points) < low or min(p[1] for p in points) > high), (points, low, high)
+        for _ in range(25):                                     # somewhere in the solid, moved along a line to the nearest height in the band
+            some = [F(rng.random() ** 4) for _ in points]
+            p, o = (tuple(sum(s * c[k] for s, c in zip(mix, points)) / sum(mix) for k in range(3)) for mix in (some, [F(rng.random()) for _ in points]))
+            for h in (low, high):
+                if h is not None and (p[1] - h) * (o[1] - h) < 0 and not (low is None or p[1] >= low) & (high is None or p[1] <= high):
+                    t = (h - p[1]) / (o[1] - p[1])
+                    p = tuple(a + t * (b - a) for a, b in zip(p, o))
+            if (low is None or p[1] >= low) and (high is None or p[1] <= high):
+                assert outline.beyond((p[0], p[2]), got) == 0, "a part of the solid is not covered"
+                n += 1
+        for c in got:                                           # it is over a line between two points, at a height in the band
+            assert any(c == (a[0] + t * (b[0] - a[0]), a[2] + t * (b[2] - a[2])) for a in points for b in points
+                       for t in [F(0), *((h - a[1]) / (b[1] - a[1]) for h in (low, high) if h is not None and a[1] != b[1] and 0 <= (h - a[1]) / (b[1] - a[1]) <= 1)]
+                       if (low is None or a[1] + t * (b[1] - a[1]) >= low) and (high is None or a[1] + t * (b[1] - a[1]) <= high)), "a corner over nothing"
+        if len(got) > 2:
+            outline.convex(got)
+            spun = got[1:] + got[:1]
+            for bad in (got[:1] + got[:0:-1], got + got[:1], spun, [got[0], tuple((a + b) / 2 for a, b in zip(*got[:2])), *got[1:]], got * 2):
+                assert refuses(outline.convex, bad), bad
+            wide = [tuple(c + (c - m) * F(1, 50) for c, m in zip(p, [sum(q_[k] for q_ in got) / len(got) for k in (0, 1)])) for p in got]
+            outline.same(got, got, wide, 0)
+            hair = max(abs(a - b) for p in got for a, b in zip(p, got[0])) / 1000
+            assert refuses(outline.same, wide, got, got, hair) and refuses(outline.same, got, wide, wide, hair)
+
+        r, axis = rng.uniform(.1, 2), tuple(rng.choice((0., rng.uniform(-3, 3))) for _ in range(3))
+        way, band = (rng.gauss(0, 1), rng.gauss(0, 1)), sorted(rng.uniform(-4, 4) for _ in range(2))
+        band[rng.randrange(2)] = rng.choice((None, *band))
+        lo, hi = band if None in band else sorted(band)
+        far = outline.reach(way, axis, r, lo, hi)
+        full = math.hypot(*way)
+        looked = []
+        for k in range(-3000, 3001):
+            s = k / 3000
+            d = max(0., (lo - s * axis[1]) if lo is not None else 0., (s * axis[1] - hi) if hi is not None else 0.)
+            if d <= r:
+                looked.append(s * (way[0] * axis[0] + way[1] * axis[2]) / full + math.sqrt(r * r - d * d))
+        assert (far is None) == (not looked) or far is not None and not looked and abs(r - max(abs(axis[1]), 0)) < 9, (axis, r, lo, hi)
+        if looked:
+            assert -1e-12 < float(far) - max(looked) < .02 * (1 + r), (float(far), max(looked), way, axis, r, lo, hi)
+            best = max(range(len(looked)), key=looked.__getitem__)
+            if 0 < best < len(looked) - 1:                      # there the sum is smooth, and what looking misses goes with the square of a step
+                assert float(far) - max(looked) < 1e-4 * (1 + 1 / r) * (1 + axis[1] ** 2) ** 2, (float(far), max(looked), way, axis, r, lo, hi)
+        n += 1
+    square = [(0, 0), (4, 0), (4, 4), (0, 4)]
+    assert outline.around([(4, 4), (2, 0), (0, 4), (0, 1), (0, 0), (4, 0), (1, 1), (4, 3), (0, 0)]) == square and outline.around([(1, 1), (0, 0), (3, 3), (2, 2)]) == [(0, 0), (3, 3)]
+    outline.convex(square)
+    outline.convex([(0, 0), (1, 0)])
+    star = [(0, 6), (10, 4), (2, 12), (4, 0), (9, 11)]          # five turns to the left, and twice round
+    assert all(outline.cross(star[k - 2], star[k - 1], star[k]) > 0 for k in range(5)) and refuses(outline.convex, star) and refuses(outline.convex, [(1, 0), (0, 0)])
+    assert outline.ball(2., 1., None, 1.) == 0 and outline.ball(2., 1., 0., .5) is None and outline.ball(0., 5., 3., None) == 16 and outline.ball(1., 2., 0., 1.) == 4
+    return n
+
+
 def place_by_turns(outline, p):
     """Whether a point is in a convex outline or on it: a line turns about it from corner to corner in one sense, or it is on a side."""
     turns = [cross2(p, a, b) for a, b in zip(outline, [*outline[1:], outline[0]])]
@@ -2421,6 +2507,22 @@ FAULTS = (
     ("bridge.py", "R.Real(abs(q(slope)))", "R.Real(q(slope))", "bridges"),
     ("bridge.py", "+ R.Real(q(over))", "", "bridges"),
     ("bridge.py", "Fraction(3, 4)", "Fraction(2, 3)", "bridges"),
+    ("outline.py", "(-r[0], -r[1], -r[2], r[3])", "(-r[0], -r[1], r[2], r[3])", "covered_ground"),
+    ("outline.py", "(a ^ b).bit_count() == 1", "(a ^ b).bit_count() == 2", "covered_ground"),
+    ("outline.py", "f = max(f, (h - a[1]) / rise)", "f = min(f, (h - a[1]) / rise)", "covered_ground"),
+    ("outline.py", "t = min(t, (h - a[1]) / rise)", "pass", "covered_ground"),
+    ("outline.py", "+ [(p, p) for p in points]", "", "covered_ground"),
+    ("outline.py", "<= 0:\n                side.pop()", "< 0:\n                side.pop()", "covered_ground"),
+    ("outline.py", "t = min(Fraction(1), max(Fraction(0),", "t = max(Fraction(1), max(Fraction(0),", "covered_ground"),
+    ("outline.py", "or corners[0] != min(corners)", "", "covered_ground"),
+    ("outline.py", "if n > 2 and around(corners) != corners:", "if False:", "covered_ground"),
+    ("outline.py", "if beyond(p, got) > room * room:", "if False:", "covered_ground"),
+    ("outline.py", "if beyond(p, outer) > room * room:", "if False:", "covered_ground"),
+    ("outline.py", "edge = q(h) - r if below else q(h) + r", "edge = q(h)", "covered_ground"),
+    ("outline.py", "return q(low) - y, -up", "return q(low) - y, up", "covered_ground"),
+    ("outline.py", "return y - q(high), up", "return Fraction(0), Fraction(0)", "covered_ground"),
+    ("outline.py", "size * R.Real(d * grows)", "R.Real(d * grows)", "covered_ground"),
+    ("outline.py", "if d <= q(radius) else None", "if d < q(radius) else None", "covered_ground"),
 )
 
 

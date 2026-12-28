@@ -5,10 +5,10 @@
 Raasta was ported from Rust to Cyrius in 2.0.0. This page gives the Cyrius library's modules, then the map of the Rust 1.1.0 crate that they
 are ported from.
 
-## Module map: Cyrius 2.0.0
+## Module map: Cyrius
 
-One bundle, `dist/raasta.cyr`; and `dist/raasta-parallel.cyr`, the same with `parallel`, for programs that want threads
-([ADR 003](../adr/003-feature-gated-parallel.md)). The order is the dependency order in `cyrius.cyml` `[lib]`, and no `src/` file includes another.
+One bundle, `dist/raasta.cyr`; `dist/raasta-parallel.cyr`, the same with `parallel`, for programs that want threads
+([ADR 003](../adr/003-feature-gated-parallel.md)); and beside either `dist/raasta-physics.cyr`, for programs that have impetus's bodies ([ADR 010](../adr/010-bridges.md)). The order is the dependency order in `cyrius.cyml` `[lib]`, and no `src/` file includes another.
 
 | Module | Milestone | Content |
 |---|---|---|
@@ -25,9 +25,10 @@ One bundle, `dist/raasta.cyr`; and `dist/raasta-parallel.cyr`, the same with `pa
 | `region_mesh`, `collider_nav`, `heightfield`, `voxel` | M6 | the bakers, and voxel volumes. Both bakers end in `region_mesh`, which makes polygons of cells: `collider_nav` gives it those that are clear, `heightfield` the ground of each column with its exact height. `voxel` searches in the memory of `grid_search` |
 | `steer`, `steer3d`, `blend`, `follow`, `agent`, `formation`, `rvo`, `crowd` | M7 | steering, agents, formations, collision avoidance and crowds. All of it is reckoned from the agent, so that no answer depends on where the map lies, and only a position that adds up from tick to tick is an f64. `follow`, `agent` and `formation` steer by `steer`'s two ways to a point. `rvo` finds neighbours in a list that is in order of cells, which `crowd` counts its agents in too |
 | `parallel`, `debug_draw`, `soorat` | M8 | batches on worker threads; debug geometry; the visualization structs. A batch's threads each take the next request, search in memory of their own and write to the request's own place, so an answer does not depend on how many there are. They call the searches' inner forms, which open no spans, since sakshi has one stack of them for the whole process. Drawings are laid out from the cells themselves, not from middles that are rounded already |
+| `physics` | 2.1.0 | the bridge to impetus's rigid bodies, a bundle of its own, `dist/raasta-physics.cyr` ([ADR 010](../adr/010-bridges.md)): what a collider takes from the ground of agents, as `collider_nav` takes it |
 | `bridge` | 2.1.0 | what is exchanged with impetus, jantu and pavan as plain numbers ([ADR 010](../adr/010-bridges.md)). It names none of them. A slope can be walked just where `heightfield`'s default settings give ground |
 
-## The functional spec: Rust 1.1.0 (`rust-old/src/`)
+## The functional spec: Rust 1.1.0 (`src/` at the tag `1.1.0`)
 
 | Module | Responsibility |
 |--------|---------------|

@@ -77,7 +77,8 @@ piped=$(sed ':a; /\\$/ { N; s/\\\n *//; ba }' .github/workflows/*.yml |
 # The parallel bundle is the library with one module more (ADR 003).
 modules_of() { awk -v "of=$1" '/^\[/ { on = $0 == of } on && /^ +"src\// { print $1 }' cyrius.cyml; }
 [ "$(modules_of '[lib.parallel]')" = "$(modules_of '[lib]')"$'\n''"src/parallel.cyr",' ] || fail "cyrius.cyml: [lib.parallel] is not [lib] with src/parallel.cyr"
-absent=$(LC_ALL=C comm -3 <(find src -name '*.cyr' ! -name main.cyr | LC_ALL=C sort) <(modules_of '[lib.parallel]' | tr -d '",' | LC_ALL=C sort) | tr -s '\t\n' ' ')
+# src/physics.cyr is a bundle of its own beside them (ADR 010).
+absent=$(LC_ALL=C comm -3 <(find src -name '*.cyr' ! -name main.cyr | LC_ALL=C sort) <({ modules_of '[lib.parallel]'; modules_of '[lib.physics]'; } | tr -d '",' | LC_ALL=C sort) | tr -s '\t\n' ' ')
 [ -z "$absent" ] || fail "cyrius.cyml: the bundles are not made of the modules in src/: $absent"
 shopt -s nullglob
 bundles=(dist/*.cyr)

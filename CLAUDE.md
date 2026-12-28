@@ -8,13 +8,13 @@
 
 **Raasta** (Urdu/Hindi: راستہ — path/way/route) — Navigation and pathfinding engine for the AGNOS ecosystem
 
-- **Type**: Flat library (Cyrius), being ported from the Rust crate 1.1.0 as 2.0.0
+- **Type**: Flat library (Cyrius), ported from the Rust crate 1.1.0 as 2.0.0
 - **License**: GPL-3.0-only
 - **Language**: Cyrius. The toolchain is pinned in `cyrius.cyml` `[package].cyrius`
 - **Version**: `VERSION` at the project root is the source of truth. Don't inline the number here
-- **Functional spec**: raasta 1.1.0 (tag `1.1.0`), frozen at `rust-old/`. It says *what* to port: functions, types,
-  constants, defaults, guards, messages and tests. It is read as text: never compiled or run, never edited, never
-  re-released. The maintainer deletes it after 2.0
+- **Functional spec**: raasta 1.1.0 (tag `1.1.0`), by the facts recorded of it in `scripts/oracle/spec_facts.txt`, which
+  never change. They say *what* was to be ported: functions, types, constants, defaults, guards, messages and tests. The
+  crate itself is never compiled, run or re-released
 - **Reference**: accuracy, by two gates (ADR 006). The truth is an independent solver in exact arithmetic; the bits are the
   model's. A golden value is never what any implementation printed
 - **Precision**: f32 data, f64 evaluation, one rounding where a value is stored or returned (ADR 007)
@@ -87,7 +87,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the development process, the cleanlin
 - **Do not commit or push** — the user handles all git operations (commit, push, tag); this includes `git add`, `git mv` and
   anything that stages
 - **NEVER use `gh` CLI** — use `curl` to GitHub API only
-- **Do not touch `rust-old/`** — it is frozen, read as text, and the maintainer's to delete
+- **Do not edit `scripts/oracle/spec_facts.txt`** — it is the record of 1.1.0, and frozen
 - **Do not add Rust to the tooling** — no cargo step, crate or binary in `scripts/` or the gates
 - **Do not commit `tests/golden/`** (generated; its digests are committed) or `build/`
 - Do not modify `lib/` (vendored by `cyrius deps`)
@@ -119,7 +119,6 @@ docs/:
   adr/NNN-title.md                — architectural decision records
   guides/                         — task-oriented how-tos
   examples/                       — runnable Cyrius examples (from M9)
-rust-old/ — the Rust 1.1.0 crate, with its README and guides: the functional spec, read as text
 ```
 
 ADRs follow [`docs/adr/template.md`](docs/adr/template.md).

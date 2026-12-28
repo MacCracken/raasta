@@ -50,12 +50,13 @@ jobs:
         # --locked: the release builds from the committed lib/ and cyrius.lock, as CI does, and writes nothing.
         # Three tries, since it needs the network.
         run: |
-          for try in 1 2 3; do cyrius deps --locked && exit 0; sleep $((10 * try)); done
+          for try in 1 2 3; do cyrius deps --locked --features physics && exit 0; sleep $((10 * try)); done
           exit 1
 
       - name: Bundles current
-        # dist/ is what a consumer's `cyrius deps` vendors from this tag: the library, and the same with batches on several threads.
-        run: cyrius distlib --all --check
+        # dist/ is what a consumer's `cyrius deps` vendors from this tag: the library, the same with batches on several threads, and the bridge to
+        # impetus. Without --all, which compiles each by itself, as the bridge cannot be.
+        run: cyrius distlib --check
 
       - name: Extract changelog
         # The tagged section of CHANGELOG.md is the release body; a tag with no section, or an empty one, is refused.
@@ -69,7 +70,7 @@ jobs:
           printf '%s\n' "$BODY" > "$RUNNER_TEMP/release-body.md"
 
       - name: Assets — the source tarball, the bundle with its dependency sidecar, and their checksums
-        # raasta is a library: what it publishes is its source and its two bundles, not the scaffold binary that src/main.cyr builds.
+        # raasta is a library: what it publishes is its source and its three bundles, not the scaffold binary that src/main.cyr builds.
         run: |
           TAG="${GITHUB_REF_NAME}"
           NAME="${{ github.event.repository.name }}"

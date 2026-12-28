@@ -1,0 +1,374 @@
+# physics.tcyr — the bridge to impetus's rigid bodies: the golden rows of outlines, what is refused, memory that runs
+# out, and the meshes that raasta makes round bodies of a world of impetus's.
+
+include "lib/impetus-3d.cyr"
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/region_mesh.cyr"
+include "src/collider_nav.cyr"
+include "src/physics.cyr"
+include "tests/parity_core.cyr"
+include "tests/parity_outline.cyr"
+
+# The input k, a count.
+#must_use
+fn _par_i(k): i64 { return load64(&_par_in_val + 8 * k); }
+
+# Records an f32 of the port's.
+fn _par_got_h(x: f32): i64 {
+    _par_got(104, load32(&x));
+    return 0;
+}
+
+# What a row of the corpus runs.
+fn _par_dispatch(fp, n): i64 { return _par_outline(fp, n); }
+
+# Replays the corpus.
+fn golden() {
+    test_group("the golden rows of outlines");
+    raasta_collider_shape_init(_par_shape(), 0);
+    assert(_par_file("tests/golden/outline.tsv") > 900, "there are rows");
+    assert_eq(_par_failed, 0, "every row is bit-identical");
+    assert_eq(_par_ok, _par_rows, "every row was judged");
+    raasta_collider_shape_drop(_par_shape());
+    return 0;
+}
+
+var out_room: i64[16];
+var body_room: i64[32];
+var said_room: i64[8];
+
+# The outline that a test asks for.
+fn out(): *RaastaColliderShape { return &out_room; }
+
+# The state of the body that it is of.
+fn body(): *ImBodyState { return &body_room; }
+
+# Why it was refused.
+fn why(): *RaastaError { return &said_room; }
+
+# Puts the body at (x, y, z), upright.
+fn stand(x: f64, y: f64, z: f64): i64 {
+    body().position = ImVec3_new(x, y, z);
+    body().rotation = ImQuat_identity();
+    return 0;
+}
+
+# The outline of `shape` between two heights: 1 or 0 for whether it is in the way, or -1 when it is refused.
+fn ask(shape: ImColliderShape, low: f64, high: f64): i64 {
+    var c: ImColliderDesc = ImColliderDesc_new(shape);
+    var blocks = 7;
+    var e = raasta_physics_outline(out(), &c, body(), low, high, &blocks, why());
+    if (e == RAASTA_ERR_NONE) { return blocks; }
+    assert(blocks == 7, "a refusal leaves `blocks` as it was");
+    return -1;
+}
+
+# Whether the outline has just the corners at p, `n` pairs of f64s.
+fn corners_are(p, n): i64 {
+    if (out().kind != RAASTA_COLLIDER_SHAPE_CONVEX_POLY || out().vertices.len != n) { return 0; }
+    for (var k = 0; k < 2 * n; k += 1) {
+        var got: f32 = load32(out().vertices.ptr + 4 * k);
+        var held: f64 = got;
+        var want: f64 = load64(p + 8 * k);
+        if (held != want) { return 0; }
+    }
+    return 1;
+}
+
+# Whether the outline is the disc of radius r about (x, z).
+fn disc_is(x: f64, z: f64, r: f64): i64 {
+    var gx: f64 = out().center.x;
+    var gz: f64 = out().center.y;
+    var gr: f64 = out().radius;
+    return out().kind == RAASTA_COLLIDER_SHAPE_CIRCLE && gx == x && gz == z && f64_abs(gr - r) < 0.0000001;
+}
+
+# What a drawing shows.
+fn drawn() {
+    test_group("outlines that a drawing shows");
+    var want: f64[8];
+    stand(3.0, 0.5, 1.0);
+    assert_eq(ask(ImColliderShape_box(2.0, 0.5, 1.0), 0.25, 2.0), 1, "a crate is in the way");
+    want[0] = 1.0;
+    want[1] = 0.0;
+    want[2] = 5.0;
+    want[3] = 0.0;
+    want[4] = 5.0;
+    want[5] = 2.0;
+    want[6] = 1.0;
+    want[7] = 2.0;
+    assert_eq(corners_are(&want, 4), 1, "by its four corners, counter-clockwise from the least");
+    assert_eq(ask(ImColliderShape_box(2.0, 0.5, 1.0), 1.25, 2.0), 0, "but not of who walks above it");
+    assert_eq(corners_are(&want, 4), 1, "... and then the last outline stays");
+    assert_eq(ask(ImColliderShape_ball(0.5), 0.0, 2.0), 1, "a ball");
+    assert_eq(disc_is(3.0, 1.0, 0.5), 1, "... is a disc");
+    var odd: ImColliderShape = ImColliderShape_ball(0.5);
+    odd.half_height = 5.0;
+    assert_eq(ask(odd, 0.0, 2.0), 1, "a ball in a record that says how long a capsule would be");
+    assert_eq(disc_is(3.0, 1.0, 0.5), 1, "... is as large as any");
+    assert_eq(ask(ImColliderShape_ball(0.5), 0.8, 2.0), 1, "its top alone");
+    assert_eq(disc_is(3.0, 1.0, 0.4), 1, "... is a smaller one");
+    stand(3.0, 1.5, 1.0);
+    assert_eq(ask(ImColliderShape_capsule(1.0, 0.5), 0.0, 2.0), 1, "somebody who stands");
+    assert_eq(disc_is(3.0, 1.0, 0.5), 1, "... is a disc too");
+    stand(0.0, 0.0, 0.0);
+    want[0] = 1.0;
+    want[1] = 0.0;
+    want[2] = 2.0;
+    want[3] = 0.0;
+    assert_eq(ask(ImColliderShape_segment(ImVec3_zero(), ImVec3_new(4.0, 4.0, 0.0)), 1.0, 2.0), 1, "a slanted beam");
+    assert_eq(corners_are(&want, 2), 1, "... is a line, as long as it is between the two heights");
+    body().rotation = ImQuat_from_rotation_z(1.5707963267948966);
+    assert_eq(ask(ImColliderShape_capsule(1.0, 0.5), 0.0, 2.0), 1, "a log");
+    var n = out().vertices.len;
+    assert(n > 20 && n < 50, "... has corners round its two ends");
+    var widest: f64 = 0.0;
+    var longest: f64 = 0.0;
+    for (var k = 0; k < n; k += 1) {
+        var v: *HVec2f = _raasta_vec2_at(out().vertices.ptr + 8 * k);
+        var x: f64 = v.x;
+        var z: f64 = v.y;
+        longest = _raasta_max(longest, x);
+        widest = _raasta_max(widest, z);
+    }
+    var off: f64 = f64_abs(longest - 1.5) + f64_abs(widest - 0.5);
+    assert(off < 0.000001, "... and is as long and as wide as it is");
+    return 0;
+}
+
+# What is refused, why, and that nothing else is changed by it.
+fn refusals() {
+    test_group("refusals");
+    stand(0.0, 0.0, 0.0);
+    assert_eq(ask(ImColliderShape_ball(3.0), 0.0, 1.0), 1, "an outline to be kept");
+    var nan: f64 = F64_INFINITY - F64_INFINITY;
+    var mesh: ImColliderShape = ImColliderShape_ball(1.0);
+    mesh.kind = IM_SHAPE_TRI_MESH;
+    assert(ask(mesh, 0.0, 1.0) == -1 && why().code == RAASTA_ERR_INVALID_PARAMETER, "a triangle mesh");
+    assert(why().msg.len > 20, "... and says so");
+    mesh.kind = IM_SHAPE_HEIGHTFIELD;
+    assert_eq(ask(mesh, 0.0, 1.0), -1, "a heightfield");
+    mesh.kind = 7;
+    assert_eq(ask(mesh, 0.0, 1.0), -1, "a shape that is none");
+    mesh.kind = -1;
+    assert_eq(ask(mesh, 0.0, 1.0), -1, "... or below 0");
+    mesh = ImColliderShape_convex_hull(0, 0);
+    mesh.point_count = -1;
+    assert_eq(ask(mesh, 0.0, 1.0), -1, "fewer points than none");
+    assert_eq(ask(ImColliderShape_ball(1.0), 1.0, 0.5), -1, "a band upside down");
+    assert_eq(ask(ImColliderShape_ball(1.0), nan, 1.0), -1, "... or that is none");
+    assert_eq(ask(ImColliderShape_ball(-1.0), 0.0, 1.0), -1, "a radius below 0");
+    assert_eq(ask(ImColliderShape_box(1.0, 1.0, -1.0), 0.0, 1.0), -1, "a side below 0");
+    assert_eq(ask(ImColliderShape_box(nan, 1.0, 1.0), 0.0, 1.0), -1, "... or that is none");
+    assert_eq(ask(ImColliderShape_capsule(-1.0, 1.0), 0.0, 1.0), -1, "a length below 0");
+    stand(nan, 0.0, 0.0);
+    assert_eq(ask(ImColliderShape_ball(1.0), 0.0, 1.0), -1, "a body that is nowhere");
+    stand(1000000000000000000000000000000000000000.0, 0.0, 0.0);
+    assert_eq(ask(ImColliderShape_ball(1.0), 0.0, 1.0), -1, "one where no f32 is");
+    assert_eq(disc_is(0.0, 0.0, 3.0), 1, "the outline is as it was after all of them");
+    return 0;
+}
+
+# How many places a hull of `n` points in a ring and `inner` within it is found in, and the room that they take.
+fn room_for(n, inner): (i64, i64) {
+    var s: ImColliderShape = ring(n);
+    var p = alloc(24 * (n + inner));
+    memcpy(p, s.points, 24 * n);
+    for (var k = 0; k < inner; k += 1) {
+        var y: f64 = 1.0 - 2.0 * f64_from(k & 1);
+        var x: f64 = f64_from(k % 7) - 3.0;
+        var z: f64 = f64_from(k % 5) - 2.0;
+        store64(p + 24 * (n + k), load64(&x));
+        store64(p + 24 * (n + k) + 8, load64(&y));
+        store64(p + 24 * (n + k) + 16, load64(&z));
+    }
+    var c: RaastaOutline;
+    c.x = 0.0;
+    c.z = 0.0;
+    c.low = 0.5;
+    c.high = 9.0;
+    c.room = 256;
+    var blocks = 0;
+    raasta_buf_init(_raasta_outline_found(&c), 0);
+    var e = _raasta_outline_corners(&c, p, n + inner, 0, &blocks);
+    assert(e == RAASTA_ERR_NONE && blocks == 1, "a hull that is in the way");
+    var many = c.found.len;
+    raasta_buf_drop(_raasta_outline_found(&c));
+    s.free();
+    return (many, c.room);
+}
+
+# A hull of `n` points: a ring, its points up and down by turns.
+fn ring(n): ImColliderShape {
+    var p = alloc(24 * n);
+    for (var k = 0; k < n; k += 1) {
+        var s, c = _raasta_sin_cos(_RAASTA_TAU * f64_from(k) / f64_from(n));
+        var x: f64 = 5.0 * c;
+        var z: f64 = 5.0 * s;
+        var y: f64 = 1.0;
+        if ((k & 1) == 1) { y = -1.0; }
+        store64(p + 24 * k, load64(&x));
+        store64(p + 24 * k + 8, load64(&y));
+        store64(p + 24 * k + 16, load64(&z));
+    }
+    return ImColliderShape_convex_hull(p, n);
+}
+
+# Memory that runs out, and hulls with more corners than the first room is for.
+fn memory() {
+    test_group("memory");
+    stand(0.0, 0.0, 0.0);
+    var big: ImColliderShape = ring(400);
+    assert(ask(big, 0.5, 9.0) == 1 && out().vertices.len >= 200, "a ring's upper half has all of its corners");
+    var many = out().vertices.len;
+    raasta_collider_shape_drop(out());
+    assert_eq(ask(ImColliderShape_ball(3.0), 0.0, 1.0), 1, "an outline to be kept");
+    var refused = 0;
+    for (var room = 0; room < 40; room += 1) {
+        fl_fail_after(room);
+        var got = ask(big, 0.5, 9.0);
+        fl_fail_after(-1);
+        if (got == 1) { break; }
+        refused = refused + 1;
+        assert(got == -1 && why().code == RAASTA_ERR_OUT_OF_MEMORY, "it says that memory ran out");
+        assert_eq(disc_is(0.0, 0.0, 3.0), 1, "... and leaves the outline");
+    }
+    assert(refused > 3 && out().vertices.len == many, "with enough of it the answer is the same");
+    var few, small = room_for(12, 60);
+    assert(few <= 256 && small == 256, "1,296 places of which few are corners stay in the first room");
+    var more, large = room_for(400, 0);
+    assert(more <= large && large >= 512 && large <= 2048, "40,000 of which some hundreds are take little more");
+    fl_fail_after(0);
+    assert_eq(ask(ImColliderShape_box(1.0, 1.0, 1.0), 0.0, 1.0), -1, "a box needs some too");
+    assert_eq(why().msg.len, strlen("the corners of an outline"), "... and that is what it was for");
+    fl_fail_after(-1);
+    big.free();
+    return 0;
+}
+
+# A world of impetus's: a floor, a crate that is turned, a log, a pillar, a lamp above it all and a sensor; and the mesh
+# of the ground that is left to somebody 1.8 high who steps over 0.3.
+fn world_and_mesh() {
+    test_group("a mesh round the bodies of a world");
+    var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());
+    var given: i64[6];
+    var shapes = alloc(6 * sizeof(ImColliderDesc));
+    var walls = alloc(6 * sizeof(RaastaColliderShape));
+    for (var k = 0; k < 6; k += 1) {
+        var d: ImBodyDesc = ImBodyDesc_default();
+        d.body_type = IM_BODY_STATIC;
+        var s: ImColliderShape = ImColliderShape_box(10.0, 0.5, 10.0);
+        d.position = ImVec3_new(0.0, -0.5, 0.0);
+        if (k == 1) {
+            s = ImColliderShape_box(2.0, 0.5, 0.5);
+            d.position = ImVec3_new(-4.0, 0.5, 0.0);
+        }
+        if (k == 2) {
+            s = ImColliderShape_capsule(2.0, 0.4);
+            d.position = ImVec3_new(3.0, 0.4, 0.0);
+            d.rotation = 1.5707963267948966;
+        }
+        if (k == 3) {
+            s = ImColliderShape_ball(0.5);
+            d.position = ImVec3_new(0.0, 0.5, 5.0);
+        }
+        if (k == 4) { d.position = ImVec3_new(0.0, 3.0, 0.0); }
+        if (k == 5) { d.position = ImVec3_new(0.0, 1.0, 0.0); }
+        given[k] = world.add_body(d);
+        var c: ImColliderDesc = ImColliderDesc_new(s);
+        if (k == 5) { c.is_sensor = 1; }
+        memcpy(shapes + k * sizeof(ImColliderDesc), &c, sizeof(ImColliderDesc));
+        var t, added = world.add_collider(given[k], c);
+        assert_eq(is_ok(t), 1, "a collider");
+    }
+    var turned: ImBodyState;
+    var t1, m1 = world.get_body_state(given[1], &turned);
+    turned.rotation = ImQuat_from_rotation_y(0.5235987755982988);
+    var t2, m2 = world.set_body_state(given[1], turned);
+    var many = 0;
+    for (var k = 0; k < 6; k += 1) {
+        var s: ImBodyState;
+        var t3, m3 = world.get_body_state(given[k], &s);
+        var wall = walls + many * sizeof(RaastaColliderShape);
+        raasta_collider_shape_init(wall, 0);
+        var blocks = 0;
+        var e = raasta_physics_outline(wall, shapes + k * sizeof(ImColliderDesc), &s, 0.3, 1.8, &blocks, 0);
+        assert_eq(e, RAASTA_ERR_NONE, "each has an outline, or is not in the way");
+        many = many + blocks;
+    }
+    assert_eq(many, 3, "the crate, the log and the ball are in the way; the floor, the lamp and the sensor are not");
+    var m: RaastaNavMesh;
+    var config: RaastaColliderNavConfig;
+    var low: HVec2f;
+    var high: HVec2f;
+    raasta_nav_mesh_init(&m, 0);
+    raasta_collider_nav_config_default(&config);
+    config.cell_size = 0.1;
+    config.agent_radius = 0.0;
+    low.x = -10.0;
+    low.y = -10.0;
+    high.x = 10.0;
+    high.y = 10.0;
+    var e = raasta_navmesh_from_colliders_rect(&m, &low, &high, walls, many, &config, 0);
+    assert_eq(e, RAASTA_ERR_NONE, "a mesh");
+    # Along the crate, and just beside its ends: it is turned by 30 degrees, the end towards +x to -z.
+    var there = ground(&m, -4.0, 0.0) + ground(&m, -2.5, -0.85) + ground(&m, -5.5, 0.85);
+    assert_eq(there, 0, "no ground in the crate");
+    assert_eq(ground(&m, -2.5, 0.85) + ground(&m, -5.5, -0.85), 2, "but where one turned the other way would be");
+    assert_eq(ground(&m, 3.0, 0.0) + ground(&m, 5.2, 0.0), 0, "none in the log, to its round end");
+    assert_eq(ground(&m, 5.6, 0.0), 1, "... and some beyond it");
+    assert(ground(&m, 3.0, 0.3) == 0 && ground(&m, 3.0, 0.6) == 1, "... and to its sides");
+    assert(ground(&m, 0.0, 5.0) == 0 && ground(&m, 0.0, 5.7) == 1, "the ball");
+    assert(ground(&m, 0.0, 0.0) == 1 && ground(&m, -9.0, 9.0) == 1, "and everywhere else there is ground");
+    raasta_nav_mesh_drop(&m);
+    for (var k = 0; k < many; k += 1) { raasta_collider_shape_drop(walls + k * sizeof(RaastaColliderShape)); }
+    world.free();
+    return 0;
+}
+
+# Whether the mesh has ground at (x, z).
+fn ground(m: *RaastaNavMesh, x: f64, z: f64): i64 {
+    var p: HVec2f;
+    p.x = x;
+    p.y = z;
+    return raasta_nav_mesh_find_poly_at(m, &p) >= 0;
+}
+
+# Runs the suite.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    assert(sizeof(RaastaColliderShape) <= 128 && sizeof(ImBodyState) <= 256, "there is room for the records");
+    assert(sizeof(RaastaError) <= 64, "... and for the error");
+    raasta_collider_shape_init(out(), 0);
+    raasta_error_init(why(), bump_allocator());
+    golden();
+    drawn();
+    refusals();
+    memory();
+    world_and_mesh();
+    raasta_collider_shape_drop(out());
+    raasta_error_drop(why());
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);
