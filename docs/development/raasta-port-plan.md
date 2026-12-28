@@ -583,6 +583,7 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-28**: the maintainer: "Set 2.0.1". Done: `VERSION`, the date in the CHANGELOG, both bundles. It holds the CI split, and the audit of §12 with its repairs ([the record](../audit/2026-12-27-audit-2.0.0.md)). The tag, the zugot recipe and the agnosticos page follow, and then the bridges.
 - **2026-12-27**: 2.0.0 is tagged and released. By the maintainer's word CI runs a job for each platform now, where one job ran them all.
 - **2026-12-27**: the maintainer: "Set VERSION to 2.0.0, date the changelog, rebuild both bundles". Done. The tag, the zugot recipe and the agnosticos page follow, and then the audit.
 - **2026-12-27**: the maintainer: "Do step 1, then stop: M9". M9 is done but for `VERSION`: the integration and doc tests, the four examples, the migration and usage guides, and the release workflow. A consumer

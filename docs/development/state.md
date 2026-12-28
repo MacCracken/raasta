@@ -5,8 +5,8 @@
 
 ## Version
 
-**2.0.0** in `VERSION`, since 2026-12-27: the port of the Rust crate 1.1.0 (tag `1.1.0`, commit 8c66325, crates.io 2026-12-15), which is
-the last Rust release and the port's functional spec.
+**2.0.1** in `VERSION`, since 2026-12-28: the CI split, and the audit of 2.0.0 with its repairs. 2.0.0, of 2026-12-27, is the port of the Rust crate 1.1.0
+(tag `1.1.0`, commit 8c66325, crates.io 2026-12-15), which is the last Rust release and the port's functional spec.
 
 ## Port progress
 
@@ -568,7 +568,7 @@ written** (plan §5).
 - **Four rounds**: fifteen auditors over the release, eight hunters over the merged repairs, eight strangers over the second round's, and one closing look that held the finished tree against 2.0.0. Each repair went into the truth and the model first, and has a test that fails without it.
 - **The maintainer decided four changes of meaning** (ADR 005 rows 177, 178, 179 and 185). Rows 166 to 187 are new.
 - **The corpus** has 76,254 rows, 9,169 of them new, and the gate 94 steps.
-- **Not released yet**: `VERSION` stays 2.0.0 until the maintainer says otherwise.
+- **`VERSION` 2.0.1**, by the maintainer's word on 2026-12-28, "Set 2.0.1", after the audit and its repairs were committed (10ad995). The tag is the maintainer's.
 
 ## Open questions
 
@@ -625,7 +625,7 @@ work waits until the port, its audit and the repairs are done (plan §12).
 
 ## Next
 
-2.0.1, by the maintainer's word: the CI split, the audit and its repairs. Then the zugot recipe, by the checksum of the released tarball, and the page in agnosticos; and only then the bridges, 2.1.0 (plan §12).
+**The tag `2.0.1`**, which is the maintainer's. Then the zugot recipe, by the checksum of the released tarball, and the page in agnosticos; and only then the bridges, 2.1.0 (plan §12).
 
 Floors above each other are `multilayer`'s: `RaastaPathCorridor` works on one mesh, whose polygons are taken to lie side by side (row 142).
 

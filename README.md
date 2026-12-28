@@ -8,6 +8,8 @@ Built on [hisab](https://github.com/MacCracken/hisab) for math. Made for [kiran]
 
 **2.0.0 is the port of the Rust crate 1.1.0 to Cyrius.** It has every public item, test, benchmark and example of 1.1.0, but its bridges to impetus, jantu and pavan, which follow in 2.1.0. Where 1.1.0 is not accurate, 2.0.0 is: [ADR 005](docs/adr/005-port-api-divergences.md) lists every difference, with how often it shows where that was measured. Answers are the same to the bit on x86_64, aarch64 and Windows.
 
+2.0.1 repairs what an [audit](docs/audit/2026-12-27-audit-2.0.0.md) of 2.0.0 found; the [changelog](CHANGELOG.md) says which answers change.
+
 1.1.0 is the final Rust release. It stays on crates.io and receives no new features.
 
 ## Use it
@@ -20,7 +22,7 @@ modules = ["dist/hisab.cyr"]
 
 [deps.raasta]
 git = "https://github.com/MacCracken/raasta.git"
-tag = "2.0.0"
+tag = "2.0.1"
 modules = ["dist/raasta.cyr"]
 ```
 

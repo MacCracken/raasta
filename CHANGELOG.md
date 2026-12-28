@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [2.0.1] — 2026-12-28
 
 An audit of 2.0.0 as it was released, and its repairs. The calls and the documents are the same; answers change where they were wrong. Four changes of meaning stand under *Changed*, three of them for baked meshes. Under *Fixed*, a heightfield can lose a column or row that was too many and gain a floor that lay a hair under its lowest corner, and some eroded meshes change.
 
