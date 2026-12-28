@@ -1,0 +1,474 @@
+# physics_walk.tcyr — agents and crowds of raasta's that walk as bodies of impetus's: the golden rows, what is refused,
+# memory that runs out, and worlds with a floor, a wall, a pillar, a slope and a crowd in them.
+
+include "lib/impetus-3d.cyr"
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/steer.cyr"
+include "src/blend.cyr"
+include "src/follow.cyr"
+include "src/agent.cyr"
+include "src/rvo.cyr"
+include "src/crowd.cyr"
+include "src/physics_walk.cyr"
+include "tests/parity_core.cyr"
+include "tests/parity_walk.cyr"
+
+var said_room: i64[8];
+
+# Why it was refused.
+fn why(): *RaastaError { return &said_room; }
+
+# Whether the last refusal said this.
+fn says(text: cstring): i64 { return _par_eq(why().msg.ptr, why().msg.len, text); }
+
+# Replays the corpus.
+fn golden() {
+    test_group("the golden rows of bodies that walk");
+    assert(_par_file("tests/golden/walk.tsv") > 900, "there are rows");
+    assert_eq(_par_failed, 0, "every row is bit-identical");
+    assert_eq(_par_ok, _par_rows, "every row was judged");
+    return 0;
+}
+
+# A world with a floor whose top is at height 0, risen by `tilt` towards +x.
+fn yard(tilt: f64): ImPhysicsWorld {
+    var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());
+    var d: ImBodyDesc = ImBodyDesc_default();
+    var down: f64 = -0.5 / f64_cos(tilt);
+    d.body_type = IM_BODY_STATIC;
+    d.rotation = tilt;
+    d.position = ImVec3_new(0.0, down, 0.0);
+    var floor = world.add_body(d);
+    var t, m = world.add_collider(floor, ImColliderDesc_new(ImColliderShape_box(60.0, 0.5, 60.0)));
+    assert_eq(is_ok(t), 1, "a floor");
+    return world;
+}
+
+# Adds a solid that stays where it is.
+fn block(world: *ImPhysicsWorld, shape: ImColliderShape, x: f64, y: f64, z: f64): i64 {
+    var d: ImBodyDesc = ImBodyDesc_default();
+    d.body_type = IM_BODY_STATIC;
+    d.position = ImVec3_new(x, y, z);
+    var body = world.add_body(d);
+    var t, m = world.add_collider(body, ImColliderDesc_new(shape));
+    assert_eq(is_ok(t), 1, "a solid");
+    return body;
+}
+
+# Adds somebody 1.8 high whose middle is at (x, y, z), and whom the floor does not hold back when `smooth` is 1.
+fn person(world: *ImPhysicsWorld, x: f64, y: f64, z: f64, smooth): i64 {
+    var d: ImBodyDesc = ImBodyDesc_default();
+    d.position = ImVec3_new(x, y, z);
+    d.fixed_rotation = 1;
+    var body = world.add_body(d);
+    var c: ImColliderDesc = ImColliderDesc_new(ImColliderShape_capsule(0.5, 0.4));
+    c.has_mass = 1;
+    c.mass = 70.0;
+    if (smooth == 1) {
+        c.material.friction = 0.0;
+        c.material.friction_combine = IM_COMBINE_MULTIPLY;
+    }
+    var t, m = world.add_collider(body, c);
+    assert_eq(is_ok(t), 1, "a person");
+    return body;
+}
+
+# The state of a body.
+fn state(world: *ImPhysicsWorld, body): ImBodyState {
+    var s: ImBodyState;
+    var t, m = world.get_body_state(body, &s);
+    assert_eq(is_ok(t), 1, "a body that is there");
+    return s;
+}
+
+# Lets a body walk at (x, z) for `steps` steps of the world.
+fn go(world: *ImPhysicsWorld, body, x: f64, z: f64, grip: f64, steps): i64 {
+    var v: HVec2f;
+    v.x = x;
+    v.y = z;
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < steps; k += 1) {
+        e = e | raasta_physics_walk(world, body, &v, grip, why());
+        world.step();
+    }
+    return e;
+}
+
+# Whether two numbers are within `room` of each other.
+fn about(a: f64, b: f64, room: f64): i64 { return f64_abs(a - b) <= room; }
+
+# What is refused changes nothing and says why.
+fn refusals() {
+    test_group("refusals");
+    var world: ImPhysicsWorld = yard(0.0);
+    var one = person(&world, 0.0, 0.9, 0.0, 1);
+    var two = person(&world, 3.0, 0.9, 0.0, 1);
+    var gone = person(&world, 6.0, 0.9, 0.0, 1);
+    var t, m = world.remove_body(gone);
+    var v: HVec2f;
+    v.x = 1.0;
+    v.y = 0.5;
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    var endless: f64 = F64_INFINITY;
+    assert_eq(raasta_physics_walk(&world, gone, &v, endless, why()), bad, "a body that was removed");
+    assert_eq(says("a body that the world does not have"), 1, "... which it says");
+    assert_eq(raasta_physics_walk(&world, -1, &v, endless, 0), bad, "no body, and nobody to tell");
+    assert_eq(raasta_physics_walk(&world, 99, &v, endless, 0), bad, "nor any with that handle");
+    assert_eq(raasta_physics_walk(&world, one, &v, -1.0, why()), bad, "a grip below 0");
+    assert_eq(says("a grip below 0, or a world without a timestep"), 1, "... which it says");
+    v.y = F64_INFINITY;
+    assert_eq(raasta_physics_walk(&world, one, &v, endless, why()), bad, "a velocity without end");
+    assert_eq(says("a velocity that is not finite"), 1, "... which it says");
+    var s: ImBodyState = state(&world, one);
+    assert(s.linear_velocity.x == 0.0 && s.linear_velocity.z == 0.0, "the body stands as before");
+
+    var a: RaastaAgent;
+    var at: HVec2f;
+    at.x = 7.0;
+    at.y = 8.0;
+    raasta_agent_init(&a, 0);
+    raasta_agent_new(&a, &at, 2.0, 9.0);
+    a.velocity.x = 1.0;
+    var out: RaastaSteerOutput;
+    raasta_steer_output_new(&out, 5.0, 6.0);
+    assert_eq(raasta_physics_agent_step(&a, 0, -1, &world, one, endless, &out, why()), bad, "rocks below 0");
+    assert_eq(says("a count of obstacles below 0"), 1, "... which it says");
+    assert_eq(raasta_physics_agent_step(&a, 0, 0, &world, gone, endless, &out, why()), bad, "an agent without a body");
+    assert_eq(raasta_physics_agent_step(&a, 0, 0, &world, one, -1.0, &out, why()), bad, "or a grip");
+    assert(a.position.x == 7.0 && a.position.y == 8.0 && a.velocity.x == 1.0, "it is where it was");
+    assert(out.velocity.x == 5.0 && out.velocity.y == 6.0, "and no force was written");
+
+    var crowd: RaastaCrowdSimulation;
+    raasta_crowd_simulation_init(&crowd, 0);
+    var sim: *RaastaRvoSimulation = _raasta_crowd_group(&crowd);
+    var bodies: i64[3];
+    bodies[0] = one;
+    bodies[1] = two;
+    bodies[2] = gone;
+    for (var k = 0; k < 3; k += 1) {
+        var r: RaastaRvoAgent;
+        raasta_rvo_agent_new(&r, &at, 0.4, 2.0);
+        r.preferred_velocity.x = 1.0;
+        assert_eq(raasta_crowd_simulation_add_agent(&crowd, &r, 0), RAASTA_ERR_NONE, "one more");
+    }
+    assert_eq(raasta_physics_rvo_step(sim, &world, &bodies, 2, endless, why()), bad, "a body too few");
+    assert_eq(says("not as many bodies as agents"), 1, "... which it says");
+    assert_eq(raasta_physics_crowd_step(&crowd, &world, &bodies, 4, endless, 0), bad, "one too many");
+    assert_eq(raasta_physics_crowd_step(&crowd, &world, &bodies, -1, endless, 0), bad, "less than none");
+    assert_eq(raasta_physics_rvo_step(sim, &world, &bodies, 3, endless, why()), bad, "the last is gone");
+    assert_eq(says("a body that the world does not have"), 1, "... which it says");
+    assert_eq(raasta_physics_crowd_step(&crowd, &world, &bodies, 3, endless, why()), bad, "... in a crowd as well");
+    for (var k = 0; k < 3; k += 1) {
+        var r: *RaastaRvoAgent = _raasta_rvo_agent_at(sim.agents.ptr + k * sizeof(RaastaRvoAgent));
+        assert(r.position.x == 7.0 && r.position.y == 8.0 && r.velocity.x == 0.0, "every agent is where it was");
+    }
+    s = state(&world, two);
+    assert_eq(s.linear_velocity.x == 0.0, 1, "and no body goes");
+    raasta_crowd_simulation_drop(&crowd);
+    raasta_agent_drop(&a);
+    world.free();
+    return 0;
+}
+
+# A floor: a walk is as long as it should be, one that stands falls asleep, and what falls goes on falling.
+fn on_a_floor() {
+    test_group("on a floor");
+    var world: ImPhysicsWorld = yard(0.0);
+    var body = person(&world, 0.0, 0.9, 0.0, 1);
+    var held = person(&world, 0.0, 0.9, 9.0, 0);
+    var endless: f64 = F64_INFINITY;
+    var v: HVec2f;
+    v.x = 1.5;
+    v.y = 0.0;
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < 300; k += 1) {
+        e = e | raasta_physics_walk(&world, body, &v, endless, 0) | raasta_physics_walk(&world, held, &v, endless, 0);
+        world.step();
+    }
+    var s: ImBodyState = state(&world, body);
+    assert_eq(e, RAASTA_ERR_NONE, "both walk");
+    assert_eq(about(s.position.x, 7.5, 0.000001), 1, "without friction 5 s at 1.5 m/s are 7.5 m");
+    s = state(&world, held);
+    assert(s.position.x > 7.0 && s.position.x < 7.2, "and with impetus's own some 7.1");
+    e = go(&world, held, 0.05, 0.0, endless, 60);
+    var there: f64 = state(&world, held).position.x;
+    e = e | go(&world, held, 0.05, 0.0, endless, 60);
+    s = state(&world, held);
+    assert(e == RAASTA_ERR_NONE && about(s.position.x, there, 0.001) == 1, "... which holds the slow ones altogether");
+    s = state(&world, body);
+    assert_eq(about(s.position.x, 10.5, 0.000001), 1, "one without friction that nobody tells to stop slides on");
+    e = go(&world, body, 0.05, 0.0, endless, 60);
+    s = state(&world, body);
+    assert_eq(about(s.position.x, 10.55, 0.000001), 1, "and goes slowly when it is told to");
+    assert_eq(e, RAASTA_ERR_NONE, "they walk");
+
+    e = go(&world, body, 0.0, 0.0, endless, 60);
+    s = state(&world, body);
+    assert_eq(s.is_sleeping, 1, "one that is to stand falls asleep");
+    e = e | go(&world, body, 0.0, -1.0, endless, 60);
+    s = state(&world, body);
+    assert(s.is_sleeping == 0 && about(s.position.z, -1.0, 0.000001) == 1, "... and wakes when it is to go");
+    assert_eq(e, RAASTA_ERR_NONE, "it stands and goes");
+
+    var high = person(&world, 0.0, 6.0, -9.0, 1);
+    e = go(&world, high, 1.0, 0.0, endless, 60);
+    s = state(&world, high);
+    assert_eq(about(s.linear_velocity.y, -9.81, 0.000001), 1, "one that falls has fallen for a second");
+    assert(about(s.position.x, 1.0, 0.000001) == 1 && e == RAASTA_ERR_NONE, "... and was steered");
+    world.free();
+    return 0;
+}
+
+# A blow from the side carries a body off that has a grip, and does nothing without a limit. And how far one slides.
+fn hit() {
+    test_group("grip");
+    var world: ImPhysicsWorld = yard(0.0);
+    var firm = person(&world, 0.0, 0.9, 0.0, 1);
+    var loose = person(&world, 0.0, 0.9, 20.0, 1);
+    var e = go(&world, firm, 1.5, 0.0, F64_INFINITY, 30);
+    e = e | go(&world, loose, 1.5, 0.0, 10.0, 30);
+    var blow: ImImpulse = ImImpulse_new(0.0, 0.0, 560.0);          # 8 m/s for 70 kg
+    world.apply_impulse(firm, blow);
+    e = e | go(&world, firm, 1.5, 0.0, F64_INFINITY, 120);
+    world.apply_impulse(loose, blow);
+    e = e | go(&world, loose, 1.5, 0.0, 10.0, 120);
+    var s: ImBodyState = state(&world, firm);
+    assert_eq(about(s.position.z, 0.0, 0.000001), 1, "without a limit the blow is gone before the world steps");
+    s = state(&world, loose);
+    assert(s.position.z > 23.0 && s.position.z < 23.3, "with a grip of 10 it goes 8² / 20 m aside, less a step");
+    assert(about(s.linear_velocity.x, 1.5, 0.000001) == 1 && about(s.linear_velocity.z, 0.0, 0.000001) == 1, "then on");
+    var from: f64 = s.position.x;
+    e = e | go(&world, loose, 0.0, 0.0, 10.0, 60);
+    s = state(&world, loose);
+    var slid: f64 = s.position.x - from;
+    assert(slid > 0.09 && slid <= 0.1125, "from 1.5 m/s it slides 1.5² / 20 m, less a part of a step");
+    assert_eq(e, RAASTA_ERR_NONE, "they walk");
+    world.free();
+    return 0;
+}
+
+# Slopes: one goes up them and down, since the climb of a body is left to it.
+fn slopes() {
+    test_group("a slope");
+    for (var down = 0; down < 2; down += 1) {
+        var tilt: f64 = 0.5235987755982988;
+        var world: ImPhysicsWorld = yard(tilt);
+        var tall: f64 = 0.5 + 0.4 / f64_cos(tilt);
+        var body = person(&world, 0.0, tall, 0.0, 1);
+        var way: f64 = 1.5;
+        if (down == 1) { way = -1.5; }
+        var e = go(&world, body, way, 0.0, F64_INFINITY, 180);
+        var s: ImBodyState = state(&world, body);
+        var gone: f64 = s.position.x * way / 1.5;
+        assert(gone > 4.1 && gone < 4.9 && e == RAASTA_ERR_NONE, "30 degrees take or give a tenth of 4.5 m at most");
+        var rise: f64 = f64_tan(tilt);
+        var above: f64 = s.position.y - tall - s.position.x * rise;
+        assert(above > -0.02 && above < 0.05, "... and it stays on the ground");
+        world.free();
+    }
+    return 0;
+}
+
+# Makes `a` an agent on the way to (x, 0), with a threshold of 0.15.
+fn walker(a: *RaastaAgent, x: f64, force: f64): i64 {
+    var route: f32[2];
+    route[0] = x;
+    route[1] = 0.0;
+    var f: RaastaPathFollower;
+    var at: HVec2f;
+    at.x = 0.0;
+    at.y = 0.0;
+    raasta_path_follower_init(&f, 0);
+    raasta_agent_init(a, 0);
+    raasta_agent_new(a, &at, 1.5, force);
+    var e = raasta_path_follower_new(&f, &route, 1, 0.15, 0.0, 0) | raasta_agent_set_path(a, &f);
+    raasta_path_follower_drop(&f);
+    return e;
+}
+
+# An agent whose body presses against a pillar gets round it, and one behind a wall knows that it is there.
+fn pillar_and_wall() {
+    test_group("a pillar and a wall");
+    for (var firm = 0; firm < 2; firm += 1) {
+        var grip: f64 = 10.0;
+        if (firm == 1) { grip = F64_INFINITY; }
+        var world: ImPhysicsWorld = yard(0.0);
+        block(&world, ImColliderShape_capsule(1.0, 0.5), 3.0, 1.0, 0.0);
+        var body = person(&world, 2.1, 0.9, 0.0, 1);
+        var a: RaastaAgent;
+        var rock: RaastaObstacle;
+        rock.center.x = 3.0;
+        rock.center.y = 0.0;
+        rock.radius = 0.95;
+        var e = walker(&a, 6.0, 4.0);
+        var ticks = 0;
+        while (ticks < 600 && e == RAASTA_ERR_NONE && raasta_agent_has_path(&a) == 1) {
+            e = raasta_physics_agent_step(&a, &rock, 1, &world, body, grip, 0, why());
+            world.step();
+            ticks = ticks + 1;
+        }
+        var s: ImBodyState = state(&world, body);
+        assert(e == RAASTA_ERR_NONE && ticks < 300 && s.position.x > 5.8, "it gets round the pillar that it touches");
+        raasta_agent_drop(&a);
+        world.free();
+    }
+    var world: ImPhysicsWorld = yard(0.0);
+    block(&world, ImColliderShape_box(0.25, 1.0, 5.0), 2.0, 1.0, 0.0);
+    var body = person(&world, 0.0, 0.9, 0.0, 1);
+    var a: RaastaAgent;
+    var e = walker(&a, 9.0, 4.0);
+    for (var k = 0; k < 300; k += 1) {
+        e = e | raasta_physics_agent_step(&a, 0, 0, &world, body, F64_INFINITY, 0, why());
+        world.step();
+    }
+    var s: ImBodyState = state(&world, body);
+    assert(e == RAASTA_ERR_NONE && s.position.x < 1.361, "the wall stops the body, 0.01 in it");
+    assert_eq(about(a.position.x, s.position.x, 0.03), 1, "and the agent is where the body is, but for a step");
+    raasta_agent_drop(&a);
+    world.free();
+    return 0;
+}
+
+# A crowd of bodies on a floor goes as raasta alone has it, and one of them that is static is gone round.
+fn crowd_on_a_floor() {
+    test_group("a crowd on a floor");
+    var world: ImPhysicsWorld = yard(0.0);
+    world.config.timestep = 0.015625;
+    var alone: RaastaCrowdSimulation;
+    var told: RaastaCrowdSimulation;
+    raasta_crowd_simulation_init(&alone, 0);
+    raasta_crowd_simulation_init(&told, 0);
+    var e = raasta_crowd_simulation_new(&alone, 2.0, 2.0, 2.0) | raasta_crowd_simulation_new(&told, 2.0, 2.0, 2.0);
+    var bodies: i64[16];
+    for (var k = 0; k < 16; k += 1) {
+        var r: RaastaRvoAgent;
+        var at: HVec2f;
+        at.x = 1.25 * f64_from(k % 4) + 0.03 * f64_from(k % 3);
+        at.y = 1.25 * f64_from(k / 4) + 0.02 * f64_from(k % 5);
+        raasta_rvo_agent_new(&r, &at, 0.42, 1.5);
+        r.preferred_velocity.x = 0.5 * f64_from(3 - k % 4) - 0.75;
+        r.preferred_velocity.y = 0.5 * f64_from(3 - k / 4) - 0.75;
+        if (k == 5) { r.max_speed = 0.0; }
+        e = e | raasta_crowd_simulation_add_agent(&alone, &r, 0);
+        bodies[k] = person(&world, at.x, 0.9, at.y, 1);
+        r.position.x = 99.0;
+        e = e | raasta_crowd_simulation_add_agent(&told, &r, 0);
+    }
+    var t, m = world.set_body_type(bodies[5], IM_BODY_STATIC);
+    var stood: ImVec3 = state(&world, bodies[5]).position;
+    var off: f64 = 0.0;
+    var gap: f64 = 9.0;
+    for (var k = 0; k < 256; k += 1) {
+        e = e | raasta_crowd_simulation_step(&alone, 0.015625);
+        e = e | raasta_physics_crowd_step(&told, &world, &bodies, 16, F64_INFINITY, why());
+        world.step();
+        for (var i = 0; i < 16; i += 1) {
+            var s: ImVec3 = state(&world, bodies[i]).position;
+            var p = raasta_crowd_simulation_agent(&alone, i);
+            var r: *RaastaRvoAgent = _raasta_rvo_agent_at(p);
+            off = _raasta_max(off, _raasta_max(f64_abs(s.x - r.position.x), f64_abs(s.z - r.position.y)));
+            for (var j = 0; j < i; j += 1) {
+                var o: ImVec3 = state(&world, bodies[j]).position;
+                var dx: f64 = s.x - o.x;
+                var dz: f64 = s.z - o.z;
+                gap = _raasta_min(gap, f64_sqrt(dx * dx + dz * dz));
+            }
+        }
+    }
+    assert_eq(e, RAASTA_ERR_NONE, "every step is taken");
+    assert(off < 0.000001, "for 4 s every body is where raasta alone has the agent");
+    assert(gap >= 0.8, "and none touches another");
+    var now: ImVec3 = state(&world, bodies[5]).position;
+    assert(now.x == stood.x && now.y == stood.y && now.z == stood.z, "the static one has not moved");
+    raasta_crowd_simulation_drop(&alone);
+    raasta_crowd_simulation_drop(&told);
+    world.free();
+    return 0;
+}
+
+# Memory that runs out: no body goes, and the agents are where the bodies are.
+fn memory() {
+    test_group("memory");
+    var world: ImPhysicsWorld = yard(0.0);
+    var bodies: i64[2];
+    bodies[0] = person(&world, 0.0, 0.9, 1.0, 1);
+    bodies[1] = person(&world, 3.0, 0.9, 2.0, 1);
+    for (var dense = 0; dense < 2; dense += 1) {
+        var crowd: RaastaCrowdSimulation;
+        raasta_crowd_simulation_init(&crowd, 0);
+        var sim: *RaastaRvoSimulation = _raasta_crowd_group(&crowd);
+        for (var k = 0; k < 2; k += 1) {
+            var r: RaastaRvoAgent;
+            var at: HVec2f;
+            at.x = 9.0;
+            at.y = 9.0;
+            raasta_rvo_agent_new(&r, &at, 0.4, 2.0);
+            r.preferred_velocity.x = 1.0;
+            assert_eq(raasta_crowd_simulation_add_agent(&crowd, &r, 0), RAASTA_ERR_NONE, "one more");
+        }
+        var refused = 0;
+        var e = RAASTA_ERR_OUT_OF_MEMORY;
+        while (e != RAASTA_ERR_NONE && refused < 40) {
+            fl_fail_after(refused);
+            if (dense == 1) {
+                e = raasta_physics_crowd_step(&crowd, &world, &bodies, 2, F64_INFINITY, why());
+            } else {
+                e = raasta_physics_rvo_step(sim, &world, &bodies, 2, F64_INFINITY, why());
+            }
+            fl_fail_after(-1);
+            if (e != RAASTA_ERR_NONE) {
+                refused = refused + 1;
+                assert_eq(e, RAASTA_ERR_OUT_OF_MEMORY, "it says that memory ran out");
+                assert_eq(says("the step of a group"), 1, "... and what for");
+                var r: *RaastaRvoAgent = _raasta_rvo_agent_at(sim.agents.ptr + sizeof(RaastaRvoAgent));
+                assert(r.position.x == 3.0 && r.position.y == 2.0, "the agents are where the bodies are");
+                assert_eq(state(&world, bodies[1]).linear_velocity.x == 0.0, 1, "... which stand");
+            }
+        }
+        assert(refused >= 2 && e == RAASTA_ERR_NONE, "with enough of it the step is taken");
+        assert_eq(state(&world, bodies[1]).linear_velocity.x == 1.0, 1, "and the bodies go");
+        var v: HVec2f;
+        v.x = 0.0;
+        v.y = 0.0;
+        fl_fail_after(0);
+        e = raasta_physics_walk(&world, bodies[0], &v, F64_INFINITY, 0);
+        e = e | raasta_physics_walk(&world, bodies[1], &v, F64_INFINITY, 0);
+        fl_fail_after(-1);
+        assert_eq(e, RAASTA_ERR_NONE, "one body needs none");
+        raasta_crowd_simulation_drop(&crowd);
+    }
+    world.free();
+    return 0;
+}
+
+# Runs the groups.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    assert(sizeof(RaastaError) <= 64, "there is room for the error");
+    raasta_error_init(why(), bump_allocator());
+    golden();
+    refusals();
+    on_a_floor();
+    hit();
+    slopes();
+    pillar_and_wall();
+    crowd_on_a_floor();
+    memory();
+    raasta_error_drop(why());
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was written outside a block or after its free");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code > 0) { exit_code = 1; }
+sys_exit_group(exit_code);

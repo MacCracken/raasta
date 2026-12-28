@@ -147,6 +147,7 @@ raasta_rvo_simulation_drop(&sim);
 ### Beside other libraries (2.1.0)
 - **Bridges** — plain-number conversions for impetus, jantu and pavan: bodies as obstacles, groups and points to flee from, wind and slopes
 - **Meshes round impetus's bodies** — what a collider takes from the ground, moved and turned with its body, for agents of any height (a bundle of its own, `dist/raasta-physics.cyr`)
+- **Agents and crowds that walk as impetus's bodies** — raasta says where to, and impetus stops them at walls and knocks them about (the same bundle)
 
 ### Performance
 - **Incremental pathfinding** — time-sliced A\* across frames

@@ -12,7 +12,7 @@ Generated and committed:
 - docs/examples/*.expected, what each example prints (emit/examples.py).
 No Rust is run.
 
-The golden modules, one tests/golden/<name>.tsv each, replayed by tests/parity.tcyr, `logging` by tests/logging.tcyr and `outline` by tests/physics.tcyr. modules.txt lists them:
+The golden modules, one tests/golden/<name>.tsv each, replayed by tests/parity.tcyr, `logging` by tests/logging.tcyr, `outline` by tests/physics.tcyr and `walk` by tests/physics_walk.tcyr. modules.txt lists them:
 - `constants`: the bits of each generated constant, so the replay proves that the compiler reads every literal alike;
 - `math`: sin, cos and hypot, the transcendentals 1.1.0 calls, each rounded once by MPFR; D1's rounding, f64 to f32; and Rust's
   `max`, `min`, `clamp` and `as i32`;
@@ -51,6 +51,7 @@ from emit import mesh_search as emit_mesh_search  # noqa: E402
 from emit import multilayer as emit_multilayer  # noqa: E402
 from emit import offmesh as emit_offmesh  # noqa: E402
 from emit import outline as emit_outline  # noqa: E402
+from emit import walk as emit_walk  # noqa: E402
 from emit import smooth as emit_smooth  # noqa: E402
 from emit import tiled as emit_tiled  # noqa: E402
 from emit import triangulate as emit_triangulate  # noqa: E402
@@ -249,7 +250,7 @@ MODULES = (constant_rows, math_rows, text_rows, heap_rows, error_rows, emit_json
            emit_colliders.region_mesh, emit_colliders.collider_nav, emit_heightfield.emit, emit_voxel.emit,
            emit_steer.steering, emit_steer.in_space, emit_steer.blending, emit_agent.follow, emit_agent.ticks, emit_agent.formation,
            emit_rvo.groups, emit_rvo.crowds,
-           emit_draw.drawings, emit_draw.overlays, emit_draw.batches, emit_bridge.emit, emit_outline.emit)
+           emit_draw.drawings, emit_draw.overlays, emit_draw.batches, emit_bridge.emit, emit_outline.emit, emit_walk.emit)
 
 
 def committed():

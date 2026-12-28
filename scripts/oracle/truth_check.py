@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import mpfr_ref as M  # noqa: E402
-from truth import bake, bridge, draw, exact, grid, mesh, motion, orca, outline, plane, space  # noqa: E402
+from truth import bake, bridge, draw, exact, grid, mesh, motion, orca, outline, plane, space, walk  # noqa: E402
 from truth import real as R  # noqa: E402
 from truth.exact import Roots, Steps, Wrong, root  # noqa: E402
 
@@ -1878,6 +1878,27 @@ def covered_ground(rng):
     return n
 
 
+@check(2)
+def gripped(rng):
+    """The velocity that a body can have, by looking about on the disc of those that it can: none is nearer to the wish; and by drawings."""
+    n = 0
+    for _ in range(300):
+        have, wish = (tuple(F(rng.randint(-900, 900), 64) for _ in "xz") for _ in "ab")
+        most = F(rng.randint(0, 900), 32)
+        got = tuple(R.ratio(c) for c in walk.nearest(have, wish, most))
+        far = sum((g - h) ** 2 for g, h in zip(got, have))
+        left = sum((g - w) ** 2 for g, w in zip(got, wish))
+        assert far <= most ** 2 * (1 + F(1, 2 ** 90)) and (left == 0) == (sum((h - w) ** 2 for h, w in zip(have, wish)) <= most ** 2), (have, wish, most)
+        for _ in range(40):                                     # a place on the edge of the disc, by a slope, or within it
+            s, k = F(rng.randint(-400, 400), rng.randint(1, 90)), rng.choice((1, 1, F(rng.random())))
+            at = tuple(h + k * most * c for h, c in zip(have, ((1 - s * s) / (1 + s * s), 2 * s / (1 + s * s))))
+            assert sum((a - w) ** 2 for a, w in zip(at, wish)) >= left * (1 - F(1, 2 ** 90)), (have, wish, most, at)
+            n += 1
+    drawn = [tuple(map(float, walk.nearest(*of))) for of in (((1., 1.), (4., 5.), 2.5), ((1., 1.), (4., 5.), 5.), ((1., 1.), (4., 5.), 9.), ((1., 1.), (4., 5.), 0.), ((1., 1.), (4., 5.), None), ((2., 2.), (2., 2.), 0.))]
+    assert drawn == [(2.5, 3.), (4., 5.), (4., 5.), (1., 1.), (4., 5.), (2., 2.)], drawn
+    return n
+
+
 def place_by_turns(outline, p):
     """Whether a point is in a convex outline or on it: a line turns about it from corner to corner in one sense, or it is on a side."""
     turns = [cross2(p, a, b) for a, b in zip(outline, [*outline[1:], outline[0]])]
@@ -2523,6 +2544,11 @@ FAULTS = (
     ("outline.py", "return y - q(high), up", "return Fraction(0), Fraction(0)", "covered_ground"),
     ("outline.py", "size * R.Real(d * grows)", "R.Real(d * grows)", "covered_ground"),
     ("outline.py", "if d <= q(radius) else None", "if d < q(radius) else None", "covered_ground"),
+    ("walk.py", "q(w) - q(h) for h, w", "q(w) for h, w", "gripped"),
+    ("walk.py", "sum(c * c for c in away)", "max(c * c for c in away)", "gripped"),
+    ("walk.py", "square <= q(most) ** 2", "square <= 2 * q(most) ** 2", "gripped"),
+    ("walk.py", "R.Real(q(h)) + ", "R.Real(q(h)) - ", "gripped"),
+    ("walk.py", "R.Real(c * q(most)) / size", "R.Real(c) / size", "gripped"),
 )
 
 

@@ -452,3 +452,226 @@ fn _raasta_outline_give(c: *RaastaOutline, disc: f64, out: *RaastaColliderShape)
     if (_raasta_outline_f32(disc, &r) == 0) { return RAASTA_ERR_INVALID_PARAMETER; }
     return raasta_collider_shape_circle(out, c.found.ptr, r);
 }
+
+# --- physics_walk.cyr ---
+
+# physics_walk.cyr — the bridge to impetus's rigid bodies (ADR 010): agents and crowds that walk as bodies.
+# own: ADR 010's; 1.1.0 has nothing of it
+#
+# raasta says how fast a body should go over the ground, and impetus moves it, and stops it at a wall. So before raasta
+# reckons it is told where impetus has the body, and then the body gets the velocity. How high up it is, how it falls
+# and how it is turned stay impetus's.
+#
+# Each function here does one step of raasta's, by the timestep of the world. So call it once before every `step()` of
+# the world, which stays the program's to call.
+
+# What every step here needs of the body `body`: its state, written to `s`. RAASTA_ERR_INVALID_PARAMETER when the world
+# has no such body, or when it is nowhere on the ground, or too fast for an f32.
+#must_use
+fn _raasta_walk_find(world: *ImPhysicsWorld, body, s: *ImBodyState, err: *RaastaError): i64 {
+    var bad = RAASTA_ERR_INVALID_PARAMETER;
+    var found, why = world.get_body_state(body, s);
+    if (is_ok(found) == 0) { return _raasta_fail(err, bad, "a body that the world does not have"); }
+    var vx: f32 = s.linear_velocity.x;
+    var vz: f32 = s.linear_velocity.z;
+    var x: f64 = vx;
+    var z: f64 = vz;
+    var there = f64_is_finite(s.position.x) == 1 && f64_is_finite(s.position.z) == 1;
+    if (there == 0 || f64_is_finite(x) == 0 || f64_is_finite(z) == 0) {
+        return _raasta_fail(err, bad, "a body that is nowhere, or too fast for an f32");
+    }
+    return RAASTA_ERR_NONE;
+}
+
+# By how much a velocity may change in one step of `world`, in m/s, is written to `most`. RAASTA_ERR_INVALID_PARAMETER
+# for a grip below 0 or that is a NaN, and for a world whose timestep is no time.
+#must_use
+fn _raasta_walk_most(world: *ImPhysicsWorld, grip: f64, most: *f64, err: *RaastaError): i64 {
+    var span: f64 = world.timestep();
+    if ((grip >= 0.0 && span > 0.0 && span < F64_INFINITY) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a grip below 0, or a world without a timestep");
+    }
+    *most = grip * span;
+    return RAASTA_ERR_NONE;
+}
+
+# Gives the body whose state is `s` the velocity over the ground that is nearest to `wish` and differs by no more than
+# `most` from the one it has. One that has it already is not written to, or it could never fall asleep, and neither is
+# one that is static, for it moves nowhere.
+fn _raasta_walk_go(world: *ImPhysicsWorld, body, s: *ImBodyState, wish: *HVec2f, most: f64): i64 {
+    if (s.body_type == IM_BODY_STATIC) { return 0; }
+    var v: ImVec3 = s.linear_velocity;
+    var x: f64 = wish.x;
+    var z: f64 = wish.y;
+    var dx: f64 = x - v.x;
+    var dz: f64 = z - v.z;
+    var size: f64 = f64_sqrt(dx * dx + dz * dz);
+    if (size > most) {
+        x = v.x + dx * (most / size);
+        z = v.z + dz * (most / size);
+    }
+    if (x == v.x && z == v.z) { return 0; }
+    s.linear_velocity = ImVec3_new(x, v.y, z);
+    var done, why = world.set_body_state(body, *s);
+    return 0;
+}
+
+# Gives the body `body` the velocity `velocity` over the ground: what a steering function gives, or anything else. Its
+# fall and its turning stay as they are, and so does a static body.
+#
+# `grip` is how quickly a body can change its velocity, in m/s for each second of the world's; a person who runs has
+# some 5 to 10. With +∞ the body has the velocity at once, and then nothing that hits it moves it for longer than a
+# step. With 0 it keeps the one it has. No body is asked whether it stands on anything: one that falls is steered as
+# well.
+#
+# Give the collider of a body that walks a friction of 0 by the product, `friction_combine` IM_COMBINE_MULTIPLY. With
+# impetus's own 0.5 the floor takes some 0.08 m/s in each step of a 60th of a second. So a walk at 1.5 m/s is one
+# at 1.42, and one slower than what the floor takes is none at all. Give the body `fixed_rotation` too, or it falls
+# over. And tell it to stop: without friction a body slides on when nobody tells it anything.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a body that the world does not have or that is nowhere, a velocity that is not
+# finite, a grip that is a NaN or below 0, and a world whose timestep is not finite and above 0. Then nothing changes.
+#must_use
+fn raasta_physics_walk(world: *ImPhysicsWorld, body, velocity: *HVec2f, grip: f64, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::physics::walk");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var s: ImBodyState;
+    var most: f64 = 0.0;
+    var e = _raasta_walk_most(world, grip, &most, err);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_walk_find(world, body, &s, err); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var x: f64 = velocity.x;
+    var z: f64 = velocity.y;
+    if (f64_is_finite(x) == 0 || f64_is_finite(z) == 0) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a velocity that is not finite");
+    }
+    _raasta_walk_go(world, body, &s, velocity, most);
+    return e;
+}
+
+# One tick of the agent `a`, whose body is `body`: it is put where the body is, raasta_agent_update takes it on by the
+# world's timestep, past the `n` RaastaObstacle records at `obstacles`, and the body gets its velocity as
+# raasta_physics_walk has it, with `grip`. The force is written to `out`, which may be 0.
+#
+# The agent is told where its body is, and not how fast: it goes by the velocity that it wants. A body that a pillar has
+# stopped has none, and an agent who thinks that it stands does not look for a way round.
+#
+# A body does not stop at a point to the last bit, so give the agent's path an arrival threshold: some centimetres, and
+# with a grip that is finite as much as the body slides, which is speed² / (2 · grip). With 0 it never arrives.
+#
+# RAASTA_ERR_INVALID_PARAMETER as for raasta_physics_walk, and for a count below 0. Then nothing changes.
+#must_use
+fn raasta_physics_agent_step(a: *RaastaAgent, obstacles, n, world: *ImPhysicsWorld, body, grip: f64,
+  out: *RaastaSteerOutput, err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::physics::agent_step");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    if (n < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a count of obstacles below 0"); }
+    var s: ImBodyState;
+    var most: f64 = 0.0;
+    var e = _raasta_walk_most(world, grip, &most, err);
+    if (e == RAASTA_ERR_NONE) { e = _raasta_walk_find(world, body, &s, err); }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    a.position.x = s.position.x;
+    a.position.y = s.position.z;
+    var span: f64 = world.timestep();
+    var dt: f32 = span;
+    e = raasta_agent_update(a, dt, obstacles, n, out);
+    var wish: HVec2f = a.velocity;
+    _raasta_walk_go(world, body, &s, &wish, most);
+    return e;
+}
+
+# The body of agent k: a word of `bodies`.
+#must_use
+#inline
+fn _raasta_walk_body(bodies, k): i64 { return load64(bodies + 8 * k); }
+
+# Puts the agents of the group where their bodies are, with the bodies' velocities, once all of them are found to be
+# somewhere, and writes by how much a velocity may change to `most`.
+#must_use
+fn _raasta_walk_told(group: *RaastaRvoSimulation, world: *ImPhysicsWorld, bodies, n, grip: f64, most: *f64,
+  err: *RaastaError): i64 {
+    if (n != group.agents.len) {
+        return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "not as many bodies as agents");
+    }
+    var s: ImBodyState;
+    var e = _raasta_walk_most(world, grip, most, err);
+    for (var k = 0; k < n && e == RAASTA_ERR_NONE; k += 1) {
+        e = _raasta_walk_find(world, _raasta_walk_body(bodies, k), &s, err);
+    }
+    if (e != RAASTA_ERR_NONE) { return e; }
+    for (var k = 0; k < n; k += 1) {
+        var found, why = world.get_body_state(_raasta_walk_body(bodies, k), &s);
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(group.agents.ptr + k * sizeof(RaastaRvoAgent));
+        a.position.x = s.position.x;
+        a.position.y = s.position.z;
+        a.velocity.x = s.linear_velocity.x;
+        a.velocity.y = s.linear_velocity.z;
+    }
+    return e;
+}
+
+# Gives the bodies the velocities that the agents of the group have come to, once their step has ended with `e`.
+fn _raasta_walk_on(group: *RaastaRvoSimulation, world: *ImPhysicsWorld, bodies, most: f64, e,
+  err: *RaastaError): i64 {
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the step of a group"); }
+    var s: ImBodyState;
+    for (var k = 0; k < group.agents.len; k += 1) {
+        var body = _raasta_walk_body(bodies, k);
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(group.agents.ptr + k * sizeof(RaastaRvoAgent));
+        var wish: HVec2f = a.velocity;
+        var found, why = world.get_body_state(body, &s);
+        _raasta_walk_go(world, body, &s, &wish, most);
+    }
+    return e;
+}
+
+# One step of the group `sim`, whose agent k is the body at word k of the `n` handles at `bodies`: the agents are put
+# where the bodies are and get their velocities, raasta_rvo_simulation_step takes them on by the world's timestep, and
+# the bodies get what comes of it as raasta_physics_walk has it, with `grip`.
+#
+# The radius of an agent is its collider's: that of a ball, or of a capsule that stands. Some centimetres more keep the
+# bodies from touching each other. Walls and crates are nothing that the group knows of, so take the velocities that the
+# agents want from a path that goes round them.
+#
+# A static body stays where it is, and the others go round it as if it did its half of the trouble.
+#
+# RAASTA_ERR_INVALID_PARAMETER as for raasta_physics_walk, if it is only for one of the bodies, and for an `n` that is
+# not the number of agents. Then nothing changes. With RAASTA_ERR_OUT_OF_MEMORY no body changes, and the agents are
+# where the bodies are.
+#must_use
+fn raasta_physics_rvo_step(sim: *RaastaRvoSimulation, world: *ImPhysicsWorld, bodies, n, grip: f64,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::physics::rvo_step");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var most: f64 = 0.0;
+    var e = _raasta_walk_told(sim, world, bodies, n, grip, &most, err);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var span: f64 = world.timestep();
+    var dt: f32 = span;
+    return _raasta_walk_on(sim, world, bodies, most, raasta_rvo_simulation_step(sim, dt), err);
+}
+
+# raasta_physics_rvo_step for a crowd, whose agents want to go slower where they are too many
+# (raasta_crowd_simulation_step). They are counted where the bodies are.
+#must_use
+fn raasta_physics_crowd_step(crowd: *RaastaCrowdSimulation, world: *ImPhysicsWorld, bodies, n, grip: f64,
+  err: *RaastaError): i64 {
+    #ifdef RAASTA_LOGGING
+    _raasta_span(SK_INFO, "raasta::physics::crowd_step");
+    defer { sakshi_span_exit_at(SK_INFO); }
+    #endif
+    var most: f64 = 0.0;
+    var sim: *RaastaRvoSimulation = _raasta_crowd_group(crowd);
+    var e = _raasta_walk_told(sim, world, bodies, n, grip, &most, err);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    var span: f64 = world.timestep();
+    var dt: f32 = span;
+    return _raasta_walk_on(sim, world, bodies, most, raasta_crowd_simulation_step(crowd, dt), err);
+}

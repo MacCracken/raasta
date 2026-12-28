@@ -305,7 +305,21 @@ fn main() {
     var e = raasta_physics_outline(&out, &crate, &body, 0.3, 1.8, &blocks, 0);
     print("a crate:", 8);
     print_num(blocks * out.vertices.len);
-    println(" corners");
+    var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());
+    var walker = world.add_body(ImBodyDesc_default());
+    var t, m = world.add_collider(walker, crate);
+    var way: HVec2f;
+    way.x = 1.5;
+    way.y = 0.0;
+    for (var k = 0; k < 10; k += 1) {
+        e = e | raasta_physics_walk(&world, walker, &way, 60.0, 0);
+        world.step();
+    }
+    var t2, m2 = world.get_body_state(walker, &body);
+    var x: f64 = 100.0 * body.position.x + 0.5;
+    print(" corners, and one who walks:", 28);
+    print_num(f64_to(x));
+    println(" cm");
     return e;
 }
 
@@ -316,7 +330,7 @@ EOF
             for_target $t build/gates/consumer-physics
             run "physics-$t-build" 'OK \(' cyrius build "${flag[@]}" build/gates/consumer-physics.cyr "$exe"
             clean "physics-$t-build"
-            run "physics-$t" '^a crate:4 corners.?$' "${how[@]}" "$exe"
+            run "physics-$t" '^a crate:4 corners, and one who walks:24 cm.?$' "${how[@]}" "$exe"
             for_target $t build/gates/consumer
             run "consumer-$t-build" 'OK \(' cyrius build "${flag[@]}" build/gates/consumer.cyr "$exe"
             clean "consumer-$t-build"

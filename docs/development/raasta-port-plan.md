@@ -583,6 +583,8 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-28**: 2.1.0's third part is done: agents, groups and crowds that walk as impetus's bodies, in the same bundle. It brought up no choice for the maintainer; those within it are in
+  [ADR 010](../adr/010-bridges.md).
 - **2026-12-28**: 2.1.0's second part is done: `dist/raasta-physics.cyr` with `raasta_physics_outline`. It brought up no choice for the maintainer; those within it are in
   [ADR 010](../adr/010-bridges.md).
 - **2026-12-28**: the maintainer: "you can remove rust-old as apart of 2.1.0 work". Done, after a last comparison of the record with its text: 478 facts, 0 different. Every file of it is at the tag `1.1.0`; the parser

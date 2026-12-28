@@ -1,0 +1,360 @@
+# physics_walk.fcyr — agents and crowds that walk as bodies of impetus's, under `cyrius fuzz --poison=ab --bounds`: in
+# yards with walls, crates that can be pushed and blows from the side.
+#
+# What a step promises is held to what the bodies were before it: no velocity over the ground changes by more than the
+# grip allows, and what is within it is what raasta wants; no fall, no turn and no place changes; a static body stays;
+# and raasta has every agent where its body is. In a world where nothing meets a crowd of bodies goes as raasta alone
+# has it, to the bit. What is refused, and memory that runs out, changes no body.
+
+include "lib/impetus-3d.cyr"
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/steer.cyr"
+include "src/blend.cyr"
+include "src/follow.cyr"
+include "src/agent.cyr"
+include "src/rvo.cyr"
+include "src/crowd.cyr"
+include "src/physics_walk.cyr"
+
+const ROUNDS = 150;
+const STEPS = 24;
+const MOST = 12;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var kinds: i64[6];                 # how often each kind of thing came up
+var bodies: i64[MOST];
+var before_room: i64[512];         # the states of the bodies before a step
+
+# The state of body k before the step.
+fn before(k): *ImBodyState { return &before_room + k * sizeof(ImBodyState); }
+
+# The address p as an agent.
+#inline
+fn agent_at(p): *RaastaAgent { return p; }
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# One in -size to size.
+fn about(size: f64): f64 { return size * (f64_from(below(2000001)) / 1000000.0 - 1.0); }
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# The state of a body into the record at `s`.
+fn look(world: *ImPhysicsWorld, body, s: *ImBodyState): i64 {
+    var t, m = world.get_body_state(body, s);
+    return expect(is_ok(t), "a body that is there");
+}
+
+# Adds a solid of some kind.
+fn solid(world: *ImPhysicsWorld, kind, shape: ImColliderShape, x: f64, y: f64, z: f64, fixed, mask): i64 {
+    var d: ImBodyDesc = ImBodyDesc_default();
+    d.body_type = kind;
+    d.position = ImVec3_new(x, y, z);
+    d.fixed_rotation = fixed;
+    var body = world.add_body(d);
+    var c: ImColliderDesc = ImColliderDesc_new(shape);
+    c.collision_mask = mask;
+    if (below(2) == 0) {
+        c.material.friction = 0.0;
+        c.material.friction_combine = IM_COMBINE_MULTIPLY;
+    }
+    var t, m = world.add_collider(body, c);
+    expect(is_ok(t), "a collider");
+    return body;
+}
+
+# How fast a body goes over the ground, and how much that has changed since before the step.
+fn changed(a: *ImBodyState, b: *ImBodyState): f64 {
+    var dx: f64 = a.linear_velocity.x - b.linear_velocity.x;
+    var dz: f64 = a.linear_velocity.z - b.linear_velocity.z;
+    return f64_sqrt(dx * dx + dz * dz);
+}
+
+# Holds body k to what it was before a step after which raasta wants it to go at `wish`. With `whole` 0 nothing changed.
+fn judge(world: *ImPhysicsWorld, k, wish: *HVec2f, most: f64, whole): i64 {
+    var s: ImBodyState;
+    var old: *ImBodyState = before(k);
+    look(world, bodies[k], &s);
+    expect(s.position.x == old.position.x && s.position.y == old.position.y && s.position.z == old.position.z,
+      "a step of raasta's moves no body");
+    expect(s.linear_velocity.y == old.linear_velocity.y, "it leaves the fall alone");
+    expect(s.angular_velocity.x == old.angular_velocity.x && s.angular_velocity.y == old.angular_velocity.y
+      && s.rotation.x == old.rotation.x && s.rotation.w == old.rotation.w, "... and the turning");
+    var by: f64 = changed(&s, old);
+    if (whole == 0 || old.body_type == IM_BODY_STATIC) {
+        kinds[1] = kinds[1] + 1;
+        return expect(by == 0.0 && s.is_sleeping == old.is_sleeping, "one that is to be left alone");
+    }
+    var x: f64 = wish.x;
+    var z: f64 = wish.y;
+    var dx: f64 = x - old.linear_velocity.x;
+    var dz: f64 = z - old.linear_velocity.z;
+    var far: f64 = f64_sqrt(dx * dx + dz * dz);
+    if (far <= most) {
+        kinds[2] = kinds[2] + 1;
+        return expect(s.linear_velocity.x == x && s.linear_velocity.z == z, "a wish within the grip");
+    }
+    kinds[3] = kinds[3] + 1;
+    var ex: f64 = x - s.linear_velocity.x;
+    var ez: f64 = z - s.linear_velocity.z;
+    var left: f64 = f64_sqrt(ex * ex + ez * ez);
+    var hair: f64 = 0.0000000001;
+    var near = f64_abs(by - most) < hair && f64_abs(left + most - far) < hair;
+    return expect(near, "one beyond it, as near as can be");
+}
+
+# Remembers the states of the first `n` bodies.
+fn remember(world: *ImPhysicsWorld, n): i64 {
+    for (var k = 0; k < n; k += 1) { look(world, bodies[k], before(k)); }
+    return 0;
+}
+
+# A yard in which a crowd, or each of its agents alone, walks among walls and crates.
+fn yard(): i64 {
+    var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());
+    solid(&world, IM_BODY_STATIC, ImColliderShape_box(40.0, 0.5, 40.0), 0.0, -0.5, 0.0, 1, -1);
+    for (var k = below(4); k > 0; k -= 1) {
+        solid(&world, IM_BODY_STATIC, ImColliderShape_box(0.2, 1.0, 2.0), about(5.0), 1.0, about(5.0), 1, -1);
+        solid(&world, IM_BODY_DYNAMIC, ImColliderShape_box(0.4, 0.4, 0.4), about(5.0), 0.4, about(5.0), 0, -1);
+    }
+    var n = 1 + below(MOST - 1);
+    var dense = below(3);
+    var grip: f64 = F64_INFINITY;
+    if (below(2) == 0) { grip = 2.0 + f64_from(below(20)); }
+    if (below(9) == 0) { grip = 0.0; }
+    var most: f64 = grip * world.timestep();
+    var crowd: RaastaCrowdSimulation;
+    raasta_crowd_simulation_init(&crowd, 0);
+    var sim: *RaastaRvoSimulation = _raasta_crowd_group(&crowd);
+    var agents = alloc(n * sizeof(RaastaAgent));
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < n; k += 1) {
+        var at: HVec2f;
+        at.x = about(6.0);
+        at.y = about(6.0);
+        var kind = IM_BODY_DYNAMIC;
+        if (below(6) == 0) { kind = IM_BODY_STATIC; }
+        if (below(9) == 0) { kind = IM_BODY_KINEMATIC; }
+        bodies[k] = solid(&world, kind, ImColliderShape_capsule(0.5, 0.4), at.x, 0.9, at.y, below(4), -1);
+        var r: RaastaRvoAgent;
+        raasta_rvo_agent_new(&r, &at, 0.4, 0.5 + f64_from(below(3)));
+        r.preferred_velocity.x = about(2.0);
+        r.preferred_velocity.y = about(2.0);
+        if (below(4) == 0) {
+            r.preferred_velocity.x = 0.0;
+            r.preferred_velocity.y = 0.0;
+        }
+        e = e | raasta_crowd_simulation_add_agent(&crowd, &r, 0);
+        var a: *RaastaAgent = agent_at(agents + k * sizeof(RaastaAgent));
+        raasta_agent_init(a, 0);
+        raasta_agent_new(a, &at, 0.5 + f64_from(below(3)), 2.0 + f64_from(below(9)));
+        var route: f32[4];
+        for (var j = 0; j < 4; j += 1) { route[j] = about(6.0); }
+        var f: RaastaPathFollower;
+        raasta_path_follower_init(&f, 0);
+        e = e | raasta_path_follower_new(&f, &route, 2, 0.1, 0.0, 0) | raasta_agent_set_path(a, &f);
+        raasta_path_follower_drop(&f);
+    }
+    expect(e == RAASTA_ERR_NONE, "a crowd");
+    for (var step = 0; step < STEPS; step += 1) {
+        if (below(6) == 0) {
+            var blow: ImImpulse = ImImpulse_new(about(9.0), about(1.0), about(9.0));
+            world.apply_impulse(bodies[below(n)], blow);
+        }
+        remember(&world, n);
+        var short = below(5) == 0 || (step == 0 && below(4) > 0);  # later there is room already
+        if (short == 1) { fl_fail_after(below(3)); }
+        if (dense == 0) { e = raasta_physics_rvo_step(sim, &world, &bodies, n, grip, 0); }
+        if (dense == 1) { e = raasta_physics_crowd_step(&crowd, &world, &bodies, n, grip, 0); }
+        if (dense == 2) {
+            e = RAASTA_ERR_NONE;
+            for (var k = 0; k < n; k += 1) {
+                var rock: RaastaObstacle;
+                rock.center.x = about(5.0);
+                rock.center.y = about(5.0);
+                rock.radius = 0.7;
+                e = e | raasta_physics_agent_step(agents + k * sizeof(RaastaAgent), &rock, 1, &world, bodies[k], grip,
+                  0, 0);
+            }
+        }
+        fl_fail_after(-1);
+        if (e != RAASTA_ERR_NONE) {
+            expect(short == 1 && e == RAASTA_ERR_OUT_OF_MEMORY, "only memory can be short");
+            kinds[4] = kinds[4] + 1;
+        }
+        var span: f32 = 1.0 / 60.0;
+        var dt: f64 = span;
+        for (var k = 0; k < n; k += 1) {
+            var r: *RaastaRvoAgent = _raasta_rvo_agent_at(sim.agents.ptr + k * sizeof(RaastaRvoAgent));
+            var wish: HVec2f = r.velocity;
+            var x: f64 = r.position.x;
+            var z: f64 = r.position.y;
+            if (dense == 2) {
+                var a: *RaastaAgent = agent_at(agents + k * sizeof(RaastaAgent));
+                wish = a.velocity;
+                x = a.position.x;
+                z = a.position.y;
+            }
+            var vx: f64 = wish.x;
+            var vz: f64 = wish.y;
+            if (e != RAASTA_ERR_NONE) { vx = 0.0; vz = 0.0; }
+            var old: *ImBodyState = before(k);
+            expect(x == old.position.x + vx * dt && z == old.position.z + vz * dt, "an agent is where its body is");
+            judge(&world, k, &wish, most, e == RAASTA_ERR_NONE);
+        }
+        world.step();
+    }
+    for (var k = 0; k < n; k += 1) { raasta_agent_drop(agents + k * sizeof(RaastaAgent)); }
+    raasta_crowd_simulation_drop(&crowd);
+    world.free();
+    return 0;
+}
+
+# A world without gravity in which nothing meets: the bodies go as raasta alone has the agents, to the bit.
+fn free_ground(): i64 {
+    var c: ImWorldConfig = ImWorldConfig_default();
+    c.gravity = ImVec3_zero();
+    c.timestep = 0.015625;
+    var world: ImPhysicsWorld = ImPhysicsWorld_new(c);
+    var alone: RaastaCrowdSimulation;
+    var told: RaastaCrowdSimulation;
+    raasta_crowd_simulation_init(&alone, 0);
+    var e = raasta_crowd_simulation_new(&alone, 1.0, 1.5, 1.0);
+    var n = 2 + below(MOST - 2);
+    for (var k = 0; k < n; k += 1) {
+        var at: HVec2f;
+        at.x = about(3.0);
+        at.y = about(3.0);
+        var r: RaastaRvoAgent;
+        raasta_rvo_agent_new(&r, &at, 0.4, 2.0);
+        r.preferred_velocity.x = about(2.0);
+        r.preferred_velocity.y = about(2.0);
+        e = e | raasta_crowd_simulation_add_agent(&alone, &r, 0);
+        bodies[k] = solid(&world, IM_BODY_DYNAMIC, ImColliderShape_ball(0.4), at.x, about(3.0), at.y, 1, 0);
+    }
+    e = e | raasta_crowd_simulation_clone(&told, &alone);
+    for (var step = 0; step < 24; step += 1) {
+        e = e | raasta_crowd_simulation_step(&alone, 0.015625);
+        e = e | raasta_physics_crowd_step(&told, &world, &bodies, n, F64_INFINITY, 0);
+        world.step();
+        for (var k = 0; k < n; k += 1) {
+            var s: ImBodyState;
+            look(&world, bodies[k], &s);
+            var p = raasta_crowd_simulation_agent(&alone, k);
+            var r: *RaastaRvoAgent = _raasta_rvo_agent_at(p);
+            expect(s.position.x == r.position.x && s.position.z == r.position.y, "bodies on free ground");
+        }
+    }
+    kinds[5] = kinds[5] + 1;
+    expect(e == RAASTA_ERR_NONE, "a crowd on free ground");
+    raasta_crowd_simulation_drop(&alone);
+    raasta_crowd_simulation_drop(&told);
+    world.free();
+    return 0;
+}
+
+# A number that no walk takes: a NaN, an infinity, or one that f32 has as one.
+fn lost(): f64 {
+    var k = below(4);
+    if (k == 0) { return F64_NAN; }
+    if (k == 1) { return F64_INFINITY; }
+    if (k == 2) { return -F64_INFINITY; }
+    return 1000000000000000000000000000000000000000.0;
+}
+
+# A body that is nowhere, in a group: no body changes, and no agent.
+fn nowhere(): i64 {
+    var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());
+    var sim: RaastaRvoSimulation;
+    raasta_rvo_simulation_init(&sim, 0);
+    var n = 1 + below(MOST - 1);
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < n; k += 1) {
+        var at: HVec2f;
+        at.x = 7.0;
+        at.y = 7.0;
+        var r: RaastaRvoAgent;
+        raasta_rvo_agent_new(&r, &at, 0.4, 2.0);
+        r.preferred_velocity.x = 1.0;
+        e = e | raasta_rvo_simulation_add_agent(&sim, &r, 0);
+        bodies[k] = solid(&world, IM_BODY_DYNAMIC, ImColliderShape_ball(0.4), about(3.0), 1.0, about(3.0), 1, -1);
+    }
+    var who = below(n);
+    var s: ImBodyState;
+    look(&world, bodies[who], &s);
+    var x: f64 = lost();
+    var which = below(4);
+    var place = which < 2 && f64_abs(x) < F64_INFINITY;    # 10³⁹ m is a place, and only a speed of it is none
+    if (which == 0) { s.position.x = x; }
+    if (which == 1) { s.position.z = x; }
+    if (which == 2) { s.linear_velocity.x = x; }
+    if (which == 3) { s.linear_velocity.z = x; }
+    var t, m = world.set_body_state(bodies[who], s);
+    remember(&world, n);
+    e = e | raasta_physics_rvo_step(&sim, &world, &bodies, n, F64_INFINITY, 0);
+    if (place == 1) {
+        expect(e == RAASTA_ERR_NONE, "far away is a place too");
+    } else {
+        kinds[0] = kinds[0] + 1;
+        expect(e == RAASTA_ERR_INVALID_PARAMETER, "a body that is nowhere");
+        for (var k = 0; k < n; k += 1) {
+            var r: *RaastaRvoAgent = _raasta_rvo_agent_at(sim.agents.ptr + k * sizeof(RaastaRvoAgent));
+            expect(r.position.x == 7.0 && r.velocity.x == 0.0, "every agent is as it was");
+            var now: ImBodyState;
+            look(&world, bodies[k], &now);
+            if (k != who) { expect(changed(&now, before(k)) == 0.0, "and every body"); }
+        }
+    }
+    raasta_rvo_simulation_drop(&sim);
+    world.free();
+    return 0;
+}
+
+# Runs the rounds.
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();
+    var live = fl_live_count();
+    expect(MOST * sizeof(ImBodyState) <= 4096, "there is room for the states");
+    for (var k = 0; k < 6; k += 1) { kinds[k] = 0; }
+    for (var round = 0; round < ROUNDS; round += 1) {
+        yard();
+        free_ground();
+        nowhere();
+    }
+    expect(fl_live_count() == live, "every block is given back");
+    expect(fl_poison_violations() == 0, "nothing was written outside a block or after its free");
+    for (var k = 0; k < 6; k += 1) {
+        expect(kinds[k] > ROUNDS / 3, "every kind of answer comes up");
+        if (bad > 0) {
+            print_num(kinds[k]);
+            println(" of a kind");
+        }
+    }
+    if (bad > 0) { return 1; }
+    println("fuzz: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

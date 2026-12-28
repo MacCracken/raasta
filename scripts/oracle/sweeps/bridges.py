@@ -1,18 +1,20 @@
-"""The sweeps of the bridges (ADR 010): the six conversions between plain numbers, and the outlines of impetus's colliders."""
+"""The sweeps of the bridges (ADR 010): the six conversions between plain numbers, the outlines of impetus's colliders, and bodies that walk."""
+import copy
 import math
 from fractions import Fraction as F
 
 import mpfr_ref as M
-from model import bridge, outline
+from model import agent as agents, bridge, outline, rvo, walk
 from model.plane import NEAR
 from model.rules import EPSILON, F32_MAX
-from truth import bridge as truth, outline as solid
+from truth import bridge as truth, outline as solid, walk as pace
+from truth import real as R
 from truth.exact import Wrong, q
 
 from . import HAIR, INF, NAN, needs, sweep
 from .baking import STEEPER
 from .mesh import ulp
-from .motion import close, near, somewhere
+from .motion import STILL, TICK, close, near, scene, somewhere
 
 f = M.f32
 
@@ -289,6 +291,136 @@ def odd_outlines(rng, rules, t):
     says("a size below 0, or none", [of(s) for s in ((outline.BALL, (-1.0,)), (outline.BALL, (NAN,)), (outline.CAPSULE, (-1.0, 1.0)), (outline.CAPSULE, (1.0, INF)), (outline.BOX, (1.0, -1.0, 1.0)),
                                                      (outline.SEGMENT, ((0.0, NAN, 0.0), (1.0, 1.0, 1.0))))], ["refused"] * 6)
     says("a body that is nowhere", [of(box, (NAN, 0.0, 0.0)), of(box, turn=(0.0, INF, 0.0, 1.0)), of(box, offset=(0.0, 0.0, NAN)), of(box, (1e39, 0.0, 0.0)), of(box, (-1e39, 0.0, 0.0))], ["refused"] * 5)
+
+# ── bodies that walk ────────────────────────────────────────────────────────────────────────────────────────────────
+
+def a_body(rng, at=STILL, v=STILL):
+    return walk.Body((at[0], rng.uniform(-3, 3), at[1]), (v[0], rng.uniform(-9, 9), v[1]))
+
+
+@sweep(2)
+def grips(rng, rules, t):
+    """The velocity that a body gets: nearest to the one that is wanted, and no farther from the one it has than its grip allows."""
+    for _ in range(1500):
+        size = rng.choice((1, 5, 100, 1e-6, 1e20))
+        have = rng.choice((STILL, tuple(rng.uniform(-size, size) for _ in "xz"), near(rng, STILL, size)))
+        wish = rng.choice((STILL, near(rng, STILL, size), near(rng, have, size * 1e-3), tuple(map(f, have))))
+        span = rng.choice((1 / 60, 1 / 60, 1 / 64, .5, 1e-3))
+        far = math.dist(have, wish)
+        grip = rng.choice((INF, 0.0, 10.0, far / span, far / span * (1 + 2.0 ** -50), rng.uniform(0, 2) * far / span, size))
+        body = a_body(rng, (rng.uniform(-9, 9), rng.uniform(-9, 9)), have)
+        before = copy.copy(body)
+        walk.walk(body, wish, grip, span)
+        got, most, says = (body.velocity[0], body.velocity[2]), grip * span, f"{have} to {wish} with {grip} for {span}"
+        want = pace.nearest(have, wish, None if grip == INF else most)
+        room = (math.hypot(*have) + math.hypot(*wish)) * 2.0 ** -50
+        off = max(abs(float(R.Real(g) - w)) for g, w in zip(got, want))
+        t.add("a body's velocity", wrong="" if off <= room else f"{got}, not {tuple(map(float, want))}", says=says)
+        if far <= most * (1 - 2.0 ** -50):
+            t.add("a wish within the grip", wrong="" if got == wish else f"{got}, not {wish}", says=says)
+        t.add("what a walk leaves alone", wrong="" if (body.position, body.velocity[1]) == (before.position, before.velocity[1]) else f"{body} for {before}", says=says)
+
+
+@sweep(4)
+def on_free_ground(rng, rules, t):
+    """Bodies that meet nothing go as raasta alone has the agents: to the bit where f32 holds the timestep and nothing limits the grip. And they are told of what has
+    happened to them: with agents that begin wherever they like the answer is the same."""
+    for _ in range(8):
+        group, tau, span = scene(rng), f(rng.choice((2, .5, 1))), rng.choice((1 / 64, 1 / 60, 1 / 8))
+        dense = rng.random() < .5
+        alone, told = ((rvo.CrowdSimulation(tau, 2.0, 1.0, rules) if dense else rvo.RvoSimulation(tau, 5.0, rules)) for _ in "ab")
+        bodies = []
+        for a in group:
+            bodies.append(a_body(rng, a.position, a.velocity))
+            getattr(alone, "rvo", alone).add_agent(copy.copy(a))
+            astray = copy.copy(a)
+            astray.position, astray.velocity = near(rng, a.position, 3), near(rng, STILL, 3)
+            getattr(told, "rvo", told).add_agent(astray)
+        for tick in range(12):
+            alone.step(f(span))
+            walk.group_step(told, bodies, INF, span)
+            for b in bodies:
+                walk.free(b, span)
+            if f(span) != span and tick > 1:                    # by then the hair between the two timesteps may have made them choose another side
+                break
+            off = max(math.dist((b.position[0], b.position[2]), a.position) for a, b in zip(getattr(alone, "rvo", alone).agents, bodies))
+            t.add("a crowd of bodies on free ground", wrong="" if off <= (0 if f(span) == span else 1e-6) else f"{off:.3g} off after {tick + 1} steps", says=f"{len(group)} for {tau}, each step {span}")
+
+
+@sweep(2)
+def paths_of_bodies(rng, rules, t):
+    """An agent whose body meets nothing gets to the end of its path when the path's threshold leaves it room to stop, and with a finite grip slides no farther than
+    speed² / (2 · grip) and what it goes in a step."""
+    for _ in range(40):
+        speed, grip, span = rng.uniform(.5, 3), rng.choice((INF, 10.0, 5.0, 20.0)), rng.choice((1 / 60, 1 / 64))
+        slide = speed * speed / (2 * grip) + 2 * speed * span
+        a = agents.Agent(STILL, f(speed), 100.0, rules)
+        route = [near(rng, (6.0 * k, 0.0), 2) for k in range(1, rng.randint(2, 4))]
+        a.follower = agents.PathFollower(route, f(max(.05, slide)), 0.0, rules)
+        body, steps, peak = a_body(rng), 0, 0.0
+        while a.has_path() and steps < 6000:
+            old = body.velocity
+            walk.agent_step(a, (), body, grip, span)
+            peak = max(peak, math.dist(old, body.velocity) - (grip * span if grip < INF else INF))
+            walk.free(body, span)
+            steps += 1
+        says = f"{route} at {speed}, grip {grip}, each step {span}"
+        t.add("a body's way along a path", wrong="" if not a.has_path() else f"not there after {steps} steps: {body}", says=says)
+        t.add("no change beyond the grip", wrong="" if peak <= 1e-12 else f"{peak:.3g} m/s too much", says=says)
+        start, n = body.position, 0
+        while any((body.velocity[0], body.velocity[2])) and n < 6000:
+            walk.agent_step(a, (), body, grip, span)
+            walk.free(body, span)
+            n += 1
+        slid = math.dist((start[0], start[2]), (body.position[0], body.position[2]))
+        t.add("how far a body slides", wrong="" if slid <= slide and n < 6000 else f"{slid:.3g} m in {n} steps, not {slide:.3g}", says=says)
+
+
+@sweep(1)
+def odd_walks(rng, rules, t):
+    """What is refused, and then changes nothing, and what is left alone."""
+    def says(label, got, want):
+        t.add("odd walks", wrong="" if got == want else f"{label}: {got}, not {want}", says=label)
+
+    def after(body, wish=(1.0, 0.0), grip=INF, span=.5):
+        try:
+            walk.walk(body, wish, grip, span)
+        except walk.Refused:
+            return "refused"
+        return body.velocity
+    still = lambda **more: walk.Body(**{"position": (1.0, 2.0, 3.0), "velocity": (0.0, -4.0, 0.0), **more})  # noqa: E731
+    says("at once", after(still()), (1.0, -4.0, 0.0))
+    says("half of the way", after(still(), (3.0, 4.0), 5.0), (1.5, -4.0, 2.0))
+    says("just all of it", after(still(), (3.0, 4.0), 10.0), (3.0, -4.0, 4.0))
+    says("no grip", after(still(velocity=(2.0, 0.0, 1.0)), grip=0.0), (2.0, 0.0, 1.0))
+    says("a static body", after(still(kind=walk.STATIC)), (0.0, -4.0, 0.0))
+    says("a zero keeps its sign", str(after(still(velocity=(-0.0, 0.0, 0.0)), STILL)), "(-0.0, 0.0, 0.0)")
+    says("no grip that is a number", [after(still(), grip=g) for g in (NAN, -1.0, -INF)], ["refused"] * 3)
+    says("no time", [after(still(), span=s) for s in (NAN, 0.0, -1.0, INF)], ["refused"] * 4)
+    says("no velocity", [after(still(), (x, 0.0)) for x in (NAN, INF, -INF)] + [after(still(), (0.0, NAN))], ["refused"] * 4)
+    says("no body", after(None), "refused")
+    says("a body that is nowhere", [after(still(position=p)) for p in ((NAN, 0.0, 0.0), (0.0, 0.0, INF))], ["refused"] * 2)
+    says("one that is too fast", [after(still(velocity=v)) for v in ((1e39, 0.0, 0.0), (-1e39, 0.0, 0.0), (0.0, 0.0, 1e39), (0.0, 0.0, -1e39), (NAN, 0.0, 0.0))], ["refused"] * 5)
+    says("one as fast as an f32 can say", after(still(velocity=(-F32_MAX, 0.0, F32_MAX))), (1.0, 0.0, 0.0))
+    says("its height and its fall are not asked", after(still(position=(0.0, NAN, 0.0), velocity=(0.0, INF, 0.0))), (1.0, INF, 0.0))
+    for kind, to in ((walk.DYNAMIC, 2.0), (walk.STATIC, 1.0), (walk.KINEMATIC, 2.0)):
+        body = still(velocity=(2.0, 0.0, 0.0), kind=kind)
+        walk.free(body, .5)
+        says(f"where a body of kind {kind} goes by itself", body.position, (to, 2.0, 3.0))
+    for count in (0, 2):
+        sim = rvo.RvoSimulation(2.0, None, rules)
+        sim.add_agent(rvo.RvoAgent(STILL, STILL, (1.0, 0.0), .5, 2.0))
+        try:
+            says(f"{count} bodies for one agent", walk.group_step(sim, [still()] * count, INF, .5), "refused")
+        except walk.Refused:
+            says(f"{count} bodies for one agent", sim.agents[0].position, STILL)
+    sim, bodies = rvo.RvoSimulation(2.0, None, rules), [still(), still(position=(NAN, 0.0, 0.0))]
+    for _ in bodies:
+        sim.add_agent(rvo.RvoAgent(STILL, STILL, (1.0, 0.0), .5, 2.0))
+    try:
+        walk.group_step(sim, bodies, INF, .5)
+    except walk.Refused:
+        says("one that is nowhere among others", [(a.position, a.velocity) for a in sim.agents] + [bodies[0].velocity], [(STILL, STILL)] * 2 + [(0.0, -4.0, 0.0)])
 
 
 needs("f64", "driven_off winds inclines odd_numbers")

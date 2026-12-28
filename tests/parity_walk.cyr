@@ -1,0 +1,222 @@
+# parity_walk.cyr — the replay of the golden module `walk`, for tests/physics_walk.tcyr, which has impetus's 3D bundle.
+# scripts/oracle/emit/walk.py says how a row is written.
+#
+# Between two steps the bodies go on in a world of impetus's that has no gravity and in which nothing meets.
+
+# The input k, an f64.
+#must_use
+fn _par_f(k): f64 { return load64(&_par_in_val + 8 * k); }
+
+# The input k, a count.
+#must_use
+fn _par_i(k): i64 { return load64(&_par_in_val + 8 * k); }
+
+# The input k, an f32.
+#must_use
+fn _par_h(k): f32 { return load32(&_par_in_val + 8 * k); }
+
+# Records an f32 of the port's.
+fn _par_got_h(x: f32): i64 { return _par_got(104, load32(&x)); }
+
+# Records an f64 of the port's.
+fn _par_got_f(x: f64): i64 { return _par_got(102, load64(&x)); }
+
+var _par_f32s: f32[PAR_MAX];
+
+# The `n` inputs from k on as f32s in a row, from place `to` of the room on. Returns their address.
+fn _par_row_of(k, n, to): i64 {
+    for (var j = 0; j < n; j += 1) { _par_f32s[to + j] = _par_h(k + j); }
+    return &_par_f32s + 4 * to;
+}
+
+# The world of a row, whose timestep is `span`.
+fn _par_world(span: f64): ImPhysicsWorld {
+    var c: ImWorldConfig = ImWorldConfig_default();
+    c.timestep = span;
+    c.gravity = ImVec3_zero();
+    c.max_velocity = F64_INFINITY;
+    return ImPhysicsWorld_new(c);
+}
+
+# Adds the body at the inputs k to k + 6. Returns its handle, which the world does not have any more for the kind 3.
+fn _par_body(world: *ImPhysicsWorld, k): i64 {
+    var kind = _par_i(k);
+    var d: ImBodyDesc = ImBodyDesc_default();
+    if (kind == 1) { d.body_type = IM_BODY_STATIC; }
+    if (kind == 2) { d.body_type = IM_BODY_KINEMATIC; }
+    var body = world.add_body(d);
+    var c: ImColliderDesc = ImColliderDesc_new(ImColliderShape_ball(0.1));
+    c.collision_mask = 0;
+    var t1, m1 = world.add_collider(body, c);
+    var s: ImBodyState;
+    var t2, m2 = world.get_body_state(body, &s);
+    s.position = ImVec3_new(_par_f(k + 1), _par_f(k + 2), _par_f(k + 3));
+    s.linear_velocity = ImVec3_new(_par_f(k + 4), _par_f(k + 5), _par_f(k + 6));
+    var t3, m3 = world.set_body_state(body, s);
+    assert(is_ok(t1) == 1 && is_ok(t2) == 1 && is_ok(t3) == 1, "a body of a row");
+    if (kind == 3) { var t4, m4 = world.remove_body(body); }
+    return body;
+}
+
+# Records the velocity of a body.
+fn _par_got_body(world: *ImPhysicsWorld, body): i64 {
+    var s: ImBodyState;
+    var t, m = world.get_body_state(body, &s);
+    _par_got_f(s.linear_velocity.x);
+    _par_got_f(s.linear_velocity.y);
+    return _par_got_f(s.linear_velocity.z);
+}
+
+# Holds a body to the inputs k to k + 6 that it was made by: what is refused changes nothing.
+fn _par_kept(world: *ImPhysicsWorld, body, k): i64 {
+    if (_par_i(k) == 3) { return 0; }
+    var s: ImBodyState;
+    var t, m = world.get_body_state(body, &s);
+    var at: ImVec3 = s.position;
+    var v: ImVec3 = s.linear_velocity;
+    var same = load64(&at) == _par_i(k + 1) && load64(&at + 8) == _par_i(k + 2) && load64(&at + 16) == _par_i(k + 3);
+    assert_eq(same, 1, "a refusal leaves the body where it is");
+    same = load64(&v) == _par_i(k + 4) && load64(&v + 8) == _par_i(k + 5) && load64(&v + 16) == _par_i(k + 6);
+    return assert_eq(same, 1, "... and as fast");
+}
+
+# Records that a row is refused, in place of what was recorded.
+fn _par_refused(e): i64 {
+    assert_eq(e, RAASTA_ERR_INVALID_PARAMETER, "a refusal");
+    _par_got_n = 0;
+    return _par_got(105, -1);
+}
+
+# walk: one body and a velocity.
+fn _par_walk(): i64 {
+    var world: ImPhysicsWorld = _par_world(_par_f(1));
+    var body = _par_body(&world, 4);
+    var wish: HVec2f;
+    wish.x = _par_h(2);
+    wish.y = _par_h(3);
+    var e = raasta_physics_walk(&world, body, &wish, _par_f(0), 0);
+    if (e == RAASTA_ERR_NONE) {
+        _par_got_body(&world, body);
+    } else {
+        _par_refused(e);
+        _par_kept(&world, body, 4);
+    }
+    world.free();
+    return 1;
+}
+
+# agent_step: an agent with its path and its rocks.
+fn _par_agent_step(): i64 {
+    var rocks = _par_i(1);
+    var many = _par_i(2);
+    var world: ImPhysicsWorld = _par_world(_par_f(4));
+    var body = _par_body(&world, 5);
+    var a: RaastaAgent;
+    var at: HVec2f;
+    at.x = 7.0;
+    at.y = 7.0;
+    raasta_agent_init(&a, 0);
+    raasta_agent_new(&a, &at, _par_h(14), _par_h(15));
+    a.velocity.x = _par_h(12);
+    a.velocity.y = _par_h(13);
+    var obstacles = _par_row_of(18, 3 * rocks, 0);
+    var e = RAASTA_ERR_NONE;
+    if (many >= 0) {
+        var f: RaastaPathFollower;
+        raasta_path_follower_init(&f, 0);
+        var route = _par_row_of(18 + 3 * rocks, 2 * many, 3 * rocks);
+        e = raasta_path_follower_new(&f, route, many, _par_h(16), _par_h(17), 0);
+        e = e | raasta_agent_set_path(&a, &f);
+        raasta_path_follower_drop(&f);
+    }
+    assert_eq(e, RAASTA_ERR_NONE, "an agent of a row");
+    for (var k = 0; k < _par_i(0) && e == RAASTA_ERR_NONE; k += 1) {
+        var out: RaastaSteerOutput;
+        e = raasta_physics_agent_step(&a, obstacles, rocks, &world, body, _par_f(3), &out, 0);
+        _par_got_h(out.velocity.x);
+        _par_got_h(out.velocity.y);
+        _par_got_f(a.position.x);
+        _par_got_f(a.position.y);
+        _par_got_h(a.velocity.x);
+        _par_got_h(a.velocity.y);
+        _par_got_body(&world, body);
+        if (e == RAASTA_ERR_NONE) { world.step(); }
+    }
+    if (e != RAASTA_ERR_NONE) {
+        _par_refused(e);
+        _par_kept(&world, body, 5);
+        assert(a.position.x == 7.0 && a.position.y == 7.0, "... and the agent");
+    }
+    raasta_agent_drop(&a);
+    world.free();
+    return 1;
+}
+
+# rvo_step and crowd_step: a group and its bodies.
+fn _par_group_step(dense): i64 {
+    var steps = _par_i(0);
+    var world: ImPhysicsWorld = _par_world(_par_f(2));
+    var crowd: RaastaCrowdSimulation;
+    raasta_crowd_simulation_init(&crowd, 0);
+    var sim: *RaastaRvoSimulation = _raasta_crowd_group(&crowd);
+    var e = RAASTA_ERR_NONE;
+    var from = 5 + dense;
+    if (dense == 1) {
+        e = raasta_crowd_simulation_new(&crowd, _par_h(3), _par_h(4), _par_h(5));
+    } else {
+        e = raasta_rvo_simulation_with_neighbor_dist(sim, _par_h(3), _par_h(4));
+    }
+    var n = (_par_in_n - from) / 11;
+    var bodies: i64[PAR_MAX];
+    for (var k = 0; k < n; k += 1) {
+        var i = from + 11 * k;
+        var at: HVec2f;
+        at.x = 7.0;
+        at.y = 7.0;
+        var a: RaastaRvoAgent;
+        raasta_rvo_agent_new(&a, &at, _par_h(i), _par_h(i + 1));
+        a.velocity = at;
+        a.preferred_velocity.x = _par_h(i + 2);
+        a.preferred_velocity.y = _par_h(i + 3);
+        e = e | raasta_rvo_simulation_add_agent(sim, &a, 0);
+        bodies[k] = _par_body(&world, i + 4);
+    }
+    assert_eq(e, RAASTA_ERR_NONE, "a group of a row");
+    for (var k = 0; k < steps && e == RAASTA_ERR_NONE; k += 1) {
+        if (k > 0) { world.step(); }
+        if (dense == 1) {
+            e = raasta_physics_crowd_step(&crowd, &world, &bodies, n, _par_f(1), 0);
+        } else {
+            e = raasta_physics_rvo_step(sim, &world, &bodies, n, _par_f(1), 0);
+        }
+    }
+    for (var k = 0; k < n; k += 1) {
+        var a: *RaastaRvoAgent = _raasta_rvo_agent_at(sim.agents.ptr + k * sizeof(RaastaRvoAgent));
+        _par_got_f(a.position.x);
+        _par_got_f(a.position.y);
+        _par_got_h(a.velocity.x);
+        _par_got_h(a.velocity.y);
+        _par_got_body(&world, bodies[k]);
+    }
+    if (n == 0) { _par_got(105, 0); }
+    if (e != RAASTA_ERR_NONE) {
+        _par_refused(e);
+        for (var k = 0; k < n; k += 1) {
+            _par_kept(&world, bodies[k], from + 11 * k + 4);
+            var a: *RaastaRvoAgent = _raasta_rvo_agent_at(sim.agents.ptr + k * sizeof(RaastaRvoAgent));
+            assert(a.position.x == 7.0 && a.velocity.y == 7.0, "... and the agents");
+        }
+    }
+    raasta_crowd_simulation_drop(&crowd);
+    world.free();
+    return 1;
+}
+
+# What a row of the corpus runs.
+fn _par_dispatch(fp, n): i64 {
+    if (_par_eq(fp, n, "walk") == 1) { return _par_walk(); }
+    if (_par_eq(fp, n, "agent_step") == 1) { return _par_agent_step(); }
+    if (_par_eq(fp, n, "rvo_step") == 1) { return _par_group_step(0); }
+    if (_par_eq(fp, n, "crowd_step") == 1) { return _par_group_step(1); }
+    return 0;
+}

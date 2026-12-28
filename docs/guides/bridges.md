@@ -1,7 +1,8 @@
 # Raasta beside other libraries
 
 What a program does with raasta next to impetus, jantu and pavan, from 2.1.0 on. raasta needs none of them for it: what they exchange are plain numbers, and
-the functions are part of both bundles. Only [a mesh round impetus's bodies](#impetus-a-mesh-round-its-bodies) takes a bundle of its own. Why it is built so is in
+the functions are part of both bundles. Only [a mesh round impetus's bodies](#impetus-a-mesh-round-its-bodies) and [agents that walk as bodies](#impetus-agents-that-walk-as-bodies)
+take a bundle of its own. Why it is built so is in
 [ADR 010](../adr/010-bridges.md).
 
 | From | Function | Gives |
@@ -9,6 +10,7 @@ the functions are part of both bundles. Only [a mesh round impetus's bodies](#im
 | impetus | `raasta_collider_to_obstacle` | a round obstacle, for steering past it |
 | | `raasta_velocity_3d_to_2d` | a body's velocity over the ground |
 | | `raasta_physics_outline`, in `dist/raasta-physics.cyr` | what a collider takes from the ground, for a mesh |
+| | `raasta_physics_agent_step`, `raasta_physics_rvo_step`, `raasta_physics_crowd_step` and `raasta_physics_walk`, in the same | agents, groups, crowds and single bodies that walk |
 | jantu | `raasta_group_target_to_destination` | the place on the ground that a group makes for |
 | | `raasta_flee_point_to_repulsion` | how strongly a point drives an agent away, and where it is on the ground |
 | pavan | `raasta_wind_to_movement_cost` | what a wind makes of the cost of going one way |
@@ -154,6 +156,127 @@ raasta_collider_shape_drop(&edge);
 ```
 
   A ball or an upright capsule has a disc for its outline, `edge.center` and `edge.radius`, and needs none of this.
+
+## impetus: agents that walk as bodies
+
+The same bundle lets raasta say where an agent goes, and impetus move it: so it is stopped by walls, pushes crates, falls off ledges and is knocked about. Before every
+`step()` of the world call one function for each agent, group or crowd. It asks where the bodies are, takes raasta's step by the world's timestep, and gives the bodies their
+velocities.
+
+```cyrius
+var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());
+var ground: ImBodyDesc = ImBodyDesc_default();
+ground.body_type = IM_BODY_STATIC;
+ground.position = ImVec3_new(0.0, -0.5, 0.0);
+var floor = world.add_body(ground);
+var made, flat = world.add_collider(floor, ImColliderDesc_new(ImColliderShape_box(50.0, 0.5, 50.0)));
+
+# Somebody 1.8 high, who does not fall over and whom the floor does not hold back
+var stands: ImBodyDesc = ImBodyDesc_default();
+stands.position = ImVec3_new(0.0, 0.9, 0.0);
+stands.fixed_rotation = 1;
+var body = world.add_body(stands);
+var skin: ImColliderDesc = ImColliderDesc_new(ImColliderShape_capsule(0.5, 0.4));
+skin.has_mass = 1;
+skin.mass = 70.0;
+skin.material.friction = 0.0;
+skin.material.friction_combine = IM_COMBINE_MULTIPLY;
+var worn, coat = world.add_collider(body, skin);
+
+# The agent, and its path from a search: here (3, 0), then (3, 2)
+var route: f32[4];
+route[0] = 3.0;
+route[1] = 0.0;
+route[2] = 3.0;
+route[3] = 2.0;
+var follower: RaastaPathFollower;
+var agent: RaastaAgent;
+var here: HVec2f;
+here.x = 0.0;
+here.y = 0.0;
+raasta_path_follower_init(&follower, 0);
+raasta_agent_init(&agent, 0);
+raasta_agent_new(&agent, &here, 1.5, 10.0);
+if (raasta_path_follower_new(&follower, &route, 2, 0.2, 0.0, 0) != RAASTA_ERR_NONE) { return 1; }
+if (raasta_agent_set_path(&agent, &follower) != RAASTA_ERR_NONE) { return 2; }
+
+var steps = 0;
+while (raasta_agent_has_path(&agent) == 1 && steps < 600) {
+    if (raasta_physics_agent_step(&agent, 0, 0, &world, body, 10.0, 0, 0) != RAASTA_ERR_NONE) { return 3; }
+    world.step();
+    steps = steps + 1;
+}
+var there: ImBodyState;
+var found, nobody = world.get_body_state(body, &there);
+if (steps > 240 || there.position.z < 1.7) { return 4; }           # 5 m at 1.5 m/s, within 4 s
+raasta_agent_drop(&agent);
+raasta_path_follower_drop(&follower);
+world.free();
+```
+
+- **No friction, by the product.** With impetus's default of 0.5 the floor takes some 0.08 m/s in each step. A walk at 1.5 m/s then loses 5 % of its way, and who wants to go more
+  slowly than 0.08 m/s does not go at all: of 24 people crossing a square of 8 by 8 m, 7 to 10 had arrived after 30 s, and all of them after 14 to 24 s without. Other rules than the product
+  leave some of the floor's friction.
+- **`fixed_rotation`**, or the capsule lies on its side in the end.
+- **The grip**, here 10 m/s², is how quickly a body can change its velocity. A blow of 8 m/s then carries it some 3 m off, and it takes 0.15 s from standing to walking.
+  With `F64_INFINITY` the body goes just as raasta says, and no blow moves it. The grip is a limit to how hard it pushes, too: with 10 a person moves a crate
+  of 100 kg along and one of a ton hardly at all.
+- **Room to arrive.** Give the follower a threshold of some centimetres and what the body slides, speed² / (2 · grip): with 1.5 m/s and 10 that is 0.11. With a threshold of 0 it never arrives.
+- **Tell it to stop.** Without friction a body slides on when nobody tells it anything. An agent whose path is finished stops, as long as you go on calling the step.
+- **Slopes** are walked as they are: up 30 degrees the body gets some 6 % less far than on the level, and down 6 % farther. One without friction creeps down a slope while it stands, some 3 cm/s on one of 11
+  degrees.
+- **What falls is steered as well.** If that is not wanted, leave the step out for it, and take it up again when it has landed.
+
+A group is the same with a list of bodies, in the order of its agents. With `raasta_physics_crowd_step` it is a crowd's:
+
+```cyrius
+var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());
+var ground: ImBodyDesc = ImBodyDesc_default();
+ground.body_type = IM_BODY_STATIC;
+ground.position = ImVec3_new(0.0, -0.5, 0.0);
+var floor = world.add_body(ground);
+var made, flat = world.add_collider(floor, ImColliderDesc_new(ImColliderShape_box(50.0, 0.5, 50.0)));
+
+var group: RaastaRvoSimulation;
+var bodies: i64[2];
+raasta_rvo_simulation_init(&group, 0);
+if (raasta_rvo_simulation_new(&group, 2.0) != RAASTA_ERR_NONE) { return 1; }
+for (var k = 0; k < 2; k += 1) {
+    var side: f64 = 1.0;
+    if (k == 1) { side = -1.0; }
+    var stands: ImBodyDesc = ImBodyDesc_default();
+    stands.position = ImVec3_new(-4.0 * side, 0.9, 0.05 * side);
+    stands.fixed_rotation = 1;
+    bodies[k] = world.add_body(stands);
+    var skin: ImColliderDesc = ImColliderDesc_new(ImColliderShape_capsule(0.5, 0.4));
+    skin.material.friction = 0.0;
+    skin.material.friction_combine = IM_COMBINE_MULTIPLY;
+    var worn, coat = world.add_collider(bodies[k], skin);
+
+    var who: RaastaRvoAgent;
+    var at: HVec2f;
+    at.x = 0.0;                            # the step puts it where its body is
+    at.y = 0.0;
+    raasta_rvo_agent_new(&who, &at, 0.45, 1.5);    # 5 cm more than the capsule
+    who.preferred_velocity.x = 1.5 * side;
+    if (raasta_rvo_simulation_add_agent(&group, &who, 0) != RAASTA_ERR_NONE) { return 2; }
+}
+for (var step = 0; step < 360; step += 1) {
+    if (raasta_physics_rvo_step(&group, &world, &bodies, 2, 10.0, 0) != RAASTA_ERR_NONE) { return 3; }
+    world.step();
+}
+var first: ImBodyState;
+var found, nobody = world.get_body_state(bodies[0], &first);
+if (first.position.x < 3.5) { return 4; }                          # they have passed each other
+raasta_rvo_simulation_drop(&group);
+world.free();
+```
+
+- **A group knows only its agents.** Walls and crates stop the bodies, and the others are told so, but nobody goes round them unless what the agents want does. Take that from paths on a mesh
+  [round the bodies](#impetus-a-mesh-round-its-bodies).
+- **A few centimetres more than the collider's radius** keep the bodies from touching. With the same radius they touch by a hair now and then.
+- **A static body stays**, and the others go round it. To take somebody out of a group for good, make the group anew without them.
+- **`raasta_physics_walk`** gives one body one velocity: that of a steering function, of a formation, or of the player.
 
 ## jantu: groups and flight
 

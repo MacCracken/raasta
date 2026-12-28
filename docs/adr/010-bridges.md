@@ -38,7 +38,7 @@ Probes on 2026-12-28, at cyrius 6.7.24, with hisab 3.6.0, raasta 2.0.1, impetus 
 |---|---|---|
 | 1. The six conversions | core, `src/bridge.cyr` | 1.1.0's, with its 14 tests |
 | 2. Outlines | `dist/raasta-physics.cyr` | what a collider of impetus's, moved and turned, takes from the ground of an agent of some height |
-| 3. Walking | `dist/raasta-physics.cyr` | agents and crowds of raasta's that move as bodies of impetus's |
+| 3. Walking | `dist/raasta-physics.cyr`, `src/physics_walk.cyr` | agents and crowds of raasta's that walk as bodies of impetus's |
 
 ### Choices within the conversions
 
@@ -71,8 +71,32 @@ Probes on 2026-12-28, at cyrius 6.7.24, with hisab 3.6.0, raasta 2.0.1, impetus 
 It was held to impetus itself: in 900 rounds of the fuzzer a plumb line over a place meets a solid between the two heights, by impetus's own rays, just where the outline covers the
 place.
 
+### Choices within the walk
+
+`raasta_physics_agent_step`, `raasta_physics_rvo_step` and `raasta_physics_crowd_step` take one step of raasta's for agents that are bodies; `raasta_physics_walk` gives one body one velocity. The program
+calls them before each `step()` of its world, which stays its own to call.
+
+- **impetus knows where a body is, and raasta where it should go.** So each step begins with what impetus has, and ends with the velocity over the ground. The place, the height, the fall and
+  the turning of a body are never written.
+- **The timestep is the world's**, so the two cannot differ.
+- **A crowd is told the bodies' places and velocities**, for ORCA goes by how all are moving. In 24 runs of 20 people in 9 by 9 m, 16 of them with crates about, two bodies touched 2,310 times, counted at every
+  step, and 4,846 times when each agent kept the velocity that it had wanted. Of 480 people 477 had arrived after 30 s, and 480 with their own velocities, in the same time on average.
+- **A single agent is told its place only.** It goes by the velocity that it wants. The avoidance of obstacles asks where the present velocity leads, and a body that a pillar has stopped has
+  none: such an agent stood before the pillar for good, and now gets round it in 4 s.
+- **A velocity changes by no more than the `grip` allows**, in m/s². Without a limit every blow is gone before the world steps, and then there is little use in being a body. A single number for all does: a
+  program that wants several calls `raasta_physics_walk` for each body. 1.1.0's `max_force` is no such limit but one of speed, and stays what it is.
+- **Friction is not made up for.** The floor's takes 0.08 m/s in a step with impetus's defaults, and stops whoever wants to go more slowly than that. What it will take cannot be known before the world steps; so the recipe is
+  a collider without friction, by the product of the two, and then a walk of 7.5 m is 7.5 m.
+- **A body that has its velocity already is not written to**, for that would wake it. One that stands on a level floor is asleep after half a second.
+- **A static body is not written to either**: it would drag what stands on it along. The others are told that it stands.
+- **All or nothing.** A body that is gone or nowhere, or a list as long as it should not be, is refused before anything has changed.
+
+It was held to raasta itself: where nothing meets, a crowd of bodies goes as `raasta_crowd_simulation_step` alone has it, to the bit, in 150 rounds of the fuzzer; and on a floor to within 10⁻⁶ m for 4 s. Both
+have a timestep of 1/64, which an f32 holds. raasta's steps are f32s, and a 60th of a second is off by 5·10⁻⁸ of itself in one.
+
 ### What is left out
 
+- **A character controller**: steps and stairs, jumps, whether a body stands on anything, and which way it faces. raasta knows of none of these, and each is a program's own.
 - **A collider's triangles**, for `raasta_bake_navmesh_from_geometry`, so that ramps and floors above each other could be ground. An outline says where agents cannot be, and not
   what they can stand on.
 - **A circle about a collider**, for steering and carving. It is five lines over the outline's corners, which the guide has.
