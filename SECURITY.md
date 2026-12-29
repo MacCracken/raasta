@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 2.0.x   | Yes       |
+| 2.1.x   | Yes       |
+| 2.0.x   | No: 2.1.0 has all of it, with the same bits |
 | 1.x (Rust) | No: 1.1.0 is its final release |
 
 ## Scope

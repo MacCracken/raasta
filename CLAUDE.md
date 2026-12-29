@@ -110,7 +110,7 @@ Root files (required):
 docs/:
   development/raasta-port-plan.md — the port plan of record
   development/state.md            — live state: each part's status and checks
-  development/roadmap.md          — completed, the port, backlog
+  development/roadmap.md          — open work only, by release: 2.2.x to 2.x.x
   development/port-parity.md      — the probes' records and class F reports (from M0 part 2)
   development/rust-test-ledger.md — every Rust test, bench and example, and what ports it (generated)
   benchmarks-rust-v-cyrius.md     — the Rust record and the Cyrius twins

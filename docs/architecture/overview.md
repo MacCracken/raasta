@@ -78,6 +78,7 @@ One bundle, `dist/raasta.cyr`; `dist/raasta-parallel.cyr`, the same with `parall
 ## Dependencies
 
 - **hisab** — the f32 vector records and the exact orientation sign
+- **impetus** — its 3D bundle, for `dist/raasta-physics.cyr` alone; optional
 - **The Cyrius stdlib** — the leaves named in `cyrius.cyml`
 
 1.1.0 also used serde, and tracing and rayon behind features. The port has its own codecs (D7), sakshi (D14) and the stdlib's threads (D6).

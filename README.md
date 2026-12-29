@@ -6,9 +6,9 @@ Built on [hisab](https://github.com/MacCracken/hisab) for math. Made for [kiran]
 
 ## Status
 
-**2.0.0 is the port of the Rust crate 1.1.0 to Cyrius.** It has every public item, test, benchmark and example of 1.1.0, but its conversions for impetus, jantu and pavan: 2.1.0, which is being made, has these too. Where 1.1.0 is not accurate, 2.0.0 is: [ADR 005](docs/adr/005-port-api-divergences.md) lists every difference, with how often it shows where that was measured. Answers are the same to the bit on x86_64, aarch64 and Windows.
+**2.0.0 is the port of the Rust crate 1.1.0 to Cyrius.** It has every public item, test, benchmark and example of 1.1.0, but its conversions for impetus, jantu and pavan, which came with 2.1.0. Where 1.1.0 is not accurate, 2.0.0 is: [ADR 005](docs/adr/005-port-api-divergences.md) lists every difference, with how often it shows where that was measured. Answers are the same to the bit on x86_64, aarch64 and Windows.
 
-2.0.1 repairs what an [audit](docs/audit/2026-12-27-audit-2.0.0.md) of 2.0.0 found; the [changelog](CHANGELOG.md) says which answers change.
+2.0.1 repairs what an [audit](docs/audit/2026-12-27-audit-2.0.0.md) of 2.0.0 found; the [changelog](CHANGELOG.md) says which answers change. 2.1.0 puts raasta [beside other libraries](docs/guides/bridges.md): 1.1.0's conversions, and a bundle for programs that have impetus's bodies. Every function of 2.0.1 is there and gives the same bits.
 
 1.1.0 is the final Rust release. It stays on crates.io and receives no new features.
 
@@ -22,7 +22,7 @@ modules = ["dist/hisab.cyr"]
 
 [deps.raasta]
 git = "https://github.com/MacCracken/raasta.git"
-tag = "2.0.1"
+tag = "2.1.0"
 modules = ["dist/raasta.cyr"]
 ```
 
@@ -177,7 +177,8 @@ bash scripts/gates.sh                           # every gate, on three targets: 
 
 ```
 raasta (navigation/pathfinding)
-  └── hisab (math — f32 vector records, the exact orientation sign)
+  ├── hisab (math — f32 vector records, the exact orientation sign)
+  └── impetus (its 3D bundle; optional, for dist/raasta-physics.cyr alone)
 ```
 
 ## Documentation

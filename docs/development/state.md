@@ -5,7 +5,7 @@
 
 ## Version
 
-**2.0.1** in `VERSION`, tagged and released on 2026-12-28: the CI split, and the audit of 2.0.0 with its repairs. **2.1.0**, the bridges ([ADR 010](../adr/010-bridges.md)), is being made: its three parts and the close are done, and the release is left. 2.0.0, of 2026-12-27, is the port of the Rust crate 1.1.0
+**2.1.0** in `VERSION`, since 2026-12-28: the bridges ([ADR 010](../adr/010-bridges.md)). 2.0.1, tagged and released on the same day, is the CI split, and the audit of 2.0.0 with its repairs. 2.0.0, of 2026-12-27, is the port of the Rust crate 1.1.0
 (tag `1.1.0`, commit 8c66325, crates.io 2026-12-15), which is the last Rust release and the port's functional spec.
 
 ## Port progress
@@ -54,8 +54,8 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | 2.1.0 part 1: `bridge`, 1.1.0's six conversions for impetus, jantu and pavan | done 2026-12-28 (5bcb757) |
 | 2.1.0 part 2: `rust-old/` deleted; `dist/raasta-physics.cyr`: the outlines of impetus's colliders | done 2026-12-28 (ad9130b) |
 | 2.1.0 part 3: `physics_walk`: agents, groups and crowds that walk as impetus's bodies | done 2026-12-28 (2094318) |
-| 2.1.0, the close: the example `walker.cyr`, the bundle's benches, and the twins that waited for a quiet host | done 2026-12-28 |
-| `VERSION` 2.1.0, by the maintainer's word, and after the release the recipe | next |
+| 2.1.0, the close: the example `walker.cyr`, the bundle's benches, and the twins that waited for a quiet host | done 2026-12-28 (edf78bd) |
+| `VERSION` 2.1.0, by the maintainer's word | done 2026-12-28; the tag is the maintainer's |
 
 The split of M0 to M4 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
 written** (plan §5).
@@ -656,6 +656,7 @@ The Rust test ledger stands at 744 of 744 (732 unit, 10 integration, 2 doc), and
 
 ### 2.1.0, the close, 2026-12-28
 
+- **`VERSION` 2.1.0**, by the maintainer's word, "Set 2.1.0", after the close was committed (edf78bd). With it the roadmap was made anew, by their word too: only open work, as releases from 2.2.x on.
 - **`docs/examples/walker.cyr`**: somebody who walks round a crate as a body of impetus's and is hit on the way. The reference model says what it prints; no number of it is near a tie, and the program printed the same at its first run.
 - **`tests/physics.bcyr`**: what the bundle costs. Being bodies takes less than 3 % of a step of 100 agents.
 - **The thirty-one bench twins that waited for a quiet host are timed**: 0.6 to 7.6 times Rust's record, and 40 times for `erode_navmesh_20`, which does other work. Every twin has a figure now.
@@ -673,13 +674,12 @@ code only from an x86_64 ELF file so far.
 ## Consumers
 
 kiran (1.1.0, still Rust: its port waits for 2.1.0, and `nav.rs` uses none of the bridges), joshua (named as a consumer, no local repository), and impetus 2.1.0
-(does not name raasta, and need not: ADR 010). Consumer work waits until the bridges are done (plan §12).
+(does not name raasta, and need not: ADR 010). The bridges are done, so their work can begin.
 
 ## Next
 
-**The release of 2.1.0**: `VERSION` by the maintainer's word, the tags in the README and the migration guide, and the changelog's date. After the release the zugot recipe and the AGNOS pages.
+**The tag `2.1.0`**, which is the maintainer's. Then the zugot recipe, by the checksum of the released tarball, and the AGNOS pages. After that kiran, joshua and soorat, the roadmap's 2.2.x.
 
 Floors above each other are `multilayer`'s: `RaastaPathCorridor` works on one mesh, whose polygons are taken to lie side by side (row 142).
 
-**Backlog, not for 2.0.0**: `raasta_path_corridor_smooth_path` works out the walls of the whole mesh on each call. A caller with many agents would want to do that once for a mesh. Besides, its time grows with the number of polygons that are left times the number of walls within the radius: with a radius of 1000, 0.35 s for a corridor of 61 on 1,024 rooms with doors (3,008 polygons), and 2.3 to 2.6 s for one of 125 on 4,096 rooms.
-
+What is left to do is in the [roadmap](roadmap.md), by release.

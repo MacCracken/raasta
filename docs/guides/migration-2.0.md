@@ -24,7 +24,7 @@ modules = ["dist/hisab.cyr"]
 
 [deps.raasta]
 git = "https://github.com/MacCracken/raasta.git"
-tag = "2.0.1"
+tag = "2.1.0"
 modules = ["dist/raasta.cyr"]
 ```
 
@@ -73,7 +73,7 @@ modules = ["src/error.cyr", "src/heap.cyr", "src/vec2.cyr", "src/vecval.cyr", "s
 
 [deps.raasta]
 git = "https://github.com/MacCracken/raasta.git"
-tag = "2.0.1"
+tag = "2.1.0"
 modules = ["dist/raasta.cyr"]
 ```
 

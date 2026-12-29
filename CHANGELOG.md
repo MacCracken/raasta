@@ -4,9 +4,9 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [2.1.0] — 2026-12-28
 
-What becomes 2.1.0: raasta beside other libraries ([ADR 010](docs/adr/010-bridges.md), [the guide](docs/guides/bridges.md)). Every function of 2.0.1 is there and gives the same bits.
+Raasta beside other libraries ([ADR 010](docs/adr/010-bridges.md), [the guide](docs/guides/bridges.md)). Every function of 2.0.1 is there and gives the same bits.
 
 ### Added
 - **bridge** — 1.1.0's six conversions between plain numbers, the last of its functions to be ported. `raasta_collider_to_obstacle` and `raasta_velocity_3d_to_2d` are for impetus's bodies, `raasta_group_target_to_destination` and `raasta_flee_point_to_repulsion` for jantu's groups, `raasta_wind_to_movement_cost` for pavan's wind, and `raasta_slope_to_speed_scale` for any terrain. They are part of both bundles and need none of the three libraries. Three answers differ from 1.1.0's ([ADR 005](docs/adr/005-port-api-divergences.md) rows 188 to 190):
@@ -22,6 +22,7 @@ What becomes 2.1.0: raasta beside other libraries ([ADR 010](docs/adr/010-bridge
 
 ### Changed
 - **docs** — every bench twin has a time now. The thirty-one that were missing take 0.6 to 7.6 times what the Rust crate took, and `erode_navmesh_20` 40 times, for it does other work ([figures](docs/benchmarks-rust-v-cyrius.md))
+- **docs/development/roadmap.md** — holds only what is left to do, as releases from 2.2.x on, each with one theme. What is done is here and in the [port plan](docs/development/raasta-port-plan.md)
 - **gates, CI, release** — the lock is resolved with the feature `physics`, and the bundles are asked for by `cyrius distlib --check`, for the third does not compile by itself
 
 ### Removed

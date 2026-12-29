@@ -569,7 +569,7 @@ Compiling the first takes 0.25 s and the second 0.71 s.
 2. **2.1.0, bridges** (D19): `bridge.rs`'s conversions for impetus, jantu and pavan first, each checked against what its
    Cyrius sibling now offers. Then a bundle on impetus, by the maintainer's word of 2026-12-28 ([ADR 010](../adr/010-bridges.md)).
 3. **Consumer corrections**: kiran and joshua when they have a Cyrius repository, soorat for the visualization structs.
-4. **Then the roadmap's *Future* list** (D17), on demand.
+4. **Then the roadmap's *Future* list** (D17), on demand. Since 2.1.0 the [roadmap](roadmap.md) has it as releases from 2.2.x on, this list's third point among them.
 
 ---
 
@@ -583,6 +583,7 @@ with a **Breaking** section.
 
 ## 14. Decision record
 
+- **2026-12-28**: the maintainer: "Set 2.1.0", and "Also update the roadmap; remove completed work and re-organize remaining open work into 2.2.x - 2.x.x releases". Done: `VERSION`, the date in the CHANGELOG, the tags in the documents, all three bundles, and [the roadmap](roadmap.md). The tag, the zugot recipe and the AGNOS pages follow.
 - **2026-12-28**: 2.1.0's third part is done: agents, groups and crowds that walk as impetus's bodies, in the same bundle. It brought up no choice for the maintainer; those within it are in
   [ADR 010](../adr/010-bridges.md).
 - **2026-12-28**: 2.1.0's second part is done: `dist/raasta-physics.cyr` with `raasta_physics_outline`. It brought up no choice for the maintainer; those within it are in
