@@ -161,7 +161,7 @@ raasta_collider_shape_drop(&edge);
 
 The same bundle lets raasta say where an agent goes, and impetus move it: so it is stopped by walls, pushes crates, falls off ledges and is knocked about. Before every
 `step()` of the world call one function for each agent, group or crowd. It asks where the bodies are, takes raasta's step by the world's timestep, and gives the bodies their
-velocities.
+velocities. [`walker.cyr`](../examples/walker.cyr) has all of it in one program: a yard with a crate, the mesh round it, a path, the walk, and a blow on the way.
 
 ```cyrius
 var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());

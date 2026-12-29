@@ -1,0 +1,178 @@
+# walker.cyr — somebody who walks round a crate as a body of impetus's, and is hit on the way: a world of bodies, the
+# mesh of the ground that they leave, a path over it, and the walk.
+#
+#   cyrius deps --features physics
+#   cyrius build docs/examples/walker.cyr build/walker && ./build/walker
+#
+# It prints walker.expected, which scripts/oracle/gen.py writes from the reference model.
+
+include "lib/impetus-3d.cyr"
+include "dist/raasta.cyr"
+include "dist/raasta-physics.cyr"
+include "docs/examples/shared.cyr"
+
+const THINGS = 3;
+
+var solids: i64[128];                                      # what was given to impetus: it does not show its colliders
+var bodies: i64[THINGS];
+
+# The collider of thing k.
+fn solid(k): *ImColliderDesc { return &solids + k * sizeof(ImColliderDesc); }
+
+# Adds a box of these half sides whose middle is at (x, y, z), turned about the vertical.
+fn add_box(world: *ImPhysicsWorld, k, kind, half: ImVec3, at: ImVec3, turn: f64): i64 {
+    var d: ImBodyDesc = ImBodyDesc_default();
+    d.body_type = kind;
+    d.position = at;
+    bodies[k] = world.add_body(d);
+    *solid(k) = ImColliderDesc_new(ImColliderShape_box(half.x, half.y, half.z));
+    var made, collider = world.add_collider(bodies[k], *solid(k));
+    var s: ImBodyState;
+    var found, none = world.get_body_state(bodies[k], &s);
+    s.rotation = ImQuat_from_rotation_y(turn);
+    var set, no = world.set_body_state(bodies[k], s);
+    return is_ok(made) && is_ok(found) && is_ok(set);
+}
+
+# Makes `mesh` the ground of a yard of 12 by 8 m that is left to somebody 1.8 high who steps over 0.3.
+fn ground(world: *ImPhysicsWorld, mesh: *RaastaNavMesh): i64 {
+    var walls = alloc(THINGS * sizeof(RaastaColliderShape));
+    var many = 0;
+    var e = RAASTA_ERR_NONE;
+    for (var k = 0; k < THINGS; k += 1) {
+        var s: ImBodyState;
+        var found, none = world.get_body_state(bodies[k], &s);
+        var wall = walls + many * sizeof(RaastaColliderShape);
+        var blocks = 0;
+        raasta_collider_shape_init(wall, 0);
+        e = e | raasta_physics_outline(wall, solid(k), &s, 0.3, 1.8, &blocks, 0);
+        many = many + blocks;
+    }
+    say("A floor, a crate and a lamp: ");
+    say_count(many);
+    say(" of them is in the way");
+    end_line();
+    var config: RaastaColliderNavConfig;
+    raasta_collider_nav_config_default(&config);
+    config.cell_size = 0.25;
+    config.agent_radius = 0.5;                             # 0.4, and a hand's breadth
+    var low: HVec2f;
+    var high: HVec2f;
+    put(&low, 0.0, 0.0);
+    put(&high, 12.0, 8.0);
+    e = e | raasta_navmesh_from_colliders_rect(mesh, &low, &high, walls, many, &config, 0);
+    for (var k = 0; k < many; k += 1) { raasta_collider_shape_drop(walls + k * sizeof(RaastaColliderShape)); }
+    return e;
+}
+
+# Gives `agent` the shortest way over the mesh from `from` to `to`.
+fn plan(agent: *RaastaAgent, mesh: *RaastaNavMesh, from: *HVec2f, to: *HVec2f): i64 {
+    var corridor: RaastaPathCorridor;
+    var follower: RaastaPathFollower;
+    var way: RaastaBuf;
+    var found = 0;
+    raasta_path_corridor_init(&corridor, 0);
+    raasta_path_follower_init(&follower, 0);
+    raasta_buf_init(&way, 0);
+    var e = raasta_path_corridor_find(&corridor, mesh, from, to, &found, 0);
+    e = e | raasta_path_corridor_smooth_path(&corridor, mesh, 0.0, &way, 0, 0);            # the mesh keeps the distance
+    say("Its way:");
+    for (var k = 0; k < way.len; k += 1) {
+        var x: f32 = load32(way.ptr + 8 * k);
+        var z: f32 = load32(way.ptr + 8 * k + 4);
+        say(" ");
+        say_pair(x, z, 2);
+    }
+    end_line();
+    e = e | raasta_path_follower_new(&follower, way.ptr, way.len, 0.2, 0.0, 0);            # room to stop in
+    e = e | raasta_agent_set_path(agent, &follower);
+    raasta_buf_drop(&way);
+    raasta_path_follower_drop(&follower);
+    raasta_path_corridor_drop(&corridor);
+    return e;
+}
+
+# Adds somebody 1.8 high at `at`, who does not fall over and whom the floor does not hold back. Returns the body.
+fn add_person(world: *ImPhysicsWorld, at: *HVec2f): i64 {
+    var x: f64 = at.x;
+    var z: f64 = at.y;
+    var d: ImBodyDesc = ImBodyDesc_default();
+    d.position = ImVec3_new(x, 0.9, z);
+    d.fixed_rotation = 1;
+    var body = world.add_body(d);
+    var skin: ImColliderDesc = ImColliderDesc_new(ImColliderShape_capsule(0.5, 0.4));
+    skin.has_mass = 1;
+    skin.mass = 70.0;
+    skin.material.friction = 0.0;
+    skin.material.friction_combine = IM_COMBINE_MULTIPLY;
+    var made, collider = world.add_collider(body, skin);
+    return body;
+}
+
+# Prints where a body is.
+fn say_place(world: *ImPhysicsWorld, body): i64 {
+    var s: ImBodyState;
+    var found, none = world.get_body_state(body, &s);
+    return say_pair(s.position.x, s.position.z, 2);
+}
+
+# Sets up the yard, and walks through it.
+fn main(): i64 {
+    alloc_init();
+    var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());
+    var ready = add_box(&world, 0, IM_BODY_STATIC, ImVec3_new(20.0, 0.5, 20.0), ImVec3_new(6.0, -0.5, 4.0), 0.0);
+    var turn: f64 = 0.5235987755982988;                    # 30 degrees
+    ready = ready & add_box(&world, 1, IM_BODY_DYNAMIC, ImVec3_new(2.0, 0.5, 0.5), ImVec3_new(6.0, 0.5, 4.0), turn);
+    ready = ready & add_box(&world, 2, IM_BODY_STATIC, ImVec3_new(0.5, 0.25, 0.5), ImVec3_new(9.0, 3.0, 4.5), 0.0);
+    if (ready == 0) { return 1; }
+
+    var mesh: RaastaNavMesh;
+    var agent: RaastaAgent;
+    var from: HVec2f;
+    var to: HVec2f;
+    put(&from, 1.0, 4.0);
+    put(&to, 11.0, 4.0);
+    raasta_nav_mesh_init(&mesh, 0);
+    raasta_agent_init(&agent, 0);
+    raasta_agent_new(&agent, &from, 1.5, 10.0);
+    var e = ground(&world, &mesh);
+    if (e != RAASTA_ERR_NONE) { return e; }
+    e = plan(&agent, &mesh, &from, &to);
+    if (e != RAASTA_ERR_NONE) { return e; }
+
+    var body = add_person(&world, &from);
+    var steps = 0;                                         # of a 60th of a second
+    while (raasta_agent_has_path(&agent) == 1 && steps < 1200) {
+        if (steps == 300) {
+            var blow: ImImpulse = ImImpulse_new(0.0, 0.0, 210.0);                          # 3 m/s for 70 kg
+            world.apply_impulse(body, blow);
+            println("  a blow from the side");
+        }
+        e = raasta_physics_agent_step(&agent, 0, 0, &world, body, 10.0, 0, 0);
+        if (e != RAASTA_ERR_NONE) { return e; }
+        world.step();
+        steps = steps + 1;
+        if (steps % 60 == 0) {
+            say("After ");
+            say_count(steps / 60);
+            say(" s at ");
+            say_place(&world, body);
+            end_line();
+        }
+    }
+    say("There after ");
+    say_fixed(f64_from(steps) / 60.0, 1);
+    say(" s, at ");
+    say_place(&world, body);
+    end_line();
+    say("The crate is where it was, at ");
+    say_place(&world, bodies[1]);
+    end_line();
+    raasta_agent_drop(&agent);
+    raasta_nav_mesh_drop(&mesh);
+    world.free();
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

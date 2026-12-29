@@ -311,8 +311,8 @@ mean nothing, where 1.1.0 took them for cell 0, for free ground or for their squ
 
 ## Speed
 
-Exactness, checks and a younger compiler cost time. The [benchmarks](../benchmarks-rust-v-cyrius.md) have a twin for each of 1.1.0's 55. The grid searches take 1.3 to 3.7 times as long; the figures for
-HPA\*, meshes, bakers and motion are still to come. A `RaastaGridPathQuery` keeps the memory that it needed, and a group of agents asks for none after its first step.
+Exactness, checks and a younger compiler cost time. The [benchmarks](../benchmarks-rust-v-cyrius.md) have a twin for each of 1.1.0's 55. The grid searches take 1.3 to 3.7 times as long, HPA\* 2.6 to 2.8, paths over a
+mesh 2.6 to 3.6, baking a mesh 0.9 to 3.0, and a step of ORCA 2.6 to 4.7. Eroding a mesh takes 40 times as long, for it is done another way. A `RaastaGridPathQuery` keeps the memory that it needed, and a group of agents asks for none after its first step.
 
 **A world in tiles is best loaded first and joined once.** Every change of one tile makes the index of the whole world anew, as in 1.1.0. So load all tiles, then call `raasta_tiled_nav_mesh_rebuild_connections` once: 1,024 tiles of 16 polygons take about 50 ms that way, and 1.3 to 1.4 s when each is joined as it comes. For a world that is streamed, `raasta_tiled_nav_mesh_rebuild_tile_connections` joins the one tile that came.
 

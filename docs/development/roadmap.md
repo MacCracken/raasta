@@ -28,7 +28,8 @@ Everything 1.1.0 does but the bridges, accurate by two gates ([ADR 006](../adr/0
    - [x] part 1: 1.1.0's six conversions for impetus, jantu and pavan, in the core
    - [x] part 2: `dist/raasta-physics.cyr`, on impetus 2.1.0's 3D bundle: the outline that a collider takes from the ground of an agent of some height; and `rust-old/` deleted
    - [x] part 3: in the same bundle, agents and crowds that walk as impetus's bodies
-   - [ ] the example, the benches and the release
+   - [x] the close: `docs/examples/walker.cyr`, the bundle's benches
+   - [ ] the release
 3. **Consumer corrections** — kiran and joshua once they have a Cyrius repository, and soorat
 
 ## Future

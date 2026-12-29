@@ -5,7 +5,7 @@
 
 ## Version
 
-**2.0.1** in `VERSION`, tagged and released on 2026-12-28: the CI split, and the audit of 2.0.0 with its repairs. **2.1.0**, the bridges ([ADR 010](../adr/010-bridges.md)), is being made: its three parts are done, and the example, the benches and the release are left. 2.0.0, of 2026-12-27, is the port of the Rust crate 1.1.0
+**2.0.1** in `VERSION`, tagged and released on 2026-12-28: the CI split, and the audit of 2.0.0 with its repairs. **2.1.0**, the bridges ([ADR 010](../adr/010-bridges.md)), is being made: its three parts and the close are done, and the release is left. 2.0.0, of 2026-12-27, is the port of the Rust crate 1.1.0
 (tag `1.1.0`, commit 8c66325, crates.io 2026-12-15), which is the last Rust release and the port's functional spec.
 
 ## Port progress
@@ -53,8 +53,9 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | 2.0.1: the audit of 2.0.0 and its repairs | done 2026-12-28 (10ad995, bea8f30), tagged and released on the same day |
 | 2.1.0 part 1: `bridge`, 1.1.0's six conversions for impetus, jantu and pavan | done 2026-12-28 (5bcb757) |
 | 2.1.0 part 2: `rust-old/` deleted; `dist/raasta-physics.cyr`: the outlines of impetus's colliders | done 2026-12-28 (ad9130b) |
-| 2.1.0 part 3: `physics_walk`: agents, groups and crowds that walk as impetus's bodies | done 2026-12-28 |
-| 2.1.0, the close: an example, the benches, `VERSION` by the maintainer's word, and the recipe | next |
+| 2.1.0 part 3: `physics_walk`: agents, groups and crowds that walk as impetus's bodies | done 2026-12-28 (2094318) |
+| 2.1.0, the close: the example `walker.cyr`, the bundle's benches, and the twins that waited for a quiet host | done 2026-12-28 |
+| `VERSION` 2.1.0, by the maintainer's word, and after the release the recipe | next |
 
 The split of M0 to M4 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
 written** (plan §5).
@@ -612,9 +613,9 @@ that a point's string is the shortest, and that an agent's keeps the distance th
 `motion.fcyr` runs 3,000 rounds of pushes, blends, walks, places and bridges on whole numbers, with right triangles for the distances, gives the bridges any bits at all, and damages documents of eight types. `crowd.fcyr` steps 420 groups of up to 25 agents, finds each one's neighbours again by looking at all, and holds each velocity, and 8,400 more for random half-planes, against its rivals.
 `physics.fcyr` puts 900 solids into worlds of impetus's, and asks its rays from 60 places each whether the outline covers the place where a plumb line meets the solid; and gives 900 hulls their points in two orders, with memory that runs out. `physics_walk.fcyr` walks 150 crowds or lone agents through yards with walls, crates and blows, with memory that runs out, and holds every body to what a step promises; moves 150 crowds on free ground by 64ths of a second and holds each place to raasta's own, to the bit; and puts a body that is nowhere among 150 groups.
 `draw.fcyr` draws on 700 grids and measures each arrow and square, goes on in colours that the drawing holds itself, holds clusters and what joins them to a walk over all cells, and damages 4,200 documents of six types. `parallel.fcyr` works on 2,400 batches of up to 48 requests with 1 to 9 threads, a third of them with memory that runs out, and holds each answer to the search made by itself.
-`raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr`, `hpa.bcyr`, `triangulate.bcyr`, `mesh.bcyr`, `mesh_search.bcyr`, `mesh_carve.bcyr`, `mesh_erode.bcyr`, `smooth.bcyr`, `tiled.bcyr`, `bake.bcyr` and `motion.bcyr` hold the bench twins.
+`raasta.bcyr` times the heap and a buffer, and `grid.bcyr`, `influence.bcyr`, `dstar.bcyr`, `hpa.bcyr`, `triangulate.bcyr`, `mesh.bcyr`, `mesh_search.bcyr`, `mesh_carve.bcyr`, `mesh_erode.bcyr`, `smooth.bcyr`, `tiled.bcyr`, `bake.bcyr` and `motion.bcyr` hold the bench twins. `physics.bcyr` times the bundle on impetus.
 
-The Rust test ledger stands at 744 of 744 (732 unit, 10 integration, 2 doc), and all 963 public items are carried. All 55 benches have their twins, and all four examples their counterparts.
+The Rust test ledger stands at 744 of 744 (732 unit, 10 integration, 2 doc), and all 963 public items are carried. All 55 benches have their twins, and all four examples their counterparts; `walker.cyr` is a fifth, the port's own.
 
 ### 2.1.0 part 1, 2026-12-28
 
@@ -653,6 +654,13 @@ The Rust test ledger stands at 744 of 744 (732 unit, 10 integration, 2 doc), and
 - **The gate**: every group passes, on three targets; the sweeps have 940,859 cases, 0 wrong, 100 of 100 repairs are needed, and 175 of 175 faults in the solvers are caught. Of its own planted
   faults those were run that look at the bundles and the modules' lists, each by the one check that has to object to it.
 
+### 2.1.0, the close, 2026-12-28
+
+- **`docs/examples/walker.cyr`**: somebody who walks round a crate as a body of impetus's and is hit on the way. The reference model says what it prints; no number of it is near a tie, and the program printed the same at its first run.
+- **`tests/physics.bcyr`**: what the bundle costs. Being bodies takes less than 3 % of a step of 100 agents.
+- **The thirty-one bench twins that waited for a quiet host are timed**: 0.6 to 7.6 times Rust's record, and 40 times for `erode_navmesh_20`, which does other work. Every twin has a figure now.
+- **The gate**: every group passes, on three targets, `walker.cyr` too; the sweeps have 940,859 cases, 0 wrong, 100 of 100 repairs are needed, and 175 of 175 faults in the solvers are caught.
+
 ## Dependencies
 
 - **hisab** 3.6.0, the whole bundle
@@ -669,10 +677,9 @@ kiran (1.1.0, still Rust: its port waits for 2.1.0, and `nav.rs` uses none of th
 
 ## Next
 
-**2.1.0, the close**: an example with impetus's bodies, benches for the bundle, and `VERSION` by the maintainer's word. After the release the zugot recipe and the AGNOS pages.
+**The release of 2.1.0**: `VERSION` by the maintainer's word, the tags in the README and the migration guide, and the changelog's date. After the release the zugot recipe and the AGNOS pages.
 
 Floors above each other are `multilayer`'s: `RaastaPathCorridor` works on one mesh, whose polygons are taken to lie side by side (row 142).
 
 **Backlog, not for 2.0.0**: `raasta_path_corridor_smooth_path` works out the walls of the whole mesh on each call. A caller with many agents would want to do that once for a mesh. Besides, its time grows with the number of polygons that are left times the number of walls within the radius: with a radius of 1000, 0.35 s for a corridor of 61 on 1,024 rooms with doors (3,008 polygons), and 2.3 to 2.6 s for one of 125 on 4,096 rooms.
 
-**On a quiet host**: thirty-one bench twins, marked "— ³" in [`benchmarks-rust-v-cyrius.md`](../benchmarks-rust-v-cyrius.md).

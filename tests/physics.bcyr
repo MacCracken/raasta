@@ -1,0 +1,187 @@
+# physics.bcyr — what the bridge to impetus's bodies costs: outlines of single colliders, and steps of agents that are
+# bodies, beside the same steps without any and a step of the world itself.
+#
+# 1.1.0 has no such benches. The times in docs/benchmarks-rust-v-cyrius.md hold the loop itself too, whose own time is
+# printed last. Another answer fails the harness.
+
+include "lib/impetus-3d.cyr"
+include "src/constants.cyr"
+include "src/mathx.cyr"
+include "src/owned.cyr"
+include "src/heap.cyr"
+include "src/error.cyr"
+include "src/json.cyr"
+include "src/path.cyr"
+include "src/logging.cyr"
+include "src/grid.cyr"
+include "src/grid_search.cyr"
+include "src/plane.cyr"
+include "src/triangulate.cyr"
+include "src/offmesh.cyr"
+include "src/mesh.cyr"
+include "src/mesh_search.cyr"
+include "src/region_mesh.cyr"
+include "src/collider_nav.cyr"
+include "src/steer.cyr"
+include "src/blend.cyr"
+include "src/follow.cyr"
+include "src/agent.cyr"
+include "src/rvo.cyr"
+include "src/crowd.cyr"
+include "src/physics.cyr"
+include "src/physics_walk.cyr"
+
+const PEOPLE = 100;
+
+enum What {
+    CRATE = 0;
+    PILLAR = 1;
+    LOG = 2;
+    ROCK = 3;
+    WALK = 4;
+    GROUP = 5;
+    GROUP_OF_BODIES = 6;
+    WORLD = 7;
+    NOTHING = 8;
+}
+
+var bad = 0;
+var count = 0;                     # a digest of the answers
+var sim_room: i64[32];
+var out_room: i64[16];
+var bodies: i64[PEOPLE];
+var corners: f64[96];              # a hull of 32 points
+
+# The group.
+fn sim(): *RaastaRvoSimulation { return &sim_room; }
+# The outline.
+fn out(): *RaastaColliderShape { return &out_room; }
+
+# What the colliders are, by the kinds of `What`.
+fn solid(what): ImColliderDesc {
+    var s: ImColliderShape = ImColliderShape_box(2.0, 0.5, 0.5);
+    if (what == PILLAR || what == LOG) { s = ImColliderShape_capsule(1.0, 0.5); }
+    if (what == ROCK) {
+        s.kind = IM_SHAPE_CONVEX_HULL;
+        s.points = &corners;
+        s.point_count = 32;
+    }
+    return ImColliderDesc_new(s);
+}
+
+# One outline: what is in the way counts its corners, or 1 for a disc.
+fn outline(what): i64 {
+    var c: ImColliderDesc = solid(what);
+    var s: ImBodyState;
+    s.position = ImVec3_new(5.0, 0.5, 5.0);
+    s.rotation = ImQuat_from_rotation_y(0.5);
+    if (what == LOG) { s.rotation = ImQuat_from_rotation_z(1.5707963267948966); }
+    var blocks = 0;
+    if (raasta_physics_outline(out(), &c, &s, 0.3, 1.8, &blocks, 0) != RAASTA_ERR_NONE) { bad = bad + 1; }
+    count = count + blocks;
+    if (out().kind == RAASTA_COLLIDER_SHAPE_CONVEX_POLY) { count = count + out().vertices.len - 1; }
+    return 0;
+}
+
+# One call.
+fn call(what, world: *ImPhysicsWorld): i64 {
+    if (what <= ROCK) { return outline(what); }
+    var e = RAASTA_ERR_NONE;
+    if (what == WALK) {
+        var v: HVec2f;
+        v.x = 1.0;
+        v.y = f64_from(count & 1);         # another than before, so that it is written
+        e = raasta_physics_walk(world, bodies[0], &v, F64_INFINITY, 0);
+    }
+    if (what == GROUP) { e = raasta_rvo_simulation_step(sim(), 0.0); }
+    if (what == GROUP_OF_BODIES) { e = raasta_physics_rvo_step(sim(), world, &bodies, PEOPLE, F64_INFINITY, 0); }
+    if (what == WORLD) { world.step(); }
+    count = count + 1;
+    if (e != RAASTA_ERR_NONE) { bad = bad + 1; }
+    return 0;
+}
+
+# Times calls that count `each`, in windows of `n`. The least window is the figure to take, for other work on the host
+# only ever adds to one.
+fn time_calls(name: cstring, what, world: *ImPhysicsWorld, windows, n, each): i64 {
+    count = 0;
+    var b = bench_new(name);
+    for (var w = 0; w < windows; w += 1) {
+        bench_batch_start(b);
+        for (var i = 0; i < n; i += 1) { call(what, world); }
+        bench_batch_stop(b, n);
+    }
+    if (count != windows * n * each) {
+        bad = bad + 1;
+        print_num(count / (windows * n));
+        println(" is what a call counts");
+    }
+    return bench_report(b);
+}
+
+# A floor, and a hundred people in rows of ten, 3 apart, that all want to go along +x.
+fn begin(world: *ImPhysicsWorld): i64 {
+    var d: ImBodyDesc = ImBodyDesc_default();
+    d.body_type = IM_BODY_STATIC;
+    d.position = ImVec3_new(15.0, -0.5, 15.0);
+    var floor = world.add_body(d);
+    var t, m = world.add_collider(floor, ImColliderDesc_new(ImColliderShape_box(60.0, 0.5, 60.0)));
+    raasta_rvo_simulation_init(sim(), 0);
+    var e = raasta_rvo_simulation_new(sim(), 3.0);
+    for (var i = 0; i < PEOPLE; i += 1) {
+        var a: RaastaRvoAgent;
+        var at: HVec2f;
+        at.x = 3.0 * f64_from(i % 10);
+        at.y = 3.0 * f64_from(i / 10);
+        raasta_rvo_agent_new(&a, &at, 0.5, 2.0);
+        a.preferred_velocity.x = 1.0;
+        e = e | raasta_rvo_simulation_add_agent(sim(), &a, 0);
+        d = ImBodyDesc_default();
+        d.position = ImVec3_new(3.0 * f64_from(i % 10), 0.9, 3.0 * f64_from(i / 10));
+        d.fixed_rotation = 1;
+        bodies[i] = world.add_body(d);
+        var c: ImColliderDesc = ImColliderDesc_new(ImColliderShape_capsule(0.5, 0.4));
+        c.material.friction = 0.0;
+        c.material.friction_combine = IM_COMBINE_MULTIPLY;
+        var t2, m2 = world.add_collider(bodies[i], c);
+    }
+    # A rock: two rings of 16, 2 wide below and 1 above, so that the band cuts between them.
+    for (var k = 0; k < 32; k += 1) {
+        var s, c = _raasta_sin_cos(_RAASTA_TAU * f64_from(k % 16) / 16.0);
+        var wide: f64 = 2.0;
+        var up: f64 = -0.5;
+        if (k > 15) {
+            wide = 1.0;
+            up = 0.5;
+        }
+        corners[3 * k] = wide * c;
+        corners[3 * k + 1] = up;
+        corners[3 * k + 2] = wide * s;
+    }
+    return e;
+}
+
+# Times them. How many corners each outline has is the reference model's word.
+fn main(): i64 {
+    alloc_init();
+    raasta_collider_shape_init(out(), 0);
+    var world: ImPhysicsWorld = ImPhysicsWorld_new(ImWorldConfig_default());
+    if (begin(&world) != RAASTA_ERR_NONE) { return 1; }
+    time_calls("an outline: a crate", CRATE, &world, 200, 500, 4);
+    time_calls("an outline: a pillar", PILLAR, &world, 200, 2000, 1);
+    time_calls("an outline: a log", LOG, &world, 200, 100, 32);
+    time_calls("an outline: a rock of 32 points", ROCK, &world, 200, 20, 27);
+    time_calls("one body that walks", WALK, &world, 200, 2000, 1);
+    time_calls("a step of 100 agents", GROUP, &world, 200, 2, 1);
+    time_calls("a step of 100 agents that are bodies", GROUP_OF_BODIES, &world, 200, 2, 1);
+    time_calls("a step of the world with the 100 on a floor", WORLD, &world, 100, 1, 1);
+    time_calls("the loop", NOTHING, &world, 200, 5000, 1);
+    if (bad > 0) {
+        println("a call gave another answer than it should");
+        return 1;
+    }
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

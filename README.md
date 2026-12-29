@@ -28,7 +28,7 @@ modules = ["dist/raasta.cyr"]
 
 hisab has to come first. `dist/raasta-parallel.cyr` is the same library with batches on several threads, and takes the place of `dist/raasta.cyr`.
 
-- [Using raasta](docs/guides/usage.md), and four runnable [examples](docs/examples/)
+- [Using raasta](docs/guides/usage.md), and five runnable [examples](docs/examples/)
 - [Raasta beside other libraries](docs/guides/bridges.md): impetus, jantu and pavan, from 2.1.0 on
 - [Migrating from 1.x](docs/guides/migration-2.0.md), with what each part of the Rust crate became
 

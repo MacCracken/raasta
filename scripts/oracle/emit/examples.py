@@ -1,4 +1,6 @@
-"""What the examples print (docs/examples/*.expected): 1.1.0's four, its examples/*.rs, transcribed on the port's model.
+"""What the examples print (docs/examples/*.expected): 1.1.0's four, its examples/*.rs, transcribed on the port's model, and `walker`, which has bodies of
+impetus's. They meet nothing but the floor, so the model needs no more of impetus than that a body goes on as fast as it is; and no number that is
+printed lies so near to where it would be rounded the other way that the floor's part in it, a millionth of a metre, could tell.
 
 Python's `f` format rounds a double's exact value half to even, as Rust's does. Where 1.1.0 keeps an f32 so does this: a point that goes into
 the library is rounded once. The agents of rvo_crowd keep f64 positions (ADR 005 row 15).
@@ -6,7 +8,7 @@ the library is rounded once. The agents of rvo_crowd keep f64 positions (ADR 005
 import math
 
 import mpfr_ref as M
-from model import mesh, rvo, steer
+from model import agent, bake, mesh, outline, rvo, smooth, steer, walk
 from model.grid import NavGrid
 from model.plane import centroid
 
@@ -72,7 +74,41 @@ def steering():
             f"Avoid:  velocity ({avoid[0]:.2f}, {avoid[1]:.2f})", f"Blend:  velocity ({blend[0]:.2f}, {blend[1]:.2f})"]
 
 
-NAMES = {"basic": basic, "navmesh": navmesh, "rvo_crowd": rvo_crowd, "steering": steering}
+def told(x, places):
+    """x with so many decimals, where a hair more or less would not change them."""
+    said = {f"{x + d:.{places}f}" for d in (-2e-5, 0.0, 2e-5)}
+    assert len(said) == 1, f"{x!r} is too near to a tie"
+    return said.pop()
+
+
+def walker():
+    half, upright = 0.5235987755982988 * .5, (0.0, 0.0, 0.0, 1.0)
+    things = (((20.0, .5, 20.0), (6.0, -.5, 4.0), upright), ((2.0, .5, .5), (6.0, .5, 4.0), (0.0, M.sin(half), 0.0, M.cos(half))), ((.5, .25, .5), (9.0, 3.0, 4.5), upright))
+    walls = [w for sides, at, turn in things if (w := outline.outline((outline.BOX, sides), (0.0, 0.0, 0.0), at, turn, .3, 1.8))]
+    ground = bake.navmesh_from_colliders([(0.0, 0.0), (12.0, 0.0), (12.0, 8.0), (0.0, 8.0)], walls, .25, .5)
+    way = smooth.PathCorridor.find(ground, (1.0, 4.0), (11.0, 4.0)).smooth_path(ground)
+    out = [f"A floor, a crate and a lamp: {len(walls)} of them is in the way", "Its way: " + " ".join(f"({x:.2f}, {y:.2f})" for x, y in way)]
+    who, body, steps = agent.Agent((1.0, 4.0), 1.5, 10.0), walk.Body((1.0, .9, 4.0), (0.0, 0.0, 0.0)), 0
+    who.follower = agent.PathFollower(way, M.from_decimal32("0.2"), 0.0)
+
+    def where():
+        return f"({told(body.position[0], 2)}, {told(body.position[2], 2)})"
+    while who.has_path():
+        if steps == 300:
+            x, up, z = body.velocity
+            body.velocity = (x, up, z + 210.0 / 70.0)
+            out.append("  a blow from the side")
+        gap = math.dist((body.position[0], body.position[2]), way[who.follower.current]) - .2
+        assert abs(gap) > 1e-4, "it is too near to where it takes the next waypoint"
+        walk.agent_step(who, (), body, 10.0, 1 / 60)
+        walk.free(body, 1 / 60)
+        steps += 1
+        if steps % 60 == 0:
+            out.append(f"After {steps // 60} s at {where()}")
+    return [*out, f"There after {steps / 60:.1f} s, at {where()}", "The crate is where it was, at (6.00, 4.00)"]
+
+
+NAMES = {"basic": basic, "navmesh": navmesh, "rvo_crowd": rvo_crowd, "steering": steering, "walker": walker}
 
 
 def text(name):

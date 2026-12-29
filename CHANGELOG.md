@@ -17,8 +17,11 @@ What becomes 2.1.0: raasta beside other libraries ([ADR 010](docs/adr/010-bridge
   - `raasta_physics_outline`: what a collider of impetus's, moved and turned with its body, takes from the ground of agents who are between two heights, as the `RaastaColliderShape` that `raasta_navmesh_from_colliders` takes. A ball and an upright capsule are discs; a box, a convex hull, a segment and any other capsule convex polygons. Floors below the band, lamps above it and sensors are in nobody's way. A crate of 4 by 1 m that is turned by 30 degrees takes 4.3 m² from a floor in cells of 0.05 so, where the circle about it takes 13.8
   - `raasta_physics_agent_step`, `raasta_physics_rvo_step` and `raasta_physics_crowd_step`: one step of an agent, a group or a crowd whose agents are bodies. raasta says how fast they go, and impetus moves them, stops them at walls and knocks them about. `raasta_physics_walk` does it for one body and any velocity. A `grip` says how quickly a body can change its velocity, so that a blow carries it off. Where nothing meets, the bodies go as raasta alone has the agents: to the bit with a timestep that an f32 holds, such as 1/64
 - **docs** — [a guide](docs/guides/bridges.md) to raasta beside impetus, jantu and pavan: which axes, which radius, which wind, how to bake a mesh round impetus's bodies and let agents walk as such, and what to look out for
+- **docs/examples/walker.cyr** — somebody who walks round a crate as a body of impetus's and is hit on the way. What it prints is the reference model's word
+- **tests/physics.bcyr** — what the bundle costs. A step of 100 agents takes 548 µs when they are bodies and 534 when they are not, and the world's own step with them 905; the outline of a crate takes 2.1 µs ([figures](docs/benchmarks-rust-v-cyrius.md#the-bundle-on-impetus))
 
 ### Changed
+- **docs** — every bench twin has a time now. The thirty-one that were missing take 0.6 to 7.6 times what the Rust crate took, and `erode_navmesh_20` 40 times, for it does other work ([figures](docs/benchmarks-rust-v-cyrius.md))
 - **gates, CI, release** — the lock is resolved with the feature `physics`, and the bundles are asked for by `cyrius distlib --check`, for the third does not compile by itself
 
 ### Removed
