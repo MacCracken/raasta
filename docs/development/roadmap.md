@@ -19,7 +19,7 @@ What is done is in the [changelog](../../CHANGELOG.md), how the port was made in
 
 ## 2.2.x — Those who use it
 
-kiran's port waits for 2.1.0. What it, joshua and soorat run into comes before everything else here.
+kiran's port waited for 2.1.0, which is out. What it, joshua and soorat run into comes before everything else here.
 
 | Today | Better |
 |---|---|

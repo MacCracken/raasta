@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [2.1.1] — 2026-12-30
+
+One new function. Every other gives the bits of 2.1.0.
+
+### Added
+- **owned** — `raasta_buf_append(b, src, n, esize, err)` puts elements into a `RaastaBuf`: waypoints from a file, or drawn by hand, into a list like those that raasta gives out ([the guide](docs/guides/usage.md#agents)). The one call that could do it was private. It answers `RAASTA_ERR_OUT_OF_MEMORY` without memory, and `RAASTA_ERR_INVALID_PARAMETER` for a negative count, a size below 1 and elements at address 0; each leaves the list as it was. What is appended may lie in the list itself. Asked for by kiran
+
 ## [2.1.0] — 2026-12-28
 
 Raasta beside other libraries ([ADR 010](docs/adr/010-bridges.md), [the guide](docs/guides/bridges.md)). Every function of 2.0.1 is there and gives the same bits.

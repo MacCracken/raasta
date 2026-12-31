@@ -5,7 +5,7 @@
 
 ## Version
 
-**2.1.0** in `VERSION`, since 2026-12-28: the bridges ([ADR 010](../adr/010-bridges.md)). 2.0.1, tagged and released on the same day, is the CI split, and the audit of 2.0.0 with its repairs. 2.0.0, of 2026-12-27, is the port of the Rust crate 1.1.0
+**2.1.1** in `VERSION`, since 2026-12-30: `raasta_buf_append`, which kiran asked for. 2.1.0, tagged and released on 2026-12-28, is the bridges ([ADR 010](../adr/010-bridges.md)). 2.0.1, tagged and released on the same day, is the CI split, and the audit of 2.0.0 with its repairs. 2.0.0, of 2026-12-27, is the port of the Rust crate 1.1.0
 (tag `1.1.0`, commit 8c66325, crates.io 2026-12-15), which is the last Rust release and the port's functional spec.
 
 ## Port progress
@@ -55,7 +55,8 @@ The plan of record is [`raasta-port-plan.md`](raasta-port-plan.md); its decision
 | 2.1.0 part 2: `rust-old/` deleted; `dist/raasta-physics.cyr`: the outlines of impetus's colliders | done 2026-12-28 (ad9130b) |
 | 2.1.0 part 3: `physics_walk`: agents, groups and crowds that walk as impetus's bodies | done 2026-12-28 (2094318) |
 | 2.1.0, the close: the example `walker.cyr`, the bundle's benches, and the twins that waited for a quiet host | done 2026-12-28 (edf78bd) |
-| `VERSION` 2.1.0, by the maintainer's word | done 2026-12-28; the tag is the maintainer's |
+| `VERSION` 2.1.0, by the maintainer's word | done 2026-12-28 (04a9b90), tagged and released on the same day |
+| 2.1.1: `raasta_buf_append`, the first thing that kiran's port asked for, in a patch by the maintainer's word | done 2026-12-30; the tag is the maintainer's |
 
 The split of M0 to M4 into parts follows falak's; the plan fixes only its steps. Part 4 is taken a family at a time. **P4 reports to the maintainer before any module is
 written** (plan §5).
@@ -599,7 +600,7 @@ written** (plan §5).
 ## Tests
 
 Forty-five suites: `raasta.tcyr` (hisab's f32 vectors and exact sign, 13 assertions), `parity.tcyr` (77,146 golden rows), `foundation.tcyr` (memory, the
-heap and errors, 91), `json.tcyr` (refusals, and memory that runs out, 115), `documents.tcyr` (what every type's JSON reader and writer leave behind when they refuse, 228), `path.tcyr` (66), `grid.tcyr` (193), `grid_search.tcyr` (10,732, jump points among them), `grid_theta.tcyr` (1,989), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (4,272), `incremental.tcyr` (4,328), `batch.tcyr` (525), `hpa.tcyr` (211), `triangulate.tcyr` (120), `mesh.tcyr` (541), `offmesh.tcyr` (207), `mesh_search.tcyr` (394), `mesh_carve.tcyr` (699), `mesh_erode.tcyr` (1,325), `smooth.tcyr` (1,212), `corridor.tcyr` (3,229), `mesh3d.tcyr` (528), `tiled.tcyr` (4,212), `multilayer.tcyr` (505), `region_mesh.tcyr` (106), `collider_nav.tcyr` (276), `heightfield.tcyr` (1,522), `voxel.tcyr` (181), `steer.tcyr` (340), `blend.tcyr` (69), `agent.tcyr` (417), `formation.tcyr` (218), `rvo.tcyr` (9,507), `crowd.tcyr` (171), `debug_draw.tcyr` (111), `soorat.tcyr` (236), `parallel.tcyr` (303), `bridge.tcyr` (44), `physics.tcyr` (1,149 golden rows and 322 assertions, with impetus's bundle), `physics_walk.tcyr` (964 golden rows, and worlds with a floor, a slope, a wall, a pillar and a crowd, with the same), `integration.tcyr` (35, on the bundle) and `logging.tcyr` (550 golden rows and 108 assertions). `raasta.fcyr` fuzzes the foundation with memory that
+heap and errors, 112), `json.tcyr` (refusals, and memory that runs out, 115), `documents.tcyr` (what every type's JSON reader and writer leave behind when they refuse, 228), `path.tcyr` (66), `grid.tcyr` (193), `grid_search.tcyr` (10,732, jump points among them), `grid_theta.tcyr` (1,989), `grid_flow.tcyr` (580), `query.tcyr` (171), `influence.tcyr` (103), `dstar.tcyr` (4,272), `incremental.tcyr` (4,328), `batch.tcyr` (525), `hpa.tcyr` (211), `triangulate.tcyr` (120), `mesh.tcyr` (541), `offmesh.tcyr` (207), `mesh_search.tcyr` (394), `mesh_carve.tcyr` (699), `mesh_erode.tcyr` (1,325), `smooth.tcyr` (1,212), `corridor.tcyr` (3,229), `mesh3d.tcyr` (528), `tiled.tcyr` (4,212), `multilayer.tcyr` (505), `region_mesh.tcyr` (106), `collider_nav.tcyr` (276), `heightfield.tcyr` (1,522), `voxel.tcyr` (181), `steer.tcyr` (340), `blend.tcyr` (69), `agent.tcyr` (417), `formation.tcyr` (218), `rvo.tcyr` (9,507), `crowd.tcyr` (171), `debug_draw.tcyr` (111), `soorat.tcyr` (236), `parallel.tcyr` (303), `bridge.tcyr` (44), `physics.tcyr` (1,149 golden rows and 322 assertions, with impetus's bundle), `physics_walk.tcyr` (964 golden rows, and worlds with a floor, a slope, a wall, a pillar and a crowd, with the same), `integration.tcyr` (35, on the bundle) and `logging.tcyr` (550 golden rows and 108 assertions). `raasta.fcyr` fuzzes the foundation with memory that
 runs out, `json.fcyr` damages 45,000 documents of all 61 types, `grid.fcyr` keeps 1,500 grids beside a plain list of their cells, and `grid_search.fcyr` puts every search over 4,000 grids to a plain solver, and every jump over 1,000 of them to 1.1.0's definition. `grid_theta.fcyr` does the same for sight, legs and the paths at any angle over 4,000 more. `grid_flow.fcyr` holds the fields over 6,000 grids to least costs found by trying every step, and `influence.fcyr` keeps 3,000 maps
 beside a plain list of their values. `dstar.fcyr` changes 3,000 grids under an agent that moves, some of them with a door that opens and shuts or a cell that is cheap for a while, and holds each path and step to a plain solver, the queue to some entries a cell, and the early stop to the least cost that the grid has now. `batch.fcyr` runs 900 rounds of searches and batches over maps that change,
 with memory that runs out, and holds each answer to a plain solver. `hpa.fcyr` asks for paths over 1,300 graphs while their maps change, and holds each to what can be walked now. `triangulate.fcyr` cuts 12,000 outlines, simple and tangled, and joins
@@ -662,6 +663,11 @@ The Rust test ledger stands at 744 of 744 (732 unit, 10 integration, 2 doc), and
 - **The thirty-one bench twins that waited for a quiet host are timed**: 0.6 to 7.6 times Rust's record, and 40 times for `erode_navmesh_20`, which does other work. Every twin has a figure now.
 - **The gate**: every group passes, on three targets, `walker.cyr` too; the sweeps have 940,859 cases, 0 wrong, 100 of 100 repairs are needed, and 175 of 175 faults in the solvers are caught.
 
+### 2.1.1, 2026-12-30
+
+- **`raasta_buf_append`**: elements into a list of a program's own, checked, with an error's text; before, only the private `_raasta_buf_append` could do it, and kiran called that. What is appended may lie in the list itself, whose block moves when it grows. `foundation.tcyr` holds it, 91 to 112 assertions, and the guide's example runs in the gate.
+- **The gate**: every group passes, on three targets; the sweeps have 940,859 cases, 0 wrong, 100 of 100 repairs are needed, and 175 of 175 faults in the solvers are caught. The first whole run stopped at a line of the new test that was too long, and at this change's place in the test ledger. Both are mended, and `reference`, `hygiene`, the audit and the changed suite passed after that.
+
 ## Dependencies
 
 - **hisab** 3.6.0, the whole bundle
@@ -673,12 +679,12 @@ code only from an x86_64 ELF file so far.
 
 ## Consumers
 
-kiran (1.1.0, still Rust: its port waits for 2.1.0, and `nav.rs` uses none of the bridges), joshua (named as a consumer, no local repository), and impetus 2.1.0
+kiran (1.1.0, still Rust: its port waited for 2.1.0, and `nav.rs` uses none of the bridges), joshua (named as a consumer, no local repository), and impetus 2.1.0
 (does not name raasta, and need not: ADR 010). The bridges are done, so their work can begin.
 
 ## Next
 
-**The tag `2.1.0`**, which is the maintainer's. Then the zugot recipe, by the checksum of the released tarball, and the AGNOS pages. After that kiran, joshua and soorat, the roadmap's 2.2.x.
+**The tag `2.1.1`**, which is the maintainer's. 2.1.0 is released: its files are what the tag holds, a new project with the guide's manifest builds and walks on it, and the zugot recipe and the AGNOS pages have it. **Next are kiran, joshua and soorat**, the roadmap's 2.2.x.
 
 Floors above each other are `multilayer`'s: `RaastaPathCorridor` works on one mesh, whose polygons are taken to lie side by side (row 142).
 

@@ -83,6 +83,26 @@ fn _raasta_buf_append(b: *RaastaBuf, src, n, esize): i64 {
     return RAASTA_ERR_NONE;
 }
 
+# Appends the `n` elements of `esize` bytes at `src` to `b`: waypoints to a path of a program's own, for one. `b` is new
+# from raasta_buf_init, or holds elements of the same size. `src` may lie in `b`. What is in the elements is not asked
+# here: the function that is given the list says what it refuses.
+#
+# RAASTA_ERR_INVALID_PARAMETER for a negative `n`, an `esize` below 1 and elements at address 0, and
+# RAASTA_ERR_OUT_OF_MEMORY, leave `b` as it was.
+#must_use
+fn raasta_buf_append(b: *RaastaBuf, src, n, esize, err: *RaastaError): i64 {
+    if (n < 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "a list of fewer than 0 elements"); }
+    if (esize < 1) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "elements of fewer than 1 byte"); }
+    if (n > 0 && src == 0) { return _raasta_fail(err, RAASTA_ERR_INVALID_PARAMETER, "elements at address 0"); }
+    var at = src - b.ptr;
+    var own = b.ptr != 0 && at >= 0 && at < b.cap;
+    var e = RAASTA_ERR_OUT_OF_MEMORY;
+    if (n <= _RAASTA_BUF_MAX) { e = _raasta_buf_reserve(b, b.len + n, esize); }
+    if (e != RAASTA_ERR_NONE) { return _raasta_fail(err, e, "the elements of a list"); }
+    if (own) { src = b.ptr + at; }             # growing moves what `b` holds
+    return _raasta_buf_append(b, src, n, esize);
+}
+
 # Appends the C string `s`, without its NUL.
 #must_use
 fn _raasta_buf_cstr(b: *RaastaBuf, s: cstring): i64 {

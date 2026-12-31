@@ -77,7 +77,7 @@ modules = ["dist/impetus-3d.cyr"]
 
 [deps.raasta]
 git = "https://github.com/MacCracken/raasta.git"
-tag = "2.1.0"
+tag = "2.1.1"
 modules = ["dist/raasta.cyr", "dist/raasta-physics.cyr"]
 ```
 

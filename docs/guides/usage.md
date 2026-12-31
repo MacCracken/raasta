@@ -277,6 +277,25 @@ the obstacles that you name at each tick, and `RaastaFormation` gives each of a 
 Two agents that come head on along an axis, each the other's mirror image to the last bit, stop face to face, for neither has a side to choose. The least difference lets them pass, such as a hundredth of a degree for one
 of them.
 
+A path need not come from a search. `raasta_buf_append` puts waypoints from a file, or drawn by hand, into a list like those that raasta gives out:
+
+```cyrius
+var way: RaastaBuf;
+var follower: RaastaPathFollower;
+raasta_buf_init(&way, 0);
+raasta_path_follower_init(&follower, 0);
+for (var k = 0; k < 3; k += 1) {
+    var at: HVec2f;
+    at.x = 4.0 * f64_from(k);
+    at.y = 1.0;
+    if (raasta_buf_append(&way, &at, 1, sizeof(HVec2f), 0) != RAASTA_ERR_NONE) { return 1; }
+}
+if (raasta_path_follower_new(&follower, way.ptr, way.len, 0.5, 2.0, 0) != RAASTA_ERR_NONE) { return 1; }
+if (raasta_path_follower_waypoint_count(&follower) != 3) { return 1; }
+raasta_path_follower_drop(&follower);
+raasta_buf_drop(&way);
+```
+
 A crowd looks 20 times its horizon far, and the more agents that are in sight, the longer a step takes. Where many stand close together set the field `rvo.neighbor_dist` to twice the greatest speed times the horizon, and two radii:
 with 5,000 agents, one to a square metre, a step takes 0.18 s and not 3.6 s.
 

@@ -70,6 +70,59 @@ fn buffers() {
     return 0;
 }
 
+# What a program puts into a list of its own: raasta_buf_append says why it takes something or not.
+fn appends() {
+    test_group("a list of a program's own");
+    var live = fl_live_count();
+    var b: RaastaBuf;
+    var err: RaastaError;
+    raasta_buf_init(&b, 0);
+    raasta_error_init(&err, 0);
+    var six: i64[6];
+    for (var i = 0; i < 6; i += 1) { six[i] = 10 * i; }
+    assert_eq(raasta_buf_append(&b, &six, 3, 16, &err), RAASTA_ERR_NONE, "three elements of 16 bytes");
+    assert(b.len == 3 && memeq(b.ptr, &six, 48) == 1, "... are in the list");
+    assert_eq(raasta_buf_append(&b, 0, 0, 16, &err), RAASTA_ERR_NONE, "nothing is appended from nowhere");
+    assert(b.len == 3 && err.code == RAASTA_ERR_NONE, "... and is no error");
+
+    # Each doubling moves the block, and what is read then still comes from the list.
+    var bad = 0;
+    for (var i = 3; i < 200; i += 1) {
+        if (raasta_buf_append(&b, b.ptr + 16 * (i - 3), 1, 16, 0) != RAASTA_ERR_NONE) { bad = bad + 1; }
+    }
+    for (var i = 0; i < 200; i += 1) {
+        var p = b.ptr + 16 * i;
+        if (load64(p) != 20 * (i % 3) || load64(p + 8) != 20 * (i % 3) + 10) { bad = bad + 1; }
+    }
+    assert(bad == 0 && b.len == 200, "elements of the list itself, while it grows");
+    assert_eq(raasta_buf_append(&b, b.ptr, 200, 16, 0), RAASTA_ERR_NONE, "... and all of them at once");
+    assert(b.len == 400 && memeq(b.ptr, b.ptr + 3200, 3200) == 1, "... are there twice");
+
+    var ptr = b.ptr;
+    assert_eq(raasta_buf_append(&b, &six, 0 - 1, 16, &err), RAASTA_ERR_INVALID_PARAMETER, "a negative count");
+    assert_eq(memeq(err.msg.ptr, "a list of fewer than 0 elements", err.msg.len), 1, "... by its name");
+    assert_eq(raasta_buf_append(&b, &six, 1, 0, &err), RAASTA_ERR_INVALID_PARAMETER, "so is an element without a size");
+    assert_eq(raasta_buf_append(&b, &six, 1, 0 - 8, 0), RAASTA_ERR_INVALID_PARAMETER, "... and one of less");
+    assert_eq(raasta_buf_append(&b, 0, 1, 16, &err), RAASTA_ERR_INVALID_PARAMETER, "... and one at address 0");
+    assert_eq(memeq(err.msg.ptr, "elements at address 0", err.msg.len), 1, "... by its name");
+    var huge = 0x7FFFFFFFFFFFFFFF;
+    assert_eq(raasta_buf_append(&b, &six, huge, 16, 0), RAASTA_ERR_OUT_OF_MEMORY, "more than there is memory for");
+    assert_eq(raasta_buf_append(&b, &six, 1, huge, 0), RAASTA_ERR_OUT_OF_MEMORY, "... in a single element too");
+    fl_fail_after(0);
+    var full = raasta_buf_append(&b, b.ptr, 400, 16, 0);
+    fl_fail_after(-1);
+    assert_eq(full, RAASTA_ERR_OUT_OF_MEMORY, "a list that can't grow says so");
+    assert(b.ptr == ptr && b.len == 400, "... and every refusal leaves it as it was");
+    assert_eq(raasta_buf_append(&b, &six, 1, huge, &err), RAASTA_ERR_OUT_OF_MEMORY, "the code of a lack of memory");
+    assert_eq(memeq(err.msg.ptr, "the elements of a list", err.msg.len), 1, "... has a message too");
+
+    raasta_buf_drop(&b);
+    raasta_error_drop(&err);
+    assert_eq(fl_live_count(), live, "every block was given back");
+    assert_eq(fl_poison_violations(), 0, "nothing was read or written after its free");
+    return 0;
+}
+
 # A refused allocation is an error code, and leaves what was there.
 fn refusals() {
     test_group("refused allocations");
@@ -263,6 +316,7 @@ fn main(): i64 {
     alloc_init();
     fl_poison_enable();
     buffers();
+    appends();
     refusals();
     heaps();
     errors();

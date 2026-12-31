@@ -149,9 +149,9 @@
 | `src/dstar.rs` | `dstar_cheap_cells_keep_lazy_search_optimal` | M3 | `tests/dstar.tcyr:259` |
 | `src/dstar.rs` | `dstar_cost_drop_after_init_rescales_heuristic` | M3 | `tests/dstar.tcyr:267` |
 | `src/dstar.rs` | `dstar_matches_astar_after_random_updates` | M3 | `tests/dstar.tcyr:525` |
-| `src/error.rs` | `display_grid_overflow` | M1 | `tests/foundation.tcyr:192` |
-| `src/error.rs` | `display_empty_mesh` | M1 | `tests/foundation.tcyr:195` |
-| `src/error.rs` | `display_invalid_cell_size` | M1 | `tests/foundation.tcyr:199` |
+| `src/error.rs` | `display_grid_overflow` | M1 | `tests/foundation.tcyr:245` |
+| `src/error.rs` | `display_empty_mesh` | M1 | `tests/foundation.tcyr:248` |
+| `src/error.rs` | `display_invalid_cell_size` | M1 | `tests/foundation.tcyr:252` |
 | `src/error.rs` | `serde_roundtrip` | M1 | `tests/json.tcyr:40` |
 | `src/follow.rs` | `empty_path` | M7 | `tests/agent.tcyr:63` |
 | `src/follow.rs` | `single_waypoint_arrive` | M7 | `tests/agent.tcyr:63` |

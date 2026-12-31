@@ -24,7 +24,7 @@ modules = ["dist/hisab.cyr"]
 
 [deps.raasta]
 git = "https://github.com/MacCracken/raasta.git"
-tag = "2.1.0"
+tag = "2.1.1"
 modules = ["dist/raasta.cyr"]
 ```
 
@@ -73,7 +73,7 @@ modules = ["src/error.cyr", "src/heap.cyr", "src/vec2.cyr", "src/vecval.cyr", "s
 
 [deps.raasta]
 git = "https://github.com/MacCracken/raasta.git"
-tag = "2.1.0"
+tag = "2.1.1"
 modules = ["dist/raasta.cyr"]
 ```
 
@@ -153,7 +153,7 @@ if (out.velocity.x != 3.0) { return 1; }
 
 ## Memory (rows 6, 126, 140, 145, 147, 155, 184)
 
-A `Vec` is a `RaastaBuf`, whose `ptr` and `len` you may read. Every record that owns memory has an `_init`, which you call once on a new record, with 0 for memory from
+A `Vec` is a `RaastaBuf`, whose `ptr` and `len` you may read, and `raasta_buf_append` is its `push` and `extend` (2.1.1). Every record that owns memory has an `_init`, which you call once on a new record, with 0 for memory from
 the stdlib's freelist or an `Allocator` of your own, and a `_drop`. `_clone` takes the place of `Clone`, and wants a new record or a dropped one: it does not free what is there.
 
 A function that fills a buffer or a record replaces what it held. **But `_to_json`, `_to_bytes` and `raasta_error_display` append to their buffer**, where 1.1.0 returned a new one each time (row 184). Set its `len`
